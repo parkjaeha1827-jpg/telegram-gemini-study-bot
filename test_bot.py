@@ -1540,6 +1540,107 @@ def test_hybrid_public_and_private_video_downloader():
     print("✓ Hybrid Public & Private Video Downloader tests passed.")
 
 
+def test_youtube_multilayer_extractor_and_error_reasons():
+    print("Testing YouTube Clean ID Extractor, Multi-Layer Mobile InnerTube/Cobalt/Invidious & Error Reason Debugging...")
+    from unittest.mock import patch, MagicMock
+    from video_service import (
+        extract_youtube_video_id,
+        extract_youtube_video,
+        _extract_youtube_via_innertube_mobile,
+    )
+
+    # 1. Verify whitespace cleanup & 11-char ID extraction across all formats
+    assert extract_youtube_video_id("https://youtu.be/xduZESxxtmI ?si=oa3lrt_vA26d8nQ0") == "xduZESxxtmI"
+    assert extract_youtube_video_id("https://youtu.be/xduZESxxtmI?si=oa3lrt_vA26d8nQ0") == "xduZESxxtmI"
+    assert extract_youtube_video_id("https://www.youtube.com/watch?v=xduZESxxtmI&t=12s") == "xduZESxxtmI"
+    assert extract_youtube_video_id("https://youtube.com/shorts/xduZESxxtmI?feature=share") == "xduZESxxtmI"
+    assert extract_youtube_video_id("https://music.youtube.com/watch?v=xduZESxxtmI") == "xduZESxxtmI"
+    assert extract_youtube_video_id("https://www.youtube.com/live/xduZESxxtmI") == "xduZESxxtmI"
+
+    # 2. Layer 1: InnerTube ANDROID mobile client returns progressive MP4 + prefer_buffer + matching UA
+    mock_it = MagicMock()
+    mock_it.status_code = 200
+    mock_it.json.return_value = {
+        "playabilityStatus": {"status": "OK"},
+        "videoDetails": {"title": "អុីវា ស្រឡាញ់រាប់ឆ្នាំ ! Eva", "author": "Town Official"},
+        "streamingData": {
+            "formats": [{
+                "mimeType": 'video/mp4; codecs="avc1.42001E, mp4a.40.2"',
+                "height": 360,
+                "qualityLabel": "360p",
+                "contentLength": str(4 * 1024 * 1024),
+                "url": "https://rr6.googlevideo.com/videoplayback?itag=18"
+            }]
+        }
+    }
+    with patch("requests.post", return_value=mock_it) as mock_post:
+        res, reason = _extract_youtube_via_innertube_mobile("https://www.youtube.com/watch?v=xduZESxxtmI", "xduZESxxtmI")
+        assert res is not None and res["success"] is True
+        assert res["prefer_buffer"] is True
+        assert "com.google.android.youtube" in res["user_agent"]
+        assert res["direct_url"] == "https://rr6.googlevideo.com/videoplayback?itag=18"
+        assert mock_post.call_args[1]["json"]["context"]["client"]["clientName"] == "ANDROID"
+
+    # 3. Verify Vercel IP Block (LOGIN_REQUIRED) falls back to Cobalt API successfully
+    mock_blocked = MagicMock()
+    mock_blocked.status_code = 200
+    mock_blocked.json.return_value = {
+        "playabilityStatus": {"status": "LOGIN_REQUIRED", "reason": "Sign in to confirm you're not a bot"}
+    }
+    mock_cobalt_ok = MagicMock()
+    mock_cobalt_ok.status_code = 200
+    mock_cobalt_ok.json.return_value = {
+        "status": "tunnel",
+        "url": "https://cobalt-cdn.example/xduZESxxtmI.mp4",
+        "filename": "Eva Song.mp4"
+    }
+    with patch("video_service.get_platform_cookie", return_value=""), \
+         patch("requests.post", side_effect=[mock_blocked, mock_blocked, mock_cobalt_ok]):
+        res_fb = extract_youtube_video("https://youtu.be/xduZESxxtmI ?si=test")
+        assert res_fb is not None and res_fb["success"] is True
+        assert res_fb["direct_url"] == "https://cobalt-cdn.example/xduZESxxtmI.mp4"
+
+    # 4. Verify TelegramBot displays clear technical Reason on failure AND on >50MB oversized video
+    bot = TelegramBot(token="fake_token")
+    msgs = []
+    bot.send_chat_action = lambda cid, act: None
+    bot.send_message = lambda cid, txt, **kw: (msgs.append((cid, txt, kw)) or True)
+
+    import bot_core
+    with patch.object(bot_core, "extract_video_info", return_value={
+        "success": False,
+        "direct_url": None,
+        "platform_code": "youtube",
+        "cookie_env": "YT_COOKIE",
+        "cookie_configured": False,
+        "error_reason": "cookie_missing",
+        "technical_reason": "YouTube blocked Vercel IP (LOGIN_REQUIRED) - Need YT_COOKIE",
+    }):
+        bot.handle_update({"message": {"chat": {"id": 901}, "message_id": 20, "text": "https://youtu.be/xduZESxxtmI"}})
+        assert len(msgs) == 1
+        assert "Reason:" in msgs[0][1]
+        assert "YouTube blocked Vercel IP" in msgs[0][1]
+
+    msgs.clear()
+    with patch.object(bot_core, "extract_video_info", return_value={
+        "success": True,
+        "direct_url": "https://rr6.googlevideo.com/big_video.mp4",
+        "title": "Long Concert HD",
+        "author": "Channel",
+        "platform": "YouTube",
+        "platform_code": "youtube",
+        "size": 75 * 1024 * 1024,
+        "oversized": True,
+    }):
+        bot.handle_update({"message": {"chat": {"id": 901}, "message_id": 21, "text": "https://youtu.be/xduZESxxtmI"}})
+        assert len(msgs) == 1
+        assert "File size" in msgs[0][1]
+        kb = msgs[0][2]["reply_markup"]["inline_keyboard"]
+        assert kb[0][0]["url"] == "https://rr6.googlevideo.com/big_video.mp4"
+
+    print("✓ YouTube Multi-Layer Extractor & Error Reason Debugging passed.")
+
+
 if __name__ == "__main__":
     print("========================================")
     print("🧪 Running Verification Tests")
@@ -1566,6 +1667,7 @@ if __name__ == "__main__":
     test_ai_image_and_veo_video_generator()
     test_gemini_live_opposite_gender_voice_and_prosody()
     test_hybrid_public_and_private_video_downloader()
+    test_youtube_multilayer_extractor_and_error_reasons()
     print("========================================")
     print("🎉 ALL TESTS PASSED SUCCESSFULLY!")
     print("========================================")

@@ -99,7 +99,7 @@ URL_PATTERNS = {
         re.IGNORECASE
     ),
     "youtube": re.compile(
-        r'https?://(?:www\.|m\.)?(?:youtube\.com/(?:watch\?v=|shorts/|embed/|v/)[^\s<>"\'`]+|youtu\.be/[^\s<>"\'`]+)',
+        r'https?://(?:www\.|m\.|music\.)?(?:youtube\.com/(?:watch\?[^\s<>"\'`]*v=|shorts/|embed/|live/|v/)[^\s<>"\'`]+|youtu\.be/[^\s<>"\'`]+)',
         re.IGNORECASE
     ),
     "capcut": re.compile(
@@ -718,24 +718,278 @@ def extract_facebook_private_video(url: str, fb_cookie: str) -> Optional[Dict[st
     return None
 
 
+def extract_youtube_video_id(raw_url: str) -> Optional[str]:
+    """
+    Cleans any accidental whitespace inside a YouTube URL (e.g. 'https://youtu.be/abc ?si=...')
+    and extracts the exact 11-character YouTube Video ID across all URL formats:
+    - youtu.be/<id>
+    - youtube.com/watch?v=<id>
+    - youtube.com/shorts/<id>
+    - youtube.com/embed/<id>
+    - youtube.com/live/<id>
+    - music.youtube.com/watch?v=<id>
+    """
+    if not raw_url:
+        return None
+    # Remove all whitespace inside URL (handles 'https://youtu.be/xduZESxxtmI ?si=...')
+    cleaned = re.sub(r'\s+', '', raw_url).strip()
+    patterns = [
+        r'(?:youtu\.be/)([a-zA-Z0-9_-]{11})',
+        r'(?:[?&]v=)([a-zA-Z0-9_-]{11})',
+        r'(?:/shorts/|/embed/|/live/|/v/)([a-zA-Z0-9_-]{11})',
+    ]
+    for pat in patterns:
+        m = re.search(pat, cleaned)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _try_cobalt_youtube(canonical_url: str) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Tries configured COBALT_API_URL or public Cobalt instances for YouTube MP4 extraction."""
+    hosts = []
+    custom_cobalt = (os.environ.get("COBALT_API_URL") or "").strip().rstrip("/")
+    if custom_cobalt:
+        hosts.append(custom_cobalt)
+    hosts.extend([
+        "https://co.wuk.sh",
+        "https://cobalt-api.kwiatekm.tokyo",
+        "https://api.cobalt.tools",
+    ])
+
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": DEFAULT_HEADERS["User-Agent"],
+    }
+    last_err = "Cobalt unavailable"
+    for host in hosts:
+        for ep in ("/", "/api/json"):
+            try:
+                resp = requests.post(
+                    f"{host}{ep}",
+                    headers=headers,
+                    json={"url": canonical_url, "vQuality": "720", "videoQuality": "720"},
+                    timeout=(2.0, 3.5)
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    direct_url = data.get("url")
+                    if direct_url and isinstance(direct_url, str) and direct_url.startswith("http"):
+                        return {
+                            "success": True,
+                            "direct_url": direct_url,
+                            "title": clean_unwanted_thai(data.get("filename") or "YouTube Video") or "YouTube Video",
+                            "author": "YouTube Creator",
+                            "platform": "YouTube",
+                            "platform_code": "youtube",
+                            "quality": "720p HD (No Watermark)",
+                            "referer": "https://www.youtube.com/",
+                            "original_url": canonical_url,
+                        }, ""
+                else:
+                    last_err = f"Cobalt HTTP {resp.status_code}"
+            except Exception as e:
+                last_err = f"Cobalt {type(e).__name__}"
+                continue
+    return None, last_err
+
+
+def _extract_youtube_via_innertube_mobile(
+    canonical_url: str,
+    video_id: str,
+    yt_cookie: str = "",
+    max_bytes: int = 48 * 1024 * 1024
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """
+    Layer 1: Direct InnerTube Mobile Client extractor (ANDROID / IOS / MWEB).
+    Bypasses WEB client restrictions on Vercel and supports optional YT_COOKIE.
+    Returns (result_dict_or_None, technical_reason_on_failure).
+    """
+    mobile_clients = [
+        (
+            "ANDROID",
+            {
+                "clientName": "ANDROID",
+                "clientVersion": "20.10.38",
+                "osName": "Android",
+                "osVersion": "14",
+                "androidSdkVersion": 34,
+                "hl": "en",
+                "gl": "US",
+            },
+            "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
+        ),
+        (
+            "IOS",
+            {
+                "clientName": "IOS",
+                "clientVersion": "20.10.4",
+                "deviceMake": "Apple",
+                "deviceModel": "iPhone16,2",
+                "osName": "iPhone",
+                "osVersion": "18.3.2.22D82",
+                "hl": "en",
+                "gl": "US",
+            },
+            "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+        ),
+    ]
+
+    auth_header = _build_youtube_sapisidhash(yt_cookie, origin="https://www.youtube.com") if yt_cookie else None
+    last_reason = "InnerTube returned no playable MP4 stream"
+    bot_or_login_blocked = False
+    oversized_info: Optional[Dict[str, Any]] = None
+
+    for label, client_ctx, ua in mobile_clients:
+        headers = {
+            "User-Agent": ua,
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Content-Type": "application/json",
+            "Origin": "https://www.youtube.com",
+            "Referer": canonical_url,
+        }
+        if yt_cookie:
+            headers["Cookie"] = yt_cookie
+        if auth_header:
+            headers["Authorization"] = auth_header
+
+        payload = {
+            "videoId": video_id,
+            "context": {"client": client_ctx},
+            "contentCheckOk": True,
+            "racyCheckOk": True,
+        }
+        try:
+            resp = requests.post(
+                "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+                headers=headers,
+                json=payload,
+                timeout=(3.5, 8.0)
+            )
+            if resp.status_code != 200:
+                last_reason = f"InnerTube {label} HTTP {resp.status_code}"
+                continue
+
+            data = resp.json()
+            play_status = data.get("playabilityStatus") or {}
+            status_code = play_status.get("status", "")
+            status_reason = play_status.get("reason", "")
+
+            if status_code in ("LOGIN_REQUIRED", "UNPLAYABLE", "ERROR"):
+                lower_r = status_reason.lower()
+                if status_code == "LOGIN_REQUIRED" or "bot" in lower_r or "sign in" in lower_r:
+                    bot_or_login_blocked = True
+                    last_reason = (
+                        "YouTube blocked Vercel IP (LOGIN_REQUIRED) - Need YT_COOKIE"
+                        if not yt_cookie
+                        else "YouTube rejected YT_COOKIE (LOGIN_REQUIRED / Expired)"
+                    )
+                else:
+                    last_reason = f"YouTube {status_code}: {status_reason[:80]}"
+                continue
+
+            streaming_data = data.get("streamingData") or {}
+            vd = data.get("videoDetails") or {}
+            title = clean_unwanted_thai(vd.get("title") or "YouTube Video") or "YouTube Video"
+            author = clean_unwanted_thai(vd.get("author") or "YouTube Creator") or "YouTube Creator"
+
+            # First try best MP4 stream <= 48MB
+            best = _pick_best_yt_format(streaming_data, max_bytes=max_bytes)
+            if best and best.get("url"):
+                quality = best.get("qualityLabel") or (f"{best.get('height')}p" if best.get("height") else "HD")
+                cl = best.get("contentLength")
+                size_int = int(cl) if cl and str(cl).isdigit() else None
+                return {
+                    "success": True,
+                    "direct_url": best["url"],
+                    "title": title,
+                    "author": author,
+                    "platform": "YouTube",
+                    "platform_code": "youtube",
+                    "quality": f"{quality} (No Watermark)",
+                    "size": size_int,
+                    "is_private": bool(yt_cookie),
+                    "prefer_buffer": True,
+                    "auth_cookie": yt_cookie or None,
+                    "user_agent": ua,
+                    "referer": "https://www.youtube.com/",
+                    "original_url": canonical_url,
+                }, ""
+
+            # Check if there IS a progressive MP4 stream but it exceeds 48MB/50MB
+            any_prog = _pick_best_yt_format(streaming_data, max_bytes=10 * 1024 * 1024 * 1024)
+            if any_prog and any_prog.get("url"):
+                cl = any_prog.get("contentLength")
+                size_int = int(cl) if cl and str(cl).isdigit() else 55 * 1024 * 1024
+                oversized_info = {
+                    "success": True,
+                    "direct_url": any_prog["url"],
+                    "title": title,
+                    "author": author,
+                    "platform": "YouTube",
+                    "platform_code": "youtube",
+                    "quality": any_prog.get("qualityLabel") or "HD",
+                    "size": size_int,
+                    "oversized": True,
+                    "user_agent": ua,
+                    "referer": "https://www.youtube.com/",
+                    "original_url": canonical_url,
+                }
+        except Exception as e:
+            last_reason = f"InnerTube {label} {type(e).__name__}"
+            continue
+
+    if oversized_info:
+        return oversized_info, ""
+
+    if bot_or_login_blocked and not yt_cookie:
+        return None, "YouTube blocked Vercel IP (LOGIN_REQUIRED) - Need YT_COOKIE"
+    return None, last_reason
+
+
 def extract_youtube_video(url: str) -> Optional[Dict[str, Any]]:
     """
-    Extracts direct MP4 video stream from YouTube video or Shorts
-    using fast public Invidious instances with progressive or adaptive MP4 fallback,
-    and pytubefix fallback.
+    Multi-Layer YouTube Extractor engineered for Vercel Serverless:
+    1. Clean URL (strips spaces before ?si=...) & extract 11-char Video ID.
+    2. Layer 1: InnerTube Mobile Clients (ANDROID / IOS) + optional YT_COOKIE (progressive MP4 < 48MB).
+    3. Layer 2a: Cobalt API Fallback Chain (COBALT_API_URL + public Cobalt instances).
+    4. Layer 2b: Invidious Multi-Instance API (?local=true proxy + formatStreams/adaptiveFormats).
+    5. Layer 2c: Private InnerTube/HTML with YT_COOKIE + pytubefix fallback.
+    6. Returns clear technical_reason on failure for easy debugging.
     """
-    # Clean URL and extract video ID
-    video_id = None
-    v_match = re.search(r'(?:v=|shorts/|youtu\.be/|embed/)([a-zA-Z0-9_-]{11})', url)
-    if v_match:
-        video_id = v_match.group(1)
-
+    video_id = extract_youtube_video_id(url)
     if not video_id:
-        return None
+        return {
+            "success": False,
+            "direct_url": None,
+            "platform_code": "youtube",
+            "cookie_env": "YT_COOKIE",
+            "cookie_configured": bool(get_platform_cookie("youtube")),
+            "error_reason": "invalid_url",
+            "technical_reason": "Invalid YouTube URL - Could not extract 11-char Video ID",
+        }
 
     canonical_url = f"https://www.youtube.com/watch?v={video_id}"
+    yt_cookie = get_platform_cookie("youtube")
+    reasons = []
 
-    # 1. Primary: Fast Invidious API instances
+    # Layer 1: InnerTube Mobile Client (ANDROID / IOS, with YT_COOKIE if configured)
+    res_l1, reason_l1 = _extract_youtube_via_innertube_mobile(canonical_url, video_id, yt_cookie=yt_cookie)
+    if res_l1 and res_l1.get("direct_url"):
+        return res_l1
+    if reason_l1:
+        reasons.append(reason_l1)
+
+    # Layer 2a: Cobalt API Fallback
+    res_cobalt, reason_cobalt = _try_cobalt_youtube(canonical_url)
+    if res_cobalt and res_cobalt.get("direct_url"):
+        return res_cobalt
+    if reason_cobalt:
+        reasons.append(reason_cobalt)
+
+    # Layer 2b: Fast Invidious API instances (with ?local=true proxy fallback)
     invidious_instances = [
         "https://yt.chocolatemoo53.com",
         "https://inv.tux.pizza",
@@ -743,10 +997,10 @@ def extract_youtube_video(url: str) -> Optional[Dict[str, Any]]:
         "https://yewtu.be",
         "https://invidious.private.coffee",
     ]
-
+    inv_err_summary = "Invidious unavailable"
     for inst in invidious_instances:
         try:
-            api_url = f"{inst}/api/v1/videos/{video_id}"
+            api_url = f"{inst}/api/v1/videos/{video_id}?local=true"
             resp = requests.get(api_url, headers=DEFAULT_HEADERS, timeout=(2.5, 4.0))
             if resp.status_code == 200:
                 data = resp.json()
@@ -755,12 +1009,15 @@ def extract_youtube_video(url: str) -> Optional[Dict[str, Any]]:
                 title = clean_unwanted_thai(raw_title) or "YouTube Video"
                 author = clean_unwanted_thai(raw_author) or "YouTube Creator"
 
-                # Check 1a: formatStreams (progressive mp4 with audio + video)
+                def _abs_url(u: str) -> str:
+                    return f"{inst}{u}" if u.startswith("/") else u
+
+                # Prefer progressive formatStreams (video + audio combined)
                 format_streams = data.get("formatStreams", [])
                 mp4_streams = [s for s in format_streams if s.get("container") == "mp4" and s.get("url")]
                 if mp4_streams:
                     best_stream = mp4_streams[0]
-                    stream_url = best_stream.get("url")
+                    stream_url = _abs_url(best_stream.get("url"))
                     quality = best_stream.get("qualityLabel") or best_stream.get("resolution") or "360p HD"
                     return {
                         "success": True,
@@ -770,10 +1027,11 @@ def extract_youtube_video(url: str) -> Optional[Dict[str, Any]]:
                         "platform": "YouTube",
                         "platform_code": "youtube",
                         "quality": f"{quality} (No Watermark)",
+                        "referer": f"{inst}/",
                         "original_url": canonical_url
                     }
 
-                # Check 1b: adaptiveFormats (fallback to highest quality MP4 stream)
+                # Fallback: adaptiveFormats MP4
                 adaptive_formats = data.get("adaptiveFormats", [])
                 video_mp4 = [
                     af for af in adaptive_formats
@@ -783,13 +1041,11 @@ def extract_youtube_video(url: str) -> Optional[Dict[str, Any]]:
                     best_af = video_mp4[0]
                     for af in video_mp4:
                         res_str = str(af.get("resolution", ""))
-                        if "720" in res_str or "1080" in res_str:
+                        if "720" in res_str or "480" in res_str or "360" in res_str:
                             best_af = af
-                            break
-                        elif "480" in res_str or "360" in res_str:
-                            best_af = af
-
-                    stream_url = best_af.get("url")
+                            if "720" in res_str:
+                                break
+                    stream_url = _abs_url(best_af.get("url"))
                     quality = best_af.get("resolution") or "HD"
                     return {
                         "success": True,
@@ -799,16 +1055,20 @@ def extract_youtube_video(url: str) -> Optional[Dict[str, Any]]:
                         "platform": "YouTube",
                         "platform_code": "youtube",
                         "quality": f"{quality} (No Watermark)",
+                        "referer": f"{inst}/",
                         "original_url": canonical_url
                     }
+            else:
+                inv_err_summary = f"Invidious HTTP {resp.status_code}"
         except Exception as inv_err:
-            print(f"[video_service] Invidious ({inst}) exception: {inv_err}")
+            inv_err_summary = f"Invidious {type(inv_err).__name__}"
             continue
+    reasons.append(inv_err_summary)
 
-    # 2. Secondary fallback: pytubefix (for local/non-datacenter environments)
+    # Layer 2c: pytubefix (local/non-datacenter fallback)
     try:
         from pytubefix import YouTube
-        for client_name in ['ANDROID_VR', 'ANDROID', 'MWEB']:
+        for client_name in ['ANDROID', 'IOS', 'ANDROID_VR']:
             try:
                 yt = YouTube(canonical_url, client=client_name)
                 raw_title = yt.title or "YouTube Video"
@@ -830,6 +1090,8 @@ def extract_youtube_video(url: str) -> Optional[Dict[str, Any]]:
                         "platform": "YouTube",
                         "platform_code": "youtube",
                         "quality": f"{quality} (No Watermark)",
+                        "prefer_buffer": True,
+                        "referer": "https://www.youtube.com/",
                         "original_url": canonical_url
                     }
             except Exception as client_err:
@@ -837,15 +1099,18 @@ def extract_youtube_video(url: str) -> Optional[Dict[str, Any]]:
     except Exception as e:
         print(f"[video_service] pytubefix import exception: {e}")
 
-    # 3. Step 2 (Private / Unlisted / Member-only Fallback via YT_COOKIE + InnerTube API)
-    yt_cookie = get_platform_cookie("youtube")
+    # Layer 3: Authenticated YT_COOKIE Web/HTML Fallback
     if yt_cookie:
         priv = extract_youtube_private_video(canonical_url, video_id, yt_cookie)
         if priv:
             return priv
-        return _make_cookie_failure("youtube", cookie_configured=True, reason="cookie_expired")
+        fail = _make_cookie_failure("youtube", cookie_configured=True, reason="cookie_expired")
+        fail["technical_reason"] = reasons[0] if reasons else "YouTube rejected YT_COOKIE (Expired or Invalid)"
+        return fail
 
-    return _make_cookie_failure("youtube", cookie_configured=False, reason="cookie_missing")
+    fail = _make_cookie_failure("youtube", cookie_configured=False, reason="cookie_missing")
+    fail["technical_reason"] = reasons[0] if reasons else "YouTube blocked Vercel IP - Need YT_COOKIE"
+    return fail
 
 
 def _pick_best_yt_format(streaming_data: Dict[str, Any], max_bytes: int = 48 * 1024 * 1024) -> Optional[Dict[str, Any]]:
@@ -1026,16 +1291,19 @@ def fetch_video_buffer(
     max_bytes: int = 48 * 1024 * 1024,
     original_url: Optional[str] = None,
     cookie: Optional[str] = None,
-    referer: Optional[str] = None
+    referer: Optional[str] = None,
+    user_agent: Optional[str] = None
 ) -> Tuple[Optional[bytes], Optional[int]]:
     """
     Downloads video stream directly into memory (zero disk usage).
-    Supports authenticated Cookie and Referer headers for Private videos.
+    Supports custom User-Agent (e.g. Android/iOS InnerTube), authenticated Cookie, and Referer headers.
     Returns (bytes_data, total_size).
     If the file is larger than max_bytes or 50MB, returns (None, total_size)
     so the bot can cleanly notify or fallback to Inline Keyboard.
     """
     req_headers = dict(DEFAULT_HEADERS)
+    if user_agent:
+        req_headers["User-Agent"] = user_agent
     if cookie:
         req_headers["Cookie"] = cookie
     if referer:
