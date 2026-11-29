@@ -1581,12 +1581,47 @@ def test_youtube_multilayer_extractor_and_error_reasons():
         assert res["direct_url"] == "https://rr6.googlevideo.com/videoplayback?itag=18"
         assert mock_post.call_args[1]["json"]["context"]["client"]["clientName"] == "ANDROID"
 
-    # 3. Verify Vercel IP Block (LOGIN_REQUIRED) falls back to Cobalt API successfully
+    # 3a. Verify Vercel IP Block (LOGIN_REQUIRED) falls back to Clipto API (progressive MP4 + no-Thai)
     mock_blocked = MagicMock()
     mock_blocked.status_code = 200
     mock_blocked.json.return_value = {
         "playabilityStatus": {"status": "LOGIN_REQUIRED", "reason": "Sign in to confirm you're not a bot"}
     }
+    mock_clipto_ok = MagicMock()
+    mock_clipto_ok.status_code = 200
+    mock_clipto_ok.json.return_value = {
+        "success": True,
+        "title": "អុីវា ស្រឡាញ់រាប់ឆ្នាំ ! Eva ค่า",
+        "author": "Khmer24",
+        "medias": [
+            {
+                "type": "video",
+                "extension": "mp4",
+                "is_audio": False,
+                "quality": "1080p",
+                "url": "https://rr3.googlevideo.com/videoplayback?video_only=1"
+            },
+            {
+                "type": "video",
+                "extension": "mp4",
+                "is_audio": True,
+                "quality": "360p",
+                "contentLength": 4212472,
+                "url": "https://rr3.googlevideo.com/videoplayback?progressive_audio=1"
+            }
+        ]
+    }
+    with patch("video_service.get_platform_cookie", return_value=""), \
+         patch("requests.post", side_effect=[mock_blocked, mock_blocked, mock_clipto_ok]):
+        res_clipto = extract_youtube_video("https://youtu.be/xduZESxxtmI ?si=oa3lrt_vA26d8nQ0")
+        assert res_clipto is not None and res_clipto["success"] is True
+        assert res_clipto["direct_url"] == "https://rr3.googlevideo.com/videoplayback?progressive_audio=1"
+        assert "ค่า" not in res_clipto["title"]
+        assert "360p" in res_clipto["quality"]
+
+    # 3b. Verify Clipto failure falls back cleanly to Cobalt API
+    mock_clipto_fail = MagicMock()
+    mock_clipto_fail.status_code = 503
     mock_cobalt_ok = MagicMock()
     mock_cobalt_ok.status_code = 200
     mock_cobalt_ok.json.return_value = {
@@ -1595,7 +1630,7 @@ def test_youtube_multilayer_extractor_and_error_reasons():
         "filename": "Eva Song.mp4"
     }
     with patch("video_service.get_platform_cookie", return_value=""), \
-         patch("requests.post", side_effect=[mock_blocked, mock_blocked, mock_cobalt_ok]):
+         patch("requests.post", side_effect=[mock_blocked, mock_blocked, mock_clipto_fail, mock_cobalt_ok]):
         res_fb = extract_youtube_video("https://youtu.be/xduZESxxtmI ?si=test")
         assert res_fb is not None and res_fb["success"] is True
         assert res_fb["direct_url"] == "https://cobalt-cdn.example/xduZESxxtmI.mp4"

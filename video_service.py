@@ -745,6 +745,127 @@ def extract_youtube_video_id(raw_url: str) -> Optional[str]:
     return None
 
 
+def _try_clipto_youtube(
+    canonical_url: str,
+    max_bytes: int = 48 * 1024 * 1024
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """
+    Layer 2 (Cloud-Safe Free Engine): Clipto YouTube API (zero API key, zero YT_COOKIE).
+    Runs extraction on external non-Vercel servers, bypassing AWS/Vercel IP blocks
+    and returning progressive MP4 (video + audio combined) streams.
+    """
+    clipto_headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/json, */*",
+        "Content-Type": "application/json",
+        "Origin": "https://www.clipto.com",
+        "Referer": "https://www.clipto.com/media-downloader/youtube-downloader",
+    }
+    try:
+        resp = requests.post(
+            "https://www.clipto.com/api/youtube",
+            headers=clipto_headers,
+            json={"url": canonical_url},
+            timeout=(5.0, 22.0)
+        )
+        if resp.status_code != 200:
+            return None, f"Clipto HTTP {resp.status_code}"
+
+        data = resp.json()
+        if not data.get("success"):
+            return None, "Clipto returned success=false"
+
+        medias = data.get("medias") or []
+        if not medias:
+            return None, "Clipto returned 0 media streams"
+
+        def _parse_height(m: Dict[str, Any]) -> int:
+            h = m.get("height")
+            if isinstance(h, int) and h > 0:
+                return h
+            if isinstance(h, str) and h.isdigit():
+                return int(h)
+            q = str(m.get("quality") or "")
+            qm = re.search(r'(\d{3,4})p', q, re.IGNORECASE)
+            return int(qm.group(1)) if qm else 0
+
+        def _parse_size(m: Dict[str, Any]) -> Optional[int]:
+            for key in ("contentLength", "size", "filesize"):
+                val = m.get(key)
+                if isinstance(val, int) and val > 0:
+                    return val
+                if isinstance(val, str) and val.isdigit():
+                    return int(val)
+            return None
+
+        mp4_videos = [
+            m for m in medias
+            if isinstance(m, dict)
+            and str(m.get("type") or "").lower() == "video"
+            and str(m.get("extension") or "").lower() == "mp4"
+            and isinstance(m.get("url"), str)
+            and m["url"].startswith("http")
+        ]
+        if not mp4_videos:
+            return None, "Clipto returned no MP4 video streams"
+
+        # Priority 1: Progressive MP4 (video + audio combined) under 48MB, highest resolution first
+        prog_all = [m for m in mp4_videos if m.get("is_audio") or m.get("audioAvailable")]
+        prog_under = [
+            m for m in prog_all
+            if (_parse_size(m) or 0) <= max_bytes
+        ]
+
+        chosen = None
+        is_oversized = False
+        if prog_under:
+            prog_under.sort(key=_parse_height, reverse=True)
+            chosen = prog_under[0]
+        elif prog_all:
+            prog_all.sort(key=_parse_height, reverse=True)
+            chosen = prog_all[0]
+            sz_check = _parse_size(chosen)
+            if sz_check and sz_check > 50 * 1024 * 1024:
+                is_oversized = True
+        else:
+            # Fallback: any MP4 video stream <= 720p and under 48MB
+            under_any = [
+                m for m in mp4_videos
+                if (_parse_size(m) or 0) <= max_bytes and _parse_height(m) <= 720
+            ]
+            candidates = under_any or mp4_videos
+            candidates.sort(key=_parse_height, reverse=True)
+            chosen = candidates[0]
+
+        raw_title = data.get("title") or "YouTube Video"
+        raw_author = data.get("author") or "YouTube Creator"
+        title = clean_unwanted_thai(raw_title) or "YouTube Video"
+        author = clean_unwanted_thai(raw_author) or "YouTube Creator"
+        h_val = _parse_height(chosen)
+        quality = str(chosen.get("quality") or (f"{h_val}p" if h_val else "HD")).strip()
+        size_int = _parse_size(chosen)
+
+        return {
+            "success": True,
+            "direct_url": chosen["url"],
+            "title": title,
+            "author": author,
+            "platform": "YouTube",
+            "platform_code": "youtube",
+            "quality": f"{quality} (No Watermark)",
+            "size": size_int,
+            "oversized": is_oversized,
+            "user_agent": clipto_headers["User-Agent"],
+            "referer": "https://www.youtube.com/",
+            "original_url": canonical_url,
+        }, ""
+    except Exception as e:
+        return None, f"Clipto {type(e).__name__}"
+
+
 def _try_cobalt_youtube(canonical_url: str) -> Tuple[Optional[Dict[str, Any]], str]:
     """Tries configured COBALT_API_URL or public Cobalt instances for YouTube MP4 extraction."""
     hosts = []
@@ -753,7 +874,6 @@ def _try_cobalt_youtube(canonical_url: str) -> Tuple[Optional[Dict[str, Any]], s
         hosts.append(custom_cobalt)
     hosts.extend([
         "https://co.wuk.sh",
-        "https://cobalt-api.kwiatekm.tokyo",
         "https://api.cobalt.tools",
     ])
 
@@ -770,7 +890,7 @@ def _try_cobalt_youtube(canonical_url: str) -> Tuple[Optional[Dict[str, Any]], s
                     f"{host}{ep}",
                     headers=headers,
                     json={"url": canonical_url, "vQuality": "720", "videoQuality": "720"},
-                    timeout=(2.0, 3.5)
+                    timeout=(1.5, 2.5)
                 )
                 if resp.status_code == 200:
                     data = resp.json()
@@ -866,7 +986,7 @@ def _extract_youtube_via_innertube_mobile(
                 "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
                 headers=headers,
                 json=payload,
-                timeout=(3.5, 8.0)
+                timeout=(2.5, 5.0)
             )
             if resp.status_code != 200:
                 last_reason = f"InnerTube {label} HTTP {resp.status_code}"
@@ -954,10 +1074,11 @@ def extract_youtube_video(url: str) -> Optional[Dict[str, Any]]:
     Multi-Layer YouTube Extractor engineered for Vercel Serverless:
     1. Clean URL (strips spaces before ?si=...) & extract 11-char Video ID.
     2. Layer 1: InnerTube Mobile Clients (ANDROID / IOS) + optional YT_COOKIE (progressive MP4 < 48MB).
-    3. Layer 2a: Cobalt API Fallback Chain (COBALT_API_URL + public Cobalt instances).
-    4. Layer 2b: Invidious Multi-Instance API (?local=true proxy + formatStreams/adaptiveFormats).
-    5. Layer 2c: Private InnerTube/HTML with YT_COOKIE + pytubefix fallback.
-    6. Returns clear technical_reason on failure for easy debugging.
+    3. Layer 2: Clipto YouTube API (100% Free, keyless, bypasses Vercel AWS IP blocks, progressive MP4).
+    4. Layer 3: Cobalt API Fallback Chain (COBALT_API_URL + public Cobalt instances).
+    5. Layer 4: Invidious Multi-Instance API (?local=true proxy + formatStreams/adaptiveFormats).
+    6. Layer 5: pytubefix fallback + Private InnerTube/HTML with YT_COOKIE.
+    7. Returns clear technical_reason on failure for easy debugging.
     """
     video_id = extract_youtube_video_id(url)
     if not video_id:
@@ -982,26 +1103,31 @@ def extract_youtube_video(url: str) -> Optional[Dict[str, Any]]:
     if reason_l1:
         reasons.append(reason_l1)
 
-    # Layer 2a: Cobalt API Fallback
+    # Layer 2 (Primary Cloud-Safe Free Engine): Clipto YouTube API (works on Vercel without YT_COOKIE!)
+    res_clipto, reason_clipto = _try_clipto_youtube(canonical_url)
+    if res_clipto and res_clipto.get("direct_url"):
+        return res_clipto
+    if reason_clipto:
+        reasons.append(reason_clipto)
+
+    # Layer 3: Cobalt API Fallback
     res_cobalt, reason_cobalt = _try_cobalt_youtube(canonical_url)
     if res_cobalt and res_cobalt.get("direct_url"):
         return res_cobalt
     if reason_cobalt:
         reasons.append(reason_cobalt)
 
-    # Layer 2b: Fast Invidious API instances (with ?local=true proxy fallback)
+    # Layer 4: Fast Invidious API instances (with ?local=true proxy fallback)
     invidious_instances = [
         "https://yt.chocolatemoo53.com",
-        "https://inv.tux.pizza",
         "https://inv.nadeko.net",
         "https://yewtu.be",
-        "https://invidious.private.coffee",
     ]
     inv_err_summary = "Invidious unavailable"
     for inst in invidious_instances:
         try:
             api_url = f"{inst}/api/v1/videos/{video_id}?local=true"
-            resp = requests.get(api_url, headers=DEFAULT_HEADERS, timeout=(2.5, 4.0))
+            resp = requests.get(api_url, headers=DEFAULT_HEADERS, timeout=(2.0, 3.0))
             if resp.status_code == 200:
                 data = resp.json()
                 raw_title = data.get("title") or "YouTube Video"
