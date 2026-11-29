@@ -11,7 +11,12 @@ import json
 import html
 import requests
 from typing import Dict, Any, List, Optional, Union
-from gemini_solver import GeminiSolver, format_math_telegram
+from gemini_solver import (
+    GeminiSolver,
+    format_math_telegram,
+    MODEL_MODE_LABELS,
+    VALID_MODEL_MODES,
+)
 from renderer import render_solution_to_png, split_solution_into_cards
 from voice_service import text_to_speech
 from video_service import detect_video_url, extract_video_info, fetch_video_buffer, clean_unwanted_thai
@@ -1063,8 +1068,129 @@ class TelegramBot:
         except Exception as e:
             print(f"[Weather Voice Summary Warning] {e}")
 
+    def answer_callback_query(self, callback_query_id: str, text: str = "", show_alert: bool = False) -> bool:
+        """Acknowledges an inline keyboard button press on Telegram."""
+        if not callback_query_id:
+            return False
+        payload: Dict[str, Any] = {
+            "callback_query_id": callback_query_id,
+            "show_alert": show_alert,
+        }
+        if text:
+            payload["text"] = clean_unwanted_thai(text)[:200]
+        try:
+            resp = requests.post(f"{self.base_url}/answerCallbackQuery", json=payload, timeout=10)
+            return resp.status_code == 200
+        except Exception as e:
+            print(f"Error answering callback query: {e}")
+            return False
+
+    def edit_message_text(
+        self,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        reply_markup: Optional[Dict[str, Any]] = None,
+        parse_mode: Optional[str] = "HTML"
+    ) -> bool:
+        """Edits an existing Telegram message in place (used after Inline Keyboard selection)."""
+        payload: Dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": clean_unwanted_thai(text),
+        }
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        try:
+            resp = requests.post(f"{self.base_url}/editMessageText", json=payload, timeout=15)
+            return resp.status_code == 200
+        except Exception as e:
+            print(f"Error editing message text: {e}")
+            return False
+
+    @staticmethod
+    def _build_model_keyboard(current_mode: str) -> Dict[str, Any]:
+        """Builds the 3-button Inline Keyboard for /model mode switching."""
+        mode = current_mode if current_mode in VALID_MODEL_MODES else "auto"
+        buttons = []
+        for m_key in ("auto", "flash", "pro"):
+            label = MODEL_MODE_LABELS[m_key]
+            if m_key == mode:
+                label = f"{label} ✅"
+            buttons.append([{"text": label, "callback_data": f"set_model:{m_key}"}])
+        return {"inline_keyboard": buttons}
+
+    @staticmethod
+    def _format_model_menu_text(current_mode: str) -> str:
+        mode = current_mode if current_mode in VALID_MODEL_MODES else "auto"
+        active_label = MODEL_MODE_LABELS.get(mode, MODEL_MODE_LABELS["auto"])
+        return (
+            "🎛️ <b>ជ្រើសរើសម៉ូដែល Gemini AI (Smart Dual-Model)</b>\n\n"
+            f"📌 <b>កំពុងប្រើបច្ចុប្បន្ន៖</b> <code>{html.escape(active_label)}</code>\n\n"
+            "• <b>🤖 Auto (លំនាំដើម)៖</b> ប្រើ <code>gemini-2.5-flash</code> លឿន ១-២ វិនាទី សម្រាប់ជជែកលេង សំឡេង អាកាសធាតុ ហោរាសាស្ត្រ — "
+            "និងប្ដូរទៅ <code>gemini-2.5-pro</code> ដោយស្វ័យប្រវត្តិសម្រាប់ដោះស្រាយលំហាត់ វិញ្ញាសាប្រឡងគ្រូ ច្បាប់ វេជ្ជសាស្ត្រ និងកូដ!\n"
+            "• <b>⚡ Gemini 2.5 Flash៖</b> ឆ្លើយលឿនបំផុត (១-២ វិនាទី) សន្សំកូតា\n"
+            "• <b>🧠 Gemini 2.5 Pro៖</b> វិភាគស៊ីជម្រៅ ឆ្លាតខ្លាំង (មាន Auto-Fallback មក Flash បើជាប់ 429/503/Timeout)\n\n"
+            "👇 <i>ចុចប៊ូតុងខាងក្រោមដើម្បីប្ដូរម៉ូដែល៖</i>"
+        )
+
+    def _handle_model_command(self, chat_id: int, message_id: int) -> None:
+        """Displays the interactive /model Inline Keyboard selector."""
+        current_mode = self.solver.model_pref_store.get_mode(chat_id)
+        self.send_message(
+            chat_id,
+            self._format_model_menu_text(current_mode),
+            reply_to_message_id=message_id,
+            reply_markup=self._build_model_keyboard(current_mode),
+            parse_mode="HTML"
+        )
+
+    def _handle_callback_query(self, callback_query: Dict[str, Any]) -> None:
+        """Handles Telegram Inline Keyboard button presses (e.g. /model selection)."""
+        cq_id = callback_query.get("id", "")
+        data = (callback_query.get("data") or "").strip()
+        msg = callback_query.get("message") or {}
+        chat_id = msg.get("chat", {}).get("id")
+        message_id = msg.get("message_id")
+
+        if not chat_id:
+            self.answer_callback_query(cq_id)
+            return
+
+        if data.startswith("set_model:"):
+            chosen_mode = data.split(":", 1)[1].strip().lower()
+            if chosen_mode not in VALID_MODEL_MODES:
+                chosen_mode = "auto"
+            saved_mode = self.solver.model_pref_store.set_mode(chat_id, chosen_mode)
+            label = MODEL_MODE_LABELS[saved_mode]
+            self.answer_callback_query(cq_id, text=f"✅ បានប្ដូរទៅ {label}")
+            if message_id:
+                ok_edit = self.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=self._format_model_menu_text(saved_mode),
+                    reply_markup=self._build_model_keyboard(saved_mode),
+                    parse_mode="HTML"
+                )
+                if not ok_edit:
+                    self.send_message(
+                        chat_id,
+                        f"✅ បានប្ដូរម៉ូដែល AI ទៅ៖ <b>{html.escape(label)}</b>",
+                        parse_mode="HTML"
+                    )
+            return
+
+        self.answer_callback_query(cq_id)
+
     def handle_update(self, update: Dict[str, Any]) -> None:
         """Processes an incoming Telegram Update dictionary."""
+        callback_query = update.get("callback_query")
+        if callback_query:
+            self._handle_callback_query(callback_query)
+            return
+
         message = update.get("message") or update.get("edited_message")
         if not message:
             return
@@ -1105,6 +1231,9 @@ class TelegramBot:
             if lower_cmd.startswith("/weather"):
                 w_intent = parse_weather_intent(text) or {"location_query": None}
                 self._handle_weather_request(chat_id, message_id, location_query=w_intent.get("location_query"))
+                return
+            if lower_cmd.startswith("/model"):
+                self._handle_model_command(chat_id, message_id)
                 return
 
             self._handle_command(chat_id, message_id, text)

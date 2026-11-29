@@ -1924,6 +1924,141 @@ def test_cambodia_weather_and_home_address():
     print("✓ Cambodia Weather, Smart Geocoding & Persistent Home Address tests passed.")
 
 
+def test_smart_dual_model_routing_and_model_command():
+    print("Testing Smart Dual-Model Routing (Flash thinkingBudget=0 / Pro), Auto-Fallback & /model Inline Keyboard...")
+    import tempfile
+    import requests as req_lib
+    from unittest.mock import patch, MagicMock
+    from gemini_solver import (
+        should_use_pro_model,
+        ModelPreferenceStore,
+        FLASH_MODEL,
+        PRO_MODEL,
+    )
+
+    # 1. Verify Auto-Switch classification rules
+    # Fast Flash lane
+    assert should_use_pro_model("សួស្តី អូនញ៉ាំបាយហើយនៅ?") is False
+    assert should_use_pro_model("ដោះស្រាយលំហាត់", is_voice=True) is False
+    assert should_use_pro_model("មើលជើងលេខថ្ងៃនេះ") is False
+    assert should_use_pro_model("កាត់យល់សប្តិឃើញពស់") is False
+
+    # Deep Pro lane
+    assert should_use_pro_model("ដោះស្រាយសមីការ 2x^2 + 3x - 5 = 0") is True
+    assert should_use_pro_model("វិញ្ញាសាប្រឡងគ្រូគណិតវិទ្យា") is True
+    assert should_use_pro_model("មាត្រា ៣១ នៃរដ្ឋធម្មនុញ្ញកម្ពុជា") is True
+    assert should_use_pro_model("រោគសញ្ញាជំងឺគ្រុនឈាម និងវិធីព្យាបាល") is True
+    assert should_use_pro_model("សរសេរកូដ Python គណនា Fibonacci") is True
+    assert should_use_pro_model("សូមដោះស្រាយរូបនេះ", has_image=True) is True
+    assert should_use_pro_model("បង្កើតហ្គេម", is_code_request=True) is True
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        pref_path = os.path.join(tmp_dir, "model_prefs.json")
+        solver = GeminiSolver(api_key="fake_key", model="gemini-3.1-flash-lite")
+        solver.model_pref_store = ModelPreferenceStore(storage_path=pref_path)
+
+        # 2. Casual chat in Auto mode -> calls gemini-2.5-flash with thinkingConfig.thinkingBudget == 0
+        mock_ok = MagicMock()
+        mock_ok.status_code = 200
+        mock_ok.json.return_value = {
+            "candidates": [{"content": {"parts": [{"text": "សួស្តី! ញ៉ាំហើយ នៅចាំឯងហ្នឹង?"}]}}]
+        }
+        with patch("requests.post", return_value=mock_ok) as mock_post:
+            ok, ans = solver.solve("សួស្តី ញ៉ាំបាយនៅ?", chat_id=8801)
+            assert ok is True
+            assert FLASH_MODEL in mock_post.call_args[0][0]
+            gen_cfg = mock_post.call_args[1]["json"]["generationConfig"]
+            assert gen_cfg["thinkingConfig"] == {"thinkingBudget": 0}
+            assert solver.last_model_used == FLASH_MODEL
+
+        # 3. Academic / Math / Code in Auto mode -> calls gemini-2.5-pro first
+        mock_pro_ok = MagicMock()
+        mock_pro_ok.status_code = 200
+        mock_pro_ok.json.return_value = {
+            "candidates": [{"content": {"parts": [{"text": "ចម្លើយសមីការគឺ x = 1"}]}}]
+        }
+        with patch("requests.post", return_value=mock_pro_ok) as mock_post_pro:
+            ok, ans = solver.solve("ដោះស្រាយលំហាត់គណិតវិទ្យា 2x + 4 = 6", chat_id=8801)
+            assert ok is True
+            assert PRO_MODEL in mock_post_pro.call_args[0][0]
+            assert "thinkingConfig" not in mock_post_pro.call_args[1]["json"]["generationConfig"]
+            assert solver.last_model_used == PRO_MODEL
+
+        # 4. Auto-Fallback: gemini-2.5-pro HTTP 429 -> seamlessly switches to gemini-2.5-flash!
+        mock_429 = MagicMock()
+        mock_429.status_code = 429
+        mock_429.text = "Quota exceeded"
+        with patch("requests.post", side_effect=[mock_429, mock_ok]) as mock_fb_429:
+            ok, ans = solver.solve("វិញ្ញាសាប្រឡងគ្រូ រូបវិទ្យា", chat_id=8801)
+            assert ok is True
+            assert mock_fb_429.call_count == 2
+            assert PRO_MODEL in mock_fb_429.call_args_list[0][0][0]
+            assert FLASH_MODEL in mock_fb_429.call_args_list[1][0][0]
+            assert mock_fb_429.call_args_list[1][1]["json"]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}
+            assert solver.last_model_used == FLASH_MODEL
+
+        # 5. Auto-Fallback: gemini-2.5-pro Timeout -> seamlessly switches to gemini-2.5-flash!
+        with patch("requests.post", side_effect=[req_lib.exceptions.Timeout("Read timed out"), mock_ok]) as mock_fb_to:
+            ok, ans = solver.solve("សរសេរកូដ HTML កម្មវិធីគណនា", chat_id=8801, is_code_request=True)
+            assert ok is True
+            assert mock_fb_to.call_count == 2
+            assert PRO_MODEL in mock_fb_to.call_args_list[0][0][0]
+            assert FLASH_MODEL in mock_fb_to.call_args_list[1][0][0]
+            assert solver.last_model_used == FLASH_MODEL
+
+        # 6. Verify /model Inline Keyboard (3 buttons) + callback_query persistence + manual override
+        bot = TelegramBot(token="fake_token")
+        bot.solver.model_pref_store = ModelPreferenceStore(storage_path=pref_path)
+        sent_msgs = []
+        edited_msgs = []
+        answered_cqs = []
+        bot.send_message = lambda cid, txt, **kw: (sent_msgs.append((cid, txt, kw)) or True)
+        bot.edit_message_text = lambda **kw: (edited_msgs.append(kw) or True)
+        bot.answer_callback_query = lambda cqid, **kw: (answered_cqs.append((cqid, kw)) or True)
+
+        # 6a. /model sends 3 exact buttons with Auto active by default
+        bot.handle_update({"message": {"chat": {"id": 8802}, "message_id": 10, "text": "/model"}})
+        assert len(sent_msgs) == 1
+        kb = sent_msgs[0][2]["reply_markup"]["inline_keyboard"]
+        assert len(kb) == 3
+        assert "🤖 Auto (ប្ដូរ Flash/Pro ស្វ័យប្រវត្តិ)" in kb[0][0]["text"]
+        assert "✅" in kb[0][0]["text"]
+        assert "⚡ Gemini 2.5 Flash (លឿន)" in kb[1][0]["text"]
+        assert "🧠 Gemini 2.5 Pro (ឆ្លាតខ្លាំង)" in kb[2][0]["text"]
+
+        # 6b. Click "🧠 Gemini 2.5 Pro" callback -> saves 'pro', edits message, answers callback
+        bot.handle_update({
+            "callback_query": {
+                "id": "cq_1",
+                "data": "set_model:pro",
+                "message": {"chat": {"id": 8802}, "message_id": 11}
+            }
+        })
+        assert len(answered_cqs) == 1 and answered_cqs[0][0] == "cq_1"
+        assert len(edited_msgs) == 1
+        assert bot.solver.model_pref_store.get_mode(8802) == "pro"
+        # Verify reloaded store persists 'pro'
+        reloaded = ModelPreferenceStore(storage_path=pref_path)
+        assert reloaded.get_mode(8802) == "pro"
+        # Verify resolve_models respects 'pro' override even for casual chat, with Flash fallback
+        pro_models = bot.solver.resolve_models(prompt="សួស្តី", chat_id=8802)
+        assert pro_models[0] == PRO_MODEL and pro_models[1] == FLASH_MODEL
+
+        # 6c. Click "⚡ Gemini 2.5 Flash" callback -> saves 'flash' & overrides even math questions
+        bot.handle_update({
+            "callback_query": {
+                "id": "cq_2",
+                "data": "set_model:flash",
+                "message": {"chat": {"id": 8802}, "message_id": 11}
+            }
+        })
+        assert bot.solver.model_pref_store.get_mode(8802) == "flash"
+        flash_models = bot.solver.resolve_models(prompt="ដោះស្រាយលំហាត់គណិត", chat_id=8802)
+        assert flash_models[0] == FLASH_MODEL
+
+    print("✓ Smart Dual-Model Routing, Auto-Fallback & /model Inline Keyboard tests passed.")
+
+
 if __name__ == "__main__":
     print("========================================")
     print("🧪 Running Verification Tests")
@@ -1952,6 +2087,7 @@ if __name__ == "__main__":
     test_hybrid_public_and_private_video_downloader()
     test_youtube_multilayer_extractor_and_error_reasons()
     test_cambodia_weather_and_home_address()
+    test_smart_dual_model_routing_and_model_command()
     print("========================================")
     print("🎉 ALL TESTS PASSED SUCCESSFULLY!")
     print("========================================")

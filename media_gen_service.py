@@ -216,8 +216,13 @@ def enhance_media_prompt(
 
     for model_name in ENHANCER_MODELS:
         url = f"{GEMINI_API_BASE}/models/{model_name}:generateContent?key={key}"
+        model_payload = dict(payload)
+        gen_cfg = dict(payload["generationConfig"])
+        if model_name == "gemini-2.5-flash":
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        model_payload["generationConfig"] = gen_cfg
         try:
-            resp = requests.post(url, headers=headers, json=payload, timeout=7.0)
+            resp = requests.post(url, headers=headers, json=model_payload, timeout=7.0)
             if resp.status_code == 200:
                 candidates = resp.json().get("candidates") or []
                 if candidates:

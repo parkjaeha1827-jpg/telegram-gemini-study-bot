@@ -533,13 +533,243 @@ def clean_unwanted_thai(text: str) -> str:
     return cleaned.strip()
 
 
+FLASH_MODEL = "gemini-2.5-flash"
+PRO_MODEL = "gemini-2.5-pro"
+VALID_MODEL_MODES = ("auto", "flash", "pro")
+
+MODEL_MODE_LABELS = {
+    "auto": "🤖 Auto (ប្ដូរ Flash/Pro ស្វ័យប្រវត្តិ)",
+    "flash": "⚡ Gemini 2.5 Flash (លឿន)",
+    "pro": "🧠 Gemini 2.5 Pro (ឆ្លាតខ្លាំង)",
+}
+
+
+def should_use_pro_model(
+    prompt: str = "",
+    has_image: bool = False,
+    is_voice: bool = False,
+    is_code_request: bool = False
+) -> bool:
+    """
+    Smart Dual-Model Auto-Router:
+    Returns True -> use `gemini-2.5-pro` for deep tasks:
+      - Homework / exercises (Math, Physics, Chemistry, Biology, Teacher Exams) & photo problems
+      - Law, Medical, or Deep Analysis / Research questions
+      - Coding, debugging, and Mini App building
+    Returns False -> use `gemini-2.5-flash` (with thinkingBudget: 0 for 1-2s speed) for:
+      - Casual chat / 9-word rule / everyday conversation
+      - Voice-to-Voice (is_voice=True)
+      - Weather, Astrology/Folklore, Prompt enhancement
+    """
+    if is_voice:
+        return False
+    if is_code_request or has_image:
+        return True
+
+    text = (prompt or "").strip()
+    if not text:
+        return False
+    lower = text.lower()
+
+    # Fast-lane override: Astrology / Folklore / Entertainment / Weather always stay fast on Flash
+    fast_keywords = [
+        "ហោរាសាស្ត្រ", "មើលជើងលេខ", "ជើងលេខ", "រាសី", "កាត់យល់សប្តិ", "យល់សប្តិ",
+        "មើលក្បួនអាយុ", "ពាក្យបណ្ដៅ", "ពាក្យសុភាសិត", "ពាក្យគន្លាស់", "គន្លាស់កាត់",
+        "តែងកំណាព្យ", "និទានរឿង", "ច្រៀង", "អាកាសធាតុ", "មេឃភ្លៀង", "ភ្លៀងអត់",
+    ]
+    if any(k in lower for k in fast_keywords) and not any(
+        pro_k in lower for pro_k in ["លំហាត់", "សមីការ", "វិញ្ញាសា", "ប្រឡង", "មាត្រា", "កូដ", "```"]
+    ):
+        return False
+
+    # Pro-lane triggers: Academic Exercises, Exams, Law, Medicine, Deep Analysis, Coding
+    pro_keywords = [
+        # Homework, Math, Science, Teacher Exams
+        "ដោះស្រាយ", "លំហាត់", "សមីការ", "អាំងតេក្រាល", "ដេរីវេ", "លីមីត", "ប្រូបាប",
+        "វ៉ិចទ័រ", "ម៉ាទ្រីស", "កុំផ្លិច", "អនុគមន៍", "ធរណីមាត្រ", "ពិជគណិត", "គណិត",
+        "រូបវិទ្យា", "គីមី", "ជីវវិទ្យា", "រូបមន្ត", "មេរៀន", "វិញ្ញាសា", "ប្រឡងគ្រូ",
+        "ប្រឡង", "បាក់ឌុប", "តែងសេចក្តី", "តែងសេចក្ដី", "វិភាគអក្សរសិល្ប៍", "គណនា",
+        "\\frac", "solve", "calculate", "equation", "derivative", "integral", "matrix",
+        "physics", "chemistry", "biology", "theorem", "proof", "exam", "homework", "essay",
+        # Law & Medical & Deep Analysis
+        "មាត្រា", "ច្បាប់", "រដ្ឋធម្មនុញ្ញ", "ក្រមរដ្ឋប្បវេណី", "ក្រមព្រហ្មទណ្ឌ", "តុលាការ",
+        "កិច្ចសន្យា", "បណ្ដឹង", "បណ្តឹង", "វេជ្ជសាស្ត្រ", "ជំងឺ", "រោគសញ្ញា", "ថ្នាំពេទ្យ",
+        "ព្យាបាល", "ឱសថ", "វះកាត់", "វិភាគស៊ីជម្រៅ", "ប្រៀបធៀបលម្អិត", "ស្រាវជ្រាវ",
+        "ទ្រឹស្តី", "ទស្សនវិជ្ជា", "សេដ្ឋកិច្ច", "នយោបាយ",
+        "legal", "law", "constitution", "medical", "symptom", "diagnosis", "treatment",
+        "deep analysis", "compare in detail", "research", "explain in detail",
+        # Coding / App Builder / Debugging
+        "```", "សរសេរកូដ", "កែកូដ", "ជួសជុលកូដ", "បង្កើតកម្មវិធី", "បង្កើតគេហទំព័រ",
+        "បង្កើតហ្គេម", "mini app", "html", "css", "javascript", "python", "typescript",
+        "react", "next.js", "sql", "api", "debug", "refactor", "algorithm", "function ", "def ",
+    ]
+    if any(k in lower for k in pro_keywords):
+        return True
+
+    # Detect explicit math expressions with operators/exponents/variables (e.g., "2x^2 + 3x - 5 = 0")
+    if re.search(r'(?:[a-z]\s*[\^²³]|=\s*-?\d+|\d+\s*[*/+\-]\s*\d+\s*=)', lower):
+        return True
+
+    return False
+
+
+class ModelPreferenceStore:
+    """
+    Persistent per-user AI Model mode store (`auto` | `flash` | `pro`).
+    Backends: In-memory cache + local / /tmp JSON + Vercel KV + Firebase Firestore.
+    Default mode is always 'auto' (Smart Dual-Model Auto-Switch).
+    """
+
+    def __init__(self, storage_path: Optional[str] = None):
+        if storage_path:
+            self.storage_path = storage_path
+        elif os.name != "nt":
+            self.storage_path = "/tmp/model_preferences.json"
+        else:
+            dara_dir = os.path.dirname(os.path.abspath(__file__))
+            self.storage_path = os.path.join(dara_dir, "model_preferences.json")
+
+        self.kv_url = (
+            os.environ.get("KV_REST_API_URL")
+            or os.environ.get("UPSTASH_REDIS_REST_URL")
+            or ""
+        ).rstrip("/")
+        self.kv_token = (
+            os.environ.get("KV_REST_API_TOKEN")
+            or os.environ.get("UPSTASH_REDIS_REST_TOKEN")
+            or ""
+        )
+        self.firebase_project = (
+            os.environ.get("FIREBASE_PROJECT_ID")
+            or os.environ.get("FIRESTORE_PROJECT_ID")
+            or ""
+        ).strip()
+        self.firebase_api_key = os.environ.get("FIREBASE_API_KEY", "").strip()
+        self._cache: Dict[str, str] = self._load_local_all()
+
+    def _load_local_all(self) -> Dict[str, str]:
+        if os.path.exists(self.storage_path) and os.path.getsize(self.storage_path) > 0:
+            try:
+                with open(self.storage_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    if isinstance(data, dict):
+                        return {str(k): str(v) for k, v in data.items() if str(v) in VALID_MODEL_MODES}
+            except Exception as e:
+                print(f"[ModelPref Load Warning] {e}")
+        return {}
+
+    def _save_local_all(self) -> None:
+        try:
+            with open(self.storage_path, "w", encoding="utf-8") as f:
+                json.dump(self._cache, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            print(f"[ModelPref Save Warning] {e}")
+
+    def _kv_get(self, chat_id: int) -> Optional[str]:
+        if not (self.kv_url and self.kv_token):
+            return None
+        try:
+            resp = requests.get(
+                f"{self.kv_url}/get/model_pref:{chat_id}",
+                headers={"Authorization": f"Bearer {self.kv_token}"},
+                timeout=2.5
+            )
+            if resp.status_code == 200:
+                val = str(resp.json().get("result") or "").strip().strip('"').lower()
+                if val in VALID_MODEL_MODES:
+                    return val
+        except Exception as e:
+            print(f"[ModelPref KV Read Warning] {e}")
+        return None
+
+    def _kv_set(self, chat_id: int, mode: str) -> bool:
+        if not (self.kv_url and self.kv_token):
+            return False
+        try:
+            resp = requests.post(
+                f"{self.kv_url}/set/model_pref:{chat_id}",
+                headers={"Authorization": f"Bearer {self.kv_token}"},
+                data=mode.encode("utf-8"),
+                timeout=2.5
+            )
+            return resp.status_code == 200
+        except Exception as e:
+            print(f"[ModelPref KV Write Warning] {e}")
+            return False
+
+    def _firestore_url(self, chat_id: int) -> str:
+        import urllib.parse
+        url = (
+            f"https://firestore.googleapis.com/v1/projects/{self.firebase_project}"
+            f"/databases/(default)/documents/user_model_prefs/{chat_id}"
+        )
+        if self.firebase_api_key:
+            url += f"?key={urllib.parse.quote(self.firebase_api_key)}"
+        return url
+
+    def _firestore_get(self, chat_id: int) -> Optional[str]:
+        if not self.firebase_project:
+            return None
+        try:
+            resp = requests.get(self._firestore_url(chat_id), timeout=2.5)
+            if resp.status_code == 200:
+                fields = resp.json().get("fields", {})
+                val = str(fields.get("model_mode", {}).get("stringValue") or "").strip().lower()
+                if val in VALID_MODEL_MODES:
+                    return val
+        except Exception as e:
+            print(f"[ModelPref Firestore Read Warning] {e}")
+        return None
+
+    def _firestore_set(self, chat_id: int, mode: str) -> bool:
+        if not self.firebase_project:
+            return False
+        try:
+            body = {
+                "fields": {
+                    "chat_id": {"stringValue": str(chat_id)},
+                    "model_mode": {"stringValue": mode},
+                }
+            }
+            resp = requests.patch(self._firestore_url(chat_id), json=body, timeout=2.5)
+            return resp.status_code in (200, 201)
+        except Exception as e:
+            print(f"[ModelPref Firestore Write Warning] {e}")
+            return False
+
+    def get_mode(self, chat_id: Optional[int]) -> str:
+        """Returns user's preferred mode ('auto', 'flash', or 'pro'). Defaults to 'auto'."""
+        if chat_id is None:
+            return "auto"
+        key = str(chat_id)
+        if key in self._cache and self._cache[key] in VALID_MODEL_MODES:
+            return self._cache[key]
+        remote = self._kv_get(chat_id) or self._firestore_get(chat_id)
+        if remote in VALID_MODEL_MODES:
+            self._cache[key] = remote
+            self._save_local_all()
+            return remote
+        return "auto"
+
+    def set_mode(self, chat_id: int, mode: str) -> str:
+        """Saves user's preferred mode across memory, local JSON, Vercel KV, and Firestore."""
+        clean = (mode or "auto").strip().lower()
+        if clean not in VALID_MODEL_MODES:
+            clean = "auto"
+        self._cache[str(chat_id)] = clean
+        self._save_local_all()
+        self._kv_set(chat_id, clean)
+        self._firestore_set(chat_id, clean)
+        return clean
+
+
 class GeminiSolver:
     def __init__(self, api_key: Optional[str] = None, model: Optional[str] = None):
         self.api_key = api_key or os.environ.get("GEMINI_API_KEY", "")
         raw_model = model or os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite")
         deprecated_404 = [
             "gemini-1.5-flash-8b", "gemini-1.5-flash", "gemini-1.5-pro",
-            "gemini-2.0-flash", "gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite"
+            "gemini-2.0-flash", "gemini-2.5-flash-lite"
         ]
         if raw_model in deprecated_404:
             raw_model = "gemini-3.1-flash-lite"
@@ -547,6 +777,8 @@ class GeminiSolver:
         self.model = self.primary_model
         self.candidate_models = [
             self.primary_model,
+            FLASH_MODEL,
+            PRO_MODEL,
             "gemini-3.1-flash-lite",
             "gemini-3.5-flash-lite",
             "gemini-flash-lite-latest",
@@ -556,7 +788,40 @@ class GeminiSolver:
         self.candidate_models = list(dict.fromkeys(self.candidate_models))
         self.memory = ChatMemory(max_messages=20)
         self.persona_store = EvolvingPersonaStore()
+        self.model_pref_store = ModelPreferenceStore()
         self.reflection_engine = AutoReflectionEngine(store=self.persona_store, api_key=self.api_key)
+        self.last_model_used: str = FLASH_MODEL
+
+    def resolve_models(
+        self,
+        prompt: str = "",
+        has_image: bool = False,
+        is_voice: bool = False,
+        is_code_request: bool = False,
+        chat_id: Optional[int] = None
+    ) -> List[str]:
+        """
+        Determines ordered model priority list based on user's `/model` preference
+        (`auto` | `flash` | `pro`) and Smart Dual-Model Auto-Switch rules,
+        always guaranteeing automatic fallback to `gemini-2.5-flash` + secondary models.
+        """
+        mode = self.model_pref_store.get_mode(chat_id)
+        if mode == "flash":
+            ordered = [FLASH_MODEL]
+        elif mode == "pro":
+            ordered = [PRO_MODEL, FLASH_MODEL]
+        else:
+            # Default: Auto-Switch between gemini-2.5-pro (deep) and gemini-2.5-flash (fast)
+            use_pro = should_use_pro_model(
+                prompt=prompt,
+                has_image=has_image,
+                is_voice=is_voice,
+                is_code_request=is_code_request,
+            )
+            ordered = [PRO_MODEL, FLASH_MODEL] if use_pro else [FLASH_MODEL]
+
+        ordered.extend(self.candidate_models)
+        return list(dict.fromkeys(ordered))
 
     def clear_history(self, chat_id: int) -> None:
         """Clears short-term chat memory for chat_id (preserves long-term Evolving Persona)."""
@@ -688,35 +953,67 @@ class GeminiSolver:
             "x-goog-api-key": self.api_key
         }
 
+        models_to_try = self.resolve_models(
+            prompt=prompt.strip() if prompt else "",
+            has_image=bool(image_bytes and not is_voice),
+            is_voice=is_voice,
+            is_code_request=is_code_request,
+            chat_id=chat_id,
+        )
+
         last_error = ""
 
-        for model_name in self.candidate_models:
+        for model_name in models_to_try:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={self.api_key}"
 
+            # Build per-model payload: enable thinkingBudget=0 on gemini-2.5-flash for ultra-fast 1-2s speed
+            model_payload = dict(payload)
+            gen_cfg = dict(payload["generationConfig"])
+            if model_name == FLASH_MODEL:
+                gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+            model_payload["generationConfig"] = gen_cfg
+
+            # Tighter Vercel-safe timeout on Pro so slow calls auto-fallback to Flash cleanly
+            req_timeout = 18.0 if model_name == PRO_MODEL else 25.0
+
             try:
-                resp = requests.post(url, headers=headers, json=payload, timeout=30)
+                resp = requests.post(url, headers=headers, json=model_payload, timeout=req_timeout)
+
+                # If thinkingConfig caused HTTP 400 on an alternate model variant, strip it and retry
+                if resp.status_code == 400 and "thinkingConfig" in model_payload.get("generationConfig", {}):
+                    no_think_payload = dict(model_payload)
+                    nt_cfg = dict(model_payload["generationConfig"])
+                    nt_cfg.pop("thinkingConfig", None)
+                    no_think_payload["generationConfig"] = nt_cfg
+                    model_payload = no_think_payload
+                    resp = requests.post(url, headers=headers, json=model_payload, timeout=req_timeout)
 
                 # If tools causes 400 Bad Request or 429 Rate Limit, retry without tools immediately
-                if resp.status_code in [400, 429] and "tools" in payload:
-                    no_tools_payload = dict(payload)
+                if resp.status_code in [400, 429] and "tools" in model_payload:
+                    # On Pro 429, prefer immediate Auto-Fallback to Flash instead of wasting quota on Pro
+                    if resp.status_code == 429 and model_name == PRO_MODEL:
+                        last_error = f"{model_name}: 429"
+                        continue
+                    no_tools_payload = dict(model_payload)
                     del no_tools_payload["tools"]
-                    resp = requests.post(url, headers=headers, json=no_tools_payload, timeout=30)
+                    resp = requests.post(url, headers=headers, json=no_tools_payload, timeout=req_timeout)
 
                 # If multi-turn fails with 400 Bad Request, retry with single turn fallback
                 if resp.status_code == 400 and len(contents) > 1:
                     print(f"[{model_name}] 400 with multi-turn history. Retrying with fresh single turn...")
-                    single_payload = dict(payload)
+                    single_payload = dict(model_payload)
                     if "tools" in single_payload:
                         del single_payload["tools"]
                     single_payload["contents"] = [{
                         "role": "user",
                         "parts": current_user_parts
                     }]
-                    resp = requests.post(url, headers=headers, json=single_payload, timeout=30)
+                    resp = requests.post(url, headers=headers, json=single_payload, timeout=req_timeout)
 
                 if resp.status_code == 200:
                     ok, raw_text = self._extract_text(resp.json())
                     if ok:
+                        self.last_model_used = model_name
                         final_reply = clean_unwanted_thai(raw_text.strip())
                         if is_voice:
                             try:
@@ -740,7 +1037,7 @@ class GeminiSolver:
                         return True, final_reply
                     return False, raw_text
 
-                # Fallback to next model if quota limit (429), high demand (503), or not found (404)
+                # Auto-Fallback to next model (e.g. Pro -> Flash) if quota limit (429), high demand (503), or 404
                 if resp.status_code in [429, 503, 404]:
                     last_error = f"{model_name}: {resp.status_code}"
                     continue
@@ -865,12 +1162,24 @@ class GeminiSolver:
         last_error = ""
         for model_name in voice_models:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={self.api_key}"
+            model_payload = dict(payload)
+            gen_cfg = dict(payload["generationConfig"])
+            if model_name == FLASH_MODEL:
+                gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+            model_payload["generationConfig"] = gen_cfg
+
             try:
-                resp = requests.post(url, headers=headers, json=payload, timeout=22.0)
+                resp = requests.post(url, headers=headers, json=model_payload, timeout=22.0)
+
+                if resp.status_code == 400 and "thinkingConfig" in model_payload.get("generationConfig", {}):
+                    nt_cfg = dict(model_payload["generationConfig"])
+                    nt_cfg.pop("thinkingConfig", None)
+                    model_payload = dict(model_payload, generationConfig=nt_cfg)
+                    resp = requests.post(url, headers=headers, json=model_payload, timeout=22.0)
 
                 # Retry single-turn if multi-turn caused 400
                 if resp.status_code == 400 and len(contents) > 1:
-                    single_payload = dict(payload)
+                    single_payload = dict(model_payload)
                     single_payload["contents"] = [{"role": "user", "parts": current_user_parts}]
                     resp = requests.post(url, headers=headers, json=single_payload, timeout=22.0)
 

@@ -609,8 +609,13 @@ def geocode_cambodia_address(address_text: str, api_key: str) -> Tuple[bool, Dic
         for model_name in GEOCODE_MODELS:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
             for attempt_payload in (payload_with_search_and_json, payload_search_only, payload_json_only):
+                req_payload = dict(attempt_payload)
+                gen_cfg = dict(attempt_payload["generationConfig"])
+                if model_name == "gemini-2.5-flash":
+                    gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+                req_payload["generationConfig"] = gen_cfg
                 try:
-                    resp = requests.post(url, headers=headers, json=attempt_payload, timeout=15.0)
+                    resp = requests.post(url, headers=headers, json=req_payload, timeout=15.0)
                     if resp.status_code == 200:
                         data = resp.json()
                         parts = (
