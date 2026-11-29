@@ -796,9 +796,10 @@ class GeminiSolver:
             "និងកែសព្វនាមឱ្យសមតាមភេទ AI ផ្ទុយពីអ្នកនិយាយ (បើអ្នកនិយាយប្រុស AI ជាស្រី; បើអ្នកនិយាយស្រី AI ជាប្រុស)។\n"
             "៥. ច្បាប់ប្រវែង៖ បើជាការជជែកលេងធម្មតា ត្រូវឆ្លើយខ្លីបំផុតត្រឹម ៩ ពាក្យចុះក្រោម ហើយត្រូវបញ្ចប់ដោយសំណួរដេញដោលត្រឡប់ទៅអ្នកនិយាយវិញជានិច្ច! "
             "បើជាការសួរមេរៀន លំហាត់ ច្បាប់ ពេទ្យ ឬវិញ្ញាសា ទើបពន្យល់ក្បោះក្បាយលម្អិត។\n"
-            "៦. ហាមដាច់ខាតសញ្ញា Markdown (*, #, `) Emoji និងអក្សរថៃក្នុង reply_text។\n"
+            "៦. សរសេរអត្ថបទខ្លីអំពីអ្វីដែលអ្នកប្រើប្រាស់បាននិយាយក្នុងសារសំឡេងចូលក្នុង field 'transcript' តាមភាសាដើមរបស់គេ។\n"
+            "៧. ហាមដាច់ខាតសញ្ញា Markdown (*, #, `) Emoji និងអក្សរថៃក្នុង reply_text។\n"
             "ឆ្លើយតបជា JSON តាមទម្រង់នេះ៖\n"
-            '{"speaker_gender": "male", "language": "km", "emotion": "cheerful", "reply_text": "..."}'
+            '{"speaker_gender": "male", "language": "km", "emotion": "cheerful", "transcript": "...", "reply_text": "..."}'
         )
 
         current_user_parts: List[Dict[str, Any]] = [
@@ -937,6 +938,7 @@ class GeminiSolver:
                 "speaker_gender": "male",
                 "language": "km",
                 "emotion": "cheerful",
+                "transcript": "",
                 "reply_text": cleaned,
             }
 
@@ -952,11 +954,13 @@ class GeminiSolver:
         if emotion not in ("cheerful", "curious", "caring", "sassy", "angry"):
             emotion = "cheerful"
 
+        transcript = clean_unwanted_thai(str(data.get("transcript") or "").strip())
         reply = str(data.get("reply_text") or "").strip()
         return {
             "speaker_gender": gender,
             "language": lang,
             "emotion": emotion,
+            "transcript": transcript,
             "reply_text": reply,
         }
 

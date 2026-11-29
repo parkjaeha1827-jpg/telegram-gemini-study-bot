@@ -34,6 +34,14 @@ from media_gen_service import (
     generate_free_ai_video,
     detect_aspect_ratio,
 )
+from weather_service import (
+    HomeLocationStore,
+    parse_home_address_intent,
+    parse_weather_intent,
+    geocode_cambodia_address,
+    fetch_open_meteo_weather,
+    format_weather_reply,
+)
 
 TELEGRAM_API_BASE = "https://api.telegram.org"
 
@@ -45,6 +53,7 @@ class TelegramBot:
         self.file_url = f"{TELEGRAM_API_BASE}/file/bot{self.token}"
         self.solver = GeminiSolver()
         self.preview_store = PreviewStore()
+        self.location_store = HomeLocationStore()
 
     def send_chat_action(self, chat_id: int, action: str = "typing") -> None:
         """Sends chat action indicator (typing, upload_photo) to let user know bot is working."""
@@ -894,6 +903,166 @@ class TelegramBot:
             parse_mode="HTML"
         )
 
+    def _handle_set_home_address(
+        self,
+        chat_id: int,
+        message_id: int,
+        raw_address: str,
+        reply_as_voice: bool = False,
+        voice_meta: Optional[Dict[str, Any]] = None
+    ) -> None:
+        """
+        Geocodes a Cambodia Village/Commune/District/Province address via Gemini 2.5 Flash + Google Search,
+        persists it under `home_location` in Firestore / Vercel KV, and immediately replies with
+        confirmation + real-time Open-Meteo weather at that saved address.
+        """
+        clean_addr = (raw_address or "").strip()
+        if not clean_addr:
+            saved = self.location_store.get_home_location(chat_id)
+            current_block = (
+                f"\n\n📍 <b>ទីតាំងផ្ទះបច្ចុប្បន្នដែលបានចងចាំ៖</b>\n{html.escape(saved['formatted_address'])} "
+                f"(<code>{saved['lat']:.4f}, {saved['lon']:.4f}</code>)"
+                if saved else ""
+            )
+            self.send_message(
+                chat_id,
+                "🏡 <b>របៀបកំណត់ទីតាំងផ្ទះប្រចាំថ្ងៃ (ភូមិ ឃុំ ស្រុក ខេត្ត)៖</b>\n\n"
+                "១. វាយពាក្យបញ្ជា៖\n"
+                "<code>/setaddress ភូមិព្រែកតាគង់ ឃុំចាក់អង្រែលើ ខណ្ឌមានជ័យ រាជធានីភ្នំពេញ</code>\n"
+                "២. ឬនិយាយធម្មតា (អក្សរ ឬសំឡេង)៖\n"
+                "<i>«ខ្ញុំរស់នៅភូមិ... ឃុំ... ស្រុក... ខេត្ត...»</i> ឬ <i>«ផ្ទះខ្ញុំនៅ...»</i>\n\n"
+                "✨ <i>បន្ទាប់ពីរក្សាទុក អ្នកគ្រាន់តែវាយ /weather ឬសួរថា «ថ្ងៃនេះមេឃភ្លៀងអត់?» នោះ Bot នឹងប្រាប់អាកាសធាតុនៅភូមិ/ឃុំរបស់អ្នកភ្លាម!</i>"
+                + current_block,
+                reply_to_message_id=message_id,
+                parse_mode="HTML"
+            )
+            return
+
+        self.send_chat_action(chat_id, "typing")
+        ok_geo, geo = geocode_cambodia_address(clean_addr, api_key=self.solver.api_key)
+        if not ok_geo:
+            self.send_message(
+                chat_id,
+                geo.get("error") or "❌ មិនអាចកំណត់កូអរដោនេទីតាំងនេះបានទេ សូមព្យាយាមម្ដងទៀត។",
+                reply_to_message_id=message_id,
+                parse_mode="HTML"
+            )
+            return
+
+        saved_loc = self.location_store.save_home_location(
+            chat_id=chat_id,
+            lat=geo["lat"],
+            lon=geo["lon"],
+            formatted_address=geo["formatted_address"]
+        )
+
+        ok_w, weather = fetch_open_meteo_weather(saved_loc["lat"], saved_loc["lon"])
+        if ok_w:
+            msg_html = format_weather_reply(saved_loc, weather, just_saved=True)
+            self.send_message(chat_id, msg_html, reply_to_message_id=message_id, parse_mode="HTML")
+            if reply_as_voice:
+                spoken = format_weather_reply(saved_loc, weather, just_saved=True, for_voice=True)
+                self._send_weather_voice_summary(chat_id, message_id, spoken, voice_meta=voice_meta)
+        else:
+            safe_addr = html.escape(saved_loc["formatted_address"])
+            self.send_message(
+                chat_id,
+                f"✅ <b>បានរក្សាទុកទីតាំងផ្ទះរបស់អ្នករួចរាល់!</b>\n"
+                f"📍 <b>អាសយដ្ឋាន:</b> {safe_addr}\n"
+                f"🧭 <b>កូអរដោនេ GPS:</b> <code>{saved_loc['lat']:.4f}, {saved_loc['lon']:.4f}</code>\n\n"
+                f"⚠️ <i>បណ្ដោះអាសន្នមិនអាចទាញយកទិន្នន័យអាកាសធាតុពី Open-Meteo បានទេ សូមសាកល្បង /weather ម្ដងទៀត។</i>",
+                reply_to_message_id=message_id,
+                parse_mode="HTML"
+            )
+
+    def _handle_weather_request(
+        self,
+        chat_id: int,
+        message_id: int,
+        location_query: Optional[str] = None,
+        reply_as_voice: bool = False,
+        voice_meta: Optional[Dict[str, Any]] = None
+    ) -> None:
+        """
+        Fetches real-time Open-Meteo weather (Asia/Phnom_Penh):
+        - If `location_query` is None: loads saved `home_location` from DB (or DEFAULT_* env fallback).
+        - If `location_query` is provided (e.g. "សៀមរាប"): geocodes temporarily WITHOUT touching `home_location`.
+        """
+        self.send_chat_action(chat_id, "typing")
+        is_temporary = False
+        is_default = False
+
+        if location_query:
+            ok_geo, geo = geocode_cambodia_address(location_query, api_key=self.solver.api_key)
+            if not ok_geo:
+                self.send_message(
+                    chat_id,
+                    geo.get("error") or "❌ មិនអាចស្វែងរកទីតាំងនោះបានទេ សូមព្យាយាមម្ដងទៀត។",
+                    reply_to_message_id=message_id,
+                    parse_mode="HTML"
+                )
+                return
+            loc = geo
+            is_temporary = True
+        else:
+            loc, is_custom = self.location_store.get_user_or_default_location(chat_id)
+            is_default = not is_custom
+
+        ok_w, weather = fetch_open_meteo_weather(loc["lat"], loc["lon"])
+        if not ok_w:
+            self.send_message(
+                chat_id,
+                f"⚠️ មិនអាចទាញយកទិន្នន័យអាកាសធាតុនៅ <b>{html.escape(loc['formatted_address'])}</b> បានទេពេលនេះ។ សូមព្យាយាមម្ដងទៀត។",
+                reply_to_message_id=message_id,
+                parse_mode="HTML"
+            )
+            return
+
+        msg_html = format_weather_reply(
+            loc,
+            weather,
+            just_saved=False,
+            is_default=is_default,
+            is_temporary=is_temporary
+        )
+        self.send_message(chat_id, msg_html, reply_to_message_id=message_id, parse_mode="HTML")
+
+        if reply_as_voice:
+            spoken = format_weather_reply(
+                loc,
+                weather,
+                just_saved=False,
+                is_default=is_default,
+                is_temporary=is_temporary,
+                for_voice=True
+            )
+            self._send_weather_voice_summary(chat_id, message_id, spoken, voice_meta=voice_meta)
+
+    def _send_weather_voice_summary(
+        self,
+        chat_id: int,
+        message_id: int,
+        spoken_text: str,
+        voice_meta: Optional[Dict[str, Any]] = None
+    ) -> None:
+        """Synthesizes concise spoken Khmer weather reply using opposite-gender Edge TTS."""
+        try:
+            self.send_chat_action(chat_id, "record_voice")
+            vm = voice_meta or {}
+            try:
+                speech_bytes = text_to_speech(
+                    spoken_text,
+                    speaker_gender=vm.get("speaker_gender"),
+                    language=vm.get("language") or "km",
+                    emotion=vm.get("emotion") or "cheerful"
+                )
+            except TypeError:
+                speech_bytes = text_to_speech(spoken_text)
+            if speech_bytes:
+                self.send_voice(chat_id, speech_bytes, reply_to_message_id=message_id)
+        except Exception as e:
+            print(f"[Weather Voice Summary Warning] {e}")
+
     def handle_update(self, update: Dict[str, Any]) -> None:
         """Processes an incoming Telegram Update dictionary."""
         message = update.get("message") or update.get("edited_message")
@@ -914,7 +1083,7 @@ class TelegramBot:
         reply_to_msg = message.get("reply_to_message") or {}
         replied_photo = reply_to_msg.get("photo")
 
-        # Handle /img and /video commands (including Reply-to-Photo Image-to-Video)
+        # Handle /img, /video, /setaddress, and /weather commands (including Reply-to-Photo Image-to-Video)
         if text.startswith("/"):
             lower_cmd = text.split()[0].lower()
             if lower_cmd.startswith("/img") or lower_cmd.startswith("/image"):
@@ -928,6 +1097,14 @@ class TelegramBot:
                     self.send_chat_action(chat_id, "upload_video")
                     ref_bytes = self.get_file_bytes(replied_photo[-1].get("file_id", ""))
                 self._handle_ai_video_generation(chat_id, message_id, vid_prompt, image_bytes=ref_bytes)
+                return
+            if lower_cmd.startswith("/setaddress"):
+                addr_arg = parse_home_address_intent(text) or ""
+                self._handle_set_home_address(chat_id, message_id, addr_arg)
+                return
+            if lower_cmd.startswith("/weather"):
+                w_intent = parse_weather_intent(text) or {"location_query": None}
+                self._handle_weather_request(chat_id, message_id, location_query=w_intent.get("location_query"))
                 return
 
             self._handle_command(chat_id, message_id, text)
@@ -1026,6 +1203,25 @@ class TelegramBot:
                 speaker_gender = voice_meta.get("speaker_gender")
                 language = voice_meta.get("language")
                 emotion = voice_meta.get("emotion")
+
+                # Voice-to-Home-Address & Voice-to-Weather Intent Detection (via transcript)
+                voice_transcript = (voice_meta.get("transcript") or caption or "").strip()
+                if voice_transcript:
+                    v_addr = parse_home_address_intent(voice_transcript)
+                    if v_addr:
+                        self._handle_set_home_address(
+                            chat_id, message_id, v_addr,
+                            reply_as_voice=True, voice_meta=voice_meta
+                        )
+                        return
+                    v_weather = parse_weather_intent(voice_transcript)
+                    if v_weather is not None:
+                        self._handle_weather_request(
+                            chat_id, message_id,
+                            location_query=v_weather.get("location_query"),
+                            reply_as_voice=True, voice_meta=voice_meta
+                        )
+                        return
 
             if not success:
                 self.send_message(chat_id, answer, reply_to_message_id=message_id)
@@ -1144,6 +1340,18 @@ class TelegramBot:
                     self.send_chat_action(chat_id, "upload_video")
                     ref_bytes = self.get_file_bytes(replied_photo[-1].get("file_id", ""))
                 self._handle_ai_video_generation(chat_id, message_id, vid_intent_prompt, image_bytes=ref_bytes)
+                return
+
+            # 3. Natural Intent: Save Home Address ("ខ្ញុំរស់នៅភូមិ... ឃុំ... ស្រុក... ខេត្ត...", "ផ្ទះខ្ញុំនៅ...")
+            home_addr_intent = parse_home_address_intent(text)
+            if home_addr_intent:
+                self._handle_set_home_address(chat_id, message_id, home_addr_intent)
+                return
+
+            # 4. Natural Intent: Real-Time Weather ("ថ្ងៃនេះមេឃភ្លៀងអត់?", "នៅសៀមរាបមេឃភ្លៀងអត់?")
+            weather_intent = parse_weather_intent(text)
+            if weather_intent is not None:
+                self._handle_weather_request(chat_id, message_id, location_query=weather_intent.get("location_query"))
                 return
 
             self.send_chat_action(chat_id, "typing")

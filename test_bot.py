@@ -1715,6 +1715,215 @@ def test_youtube_multilayer_extractor_and_error_reasons():
     print("✓ YouTube Multi-Layer Extractor & Error Reason Debugging passed.")
 
 
+def test_cambodia_weather_and_home_address():
+    print("Testing Cambodia Village/Commune/District/Province Geocoding, Persistent Home Address & Open-Meteo Weather...")
+    import tempfile
+    from unittest.mock import patch, MagicMock
+    from weather_service import (
+        HomeLocationStore,
+        parse_home_address_intent,
+        parse_weather_intent,
+        geocode_cambodia_address,
+        fetch_open_meteo_weather,
+        format_weather_reply,
+        get_default_location,
+    )
+
+    # 1. Test /setaddress & natural Khmer/English home-address intent parsing
+    assert parse_home_address_intent("/setaddress ភូមិព្រែកតាគង់ ឃុំចាក់អង្រែលើ ខណ្ឌមានជ័យ រាជធានីភ្នំពេញ") == "ភូមិព្រែកតាគង់ ឃុំចាក់អង្រែលើ ខណ្ឌមានជ័យ រាជធានីភ្នំពេញ"
+    assert parse_home_address_intent("ខ្ញុំរស់នៅភូមិកំពង់ស្វាយ ឃុំកំពង់ស្វាយ ស្រុកកៀនស្វាយ ខេត្តកណ្តាល") == "ភូមិកំពង់ស្វាយ ឃុំកំពង់ស្វាយ ស្រុកកៀនស្វាយ ខេត្តកណ្តាល"
+    assert parse_home_address_intent("ផ្ទះខ្ញុំនៅភូមិអូរជុំ ឃុំអូរជុំ ស្រុកអូរជុំ ខេត្តរតនគិរី") == "ភូមិអូរជុំ ឃុំអូរជុំ ស្រុកអូរជុំ ខេត្តរតនគិរី"
+    assert parse_home_address_intent("I live in Banlung, Ratanakiri") == "Banlung, Ratanakiri"
+    # Guards: generic chat or temporary weather query must NOT set home address
+    assert parse_home_address_intent("ខ្ញុំនៅផ្ទះ") is None
+    assert parse_home_address_intent("នៅសៀមរាបមេឃភ្លៀងអត់?") is None
+
+    # 2. Test /weather & natural weather intent parsing (home vs temporary vs academic guard)
+    assert parse_weather_intent("/weather") == {"location_query": None}
+    assert parse_weather_intent("/weather សៀមរាប") == {"location_query": "សៀមរាប"}
+    assert parse_weather_intent("ថ្ងៃនេះមេឃភ្លៀងអត់?") == {"location_query": None}
+    assert parse_weather_intent("នៅសៀមរាបមេឃភ្លៀងអត់?") == {"location_query": "សៀមរាប"}
+    assert parse_weather_intent("អាកាសធាតុនៅខេត្តបាត់ដំបង") == {"location_query": "ខេត្តបាត់ដំបង"}
+    assert parse_weather_intent("weather in Kampot") == {"location_query": "Kampot"}
+    assert parse_weather_intent("តើភ្លៀងកើតឡើងដោយសារអ្វី? ពន្យល់វដ្តទឹក") is None
+
+    # 3. Test Smart Cambodia Geocoding via gemini-2.5-flash + googleSearch + JSON output
+    mock_geo_resp = MagicMock()
+    mock_geo_resp.status_code = 200
+    mock_geo_resp.json.return_value = {
+        "candidates": [{
+            "content": {
+                "parts": [{
+                    "text": json.dumps({
+                        "lat": 11.512345,
+                        "lon": 104.934567,
+                        "formatted_address": "ភូមិព្រែកតាគង់ ឃុំចាក់អង្រែលើ ខណ្ឌមានជ័យ រាជធានីភ្នំពេញ ค่า"
+                    }, ensure_ascii=False)
+                }]
+            }
+        }]
+    }
+    with patch("requests.post", return_value=mock_geo_resp) as mock_geo_post:
+        ok, geo = geocode_cambodia_address("ភូមិព្រែកតាគង់ ឃុំចាក់អង្រែលើ ខណ្ឌមានជ័យ ភ្នំពេញ", api_key="fake_key")
+        assert ok is True
+        assert "gemini-2.5-flash" in mock_geo_post.call_args[0][0]
+        sent_geo_payload = mock_geo_post.call_args[1]["json"]
+        assert sent_geo_payload["tools"] == [{"googleSearch": {}}]
+        assert sent_geo_payload["generationConfig"]["responseMimeType"] == "application/json"
+        assert abs(geo["lat"] - 11.512345) < 1e-5
+        assert abs(geo["lon"] - 104.934567) < 1e-5
+        assert "ค่า" not in geo["formatted_address"]
+        assert "ភូមិព្រែកតាគង់" in geo["formatted_address"]
+
+    # 4. Test HomeLocationStore persistence (local JSON, KV, Firestore `home_location` field, & DEFAULT_* env fallback)
+    with tempfile.TemporaryDirectory() as tmp_loc_dir:
+        store_path = os.path.join(tmp_loc_dir, "home_locations.json")
+        store = HomeLocationStore(storage_path=store_path)
+
+        # 4a. Default env fallback for new user
+        with patch.dict(os.environ, {"DEFAULT_LAT": "13.7394", "DEFAULT_LON": "106.9873", "DEFAULT_ADDRESS": "ក្រុងបានលុង ខេត្តរតនគិរី"}):
+            loc_def, is_custom = store.get_user_or_default_location(77701)
+            assert is_custom is False
+            assert abs(loc_def["lat"] - 13.7394) < 1e-4
+            assert loc_def["formatted_address"] == "ក្រុងបានលុង ខេត្តរតនគិរី"
+
+        # 4b. Save home_location syncs to Vercel KV + Firestore `home_location` mapValue
+        store.kv_url = "https://kv.example"
+        store.kv_token = "tok_123"
+        store.firebase_project = "demo-proj"
+        mock_ok = MagicMock()
+        mock_ok.status_code = 200
+        with patch("requests.post", return_value=mock_ok) as mock_kv_p, \
+             patch("requests.patch", return_value=mock_ok) as mock_fs_p:
+            saved = store.save_home_location(77701, 11.5123, 104.9345, "ភូមិព្រែកតាគង់ ឃុំចាក់អង្រែលើ")
+            assert saved["formatted_address"] == "ភូមិព្រែកតាគង់ ឃុំចាក់អង្រែលើ"
+            assert mock_kv_p.called and "home_location:77701" in mock_kv_p.call_args[0][0]
+            assert mock_fs_p.called
+            fs_fields = mock_fs_p.call_args[1]["json"]["fields"]
+            assert "home_location" in fs_fields
+            assert fs_fields["home_location"]["mapValue"]["fields"]["formatted_address"]["stringValue"] == "ភូមិព្រែកតាគង់ ឃុំចាក់អង្រែលើ"
+
+        # Reload from disk to verify persistence
+        store2 = HomeLocationStore(storage_path=store_path)
+        loc_loaded, is_custom2 = store2.get_user_or_default_location(77701)
+        assert is_custom2 is True
+        assert loc_loaded["formatted_address"] == "ភូមិព្រែកតាគង់ ឃុំចាក់អង្រែលើ"
+
+    # 5. Test Open-Meteo Real-Time Weather parsing (Asia/Phnom_Penh) & Khmer formatting
+    mock_om_resp = MagicMock()
+    mock_om_resp.status_code = 200
+    mock_om_resp.json.return_value = {
+        "current": {
+            "time": "2026-11-29T10:00",
+            "temperature_2m": 31.4,
+            "apparent_temperature": 35.2,
+            "relative_humidity_2m": 68,
+            "wind_speed_10m": 11.5,
+            "precipitation": 0.0,
+            "rain": 0.0,
+            "weather_code": 80,
+        },
+        "hourly": {
+            "time": ["2026-11-29T10:00", "2026-11-29T11:00", "2026-11-29T12:00"],
+            "precipitation_probability": [40, 75, 60],
+        },
+        "daily": {
+            "time": ["2026-11-29", "2026-11-30", "2026-12-01"],
+            "weather_code": [80, 2, 0],
+            "temperature_2m_max": [33.0, 34.0, 35.0],
+            "temperature_2m_min": [24.0, 25.0, 24.5],
+            "precipitation_probability_max": [75, 20, 10],
+            "precipitation_sum": [5.2, 0.0, 0.0],
+        }
+    }
+    with patch("requests.get", return_value=mock_om_resp) as mock_om_get:
+        ok_w, weather = fetch_open_meteo_weather(11.5123, 104.9345)
+        assert ok_w is True
+        assert "timezone=Asia%2FPhnom_Penh" in mock_om_get.call_args[0][0]
+        assert weather["temp_c"] == 31.4
+        assert weather["humidity"] == 68
+        assert weather["today_rain_prob"] == 75
+        assert len(weather["daily"]) == 3
+
+        msg = format_weather_reply(
+            {"lat": 11.5123, "lon": 104.9345, "formatted_address": "ភូមិព្រែកតាគង់ ឃុំចាក់អង្រែលើ"},
+            weather,
+            just_saved=True
+        )
+        assert "ភូមិព្រែកតាគង់ ឃុំចាក់អង្រែលើ" in msg
+        assert "31.4°C" in msg
+        assert "75%" in msg
+
+    # 6. End-to-End TelegramBot flow: /setaddress -> /weather -> Temporary Siem Reap (does NOT overwrite home!) -> Voice
+    with tempfile.TemporaryDirectory() as tmp_bot_dir:
+        bot = TelegramBot(token="fake_token")
+        bot.location_store = HomeLocationStore(storage_path=os.path.join(tmp_bot_dir, "loc.json"))
+        msgs = []
+        voices = []
+        bot.send_chat_action = lambda cid, act: None
+        bot.send_message = lambda cid, txt, **kw: (msgs.append((cid, txt, kw)) or True)
+        bot.send_voice = lambda cid, vb, **kw: (voices.append((cid, vb)) or True)
+        bot.get_file_bytes = lambda fid: b"FAKE_VOICE_ADDR"
+
+        import bot_core
+        sample_weather = {
+            "temp_c": 30.0, "feels_like_c": 33.0, "humidity": 70, "wind_kmh": 10.0,
+            "precipitation_mm": 0.0, "weather_code": 2, "today_rain_prob": 30,
+            "next_6h_rain_prob": 30, "daily": []
+        }
+
+        with patch.object(bot_core, "fetch_open_meteo_weather", return_value=(True, sample_weather)):
+            # 6a. /setaddress saves home_location & immediately shows weather
+            with patch.object(bot_core, "geocode_cambodia_address", return_value=(True, {
+                "lat": 11.5123, "lon": 104.9345, "formatted_address": "ភូមិព្រែកតាគង់ ឃុំចាក់អង្រែលើ ខណ្ឌមានជ័យ រាជធានីភ្នំពេញ"
+            })):
+                bot.handle_update({"message": {"chat": {"id": 555}, "message_id": 1, "text": "/setaddress ភូមិព្រែកតាគង់ ឃុំចាក់អង្រែលើ"}})
+                assert len(msgs) == 1
+                assert "បានរក្សាទុកទីតាំងផ្ទះរបស់អ្នករួចរាល់" in msgs[0][1]
+                assert "ភូមិព្រែកតាគង់" in msgs[0][1]
+
+            # 6b. Natural query "ថ្ងៃនេះមេឃភ្លៀងអត់?" uses saved home_location
+            msgs.clear()
+            bot.handle_update({"message": {"chat": {"id": 555}, "message_id": 2, "text": "ថ្ងៃនេះមេឃភ្លៀងអត់?"}})
+            assert len(msgs) == 1
+            assert "ភូមិព្រែកតាគង់" in msgs[0][1]
+
+            # 6c. Temporary query "នៅសៀមរាបមេឃភ្លៀងអត់?" checks Siem Reap WITHOUT overwriting home_location
+            msgs.clear()
+            with patch.object(bot_core, "geocode_cambodia_address", return_value=(True, {
+                "lat": 13.3633, "lon": 103.8564, "formatted_address": "ក្រុងសៀមរាប ខេត្តសៀមរាប"
+            })):
+                bot.handle_update({"message": {"chat": {"id": 555}, "message_id": 3, "text": "នៅសៀមរាបមេឃភ្លៀងអត់?"}})
+                assert len(msgs) == 1
+                assert "សៀមរាប" in msgs[0][1]
+                assert "បណ្ដោះអាសន្ន" in msgs[0][1]
+                # CRITICAL: Verify original home_location in DB was NOT modified!
+                still_home = bot.location_store.get_home_location(555)
+                assert still_home is not None
+                assert "ភូមិព្រែកតាគង់" in still_home["formatted_address"]
+
+            # 6d. Voice message saying "ខ្ញុំរស់នៅភូមិ..." auto-saves home_location & sends voice + weather reply
+            msgs.clear()
+            voices.clear()
+            with patch.object(bot.solver, "solve_voice_live", return_value=(True, {
+                "speaker_gender": "male",
+                "language": "km",
+                "emotion": "cheerful",
+                "transcript": "ខ្ញុំរស់នៅភូមិថ្មី ឃុំកំពង់ស្វាយ ស្រុកកៀនស្វាយ ខេត្តកណ្តាល",
+                "reply_text": "បាទ ខ្ញុំចាំហើយ"
+            })), patch.object(bot_core, "geocode_cambodia_address", return_value=(True, {
+                "lat": 11.4901, "lon": 105.0123, "formatted_address": "ភូមិថ្មី ឃុំកំពង់ស្វាយ ស្រុកកៀនស្វាយ ខេត្តកណ្តាល"
+            })), patch.object(bot_core, "text_to_speech", return_value=b"WEATHER_VOICE_MP3"):
+                bot.handle_update({"message": {"chat": {"id": 555}, "message_id": 4, "voice": {"file_id": "v_home_1"}}})
+                assert len(msgs) == 1
+                assert "ភូមិថ្មី" in msgs[0][1]
+                assert len(voices) == 1 and voices[0][1] == b"WEATHER_VOICE_MP3"
+                updated_home = bot.location_store.get_home_location(555)
+                assert updated_home is not None and "ភូមិថ្មី" in updated_home["formatted_address"]
+
+    print("✓ Cambodia Weather, Smart Geocoding & Persistent Home Address tests passed.")
+
+
 if __name__ == "__main__":
     print("========================================")
     print("🧪 Running Verification Tests")
@@ -1742,6 +1951,7 @@ if __name__ == "__main__":
     test_gemini_live_opposite_gender_voice_and_prosody()
     test_hybrid_public_and_private_video_downloader()
     test_youtube_multilayer_extractor_and_error_reasons()
+    test_cambodia_weather_and_home_address()
     print("========================================")
     print("🎉 ALL TESTS PASSED SUCCESSFULLY!")
     print("========================================")
