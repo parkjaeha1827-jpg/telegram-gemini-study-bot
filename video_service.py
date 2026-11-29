@@ -382,13 +382,149 @@ def extract_pinterest_video(url: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _try_clipto_capcut(url: str) -> Optional[Dict[str, Any]]:
+    """
+    Primary CapCut Zero-Watermark HD Extractor via Clipto API.
+    CapCut's public SSR page (templateDetail.videoUrl) serves the watermarked preview stream
+    (tos-*-ve-* with bouncing CapCut ID logo), whereas Clipto extracts the raw unwatermarked
+    original HD stream ('hd_no_watermark', tos-*-v-*) in ~0.4s with zero logo.
+    """
+    clipto_headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/json, */*",
+        "Content-Type": "application/json",
+        "Origin": "https://www.clipto.com",
+        "Referer": "https://www.clipto.com/media-downloader/capcut-video-downloader",
+    }
+
+    candidate_urls = []
+    clean_input = re.sub(r'\s+', '', url or '').strip()
+
+    # Resolve shortlinks (/t/, /tv2/, /s/, capcutshare.com) to canonical template-detail URL
+    is_shortlink = bool(re.search(r'(?:capcutshare\.com|/t/|/tv2/|/s/)', clean_input, re.IGNORECASE))
+    if is_shortlink:
+        try:
+            with requests.get(
+                clean_input,
+                headers=DEFAULT_HEADERS,
+                allow_redirects=True,
+                stream=True,
+                timeout=(4.0, 8.0)
+            ) as r_head:
+                resolved = (r_head.url or "").strip()
+                if resolved.startswith("http"):
+                    m_tid = re.search(r'(?:/template-detail/|/watch/|[?&]template_id=)(\d{10,})', resolved)
+                    if m_tid:
+                        canonical = f"https://www.capcut.com/template-detail/{m_tid.group(1)}"
+                        if canonical not in candidate_urls:
+                            candidate_urls.append(canonical)
+                    if resolved not in candidate_urls:
+                        candidate_urls.append(resolved)
+        except Exception as e:
+            print(f"[video_service] CapCut shortlink resolve warning: {e}")
+    else:
+        m_tid = re.search(r'(?:/template-detail/|/watch/|[?&]template_id=)(\d{10,})', clean_input)
+        if m_tid:
+            candidate_urls.append(f"https://www.capcut.com/template-detail/{m_tid.group(1)}")
+
+    if clean_input and clean_input not in candidate_urls:
+        candidate_urls.append(clean_input)
+
+    for target_url in candidate_urls:
+        try:
+            resp = requests.post(
+                "https://www.clipto.com/api/youtube",
+                headers=clipto_headers,
+                json={"url": target_url},
+                timeout=(5.0, 18.0)
+            )
+            if resp.status_code != 200:
+                continue
+            data = resp.json()
+            if not data.get("success"):
+                continue
+
+            medias = data.get("medias") or []
+            mp4_videos = [
+                m for m in medias
+                if isinstance(m, dict)
+                and str(m.get("type") or "").lower() == "video"
+                and str(m.get("extension") or "").lower() == "mp4"
+                and isinstance(m.get("url"), str)
+                and m["url"].startswith("http")
+            ]
+            if not mp4_videos:
+                continue
+
+            # Priority 1: Exact 'hd_no_watermark' (raw original source video without CapCut ID logo)
+            chosen = None
+            for m in mp4_videos:
+                q = str(m.get("quality") or "").lower().strip()
+                if q == "hd_no_watermark" or ("hd" in q and "no_watermark" in q):
+                    chosen = m
+                    break
+
+            # Priority 2: Raw unwatermarked TOS bucket ('/tos-*-v-' rather than watermarked '/tos-*-ve-')
+            if not chosen:
+                for m in mp4_videos:
+                    u_low = m["url"].lower()
+                    q = str(m.get("quality") or "").lower().strip()
+                    if q != "watermark" and re.search(r'/tos-[a-z0-9]+-v-[a-z0-9]+/', u_low):
+                        chosen = m
+                        break
+
+            # Priority 3: Standard 'no_watermark' (explicitly excluding 'watermark')
+            if not chosen:
+                for m in mp4_videos:
+                    q = str(m.get("quality") or "").lower().strip()
+                    if q == "no_watermark" or ("no_watermark" in q) or ("no" in q and "watermark" in q):
+                        chosen = m
+                        break
+
+            if not chosen:
+                continue
+
+            raw_title = (data.get("title") or "").strip()
+            if not raw_title or raw_title == "#":
+                raw_title = "CapCut Video"
+            raw_author = (data.get("author") or "CapCut Creator").strip()
+
+            return {
+                "success": True,
+                "direct_url": chosen["url"],
+                "title": clean_unwanted_thai(raw_title) or "CapCut Video",
+                "author": clean_unwanted_thai(raw_author) or "CapCut Creator",
+                "platform": "CapCut",
+                "platform_code": "capcut",
+                "quality": "HD (No Watermark)",
+                "cover_url": data.get("thumbnail"),
+                "user_agent": clipto_headers["User-Agent"],
+                "referer": "https://www.capcut.com/",
+                "original_url": url,
+            }
+        except Exception as e:
+            print(f"[video_service] CapCut Clipto exception: {e}")
+            continue
+
+    return None
+
+
 def extract_capcut_video(url: str) -> Optional[Dict[str, Any]]:
     """
-    Extracts no-watermark HD CapCut template / video link via direct
-    SSR data parsing (__MODERN_ROUTER_DATA__, RENDER_DATA, or regex),
-    with TikWM and secondary API fallbacks.
+    Extracts TRUE zero-watermark HD CapCut template / video link:
+    1. Primary: Clipto HD No-Watermark API (raw tos-*-v-* original video, zero CapCut ID logo).
+    2. Fallback: Direct CapCut SSR page extraction (__MODERN_ROUTER_DATA__, RENDER_DATA, regex).
+    3. Fallback: TikWM API.
     """
-    # 1. Primary: Direct CapCut SSR page extraction (Pure Python, fast, HD)
+    # 1. Primary: True Zero-Watermark HD via Clipto API
+    clipto_res = _try_clipto_capcut(url)
+    if clipto_res and clipto_res.get("direct_url"):
+        return clipto_res
+
+    # 2. Fallback: Direct CapCut SSR page extraction (Pure Python)
     try:
         session = requests.Session()
         resp = session.get(

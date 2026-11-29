@@ -555,7 +555,45 @@ def test_capcut_detection_and_extraction():
         assert platform == expected_platform
         assert "capcut" in url
 
-    # 2. Test SSR __MODERN_ROUTER_DATA__ parsing mock
+    # 2. Test Primary True Zero-Watermark HD extraction via Clipto API
+    mock_clipto_capcut = MagicMock()
+    mock_clipto_capcut.status_code = 200
+    mock_clipto_capcut.json.return_value = {
+        "success": True,
+        "source": "capcut",
+        "title": "មេឃភ្លៀងលើវាលស្រែ ค่า",
+        "author": "Khmer Edit ครับ",
+        "thumbnail": "https://p16-capcut-sign-sg.ibyteimg.com/cover.jpg",
+        "medias": [
+            {
+                "url": "https://v16-vod.capcutvod.com/abc/video/tos/alisg/tos-alisg-ve-8fe9aq-sg/wm.mp4",
+                "quality": "watermark",
+                "extension": "mp4",
+                "type": "video"
+            },
+            {
+                "url": "https://v16-vod.capcutvod.com/xyz/video/tos/alisg/tos-alisg-v-643f9f/clean_hd.mp4",
+                "quality": "hd_no_watermark",
+                "extension": "mp4",
+                "type": "video"
+            },
+            {
+                "url": "https://v16-vod.capcutvod.com/def/video/tos/alisg/tos-alisg-ve-8fe9aq-sg/sd.mp4",
+                "quality": "no_watermark",
+                "extension": "mp4",
+                "type": "video"
+            }
+        ]
+    }
+    with patch("requests.post", return_value=mock_clipto_capcut):
+        info_hd = extract_capcut_video("https://www.capcut.com/template-detail/7706755808859606290")
+        assert info_hd is not None and info_hd["success"] is True
+        assert info_hd["direct_url"] == "https://v16-vod.capcutvod.com/xyz/video/tos/alisg/tos-alisg-v-643f9f/clean_hd.mp4"
+        assert info_hd["title"] == "មេឃភ្លៀងលើវាលស្រែ"
+        assert info_hd["author"] == "Khmer Edit"
+        assert "No Watermark" in info_hd["quality"]
+
+    # 3. Test SSR __MODERN_ROUTER_DATA__ fallback mock (when Clipto is unavailable)
     mock_html = """
     <html>
       <head><title>CapCut</title></head>
@@ -582,7 +620,8 @@ def test_capcut_detection_and_extraction():
     mock_resp.status_code = 200
     mock_resp.text = mock_html
 
-    with patch("requests.Session.get", return_value=mock_resp):
+    with patch("video_service._try_clipto_capcut", return_value=None), \
+         patch("requests.Session.get", return_value=mock_resp):
         info = extract_capcut_video("https://www.capcut.com/template-detail/7156421419591634182")
         assert info is not None
         assert info["success"] is True
@@ -592,7 +631,7 @@ def test_capcut_detection_and_extraction():
         assert info["author"] == "Nang Springer"
         assert "1080p HD" in info["quality"]
 
-    print("✓ CapCut URL detection and SSR extraction passed.")
+    print("✓ CapCut URL detection, Zero-Watermark HD extraction, and SSR fallback passed.")
 
 
 def test_search_grounding_and_persistent_memory():
