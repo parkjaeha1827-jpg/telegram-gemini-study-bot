@@ -534,6 +534,7 @@ def clean_unwanted_thai(text: str) -> str:
 
 
 FLASH_MODEL = "gemini-2.5-flash"
+FLASH_LITE_MODEL = "gemini-2.5-flash-lite"
 PRO_MODEL = "gemini-2.5-pro"
 VALID_MODEL_MODES = ("auto", "flash", "pro")
 
@@ -543,6 +544,99 @@ MODEL_MODE_LABELS = {
     "pro": "🧠 Gemini 2.5 Pro (ឆ្លាតខ្លាំង)",
 }
 
+# Precompiled Regex patterns for sub-millisecond Smart Auto-Model Routing (zero extra AI calls)
+_PRO_EXAM_PATTERN = re.compile(
+    r'(?:លំហាត់|ដោះស្រាយ|គណនា|សមីការ|អាំងតេក្រាល|ដេរីវេ|លីមីត|ធរណីមាត្រ|'
+    r'រូបវិទ្យា|គីមីវិទ្យា|គីមី|ជីវវិទ្យា|វិញ្ញាសា|ប្រឡងគ្រូ|ប្រឡង|បាក់ឌុប|'
+    r'ពន្យល់មេរៀន|មេរៀន|កិច្ចតែងការ|រូបមន្ត|ប្រូបាប|វ៉ិចទ័រ|ម៉ាទ្រីស|កុំផ្លិច|អនុគមន៍|ពិជគណិត|គណិត|'
+    r'តែងសេចក្តី|តែងសេចក្ដី|វិភាគអក្សរសិល្ប៍|\\frac|'
+    r'\b(?:solve|calculate|math|physics|chemistry|biology|proof|equation|derivative|integral|matrix|theorem|exam|homework|essay)\b)',
+    re.IGNORECASE
+)
+
+_PRO_CODE_PATTERN = re.compile(
+    r'(?:```|សរសេរកូដ|កែកូដ|ជួសជុលកូដ|បង្កើតកម្មវិធី|បង្កើតវេបសាយ|បង្កើតគេហទំព័រ|បង្កើតហ្គេម|'
+    r'\b(?:code|html|css|js|javascript|python|typescript|react|next\.js|sql|bug|error|debug|script|refactor|algorithm|function|def)\b|'
+    r'mini\s*app)',
+    re.IGNORECASE
+)
+
+_PRO_LAW_MED_PATTERN = re.compile(
+    r'(?:មាត្រា|ក្រមព្រហ្មទណ្ឌ|ក្រមរដ្ឋប្បវេណី|ច្បាប់ការងារ|រដ្ឋធម្មនុញ្ញ|ច្បាប់|តុលាការ|កិច្ចសន្យា|'
+    r'វិភាគលទ្ធផលឈាម|រោគវិនិច្ឆ័យ|វេជ្ជសាស្ត្រ|ជំងឺ|រោគសញ្ញា|ថ្នាំពេទ្យ|ព្យាបាល|ឱសថ|វះកាត់|'
+    r'វិភាគស៊ីជម្រៅ|ប្រៀបធៀបលម្អិត|ស្រាវជ្រាវ|'
+    r'\b(?:legal|constitution|medical|diagnosis|symptom|treatment|deep\s+analysis|research|explain\s+in\s+detail)\b)',
+    re.IGNORECASE
+)
+
+_PRO_VOICE_COMPLEX_PATTERN = re.compile(
+    r'(?:សមីការ|អាំងតេក្រាល|ដេរីវេ|លីមីត|ធរណីមាត្រ|រូបវិទ្យា|គីមីវិទ្យា|វិញ្ញាសា|ប្រឡងគ្រូ|'
+    r'កិច្ចតែងការ|ក្រមព្រហ្មទណ្ឌ|ក្រមរដ្ឋប្បវេណី|ច្បាប់ការងារ|វិភាគលទ្ធផលឈាម|រោគវិនិច្ឆ័យ|'
+    r'សរសេរកូដ|កែកូដ|\b(?:solve|calculate|derivative|integral|physics|chemistry|proof|debug)\b)',
+    re.IGNORECASE
+)
+
+_FAST_LANE_PATTERN = re.compile(
+    r'(?:ហោរាសាស្ត្រ|មើលជើងលេខ|ជើងលេខ|រាសី|កាត់យល់សប្តិ|យល់សប្តិ|មើលក្បួនអាយុ|'
+    r'ពាក្យបណ្ដៅ|ពាក្យសុភាសិត|សុភាសិត|ពាក្យគន្លាស់|គន្លាស់កាត់|តែងកំណាព្យ|និទានរឿង|ច្រៀង|'
+    r'អាកាសធាតុ|មេឃភ្លៀង|ភ្លៀងអត់)',
+    re.IGNORECASE
+)
+
+_MATH_EXPR_PATTERN = re.compile(r'(?:[a-z]\s*[\^²³]|=\s*-?\d+|\d+\s*[*/+\-]\s*\d+\s*=)', re.IGNORECASE)
+
+
+def selectBestModel(
+    text: str = "",
+    hasPhoto: bool = False,
+    isVoice: bool = False,
+    isCodeRequest: bool = False
+) -> str:
+    """
+    Fast Regex/Keyword Smart Auto-Model Router (zero extra AI calls):
+    Returns `"gemini-2.5-pro"` for deep reasoning tasks:
+      - Homework / Exams / Math / Physics / Chemistry / Lesson Plans (កិច្ចតែងការ)
+      - Coding / Debugging / Web & Mini App Development
+      - Law & Deep Medical / Blood-Test Analysis
+      - Photo problems (`hasPhoto == True`)
+      - Long detailed analytical prompts (`len(text) > 200`)
+    Returns `"gemini-2.5-flash"` (Default, with thinkingBudget=0 for 1-2s speed) for:
+      - Casual chat & 9-word rule
+      - Voice messages (`isVoice == True`), unless explicitly asking to solve complex exercises
+      - Weather, Astrology, Dream interpretation, Riddles, Proverbs, Storytelling, Prompt translation.
+    """
+    raw = (text or "").strip()
+
+    # Voice messages stay ultra-fast on Flash unless explicitly requesting complex problem solving
+    if isVoice:
+        if raw and _PRO_VOICE_COMPLEX_PATTERN.search(raw):
+            return PRO_MODEL
+        return FLASH_MODEL
+
+    # Code builder requests or Homework/Analysis photos go directly to Pro
+    if isCodeRequest or hasPhoto:
+        return PRO_MODEL
+
+    if not raw:
+        return FLASH_MODEL
+
+    has_pro_signal = bool(
+        _PRO_EXAM_PATTERN.search(raw)
+        or _PRO_CODE_PATTERN.search(raw)
+        or _PRO_LAW_MED_PATTERN.search(raw)
+        or _MATH_EXPR_PATTERN.search(raw)
+    )
+
+    # Fast-lane override for Weather / Astrology / Riddles / Proverbs / Stories (when not an exercise/code)
+    if _FAST_LANE_PATTERN.search(raw) and not has_pro_signal:
+        return FLASH_MODEL
+
+    # Pro triggers: explicit academic/code/law/medical signals OR long analytical prompt (>200 chars)
+    if has_pro_signal or len(raw) > 200:
+        return PRO_MODEL
+
+    return FLASH_MODEL
+
 
 def should_use_pro_model(
     prompt: str = "",
@@ -550,67 +644,13 @@ def should_use_pro_model(
     is_voice: bool = False,
     is_code_request: bool = False
 ) -> bool:
-    """
-    Smart Dual-Model Auto-Router:
-    Returns True -> use `gemini-2.5-pro` for deep tasks:
-      - Homework / exercises (Math, Physics, Chemistry, Biology, Teacher Exams) & photo problems
-      - Law, Medical, or Deep Analysis / Research questions
-      - Coding, debugging, and Mini App building
-    Returns False -> use `gemini-2.5-flash` (with thinkingBudget: 0 for 1-2s speed) for:
-      - Casual chat / 9-word rule / everyday conversation
-      - Voice-to-Voice (is_voice=True)
-      - Weather, Astrology/Folklore, Prompt enhancement
-    """
-    if is_voice:
-        return False
-    if is_code_request or has_image:
-        return True
-
-    text = (prompt or "").strip()
-    if not text:
-        return False
-    lower = text.lower()
-
-    # Fast-lane override: Astrology / Folklore / Entertainment / Weather always stay fast on Flash
-    fast_keywords = [
-        "ហោរាសាស្ត្រ", "មើលជើងលេខ", "ជើងលេខ", "រាសី", "កាត់យល់សប្តិ", "យល់សប្តិ",
-        "មើលក្បួនអាយុ", "ពាក្យបណ្ដៅ", "ពាក្យសុភាសិត", "ពាក្យគន្លាស់", "គន្លាស់កាត់",
-        "តែងកំណាព្យ", "និទានរឿង", "ច្រៀង", "អាកាសធាតុ", "មេឃភ្លៀង", "ភ្លៀងអត់",
-    ]
-    if any(k in lower for k in fast_keywords) and not any(
-        pro_k in lower for pro_k in ["លំហាត់", "សមីការ", "វិញ្ញាសា", "ប្រឡង", "មាត្រា", "កូដ", "```"]
-    ):
-        return False
-
-    # Pro-lane triggers: Academic Exercises, Exams, Law, Medicine, Deep Analysis, Coding
-    pro_keywords = [
-        # Homework, Math, Science, Teacher Exams
-        "ដោះស្រាយ", "លំហាត់", "សមីការ", "អាំងតេក្រាល", "ដេរីវេ", "លីមីត", "ប្រូបាប",
-        "វ៉ិចទ័រ", "ម៉ាទ្រីស", "កុំផ្លិច", "អនុគមន៍", "ធរណីមាត្រ", "ពិជគណិត", "គណិត",
-        "រូបវិទ្យា", "គីមី", "ជីវវិទ្យា", "រូបមន្ត", "មេរៀន", "វិញ្ញាសា", "ប្រឡងគ្រូ",
-        "ប្រឡង", "បាក់ឌុប", "តែងសេចក្តី", "តែងសេចក្ដី", "វិភាគអក្សរសិល្ប៍", "គណនា",
-        "\\frac", "solve", "calculate", "equation", "derivative", "integral", "matrix",
-        "physics", "chemistry", "biology", "theorem", "proof", "exam", "homework", "essay",
-        # Law & Medical & Deep Analysis
-        "មាត្រា", "ច្បាប់", "រដ្ឋធម្មនុញ្ញ", "ក្រមរដ្ឋប្បវេណី", "ក្រមព្រហ្មទណ្ឌ", "តុលាការ",
-        "កិច្ចសន្យា", "បណ្ដឹង", "បណ្តឹង", "វេជ្ជសាស្ត្រ", "ជំងឺ", "រោគសញ្ញា", "ថ្នាំពេទ្យ",
-        "ព្យាបាល", "ឱសថ", "វះកាត់", "វិភាគស៊ីជម្រៅ", "ប្រៀបធៀបលម្អិត", "ស្រាវជ្រាវ",
-        "ទ្រឹស្តី", "ទស្សនវិជ្ជា", "សេដ្ឋកិច្ច", "នយោបាយ",
-        "legal", "law", "constitution", "medical", "symptom", "diagnosis", "treatment",
-        "deep analysis", "compare in detail", "research", "explain in detail",
-        # Coding / App Builder / Debugging
-        "```", "សរសេរកូដ", "កែកូដ", "ជួសជុលកូដ", "បង្កើតកម្មវិធី", "បង្កើតគេហទំព័រ",
-        "បង្កើតហ្គេម", "mini app", "html", "css", "javascript", "python", "typescript",
-        "react", "next.js", "sql", "api", "debug", "refactor", "algorithm", "function ", "def ",
-    ]
-    if any(k in lower for k in pro_keywords):
-        return True
-
-    # Detect explicit math expressions with operators/exponents/variables (e.g., "2x^2 + 3x - 5 = 0")
-    if re.search(r'(?:[a-z]\s*[\^²³]|=\s*-?\d+|\d+\s*[*/+\-]\s*\d+\s*=)', lower):
-        return True
-
-    return False
+    """Compatibility wrapper returning True when `selectBestModel()` selects `gemini-2.5-pro`."""
+    return selectBestModel(
+        text=prompt,
+        hasPhoto=has_image,
+        isVoice=is_voice,
+        isCodeRequest=is_code_request
+    ) == PRO_MODEL
 
 
 class ModelPreferenceStore:
@@ -766,19 +806,22 @@ class ModelPreferenceStore:
 class GeminiSolver:
     def __init__(self, api_key: Optional[str] = None, model: Optional[str] = None):
         self.api_key = api_key or os.environ.get("GEMINI_API_KEY", "")
-        raw_model = model or os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite")
+        # Do NOT lock routing to GEMINI_MODEL env var: selectBestModel() always routes dynamically.
+        # Keep `primary_model`/`model` initialized for backward-compatible inspection & secondary failover.
+        raw_model = model or FLASH_MODEL
         deprecated_404 = [
             "gemini-1.5-flash-8b", "gemini-1.5-flash", "gemini-1.5-pro",
-            "gemini-2.0-flash", "gemini-2.5-flash-lite"
+            "gemini-2.0-flash"
         ]
         if raw_model in deprecated_404:
             raw_model = "gemini-3.1-flash-lite"
         self.primary_model = raw_model
         self.model = self.primary_model
         self.candidate_models = [
-            self.primary_model,
             FLASH_MODEL,
+            FLASH_LITE_MODEL,
             PRO_MODEL,
+            self.primary_model,
             "gemini-3.1-flash-lite",
             "gemini-3.5-flash-lite",
             "gemini-flash-lite-latest",
@@ -801,25 +844,34 @@ class GeminiSolver:
         chat_id: Optional[int] = None
     ) -> List[str]:
         """
-        Determines ordered model priority list based on user's `/model` preference
-        (`auto` | `flash` | `pro`) and Smart Dual-Model Auto-Switch rules,
-        always guaranteeing automatic fallback to `gemini-2.5-flash` + secondary models.
+        Determines ordered Auto-Failover model list using `selectBestModel()` (or user's `/model` override).
+        Never locked to a single GEMINI_MODEL env variable.
+        Failover chain guarantees Pro -> Flash -> Flash-Lite -> secondary backups without exposing errors.
         """
         mode = self.model_pref_store.get_mode(chat_id)
         if mode == "flash":
-            ordered = [FLASH_MODEL]
+            selected = FLASH_MODEL
+            ordered = [FLASH_MODEL, FLASH_LITE_MODEL]
         elif mode == "pro":
-            ordered = [PRO_MODEL, FLASH_MODEL]
+            selected = PRO_MODEL
+            ordered = [PRO_MODEL, FLASH_MODEL, FLASH_LITE_MODEL]
         else:
-            # Default: Auto-Switch between gemini-2.5-pro (deep) and gemini-2.5-flash (fast)
-            use_pro = should_use_pro_model(
-                prompt=prompt,
-                has_image=has_image,
-                is_voice=is_voice,
-                is_code_request=is_code_request,
+            selected = selectBestModel(
+                text=prompt,
+                hasPhoto=has_image,
+                isVoice=is_voice,
+                isCodeRequest=is_code_request,
             )
-            ordered = [PRO_MODEL, FLASH_MODEL] if use_pro else [FLASH_MODEL]
+            ordered = (
+                [PRO_MODEL, FLASH_MODEL, FLASH_LITE_MODEL]
+                if selected == PRO_MODEL
+                else [FLASH_MODEL, FLASH_LITE_MODEL]
+            )
 
+        print(
+            f"[Auto-Router] Selected model: {selected} "
+            f"(mode={mode}, hasPhoto={has_image}, isVoice={is_voice}, len={len(prompt or '')})"
+        )
         ordered.extend(self.candidate_models)
         return list(dict.fromkeys(ordered))
 
@@ -973,8 +1025,8 @@ class GeminiSolver:
                 gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
             model_payload["generationConfig"] = gen_cfg
 
-            # Tighter Vercel-safe timeout on Pro so slow calls auto-fallback to Flash cleanly
-            req_timeout = 18.0 if model_name == PRO_MODEL else 25.0
+            # 25s Vercel-safe timeout on Pro so slow calls auto-failover to Flash / Flash-Lite cleanly
+            req_timeout = 25.0 if model_name == PRO_MODEL else 20.0
 
             try:
                 resp = requests.post(url, headers=headers, json=model_payload, timeout=req_timeout)
@@ -990,8 +1042,9 @@ class GeminiSolver:
 
                 # If tools causes 400 Bad Request or 429 Rate Limit, retry without tools immediately
                 if resp.status_code in [400, 429] and "tools" in model_payload:
-                    # On Pro 429, prefer immediate Auto-Fallback to Flash instead of wasting quota on Pro
+                    # On Pro 429, prefer immediate Auto-Failover to Flash instead of wasting quota on Pro
                     if resp.status_code == 429 and model_name == PRO_MODEL:
+                        print(f"[Auto-Router] Failover: {model_name} hit HTTP 429 -> switching to {FLASH_MODEL}")
                         last_error = f"{model_name}: 429"
                         continue
                     no_tools_payload = dict(model_payload)
@@ -1037,8 +1090,9 @@ class GeminiSolver:
                         return True, final_reply
                     return False, raw_text
 
-                # Auto-Fallback to next model (e.g. Pro -> Flash) if quota limit (429), high demand (503), or 404
+                # Auto-Failover to next model (Pro -> Flash -> Flash-Lite) on 429, 503, or 404
                 if resp.status_code in [429, 503, 404]:
+                    print(f"[Auto-Router] Failover: {model_name} hit HTTP {resp.status_code} -> switching to next model")
                     last_error = f"{model_name}: {resp.status_code}"
                     continue
 
@@ -1048,9 +1102,11 @@ class GeminiSolver:
                 last_error = f"{model_name} ({resp.status_code}): {resp.text}"
 
             except requests.exceptions.Timeout:
+                print(f"[Auto-Router] Failover: {model_name} timed out ({req_timeout}s) -> switching to next model")
                 last_error = f"{model_name} timed out"
                 continue
             except Exception as e:
+                print(f"[Auto-Router] Failover: {model_name} error ({type(e).__name__}) -> switching to next model")
                 last_error = str(e)
                 continue
 
@@ -1151,8 +1207,12 @@ class GeminiSolver:
             "x-goog-api-key": self.api_key,
         }
 
+        voice_primary = selectBestModel(text=caption, hasPhoto=False, isVoice=True)
+        print(f"[Auto-Router] Selected model: {voice_primary} (isVoice=True, caption_len={len(caption or '')})")
         voice_models = list(dict.fromkeys([
-            "gemini-2.5-flash",
+            voice_primary,
+            FLASH_MODEL,
+            FLASH_LITE_MODEL,
             self.primary_model,
             "gemini-3.1-flash-lite",
             "gemini-flash-lite-latest",

@@ -1925,85 +1925,111 @@ def test_cambodia_weather_and_home_address():
 
 
 def test_smart_dual_model_routing_and_model_command():
-    print("Testing Smart Dual-Model Routing (Flash thinkingBudget=0 / Pro), Auto-Fallback & /model Inline Keyboard...")
+    print("Testing Smart Auto-Model Router selectBestModel(), 25s Auto-Failover (Pro->Flash->Flash-Lite) & /model...")
     import tempfile
+    import io as io_mod
+    import contextlib
     import requests as req_lib
     from unittest.mock import patch, MagicMock
     from gemini_solver import (
+        selectBestModel,
         should_use_pro_model,
         ModelPreferenceStore,
         FLASH_MODEL,
+        FLASH_LITE_MODEL,
         PRO_MODEL,
     )
 
-    # 1. Verify Auto-Switch classification rules
-    # Fast Flash lane
-    assert should_use_pro_model("សួស្តី អូនញ៉ាំបាយហើយនៅ?") is False
-    assert should_use_pro_model("ដោះស្រាយលំហាត់", is_voice=True) is False
-    assert should_use_pro_model("មើលជើងលេខថ្ងៃនេះ") is False
-    assert should_use_pro_model("កាត់យល់សប្តិឃើញពស់") is False
+    # 1. Verify selectBestModel(text, hasPhoto, isVoice) exact routing rules
+    # Fast Flash lane (Default)
+    assert selectBestModel("សួស្តី អូនញ៉ាំបាយហើយនៅ?", False, False) == FLASH_MODEL
+    assert selectBestModel("សួស្តី ថ្ងៃនេះយ៉ាងម៉េចដែរ?", False, True) == FLASH_MODEL
+    assert selectBestModel("មើលជើងលេខថ្ងៃនេះ", False, False) == FLASH_MODEL
+    assert selectBestModel("កាត់យល់សប្តិឃើញពស់", False, False) == FLASH_MODEL
+    assert selectBestModel("សុំពាក្យបណ្ដៅមួយ", False, False) == FLASH_MODEL
+    assert selectBestModel("និទានរឿងព្រេងខ្មែរឱ្យស្តាប់", False, False) == FLASH_MODEL
 
-    # Deep Pro lane
-    assert should_use_pro_model("ដោះស្រាយសមីការ 2x^2 + 3x - 5 = 0") is True
-    assert should_use_pro_model("វិញ្ញាសាប្រឡងគ្រូគណិតវិទ្យា") is True
-    assert should_use_pro_model("មាត្រា ៣១ នៃរដ្ឋធម្មនុញ្ញកម្ពុជា") is True
-    assert should_use_pro_model("រោគសញ្ញាជំងឺគ្រុនឈាម និងវិធីព្យាបាល") is True
-    assert should_use_pro_model("សរសេរកូដ Python គណនា Fibonacci") is True
-    assert should_use_pro_model("សូមដោះស្រាយរូបនេះ", has_image=True) is True
+    # Deep Pro lane (Homework/Exams, Coding, Law/Medicine, Photo, >200 chars, Complex Voice)
+    assert selectBestModel("ដោះស្រាយសមីការ 2x^2 + 3x - 5 = 0", False, False) == PRO_MODEL
+    assert selectBestModel("វិញ្ញាសាប្រឡងគ្រូគណិតវិទ្យា", False, False) == PRO_MODEL
+    assert selectBestModel("ជួយសរសេរកិច្ចតែងការមេរៀនរូបវិទ្យា", False, False) == PRO_MODEL
+    assert selectBestModel("មាត្រា ៣១ ក្រមព្រហ្មទណ្ឌ ច្បាប់ការងារ", False, False) == PRO_MODEL
+    assert selectBestModel("ជួយវិភាគលទ្ធផលឈាម និងរោគវិនិច្ឆ័យ", False, False) == PRO_MODEL
+    assert selectBestModel("សរសេរកូដ Python ឬ react debug script", False, False) == PRO_MODEL
+    assert selectBestModel("បង្កើតវេបសាយ mini app", False, False) == PRO_MODEL
+    assert selectBestModel("សូមពិនិត្យតារាងនេះ", True, False) == PRO_MODEL
+    assert selectBestModel("ក" * 205, False, False) == PRO_MODEL  # >200 chars -> Pro
+    assert selectBestModel("ដោះស្រាយសមីការអាំងតេក្រាល", False, True) == PRO_MODEL  # Complex voice -> Pro
     assert should_use_pro_model("បង្កើតហ្គេម", is_code_request=True) is True
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         pref_path = os.path.join(tmp_dir, "model_prefs.json")
+        # 1b. Verify GEMINI_MODEL env var does NOT lock single-model routing!
+        with patch.dict(os.environ, {"GEMINI_MODEL": "gemini-1.5-flash"}):
+            unlocked_solver = GeminiSolver(api_key="fake_key")
+            unlocked_solver.model_pref_store = ModelPreferenceStore(storage_path=pref_path)
+            assert unlocked_solver.resolve_models(prompt="សួស្តី", chat_id=8800)[0] == FLASH_MODEL
+            assert unlocked_solver.resolve_models(prompt="ដោះស្រាយលំហាត់គណិត", chat_id=8800)[0] == PRO_MODEL
+
         solver = GeminiSolver(api_key="fake_key", model="gemini-3.1-flash-lite")
         solver.model_pref_store = ModelPreferenceStore(storage_path=pref_path)
 
-        # 2. Casual chat in Auto mode -> calls gemini-2.5-flash with thinkingConfig.thinkingBudget == 0
+        # 2. Casual chat in Auto mode -> calls gemini-2.5-flash with thinkingConfig.thinkingBudget == 0 + logs [Auto-Router]
         mock_ok = MagicMock()
         mock_ok.status_code = 200
         mock_ok.json.return_value = {
             "candidates": [{"content": {"parts": [{"text": "សួស្តី! ញ៉ាំហើយ នៅចាំឯងហ្នឹង?"}]}}]
         }
-        with patch("requests.post", return_value=mock_ok) as mock_post:
+        buf_out = io_mod.StringIO()
+        with patch("requests.post", return_value=mock_ok) as mock_post, contextlib.redirect_stdout(buf_out):
             ok, ans = solver.solve("សួស្តី ញ៉ាំបាយនៅ?", chat_id=8801)
             assert ok is True
             assert FLASH_MODEL in mock_post.call_args[0][0]
             gen_cfg = mock_post.call_args[1]["json"]["generationConfig"]
             assert gen_cfg["thinkingConfig"] == {"thinkingBudget": 0}
             assert solver.last_model_used == FLASH_MODEL
+        assert "[Auto-Router] Selected model: gemini-2.5-flash" in buf_out.getvalue()
 
-        # 3. Academic / Math / Code in Auto mode -> calls gemini-2.5-pro first
+        # 3. Academic / Math / Code in Auto mode -> calls gemini-2.5-pro first with 25s timeout + logs [Auto-Router]
         mock_pro_ok = MagicMock()
         mock_pro_ok.status_code = 200
         mock_pro_ok.json.return_value = {
             "candidates": [{"content": {"parts": [{"text": "ចម្លើយសមីការគឺ x = 1"}]}}]
         }
-        with patch("requests.post", return_value=mock_pro_ok) as mock_post_pro:
+        buf_pro = io_mod.StringIO()
+        with patch("requests.post", return_value=mock_pro_ok) as mock_post_pro, contextlib.redirect_stdout(buf_pro):
             ok, ans = solver.solve("ដោះស្រាយលំហាត់គណិតវិទ្យា 2x + 4 = 6", chat_id=8801)
             assert ok is True
             assert PRO_MODEL in mock_post_pro.call_args[0][0]
+            assert mock_post_pro.call_args[1]["timeout"] == 25.0
             assert "thinkingConfig" not in mock_post_pro.call_args[1]["json"]["generationConfig"]
             assert solver.last_model_used == PRO_MODEL
+        assert "[Auto-Router] Selected model: gemini-2.5-pro" in buf_pro.getvalue()
 
-        # 4. Auto-Fallback: gemini-2.5-pro HTTP 429 -> seamlessly switches to gemini-2.5-flash!
+        # 4. Auto-Failover: gemini-2.5-pro HTTP 429 -> gemini-2.5-flash HTTP 503 -> gemini-2.5-flash-lite 200 OK!
         mock_429 = MagicMock()
         mock_429.status_code = 429
         mock_429.text = "Quota exceeded"
-        with patch("requests.post", side_effect=[mock_429, mock_ok]) as mock_fb_429:
+        mock_503 = MagicMock()
+        mock_503.status_code = 503
+        mock_503.text = "Service unavailable"
+        with patch("requests.post", side_effect=[mock_429, mock_503, mock_ok]) as mock_fb_chain:
             ok, ans = solver.solve("វិញ្ញាសាប្រឡងគ្រូ រូបវិទ្យា", chat_id=8801)
             assert ok is True
-            assert mock_fb_429.call_count == 2
-            assert PRO_MODEL in mock_fb_429.call_args_list[0][0][0]
-            assert FLASH_MODEL in mock_fb_429.call_args_list[1][0][0]
-            assert mock_fb_429.call_args_list[1][1]["json"]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}
-            assert solver.last_model_used == FLASH_MODEL
+            assert mock_fb_chain.call_count == 3
+            assert PRO_MODEL in mock_fb_chain.call_args_list[0][0][0]
+            assert FLASH_MODEL in mock_fb_chain.call_args_list[1][0][0]
+            assert FLASH_LITE_MODEL in mock_fb_chain.call_args_list[2][0][0]
+            assert solver.last_model_used == FLASH_LITE_MODEL
 
-        # 5. Auto-Fallback: gemini-2.5-pro Timeout -> seamlessly switches to gemini-2.5-flash!
+        # 5. Auto-Failover: gemini-2.5-pro Timeout -> seamlessly switches to gemini-2.5-flash!
         with patch("requests.post", side_effect=[req_lib.exceptions.Timeout("Read timed out"), mock_ok]) as mock_fb_to:
             ok, ans = solver.solve("សរសេរកូដ HTML កម្មវិធីគណនា", chat_id=8801, is_code_request=True)
             assert ok is True
             assert mock_fb_to.call_count == 2
             assert PRO_MODEL in mock_fb_to.call_args_list[0][0][0]
             assert FLASH_MODEL in mock_fb_to.call_args_list[1][0][0]
+            assert mock_fb_to.call_args_list[1][1]["json"]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}
             assert solver.last_model_used == FLASH_MODEL
 
         # 6. Verify /model Inline Keyboard (3 buttons) + callback_query persistence + manual override
