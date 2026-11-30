@@ -544,15 +544,32 @@ def format_math_telegram(text: str) -> str:
     return text.strip()
 
 
+def _repair_utf8_mojibake(text: str) -> str:
+    """
+    Repairs UTF-8 Khmer text that was accidentally decoded as ISO-8859-1 / Latin-1
+    (e.g. 'á\x9e\x9f...' -> 'សួស្ដី') so even previously cached history turns heal automatically.
+    """
+    if not text or "á" not in text:
+        return text
+    # Khmer UTF-8 bytes always start with 0xE1 ('á' in Latin-1) followed by 0x9E or 0x9F
+    if "\xe1\x9e" in text or "\xe1\x9f" in text or re.search(r'(?:á[\x80-\xbf]){2,}', text):
+        try:
+            return text.encode("latin-1").decode("utf-8")
+        except Exception:
+            pass
+    return text
+
+
 def clean_unwanted_thai(text: str) -> str:
     """
-    Strips unwanted Thai characters (Unicode range U+0E00 - U+0E7F)
-    to ensure no Thai script mixes with Khmer in Telegram.
+    Repairs any Latin-1 UTF-8 mojibake and strips unwanted Thai characters
+    (Unicode range U+0E00 - U+0E7F) to ensure pure, readable Khmer in Telegram.
     Preserves indentation inside fenced code blocks (```).
     """
     if not text:
         return ""
-    cleaned = re.sub(r'[\u0E00-\u0E7F]+', '', text)
+    repaired = _repair_utf8_mojibake(str(text))
+    cleaned = re.sub(r'[\u0E00-\u0E7F]+', '', repaired)
     if "```" in cleaned:
         return cleaned.strip()
     cleaned = re.sub(r'[ \t]+', ' ', cleaned)
@@ -989,8 +1006,15 @@ class GeminiSolver:
         expected_role = "user"
         for turn in trimmed:
             role = turn.get("role")
-            if role == expected_role and turn.get("parts"):
-                sanitized_history.append(turn)
+            parts = turn.get("parts")
+            if role == expected_role and parts:
+                cleaned_parts = []
+                for p in parts:
+                    if isinstance(p, dict) and "text" in p:
+                        cleaned_parts.append({"text": clean_unwanted_thai(p["text"])})
+                    else:
+                        cleaned_parts.append(p)
+                sanitized_history.append({"role": role, "parts": cleaned_parts})
                 expected_role = "model" if expected_role == "user" else "user"
         if sanitized_history and sanitized_history[-1].get("role") == "user":
             sanitized_history.pop()
@@ -1306,14 +1330,18 @@ class GeminiSolver:
                     resp = requests.post(url, headers=headers, json=no_tools, stream=True, timeout=req_timeout)
 
                 if resp.status_code == 200:
+                    # Force UTF-8 encoding: text/event-stream without charset defaults to ISO-8859-1 in requests!
+                    resp.encoding = "utf-8"
                     accumulated_chunks: List[str] = []
                     got_sse = False
                     if hasattr(resp, "iter_lines"):
-                        for raw_line in resp.iter_lines(decode_unicode=True):
+                        for raw_line in resp.iter_lines(decode_unicode=False):
                             if not raw_line:
                                 continue
-                            line = raw_line if isinstance(raw_line, str) else raw_line.decode("utf-8", errors="replace")
-                            line = line.strip()
+                            if isinstance(raw_line, bytes):
+                                line = raw_line.decode("utf-8", errors="replace").strip()
+                            else:
+                                line = _repair_utf8_mojibake(str(raw_line)).strip()
                             if not line.startswith("data:"):
                                 continue
                             data_str = line[5:].strip()
@@ -1325,7 +1353,8 @@ class GeminiSolver:
                                 if cands:
                                     parts = cands[0].get("content", {}).get("parts") or []
                                     piece = "".join(
-                                        p.get("text", "") for p in parts
+                                        _repair_utf8_mojibake(p.get("text", ""))
+                                        for p in parts
                                         if isinstance(p, dict) and p.get("text") and not p.get("thought", False)
                                     )
                                     if piece:

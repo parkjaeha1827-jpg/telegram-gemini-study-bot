@@ -2182,13 +2182,19 @@ def test_gemini_live_miniapp_and_typewriter_streaming():
     stream_bot.edit_message_text = lambda **kw: (edits.append(kw) or True)
 
     sse_lines = [
-        'data: {"candidates": [{"content": {"parts": [{"text": "ជំហានទី ១៖ ពន្យល់មេរៀន "}]}}]}',
-        'data: {"candidates": [{"content": {"parts": [{"text": "និងសរសេរកូដពេញលេញ។"}]}}]}',
-        'data: [DONE]'
+        'data: {"candidates": [{"content": {"parts": [{"text": "ជំហានទី ១៖ ពន្យល់មេរៀន "}]}}]}'.encode("utf-8"),
+        'data: {"candidates": [{"content": {"parts": [{"text": "និងសរសេរកូដពេញលេញ។"}]}}]}'.encode("utf-8"),
+        b'data: [DONE]'
     ]
     mock_sse_resp = MagicMock()
     mock_sse_resp.status_code = 200
+    mock_sse_resp.encoding = "ISO-8859-1"  # Simulate default requests encoding for text/event-stream without charset
     mock_sse_resp.iter_lines.return_value = sse_lines
+
+    # Also verify _repair_utf8_mojibake heals any previously stored Latin-1 mojibake
+    from gemini_solver import clean_unwanted_thai as clean_solver_kh
+    corrupted_kh = "សួស្ដី! ហាយ មកពីណាហ្នឹង?".encode("utf-8").decode("latin-1")
+    assert clean_solver_kh(corrupted_kh) == "សួស្ដី! ហាយ មកពីណាហ្នឹង?"
 
     # Use interval_sec=0.0 so both SSE chunks trigger typewriter editMessageText in unit test
     with patch("requests.post", return_value=mock_sse_resp) as mock_stream_post:
