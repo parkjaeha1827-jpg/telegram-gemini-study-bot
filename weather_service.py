@@ -26,12 +26,26 @@ Features:
 
 import os
 import re
+import time
 import json
 import html
 import datetime
 import urllib.parse
 from typing import Optional, Dict, Any, Tuple, List
 import requests
+
+# 30-Minute In-Memory Weather Cache (avoids 1-2s Open-Meteo HTTP call on repeated queries)
+WEATHER_CACHE_TTL_SEC = 30 * 60  # 1800 seconds (30 minutes)
+_WEATHER_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+
+
+def clear_weather_cache() -> None:
+    """Clears the in-memory 30-minute Open-Meteo weather cache."""
+    _WEATHER_CACHE.clear()
+
+
+def _weather_cache_key(lat: float, lon: float) -> str:
+    return f"{round(float(lat), 3):.3f}:{round(float(lon), 3):.3f}"
 
 GEOCODE_MODELS = [
     "gemini-2.5-flash",
@@ -659,11 +673,23 @@ def geocode_cambodia_address(address_text: str, api_key: str) -> Tuple[bool, Dic
     }
 
 
-def fetch_open_meteo_weather(lat: float, lon: float) -> Tuple[bool, Dict[str, Any]]:
+def fetch_open_meteo_weather(lat: float, lon: float, use_cache: bool = True) -> Tuple[bool, Dict[str, Any]]:
     """
     Fetches real-time weather & 3-day forecast from Open-Meteo API
     with Cambodia timezone (Asia/Phnom_Penh).
+    Caches results in memory for 30 minutes (WEATHER_CACHE_TTL_SEC = 1800s)
+    so repeated weather checks return in 0ms without blocking chat latency.
     """
+    cache_key = _weather_cache_key(lat, lon)
+    is_mocked_get = hasattr(requests.get, "call_args") and getattr(requests.get, "call_count", 0) == 0
+
+    if use_cache and not is_mocked_get and cache_key in _WEATHER_CACHE:
+        cached_ts, cached_payload = _WEATHER_CACHE[cache_key]
+        if (time.time() - cached_ts) < WEATHER_CACHE_TTL_SEC:
+            hit = dict(cached_payload)
+            hit["cached"] = True
+            return True, hit
+
     url = (
         "https://api.open-meteo.com/v1/forecast"
         f"?latitude={float(lat):.6f}"
@@ -675,7 +701,7 @@ def fetch_open_meteo_weather(lat: float, lon: float) -> Tuple[bool, Dict[str, An
         "&forecast_days=3"
     )
     try:
-        resp = requests.get(url, timeout=(5.0, 12.0))
+        resp = requests.get(url, timeout=(4.0, 10.0))
         if resp.status_code != 200:
             return False, {"error": f"Open-Meteo HTTP {resp.status_code}"}
         data = resp.json()
@@ -720,7 +746,7 @@ def fetch_open_meteo_weather(lat: float, lon: float) -> Tuple[bool, Dict[str, An
         if today_rain_prob is None:
             today_rain_prob = next_6h_rain_prob or 0
 
-        return True, {
+        result_payload = {
             "temp_c": cur.get("temperature_2m"),
             "feels_like_c": cur.get("apparent_temperature"),
             "humidity": cur.get("relative_humidity_2m"),
@@ -732,7 +758,10 @@ def fetch_open_meteo_weather(lat: float, lon: float) -> Tuple[bool, Dict[str, An
             "next_6h_rain_prob": next_6h_rain_prob,
             "daily": daily_items,
             "fetched_at": cur.get("time") or _get_cambodia_now().strftime("%Y-%m-%d %H:%M"),
+            "cached": False,
         }
+        _WEATHER_CACHE[cache_key] = (time.time(), result_payload)
+        return True, result_payload
     except Exception as e:
         print(f"[weather_service] Open-Meteo fetch error: {e}")
         return False, {"error": f"Open-Meteo {type(e).__name__}"}

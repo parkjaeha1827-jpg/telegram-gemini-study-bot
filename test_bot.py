@@ -2122,8 +2122,13 @@ def test_gemini_live_miniapp_and_typewriter_streaming():
     assert "https://telegram.org/js/telegram-web-app.js" in live_html
     assert "live-orb" in live_html
     assert "AudioWorkletProcessor" in live_html
+    assert "Int16Array(512)" in live_html  # Ultra-low latency 32ms mic worklet frame
     assert "audio/pcm;rate=16000" in live_html
     assert "24000" in live_html
+    assert "silenceDurationMs: 550" in live_html  # Fast VAD (500-600ms)
+    assert "thinkingBudget: 0" in live_html  # Zero thinking delay in Live Mode
+    assert "image/jpeg', 0.5" in live_html and 'height="480"' in live_html  # 480px JPEG quality 0.5
+    assert "Promise.all" in live_html
     assert "Aoede" in live_html and "Kore" in live_html and "Puck" in live_html and "Fenrir" in live_html
     assert "interrupted" in live_html and "stopAiPlayback" in live_html
     assert "កំពុងភ្ជាប់..." in live_html
@@ -2193,7 +2198,41 @@ def test_gemini_live_miniapp_and_typewriter_streaming():
         assert not edits[-1]["text"].endswith("▌")
         assert "ជំហានទី ១៖ ពន្យល់មេរៀន និងសរសេរកូដពេញលេញ។" == edits[-1]["text"]
 
-    print("✓ Gemini Live Mini App (/live), Ephemeral Token (/api/live-token) & 700ms Typewriter Text Streaming passed.")
+    # 5. Test 30-Minute Open-Meteo Weather Cache (avoids repeated HTTP calls)
+    from weather_service import fetch_open_meteo_weather, clear_weather_cache, WEATHER_CACHE_TTL_SEC
+    assert WEATHER_CACHE_TTL_SEC == 1800
+    clear_weather_cache()
+    mock_w_resp = MagicMock()
+    mock_w_resp.status_code = 200
+    mock_w_resp.json.return_value = {
+        "current": {"temperature_2m": 29.5, "relative_humidity_2m": 72, "weather_code": 1},
+        "hourly": {"time": [], "precipitation_probability": []},
+        "daily": {"time": ["2026-11-30"], "weather_code": [1], "temperature_2m_max": [32], "temperature_2m_min": [24], "precipitation_probability_max": [15], "precipitation_sum": [0]}
+    }
+    with patch("requests.get", return_value=mock_w_resp) as mock_w_get:
+        ok1, w1 = fetch_open_meteo_weather(11.5564, 104.9282)
+        assert ok1 is True and w1["cached"] is False
+        assert mock_w_get.call_count == 1
+        # Second call within 30 minutes hits memory cache in 0ms without calling requests.get!
+        ok2, w2 = fetch_open_meteo_weather(11.5564, 104.9282)
+        assert ok2 is True and w2["cached"] is True
+        assert mock_w_get.call_count == 1
+
+    # 6. Test 6-8 Message Context Trimming & Fast System Instruction on Flash + Background Tasks
+    from gemini_solver import FAST_HISTORY_LIMIT, run_in_background
+    assert 6 <= FAST_HISTORY_LIMIT <= 8
+    fast_solver = GeminiSolver(api_key="fake_key")
+    for idx in range(10):
+        fast_solver.memory.add_turn(9201, f"សំណួរ {idx}", f"ចម្លើយ {idx}")
+    trimmed_hist, _ = fast_solver._load_context_parallel(9201, max_history=FAST_HISTORY_LIMIT)
+    assert len(trimmed_hist) <= FAST_HISTORY_LIMIT
+
+    bg_flag = []
+    t_bg = run_in_background(lambda: bg_flag.append("done"))
+    t_bg.join(timeout=2.0)
+    assert bg_flag == ["done"]
+
+    print("✓ Gemini Live Mini App (/live), Ephemeral Token (/api/live-token) & Ultra-Low Latency Optimizations passed.")
 
 
 if __name__ == "__main__":

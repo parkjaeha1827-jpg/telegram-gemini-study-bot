@@ -485,7 +485,7 @@ def get_gemini_live_html() -> str:
       <video id="camera-preview" autoplay playsinline muted></video>
       <div class="cam-tag">📷 Live 1fps</div>
     </div>
-    <canvas id="camera-canvas" width="480" height="640" style="display:none;"></canvas>
+    <canvas id="camera-canvas" width="360" height="480" style="display:none;"></canvas>
 
     <div class="orb-wrapper" id="live-orb">
       <div class="orb-halo" id="orb-halo"></div>
@@ -640,7 +640,10 @@ def get_gemini_live_html() -> str:
         source.connect(audioCtx.destination);
 
         const now = audioCtx.currentTime;
-        if (nextPlayTime < now) nextPlayTime = now + 0.02;
+        // Immediate PCM Chunk Playback: 100ms micro-buffer on first chunk, gapless thereafter
+        if (activeSources.length === 0 || nextPlayTime < now) {{
+          nextPlayTime = now + (activeSources.length === 0 ? 0.10 : 0.01);
+        }}
         source.start(nextPlayTime);
         nextPlayTime += audioBuffer.duration;
         activeSources.push(source);
@@ -693,7 +696,7 @@ def get_gemini_live_html() -> str:
           class PcmCaptureProcessor extends AudioWorkletProcessor {{
             constructor() {{
               super();
-              this.buffer = new Int16Array(2048);
+              this.buffer = new Int16Array(512);
               this.offset = 0;
             }}
             process(inputs) {{
@@ -762,18 +765,20 @@ def get_gemini_live_html() -> str:
         if (isEnded) return;
         setStatus('កំពុងភ្ជាប់...', 'កំពុងភ្ជាប់ទៅកាន់ប្រព័ន្ធ Google Gemini Live...');
 
-        const micOk = await initMicrophoneAndWorklet();
-        if (!micOk) return;
-
+        let micOk = false;
         try {{
-          if (!tokenInfo) {{
-            tokenInfo = await fetchLiveToken();
-          }}
+          const results = await Promise.all([
+            initMicrophoneAndWorklet(),
+            tokenInfo ? Promise.resolve(tokenInfo) : fetchLiveToken()
+          ]);
+          micOk = results[0];
+          tokenInfo = results[1];
         }} catch (err) {{
           setStatus('ភ្ជាប់មិនបានជោគជ័យ', err.message);
           showAlert('❌ ' + err.message);
           return;
         }}
+        if (!micOk || !tokenInfo) return;
 
         const models = tokenInfo.fallbackModels || [tokenInfo.model];
         const chosenModel = models[Math.min(modelIdx, models.length - 1)];
@@ -797,12 +802,22 @@ def get_gemini_live_html() -> str:
               model: fullModel,
               generationConfig: {{
                 responseModalities: ['AUDIO'],
+                thinkingConfig: {{
+                  thinkingBudget: 0
+                }},
                 speechConfig: {{
                   voiceConfig: {{
                     prebuiltVoiceConfig: {{
                       voiceName: selectedVoice
                     }}
                   }}
+                }}
+              }},
+              realtimeInputConfig: {{
+                automaticActivityDetection: {{
+                  disabled: false,
+                  silenceDurationMs: 550,
+                  prefixPaddingMs: 120
                 }}
               }},
               systemInstruction: {{
@@ -893,7 +908,7 @@ def get_gemini_live_html() -> str:
 
         try {{
           camStream = await navigator.mediaDevices.getUserMedia({{
-            video: {{ facingMode: {{ ideal: 'environment' }}, width: {{ ideal: 480 }}, height: {{ ideal: 640 }} }},
+            video: {{ facingMode: {{ ideal: 'environment' }}, width: {{ ideal: 360 }}, height: {{ ideal: 480 }} }},
             audio: false
           }});
           cameraVideo.srcObject = camStream;
@@ -907,7 +922,7 @@ def get_gemini_live_html() -> str:
             if (!isCameraOn || !ws || ws.readyState !== WebSocket.OPEN) return;
             try {{
               ctx.drawImage(cameraVideo, 0, 0, cameraCanvas.width, cameraCanvas.height);
-              const dataUrl = cameraCanvas.toDataURL('image/jpeg', 0.65);
+              const dataUrl = cameraCanvas.toDataURL('image/jpeg', 0.5);
               const b64 = dataUrl.split(',')[1];
               if (b64) {{
                 ws.send(JSON.stringify({{
@@ -920,7 +935,7 @@ def get_gemini_live_html() -> str:
                 }}));
               }}
             }} catch (e) {{}}
-          }}, 1000); // 1fps Live Camera Frame streaming
+          }}, 1000); // 1fps Live Camera Frame streaming (480px, JPEG quality 0.5)
         }} catch (err) {{
           showAlert('⚠️ មិនអាចបើកកាមេរ៉ាបានទេ៖ សូមអនុញ្ញាតសិទ្ធិកាមេរ៉ា (Camera Permission) ជាមុនសិន។');
         }}

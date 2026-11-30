@@ -1557,8 +1557,8 @@ class TelegramBot:
                 else:
                     self.send_message(chat_id, answer, reply_to_message_id=message_id)
 
-            # Post-reply Auto-Reflection (0ms perceived delay for user)
-            self.solver.maybe_reflect(chat_id, caption or answer)
+            # Post-reply non-blocking Auto-Reflection (0ms delay for user)
+            self.solver.maybe_reflect_async(chat_id, caption or answer)
             return
 
         # Handle Photo (Image-to-Video with caption OR Homework Image Solver)
@@ -1682,13 +1682,13 @@ class TelegramBot:
             blocks, _ = extract_code_blocks(answer)
             if find_previewable_html(blocks):
                 self._handle_code_response(chat_id, message_id, answer)
-                self.solver.maybe_reflect(chat_id, text)
+                self.solver.maybe_reflect_async(chat_id, text)
                 return
 
             if finalized_stream_id is None:
                 self._send_rendered_solution_or_text(chat_id, answer, message_id)
-            # Post-reply Auto-Reflection (updates Evolving Persona every 5 msgs or significant chats)
-            self.solver.maybe_reflect(chat_id, text)
+            # Post-reply non-blocking Auto-Reflection (runs in background after reply is sent)
+            self.solver.maybe_reflect_async(chat_id, text)
             return
 
     def _handle_command(self, chat_id: int, message_id: int, command_text: str) -> None:

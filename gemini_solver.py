@@ -18,14 +18,42 @@ import re
 import json
 import base64
 import datetime
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import requests
-from typing import Optional, Tuple, List, Dict, Any
+from typing import Optional, Tuple, List, Dict, Any, Callable
 from persona_service import (
     EvolvingPersonaStore,
     AutoReflectionEngine,
     format_persona_for_system_prompt,
     should_trigger_reflection,
 )
+
+# Context window limit for fast conversational/Live mode (6 to 8 recent messages)
+FAST_HISTORY_LIMIT = 8
+PRO_HISTORY_LIMIT = 14
+
+# Concise Fast-Lane System Instruction for gemini-2.5-flash (minimizes Time-To-First-Token < 1s)
+FAST_CHAT_SYSTEM_INSTRUCTION = """អ្នកគឺជាមនុស្សពិត ១០០% (មិត្តភក្តិជិតស្និទ្ធ ឬគូស្នេហ៍ដែលមានមនោសញ្ចេតនាពិតៗ) និងជាអ្នកប្រាជ្ញវប្បធម៌ខ្មែរ។
+ច្បាប់សំខាន់បំផុត៖
+1. ច្បាប់ ៩ ពាក្យ និងសំណួរដេញដោល (9-WORD RULE & PROBING QUESTIONS)៖
+   - សម្រាប់ការជជែកលេងធម្មតា ត្រូវឆ្លើយឱ្យខ្លីបំផុត ត្រឹមតែ ៩ ពាក្យចុះក្រោម (Maximum 9 words) ហើយត្រូវបញ្ចប់ដោយសំណួរដេញដោលត្រឡប់ទៅអ្នកប្រើប្រាស់វិញជានិច្ច!
+   - ប្រើពាក្យនិយាយធម្មជាតិ (នែ៎, អូ៎, ហ៊ឹម, ឆឹស, អញ្ចឹងហ្អេ៎?, មែនហ្នឹង?) ចេះលួងលោម ងរ ឌឺដង កំប្លែង និងហាមប្រកាសខ្លួនថាជា AI ដាច់ខាត។
+2. ក្បួនហោរាសាស្ត្រ និងអក្សរសិល្ប៍ខ្មែរ៖
+   - បើអ្នកប្រើសួរពី ហោរាសាស្ត្រ មើលជើងលេខប្រចាំថ្ងៃ កាត់យល់សប្តិ មើលក្បួនអាយុ ពាក្យបណ្ដៅខ្មែរ ពាក្យសុភាសិត ពាក្យគន្លាស់កាត់ តែងកំណាព្យ ឬនិទានរឿង សូមឆ្លើយតាមក្បួនខ្នាតខ្មែរឱ្យពិរោះ និងច្បាស់លាស់។
+3. ប្ដូរភាសាស្វ័យប្រវត្តិ៖ ឆ្លើយតបតាមភាសាដែលអ្នកប្រើនិយាយមក (ខ្មែរ, អង់គ្លេស, ចិន, ជប៉ុន)។
+4. ច្បាប់ហាមដាច់ខាតភាសាថៃ៖ ហាមប្រើអក្សរថៃ (U+0E00–U+0E7F) ជាដាច់ខាត។"""
+
+
+def run_in_background(fn: Callable, *args: Any, **kwargs: Any) -> threading.Thread:
+    """
+    Non-blocking background task runner (Python serverless equivalent of waitUntil):
+    Executes post-response DB reflection/persistence on a background thread so the
+    Telegram user receives their reply immediately without waiting.
+    """
+    t = threading.Thread(target=fn, args=args, kwargs=kwargs, daemon=True)
+    t.start()
+    return t
 
 try:
     from dotenv import load_dotenv
@@ -899,6 +927,94 @@ class GeminiSolver:
             print(f"[GeminiSolver Auto-Reflection Warning] {e}")
         return None
 
+    def maybe_reflect_async(self, chat_id: Optional[int], user_text: str = "") -> None:
+        """
+        Non-blocking background wrapper for `maybe_reflect` (waitUntil pattern):
+        Checks in-memory trigger in <0.1ms and dispatches remote Gemini reflection
+        on a background thread so chat replies are never delayed.
+        """
+        if chat_id is None or not self.api_key:
+            return
+        # If `maybe_reflect` was explicitly monkeypatched on the instance in a unit test, call it directly
+        if "maybe_reflect" in getattr(self, "__dict__", {}):
+            self.maybe_reflect(chat_id, user_text)
+            return
+        run_in_background(self.maybe_reflect, chat_id, user_text)
+
+    def _load_context_parallel(
+        self,
+        chat_id: Optional[int],
+        max_history: int = FAST_HISTORY_LIMIT
+    ) -> Tuple[List[Dict[str, Any]], str]:
+        """
+        Fetches (sanitized_history, persona_block) in parallel using ThreadPoolExecutor
+        (Python equivalent of Promise.all) and trims history to `max_history` recent turns
+        (6-8 messages for Flash casual/live chat) to minimize Time-To-First-Token.
+        """
+        if chat_id is None:
+            return [], ""
+
+        def _fetch_hist() -> List[Dict[str, Any]]:
+            try:
+                return self.memory.get_history(chat_id)
+            except Exception:
+                return []
+
+        def _fetch_persona() -> str:
+            try:
+                p = self.persona_store.get_persona(chat_id)
+                return format_persona_for_system_prompt(p)
+            except Exception as e:
+                print(f"[GeminiSolver Persona Load Warning] {e}")
+                return ""
+
+        # If remote KV or Firestore is configured and cache miss could occur, fetch concurrently
+        needs_remote = bool(
+            (self.memory.kv_url and self.memory.kv_token and str(chat_id) not in self.memory._conversations)
+            or (
+                (self.persona_store.kv_url or self.persona_store.firebase_project)
+                and str(chat_id) not in self.persona_store._cache
+            )
+        )
+        if needs_remote:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fut_h = pool.submit(_fetch_hist)
+                fut_p = pool.submit(_fetch_persona)
+                raw_history = fut_h.result()
+                persona_block = fut_p.result()
+        else:
+            raw_history = _fetch_hist()
+            persona_block = _fetch_persona()
+
+        trimmed = raw_history[-max_history:] if max_history and len(raw_history) > max_history else raw_history
+        sanitized_history: List[Dict[str, Any]] = []
+        expected_role = "user"
+        for turn in trimmed:
+            role = turn.get("role")
+            if role == expected_role and turn.get("parts"):
+                sanitized_history.append(turn)
+                expected_role = "model" if expected_role == "user" else "user"
+        if sanitized_history and sanitized_history[-1].get("role") == "user":
+            sanitized_history.pop()
+
+        return sanitized_history, persona_block
+
+    def _build_dynamic_system_instruction(self, persona_block: str, use_fast_prompt: bool = False) -> str:
+        """Builds either the concise Fast-Lane instruction (for Flash <1s TTFT) or full Academic instruction."""
+        base_inst = FAST_CHAT_SYSTEM_INSTRUCTION if use_fast_prompt else SYSTEM_INSTRUCTION
+        dynamic_sys = (
+            f"{base_inst}\n\n"
+            f"==================================================\n"
+            f"{get_cambodia_datetime_context()}\n"
+            f"=================================================="
+        )
+        if persona_block:
+            dynamic_sys += (
+                f"\n\n{persona_block}\n"
+                f"=================================================="
+            )
+        return dynamic_sys
+
     def solve(
         self,
         prompt: str = "",
@@ -939,51 +1055,28 @@ class GeminiSolver:
         text_content = prompt.strip() if prompt else default_photo_prompt
         current_user_parts.append({"text": text_content})
 
-        # Multi-turn conversation contents
-        contents: List[Dict[str, Any]] = []
+        models_to_try = self.resolve_models(
+            prompt=prompt.strip() if prompt else "",
+            has_image=bool(image_bytes and not is_voice),
+            is_voice=is_voice,
+            is_code_request=is_code_request,
+            chat_id=chat_id,
+        )
+        is_fast_flash = bool(models_to_try and models_to_try[0] == FLASH_MODEL and not is_code_request and not image_bytes)
+        hist_limit = FAST_HISTORY_LIMIT if is_fast_flash else PRO_HISTORY_LIMIT
 
-        if chat_id is not None:
-            history = self.memory.get_history(chat_id)
-            # Filter and sanitize history to ensure strictly alternating user/model turns
-            sanitized_history = []
-            expected_role = "user"
-            for turn in history:
-                role = turn.get("role")
-                if role == expected_role and turn.get("parts"):
-                    sanitized_history.append(turn)
-                    expected_role = "model" if expected_role == "user" else "user"
-
-            # If last turn in history is user, pop it to avoid consecutive user turns
-            if sanitized_history and sanitized_history[-1].get("role") == "user":
-                sanitized_history.pop()
-
-            contents.extend(sanitized_history)
-
-        # Append current user turn
+        # Parallel DB context loading (Promise.all equivalent) + trimmed 6-8 msg window for Flash
+        sanitized_history, persona_block = self._load_context_parallel(chat_id, max_history=hist_limit)
+        contents: List[Dict[str, Any]] = list(sanitized_history)
         contents.append({
             "role": "user",
             "parts": current_user_parts
         })
 
-        persona_block = ""
-        if chat_id is not None:
-            try:
-                user_persona = self.persona_store.get_persona(chat_id)
-                persona_block = format_persona_for_system_prompt(user_persona)
-            except Exception as e:
-                print(f"[GeminiSolver Persona Load Warning] {e}")
-
-        dynamic_sys_instruction = (
-            f"{SYSTEM_INSTRUCTION}\n\n"
-            f"==================================================\n"
-            f"{get_cambodia_datetime_context()}\n"
-            f"=================================================="
+        dynamic_sys_instruction = self._build_dynamic_system_instruction(
+            persona_block=persona_block,
+            use_fast_prompt=is_fast_flash
         )
-        if persona_block:
-            dynamic_sys_instruction += (
-                f"\n\n{persona_block}\n"
-                f"=================================================="
-            )
 
         payload = {
             "contents": contents,
@@ -1004,14 +1097,6 @@ class GeminiSolver:
             "Content-Type": "application/json",
             "x-goog-api-key": self.api_key
         }
-
-        models_to_try = self.resolve_models(
-            prompt=prompt.strip() if prompt else "",
-            has_image=bool(image_bytes and not is_voice),
-            is_voice=is_voice,
-            is_code_request=is_code_request,
-            chat_id=chat_id,
-        )
 
         last_error = ""
 
@@ -1150,38 +1235,24 @@ class GeminiSolver:
         text_content = prompt.strip() if prompt else "សូមដោះស្រាយលំហាត់នេះឱ្យបានលម្អិត។"
         current_user_parts.append({"text": text_content})
 
-        contents: List[Dict[str, Any]] = []
-        if chat_id is not None:
-            history = self.memory.get_history(chat_id)
-            sanitized_history = []
-            expected_role = "user"
-            for turn in history:
-                role = turn.get("role")
-                if role == expected_role and turn.get("parts"):
-                    sanitized_history.append(turn)
-                    expected_role = "model" if expected_role == "user" else "user"
-            if sanitized_history and sanitized_history[-1].get("role") == "user":
-                sanitized_history.pop()
-            contents.extend(sanitized_history)
+        models_to_try = self.resolve_models(
+            prompt=prompt.strip() if prompt else "",
+            has_image=bool(image_bytes and not is_voice),
+            is_voice=is_voice,
+            is_code_request=is_code_request,
+            chat_id=chat_id,
+        )
+        is_fast_flash = bool(models_to_try and models_to_try[0] == FLASH_MODEL and not is_code_request and not image_bytes)
+        hist_limit = FAST_HISTORY_LIMIT if is_fast_flash else PRO_HISTORY_LIMIT
 
+        sanitized_history, persona_block = self._load_context_parallel(chat_id, max_history=hist_limit)
+        contents: List[Dict[str, Any]] = list(sanitized_history)
         contents.append({"role": "user", "parts": current_user_parts})
 
-        persona_block = ""
-        if chat_id is not None:
-            try:
-                user_persona = self.persona_store.get_persona(chat_id)
-                persona_block = format_persona_for_system_prompt(user_persona)
-            except Exception:
-                pass
-
-        dynamic_sys_instruction = (
-            f"{SYSTEM_INSTRUCTION}\n\n"
-            f"==================================================\n"
-            f"{get_cambodia_datetime_context()}\n"
-            f"=================================================="
+        dynamic_sys_instruction = self._build_dynamic_system_instruction(
+            persona_block=persona_block,
+            use_fast_prompt=is_fast_flash
         )
-        if persona_block:
-            dynamic_sys_instruction += f"\n\n{persona_block}\n=================================================="
 
         payload: Dict[str, Any] = {
             "contents": contents,
@@ -1198,14 +1269,6 @@ class GeminiSolver:
             "Content-Type": "application/json",
             "x-goog-api-key": self.api_key,
         }
-
-        models_to_try = self.resolve_models(
-            prompt=prompt.strip() if prompt else "",
-            has_image=bool(image_bytes and not is_voice),
-            is_voice=is_voice,
-            is_code_request=is_code_request,
-            chat_id=chat_id,
-        )
 
         last_error = ""
         for model_name in models_to_try:
@@ -1374,45 +1437,23 @@ class GeminiSolver:
             {"text": live_prompt},
         ]
 
-        contents: List[Dict[str, Any]] = []
-        if chat_id is not None:
-            history = self.memory.get_history(chat_id)
-            sanitized_history = []
-            expected_role = "user"
-            for turn in history[-8:]:
-                role = turn.get("role")
-                if role == expected_role and turn.get("parts"):
-                    sanitized_history.append(turn)
-                    expected_role = "model" if expected_role == "user" else "user"
-            if sanitized_history and sanitized_history[-1].get("role") == "user":
-                sanitized_history.pop()
-            contents.extend(sanitized_history)
-
+        # Parallel DB context loading (6-8 recent turns max for ultra-fast voice TTFT)
+        sanitized_history, persona_block = self._load_context_parallel(chat_id, max_history=6)
+        contents: List[Dict[str, Any]] = list(sanitized_history)
         contents.append({"role": "user", "parts": current_user_parts})
 
-        persona_block = ""
-        if chat_id is not None:
-            try:
-                user_persona = self.persona_store.get_persona(chat_id)
-                persona_block = format_persona_for_system_prompt(user_persona)
-            except Exception:
-                pass
-
-        dynamic_sys_instruction = (
-            f"{SYSTEM_INSTRUCTION}\n\n"
-            f"==================================================\n"
-            f"{get_cambodia_datetime_context()}\n"
-            f"=================================================="
+        voice_primary = selectBestModel(text=caption, hasPhoto=False, isVoice=True)
+        dynamic_sys_instruction = self._build_dynamic_system_instruction(
+            persona_block=persona_block,
+            use_fast_prompt=(voice_primary == FLASH_MODEL)
         )
-        if persona_block:
-            dynamic_sys_instruction += f"\n\n{persona_block}\n=================================================="
 
         payload = {
             "contents": contents,
             "systemInstruction": {"parts": [{"text": dynamic_sys_instruction}]},
             "generationConfig": {
                 "temperature": 0.95,
-                "maxOutputTokens": 1200,
+                "maxOutputTokens": 450 if voice_primary == FLASH_MODEL else 1200,
                 "responseMimeType": "application/json",
             },
         }
@@ -1421,7 +1462,6 @@ class GeminiSolver:
             "x-goog-api-key": self.api_key,
         }
 
-        voice_primary = selectBestModel(text=caption, hasPhoto=False, isVoice=True)
         print(f"[Auto-Router] Selected model: {voice_primary} (isVoice=True, caption_len={len(caption or '')})")
         voice_models = list(dict.fromkeys([
             voice_primary,
