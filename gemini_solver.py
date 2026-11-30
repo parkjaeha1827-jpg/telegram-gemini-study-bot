@@ -1112,7 +1112,17 @@ class GeminiSolver:
                 "maxOutputTokens": 8192
             }
         }
-        if not is_code_request:
+        # Only attach googleSearch tool when needed (Pro deep analysis or explicit factual/search query on Flash)
+        needs_search_grounding = (not is_code_request) and (
+            not is_fast_flash
+            or bool(re.search(
+                r'(?:ព័ត៌មាន|តម្លៃ|ហាងឆេង|មាត្រា|ច្បាប់|ប្រវត្តិ|នាយករដ្ឋមន្ត្រី|ប្រធានាធិបតី|ថ្ងៃទី|ឆ្នាំ\s*\d|'
+                r'\b(?:news|price|who|when|where|search|latest|current)\b)',
+                text_content,
+                re.IGNORECASE
+            ))
+        )
+        if needs_search_grounding:
             payload["tools"] = [{"googleSearch": {}}]
 
         headers = {
@@ -1171,7 +1181,17 @@ class GeminiSolver:
                     resp = requests.post(url, headers=headers, json=single_payload, timeout=req_timeout)
 
                 if resp.status_code == 200:
+                    resp.encoding = "utf-8"
                     ok, raw_text = self._extract_text(resp.json())
+                    # If candidate was empty (e.g. search tool or multi-turn filter), retry single-turn without tools
+                    if not ok and ("tools" in model_payload or len(contents) > 1):
+                        retry_single = dict(model_payload)
+                        retry_single.pop("tools", None)
+                        retry_single["contents"] = [{"role": "user", "parts": current_user_parts}]
+                        resp_retry = requests.post(url, headers=headers, json=retry_single, timeout=req_timeout)
+                        if resp_retry.status_code == 200:
+                            resp_retry.encoding = "utf-8"
+                            ok, raw_text = self._extract_text(resp_retry.json())
                     if ok:
                         self.last_model_used = model_name
                         final_reply = clean_unwanted_thai(raw_text.strip())

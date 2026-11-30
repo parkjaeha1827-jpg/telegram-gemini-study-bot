@@ -1653,29 +1653,25 @@ class TelegramBot:
             self.send_chat_action(chat_id, "typing")
             if is_code_or_app_request(text):
                 enhanced_prompt = build_app_builder_prompt(text)
-                success, answer, _ = self.stream_text_with_typewriter(
-                    chat_id=chat_id,
-                    reply_to_message_id=message_id,
+                success, answer = self.solver.solve(
                     prompt=enhanced_prompt,
+                    chat_id=chat_id,
                     is_code_request=True
                 )
                 if not success:
-                    if "send_message" in getattr(self, "__dict__", {}) or "solve" in getattr(self.solver, "__dict__", {}):
-                        self.send_message(chat_id, answer, reply_to_message_id=message_id)
+                    self.send_message(chat_id, answer, reply_to_message_id=message_id)
                     return
 
                 self._handle_code_response(chat_id, message_id, answer)
                 return
 
-            success, answer, finalized_stream_id = self.stream_text_with_typewriter(
-                chat_id=chat_id,
-                reply_to_message_id=message_id,
+            success, answer = self.solver.solve(
                 prompt=text,
+                chat_id=chat_id,
                 is_code_request=False
             )
             if not success:
-                if finalized_stream_id is None:
-                    self.send_message(chat_id, answer, reply_to_message_id=message_id)
+                self.send_message(chat_id, answer, reply_to_message_id=message_id)
                 return
 
             # If Gemini returned a complete previewable HTML app even from a casual prompt, export + preview it
@@ -1685,8 +1681,7 @@ class TelegramBot:
                 self.solver.maybe_reflect_async(chat_id, text)
                 return
 
-            if finalized_stream_id is None:
-                self._send_rendered_solution_or_text(chat_id, answer, message_id)
+            self._send_rendered_solution_or_text(chat_id, answer, message_id)
             # Post-reply non-blocking Auto-Reflection (runs in background after reply is sent)
             self.solver.maybe_reflect_async(chat_id, text)
             return

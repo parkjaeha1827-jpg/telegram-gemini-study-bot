@@ -2250,6 +2250,22 @@ def test_gemini_live_miniapp_and_typewriter_streaming():
     t_bg.join(timeout=2.0)
     assert bg_flag == ["done"]
 
+    # 7. Verify normal chat message ("ដែលខ្លាចពីកាល") outputs direct text reply immediately WITHOUT sending "▌"
+    direct_bot = TelegramBot(token="fake_token")
+    direct_sent = []
+    direct_bot.send_chat_action = lambda cid, act: None
+    direct_bot.send_message = lambda cid, txt, **kw: (direct_sent.append(txt) or True)
+    mock_direct_resp = MagicMock()
+    mock_direct_resp.status_code = 200
+    mock_direct_resp.json.return_value = {
+        "candidates": [{"content": {"parts": [{"text": "ឆឹស! អត់ដែលខ្លាចផង សួរធ្វើអីហ្នឹង?"}]}}]
+    }
+    with patch("requests.post", return_value=mock_direct_resp):
+        direct_bot.handle_update({"message": {"chat": {"id": 9202}, "message_id": 88, "text": "ដែលខ្លាចពីកាល"}})
+    assert len(direct_sent) == 1
+    assert "▌" not in direct_sent[0]
+    assert "ឆឹស! អត់ដែលខ្លាចផង" in direct_sent[0]
+
     print("✓ Gemini Live Mini App (/live), Ephemeral Token (/api/live-token) & Ultra-Low Latency Optimizations passed.")
 
 
