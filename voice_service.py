@@ -14,22 +14,55 @@ import edge_tts
 
 # Female neural voices (used when speaker_gender == "male" -> opposite gender)
 FEMALE_VOICE_MAP = {
-    "km": "km-KH-SreymomNeural",     # Khmer Female
-    "en": "en-US-AvaNeural",          # English Female
-    "zh": "zh-CN-XiaoxiaoNeural",     # Chinese Female
-    "ja": "ja-JP-NanamiNeural",       # Japanese Female
+    "km": "km-KH-SreymomNeural",      # Khmer Female
+    "en": "en-US-AvaNeural",           # English Female
+    "zh": "zh-CN-XiaoxiaoNeural",      # Chinese Female
+    "ja": "ja-JP-NanamiNeural",        # Japanese Female
+    "ko": "ko-KR-SunHiNeural",         # Korean Female
+    "th": "th-TH-PremwadeeNeural",     # Thai Female
+    "vi": "vi-VN-HoaiMyNeural",        # Vietnamese Female
+    "fr": "fr-FR-DeniseNeural",        # French Female
+    "es": "es-ES-ElviraNeural",        # Spanish Female
+    "de": "de-DE-KatjaNeural",         # German Female
+    "ru": "ru-RU-SvetlanaNeural",      # Russian Female
+    "id": "id-ID-GadisNeural",         # Indonesian Female
+    "ms": "ms-MY-YasminNeural",        # Malay Female
+    "lo": "lo-LA-KeomanyNeural",       # Lao Female
+    "my": "my-MM-NilarNeural",         # Burmese Female
+    "hi": "hi-IN-SwaraNeural",         # Hindi Female
+    "ar": "ar-SA-ZariyahNeural",       # Arabic Female
+    "pt": "pt-BR-FranciscaNeural",     # Portuguese Female
+    "it": "it-IT-ElsaNeural",          # Italian Female
 }
 
 # Male neural voices (used when speaker_gender == "female" -> opposite gender)
 MALE_VOICE_MAP = {
-    "km": "km-KH-PisethNeural",       # Khmer Male
-    "en": "en-US-AndrewNeural",       # English Male
-    "zh": "zh-CN-YunxiNeural",        # Chinese Male
-    "ja": "ja-JP-KeitaNeural",        # Japanese Male
+    "km": "km-KH-PisethNeural",        # Khmer Male
+    "en": "en-US-AndrewNeural",        # English Male
+    "zh": "zh-CN-YunxiNeural",         # Chinese Male
+    "ja": "ja-JP-KeitaNeural",         # Japanese Male
+    "ko": "ko-KR-InJoonNeural",        # Korean Male
+    "th": "th-TH-NiwatNeural",         # Thai Male
+    "vi": "vi-VN-NamMinhNeural",       # Vietnamese Male
+    "fr": "fr-FR-HenriNeural",         # French Male
+    "es": "es-ES-AlvaroNeural",        # Spanish Male
+    "de": "de-DE-ConradNeural",        # German Male
+    "ru": "ru-RU-DmitryNeural",        # Russian Male
+    "id": "id-ID-ArdiNeural",          # Indonesian Male
+    "ms": "ms-MY-OsmanNeural",         # Malay Male
+    "lo": "lo-LA-ChanthavongNeural",   # Lao Male
+    "my": "my-MM-ThihaNeural",         # Burmese Male
+    "hi": "hi-IN-MadhurNeural",        # Hindi Male
+    "ar": "ar-SA-HamedNeural",         # Arabic Male
+    "pt": "pt-BR-AntonioNeural",       # Portuguese Male
+    "it": "it-IT-DiegoNeural",         # Italian Male
 }
 
 # Backward-compatible default voice map
 VOICE_MAP = dict(FEMALE_VOICE_MAP)
+
+# Cache for dynamically discovered Edge TTS voices (for rare ISO 639-1 language codes)
+_DYNAMIC_VOICE_CACHE = {}
 
 # Expressive Prosody (rate, pitch) tuned per emotion for Gemini Live realism
 EMOTION_PROSODY = {
@@ -40,20 +73,68 @@ EMOTION_PROSODY = {
     "angry":    ("+6%", "-2Hz"),
 }
 
+LANG_ALIASES = {
+    "km": "km", "kh": "km", "khm": "km", "khmer": "km",
+    "en": "en", "eng": "en", "english": "en",
+    "zh": "zh", "cn": "zh", "zho": "zh", "chi": "zh", "chinese": "zh", "mandarin": "zh",
+    "ja": "ja", "jp": "ja", "jpn": "ja", "japanese": "ja",
+    "ko": "ko", "kr": "ko", "kor": "ko", "korean": "ko",
+    "th": "th", "tha": "th", "thai": "th",
+    "vi": "vi", "vn": "vi", "vie": "vi", "vietnamese": "vi",
+    "fr": "fr", "fra": "fr", "fre": "fr", "french": "fr",
+    "es": "es", "spa": "es", "spanish": "es",
+    "de": "de", "deu": "de", "ger": "de", "german": "de",
+    "ru": "ru", "rus": "ru", "russian": "ru",
+    "id": "id", "ind": "id", "indonesian": "id",
+    "ms": "ms", "msa": "ms", "may": "ms", "malay": "ms",
+    "lo": "lo", "lao": "lo",
+    "my": "my", "mya": "my", "bur": "my", "burmese": "my",
+    "hi": "hi", "hin": "hi", "hindi": "hi",
+    "ar": "ar", "ara": "ar", "arabic": "ar",
+    "pt": "pt", "por": "pt", "portuguese": "pt",
+    "it": "it", "ita": "it", "italian": "it",
+}
+
 
 def normalize_lang_code(language: Optional[str], fallback_text: str = "") -> str:
-    """Normalizes language tag ('km', 'km-KH', 'en-US', 'zh-CN', 'ja-JP') into 'km'|'en'|'zh'|'ja'."""
+    """Normalizes ISO 639-1 / BCP-47 language tag ('km', 'en', 'zh', 'ja', 'ko', 'th', 'vi', 'fr', etc.)."""
     if language:
         code = str(language).strip().lower().split("-")[0].split("_")[0]
-        if code in ("km", "kh", "khmer"):
-            return "km"
-        if code in ("en", "eng", "english"):
-            return "en"
-        if code in ("zh", "cn", "chinese"):
-            return "zh"
-        if code in ("ja", "jp", "japanese"):
-            return "ja"
+        if code in LANG_ALIASES:
+            return LANG_ALIASES[code]
+        if len(code) == 2 and code.isalpha():
+            return code
     return detect_language(fallback_text) if fallback_text else "km"
+
+
+async def _find_dynamic_edge_voice_async(lang_code: str, ai_gender: str) -> Optional[str]:
+    """
+    Searches Microsoft Edge TTS voice list dynamically for a Neural voice matching
+    `lang_code` and `ai_gender` ('Female' or 'Male') when `lang_code` is not in the static table.
+    """
+    cache_key = f"{lang_code}:{ai_gender}"
+    if cache_key in _DYNAMIC_VOICE_CACHE:
+        return _DYNAMIC_VOICE_CACHE[cache_key]
+    try:
+        voices = await edge_tts.list_voices()
+        prefix = f"{lang_code.lower()}-"
+        matching_lang = [
+            v for v in voices
+            if str(v.get("Locale") or "").lower().startswith(prefix)
+            or str(v.get("ShortName") or "").lower().startswith(prefix)
+        ]
+        for v in matching_lang:
+            if str(v.get("Gender") or "").lower() == ai_gender.lower() and v.get("ShortName"):
+                chosen = str(v["ShortName"])
+                _DYNAMIC_VOICE_CACHE[cache_key] = chosen
+                return chosen
+        if matching_lang and matching_lang[0].get("ShortName"):
+            chosen = str(matching_lang[0]["ShortName"])
+            _DYNAMIC_VOICE_CACHE[cache_key] = chosen
+            return chosen
+    except Exception as e:
+        print(f"[EdgeTTS Dynamic Voice Lookup Warning] {e}")
+    return None
 
 
 def select_opposite_gender_voice(
@@ -62,15 +143,20 @@ def select_opposite_gender_voice(
     text: str = ""
 ) -> str:
     """
-    Opposite-Gender Edge TTS selector:
+    Opposite-Gender Edge TTS selector across all supported languages:
     - speaker_gender == "male"   -> AI speaks with FEMALE neural voice
     - speaker_gender == "female" -> AI speaks with MALE neural voice
+    Falls back to en-US-AvaNeural / en-US-AndrewNeural for unmapped foreign languages.
     """
     lang = normalize_lang_code(language, fallback_text=text)
     gender = (speaker_gender or "").strip().lower()
     if gender == "female":
-        return MALE_VOICE_MAP.get(lang, "km-KH-PisethNeural")
-    return FEMALE_VOICE_MAP.get(lang, "km-KH-SreymomNeural")
+        if lang in MALE_VOICE_MAP:
+            return MALE_VOICE_MAP[lang]
+        return "en-US-AndrewNeural"
+    if lang in FEMALE_VOICE_MAP:
+        return FEMALE_VOICE_MAP[lang]
+    return "en-US-AvaNeural"
 
 
 def get_emotion_prosody(emotion: Optional[str] = None, text: str = "") -> Tuple[str, str]:
@@ -88,15 +174,28 @@ def get_emotion_prosody(emotion: Optional[str] = None, text: str = "") -> Tuple[
 
 def detect_language(text: str) -> str:
     """
-    Detects primary language of text based on Unicode character ranges.
-    Returns: 'km', 'ja', 'zh', or 'en'
+    Detects primary language of text based on Unicode character ranges & diacritics.
+    Returns ISO 639-1 code: 'km', 'ko', 'th', 'ja', 'zh', 'vi', 'fr', or 'en'.
     """
+    if not text:
+        return "km"
     if re.search(r'[\u1780-\u17ff]', text):
         return "km"
+    if re.search(r'[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]', text):
+        return "ko"
+    if re.search(r'[\u0e00-\u0e7f]', text):
+        return "th"
     if re.search(r'[\u3040-\u30ff]', text):
         return "ja"
     if re.search(r'[\u4e00-\u9fff]', text):
         return "zh"
+    if re.search(
+        r'[ăâđêôơưĂÂĐÊÔƠƯảẩẫậắằẳẵặẻểễệỉịỏổỗộớờởỡợủửữựỳỷỹỵ]',
+        text
+    ):
+        return "vi"
+    if re.search(r'\b(?:bonjour|merci|comment|je\s+suis|c\'est|pourquoi|avec|vous)\b|[œæç]', text, re.IGNORECASE):
+        return "fr"
     return "en"
 
 
@@ -247,16 +346,23 @@ async def text_to_speech_async(
         return None
 
     if not voice:
-        voice = select_opposite_gender_voice(
-            speaker_gender=speaker_gender,
-            language=language,
-            text=clean_text
-        )
+        lang_norm = normalize_lang_code(language, fallback_text=clean_text)
+        ai_gender = "Male" if (speaker_gender or "").strip().lower() == "female" else "Female"
+        if lang_norm not in FEMALE_VOICE_MAP and lang_norm not in MALE_VOICE_MAP:
+            dyn_voice = await _find_dynamic_edge_voice_async(lang_norm, ai_gender)
+            if dyn_voice:
+                voice = dyn_voice
+        if not voice:
+            voice = select_opposite_gender_voice(
+                speaker_gender=speaker_gender,
+                language=language,
+                text=clean_text
+            )
 
-    # Deduplicated fallback voice chain preserving gender when possible
-    fallback_km = "km-KH-PisethNeural" if (speaker_gender or "").lower() == "female" else "km-KH-SreymomNeural"
+    # Deduplicated fallback voice chain preserving opposite gender
     fallback_en = "en-US-AndrewNeural" if (speaker_gender or "").lower() == "female" else "en-US-AvaNeural"
-    candidates = list(dict.fromkeys([voice, fallback_km, fallback_en]))
+    fallback_km = "km-KH-PisethNeural" if (speaker_gender or "").lower() == "female" else "km-KH-SreymomNeural"
+    candidates = list(dict.fromkeys([voice, fallback_en, fallback_km]))
 
     for target_voice in candidates:
         try:

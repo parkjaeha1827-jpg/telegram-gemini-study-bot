@@ -15,6 +15,8 @@ from typing import Dict, Any, List, Optional, Union, Tuple
 from gemini_solver import (
     GeminiSolver,
     format_math_telegram,
+    is_intentionally_thai,
+     clean_unwanted_thai as clean_solver_text,
     MODEL_MODE_LABELS,
     VALID_MODEL_MODES,
 )
@@ -82,12 +84,13 @@ class TelegramBot:
         parse_mode: Optional[str] = "Markdown"
     ) -> bool:
         """
-        Sends message to Telegram chat.
+        Sends message to Telegram chat with UTF-8 encoding safety.
         Automatically splits messages longer than 4000 chars.
         Tries specified parse_mode first; if entity parsing fails, falls back to plain text.
-        Guarantees no unwanted Thai language mixes with Khmer.
+        Strips accidental Thai characters when mixed with Khmer, while preserving pure Thai replies.
         """
-        text = clean_unwanted_thai(text)
+        allow_th = is_intentionally_thai(text) and not bool(re.search(r'[A-Za-z]{4,}', text))
+        text = clean_solver_text(text, allow_thai=allow_th)
         chunks = self._chunk_message(text, max_chars=3900)
         total_chunks = len(chunks)
 

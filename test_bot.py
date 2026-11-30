@@ -2269,6 +2269,89 @@ def test_gemini_live_miniapp_and_typewriter_streaming():
     print("✓ Gemini Live Mini App (/live), Ephemeral Token (/api/live-token) & Ultra-Low Latency Optimizations passed.")
 
 
+def test_auto_language_mirroring_and_multilang_tts():
+    print("Testing Auto Language Mirroring (km, en, zh, ja, ko, th, vi, fr), Opposite-Gender Edge TTS & UTF-8 Safety...")
+    from unittest.mock import patch, MagicMock
+    from voice_service import select_opposite_gender_voice, detect_language, normalize_lang_code
+    from gemini_solver import FAST_CHAT_SYSTEM_INSTRUCTION
+    from live_service import get_gemini_live_html
+
+    # 1. Verify Global & Fast System Instructions enforce Strict Language Mirroring
+    assert "Strict Language Mirroring" in SYSTEM_INSTRUCTION
+    assert "ភាសាបរទេសនោះដូចគ្នា ១០០%" in SYSTEM_INSTRUCTION
+    assert "STRICT LANGUAGE MIRRORING" in FAST_CHAT_SYSTEM_INSTRUCTION
+    live_html = get_gemini_live_html()
+    assert "STRICT REAL-TIME LANGUAGE MIRRORING" in live_html
+
+    # 2. Verify Opposite-Gender Edge TTS across all 8 required languages + fallback
+    # Male speaker -> Female AI voices
+    assert select_opposite_gender_voice("male", "km") == "km-KH-SreymomNeural"
+    assert select_opposite_gender_voice("male", "en") == "en-US-AvaNeural"
+    assert select_opposite_gender_voice("male", "zh") == "zh-CN-XiaoxiaoNeural"
+    assert select_opposite_gender_voice("male", "ja") == "ja-JP-NanamiNeural"
+    assert select_opposite_gender_voice("male", "ko") == "ko-KR-SunHiNeural"
+    assert select_opposite_gender_voice("male", "th") == "th-TH-PremwadeeNeural"
+    assert select_opposite_gender_voice("male", "vi") == "vi-VN-HoaiMyNeural"
+    assert select_opposite_gender_voice("male", "fr") == "fr-FR-DeniseNeural"
+    assert select_opposite_gender_voice("male", "zz") == "en-US-AvaNeural"
+
+    # Female speaker -> Male AI voices
+    assert select_opposite_gender_voice("female", "km") == "km-KH-PisethNeural"
+    assert select_opposite_gender_voice("female", "en") == "en-US-AndrewNeural"
+    assert select_opposite_gender_voice("female", "zh") == "zh-CN-YunxiNeural"
+    assert select_opposite_gender_voice("female", "ja") == "ja-JP-KeitaNeural"
+    assert select_opposite_gender_voice("female", "ko") == "ko-KR-InJoonNeural"
+    assert select_opposite_gender_voice("female", "th") == "th-TH-NiwatNeural"
+    assert select_opposite_gender_voice("female", "vi") == "vi-VN-NamMinhNeural"
+    assert select_opposite_gender_voice("female", "fr") == "fr-FR-HenriNeural"
+    assert select_opposite_gender_voice("female", "zz") == "en-US-AndrewNeural"
+
+    # 3. Verify script & language detection for Khmer, Korean, Thai, Japanese, Chinese, Vietnamese, French
+    assert detect_language("សួស្តីបង") == "km"
+    assert detect_language("안녕하세요 반가워요") == "ko"
+    assert detect_language("สวัสดีครับ วันนี้เป็นยังไงบ้าง") == "th"
+    assert detect_language("こんにちは、元気ですか") == "ja"
+    assert detect_language("你好，今天怎么样") == "zh"
+    assert detect_language("Xin chào, hôm nay bạn thế nào?") == "vi"
+    assert detect_language("Bonjour, comment allez-vous?") == "fr"
+
+    # 4. Verify solve_voice_live supports Korean, Thai, Vietnamese, French ISO 639-1 codes & UTF-8 safety
+    solver = GeminiSolver(api_key="fake_key")
+    for test_lang, test_gender, sample_reply in [
+        ("ko", "female", "어머 진짜요? 밥은 먹었어요?"),
+        ("th", "male", "อ๋อเหรอคะ? แล้วกินข้าวหรือยังคะ?"),
+        ("vi", "male", "Ồ thậtเหรอ? Thế ăn cơm chưa?"),
+        ("fr", "female", "Ah bon ? Et tu fais quoi maintenant ?"),
+    ]:
+        mock_v_resp = MagicMock()
+        mock_v_resp.status_code = 200
+        mock_v_resp.json.return_value = {
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "text": json.dumps({
+                            "speaker_gender": test_gender,
+                            "language": test_lang,
+                            "emotion": "curious",
+                            "transcript": sample_reply,
+                            "reply_text": sample_reply
+                        }, ensure_ascii=False)
+                    }]
+                }
+            }]
+        }
+        with patch("requests.post", return_value=mock_v_resp):
+            ok, meta = solver.solve_voice_live(b"FAKE_AUDIO", chat_id=9501)
+            assert ok is True
+            assert meta["language"] == test_lang
+            assert meta["speaker_gender"] == test_gender
+            if test_lang == "th":
+                # Genuine Thai conversation preserves Thai script!
+                assert "กินข้าว" in meta["reply_text"]
+
+    print("✓ Auto Language Mirroring, 8-Language Opposite-Gender Edge TTS & UTF-8 Safety passed.")
+
+
 if __name__ == "__main__":
     print("========================================")
     print("🧪 Running Verification Tests")
@@ -2299,6 +2382,7 @@ if __name__ == "__main__":
     test_cambodia_weather_and_home_address()
     test_smart_dual_model_routing_and_model_command()
     test_gemini_live_miniapp_and_typewriter_streaming()
+    test_auto_language_mirroring_and_multilang_tts()
     print("========================================")
     print("🎉 ALL TESTS PASSED SUCCESSFULLY!")
     print("========================================")
