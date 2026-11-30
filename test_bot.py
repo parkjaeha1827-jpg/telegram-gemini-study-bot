@@ -2085,6 +2085,117 @@ def test_smart_dual_model_routing_and_model_command():
     print("✓ Smart Dual-Model Routing, Auto-Fallback & /model Inline Keyboard tests passed.")
 
 
+def test_gemini_live_miniapp_and_typewriter_streaming():
+    print("Testing /live Command, /api/live-token Ephemeral Token, /live Mini App UI & 700ms Typewriter Text Streaming...")
+    import re
+    from unittest.mock import patch, MagicMock
+    from live_service import create_live_ephemeral_token, get_gemini_live_html
+    from api.index import handler as ApiHandler
+
+    # 1. Test /live command sends Inline Keyboard web_app button -> https://<VERCEL_DOMAIN>/live
+    bot = TelegramBot(token="fake_token")
+    sent_msgs = []
+    bot.send_message = lambda cid, txt, **kw: (sent_msgs.append((cid, txt, kw)) or True)
+    bot.handle_update({"message": {"chat": {"id": 9101}, "message_id": 1, "text": "/live"}})
+    assert len(sent_msgs) == 1
+    kb = sent_msgs[0][2]["reply_markup"]["inline_keyboard"]
+    assert kb[0][0]["text"] == "🎙️ ចាប់ផ្ដើម Gemini Live"
+    assert kb[0][0]["web_app"]["url"].endswith("/live")
+    assert kb[0][0]["web_app"]["url"].startswith("https://")
+
+    # 2. Test /api/live-token creates short-lived Ephemeral Token via v1alpha/auth_tokens without exposing raw API key
+    mock_tok_resp = MagicMock()
+    mock_tok_resp.status_code = 200
+    mock_tok_resp.json.return_value = {"name": "auth_tokens/ephemeral_secret_xyz987"}
+    with patch("requests.post", return_value=mock_tok_resp) as mock_tok_post:
+        code, tok_data = create_live_ephemeral_token(api_key="AIza_RAW_PRIVATE_KEY")
+        assert code == 200
+        assert tok_data["ok"] is True
+        assert tok_data["ephemeral"] is True
+        assert tok_data["token"] == "auth_tokens/ephemeral_secret_xyz987"
+        assert "AIza_RAW_PRIVATE_KEY" not in tok_data["token"]
+        assert "BidiGenerateContentConstrained" in tok_data["wsUrl"]
+        assert "v1alpha/auth_tokens" in mock_tok_post.call_args[0][0]
+
+    # 3. Test /live HTML page features & api/index.py routes (/live and /api/live-token)
+    live_html = get_gemini_live_html()
+    assert "https://telegram.org/js/telegram-web-app.js" in live_html
+    assert "live-orb" in live_html
+    assert "AudioWorkletProcessor" in live_html
+    assert "audio/pcm;rate=16000" in live_html
+    assert "24000" in live_html
+    assert "Aoede" in live_html and "Kore" in live_html and "Puck" in live_html and "Fenrir" in live_html
+    assert "interrupted" in live_html and "stopAiPlayback" in live_html
+    assert "កំពុងភ្ជាប់..." in live_html
+    assert "កំពុងស្ដាប់..." in live_html
+    assert "កំពុងនិយាយ..." in live_html
+    assert "Microphone Permission" in live_html
+    assert not re.search(r'[\u0E00-\u0E7F]', live_html), "Strictly zero Thai characters allowed in /live UI"
+
+    # Verify api/index.py GET /live route returns 200 HTML
+    class MockLiveReqHandler(ApiHandler):
+        def __init__(self, path):
+            self.path = path
+            self.headers = {}
+            self.wfile = io.BytesIO()
+            self.status_code = None
+        def send_response(self, code, message=None):
+            self.status_code = code
+        def send_header(self, k, v):
+            pass
+        def end_headers(self):
+            pass
+
+    h_live = MockLiveReqHandler("/api/index?route=live")
+    h_live.do_GET()
+    assert h_live.status_code == 200
+    assert b"telegram-web-app.js" in h_live.wfile.getvalue()
+
+    with patch("api.index.create_live_ephemeral_token", return_value=(200, {"ok": True, "token": "auth_tokens/test_1"})):
+        h_tok = MockLiveReqHandler("/api/index?route=live-token")
+        h_tok.do_POST()
+        assert h_tok.status_code == 200
+        assert b"auth_tokens/test_1" in h_tok.wfile.getvalue()
+
+    # 4. Test Live Text Streaming (generateContentStream + 700ms Typewriter "▌" cursor -> final clean edit)
+    stream_bot = TelegramBot(token="fake_token")
+    edits = []
+    initial_sends = []
+    stream_bot.send_message_with_id = lambda chat_id, text, **kw: (initial_sends.append((chat_id, text)) or 777)
+    stream_bot.edit_message_text = lambda **kw: (edits.append(kw) or True)
+
+    sse_lines = [
+        'data: {"candidates": [{"content": {"parts": [{"text": "ជំហានទី ១៖ ពន្យល់មេរៀន "}]}}]}',
+        'data: {"candidates": [{"content": {"parts": [{"text": "និងសរសេរកូដពេញលេញ។"}]}}]}',
+        'data: [DONE]'
+    ]
+    mock_sse_resp = MagicMock()
+    mock_sse_resp.status_code = 200
+    mock_sse_resp.iter_lines.return_value = sse_lines
+
+    # Use interval_sec=0.0 so both SSE chunks trigger typewriter editMessageText in unit test
+    with patch("requests.post", return_value=mock_sse_resp) as mock_stream_post:
+        ok, final_ans, msg_id = stream_bot.stream_text_with_typewriter(
+            chat_id=9102,
+            reply_to_message_id=5,
+            prompt="ពន្យល់មេរៀន",
+            interval_sec=0.0,
+            force_stream=True
+        )
+        assert ok is True
+        assert msg_id == 777
+        assert ":streamGenerateContent?alt=sse" in mock_stream_post.call_args[0][0]
+        # Initial message sent was "▌"
+        assert initial_sends == [(9102, "▌")]
+        # Intermediate typewriter edits ended with " ▌"
+        assert any(e["text"].endswith(" ▌") for e in edits[:-1])
+        # Final edit removed "▌" completely
+        assert not edits[-1]["text"].endswith("▌")
+        assert "ជំហានទី ១៖ ពន្យល់មេរៀន និងសរសេរកូដពេញលេញ។" == edits[-1]["text"]
+
+    print("✓ Gemini Live Mini App (/live), Ephemeral Token (/api/live-token) & 700ms Typewriter Text Streaming passed.")
+
+
 if __name__ == "__main__":
     print("========================================")
     print("🧪 Running Verification Tests")
@@ -2114,6 +2225,7 @@ if __name__ == "__main__":
     test_youtube_multilayer_extractor_and_error_reasons()
     test_cambodia_weather_and_home_address()
     test_smart_dual_model_routing_and_model_command()
+    test_gemini_live_miniapp_and_typewriter_streaming()
     print("========================================")
     print("🎉 ALL TESTS PASSED SUCCESSFULLY!")
     print("========================================")

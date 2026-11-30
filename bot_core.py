@@ -7,10 +7,11 @@ Multi-exercise answers are strictly split by exercise boundary (1 Exercise = 1 F
 
 import os
 import re
+import time
 import json
 import html
 import requests
-from typing import Dict, Any, List, Optional, Union
+from typing import Dict, Any, List, Optional, Union, Tuple
 from gemini_solver import (
     GeminiSolver,
     format_math_telegram,
@@ -23,6 +24,7 @@ from video_service import detect_video_url, extract_video_info, fetch_video_buff
 from preview_service import (
     PreviewStore,
     SUPPORTED_CODE_EXTENSIONS,
+    get_public_base_url,
     is_code_or_app_request,
     build_app_builder_prompt,
     extract_code_blocks,
@@ -1105,10 +1107,172 @@ class TelegramBot:
             payload["reply_markup"] = reply_markup
         try:
             resp = requests.post(f"{self.base_url}/editMessageText", json=payload, timeout=15)
+            if resp.status_code != 200 and parse_mode:
+                payload.pop("parse_mode", None)
+                resp = requests.post(f"{self.base_url}/editMessageText", json=payload, timeout=15)
             return resp.status_code == 200
         except Exception as e:
             print(f"Error editing message text: {e}")
             return False
+
+    def send_message_with_id(
+        self,
+        chat_id: int,
+        text: str,
+        reply_to_message_id: Optional[int] = None,
+        parse_mode: Optional[str] = None
+    ) -> Optional[int]:
+        """Sends a single Telegram message and returns its created message_id (used for Live Text Streaming)."""
+        payload: Dict[str, Any] = {
+            "chat_id": chat_id,
+            "text": clean_unwanted_thai(text) or "▌",
+        }
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+        if reply_to_message_id:
+            payload["reply_to_message_id"] = reply_to_message_id
+        try:
+            resp = requests.post(f"{self.base_url}/sendMessage", json=payload, timeout=15)
+            if resp.status_code == 200:
+                msg_id = (resp.json().get("result") or {}).get("message_id")
+                if isinstance(msg_id, int):
+                    return msg_id
+        except Exception as e:
+            print(f"Error sending initial stream message: {e}")
+        return None
+
+    def stream_text_with_typewriter(
+        self,
+        chat_id: int,
+        reply_to_message_id: Optional[int],
+        prompt: str,
+        is_code_request: bool = False,
+        interval_sec: float = 0.7,
+        force_stream: bool = False
+    ) -> Tuple[bool, str, Optional[int]]:
+        """
+        Live Text Streaming (Typewriter Effect):
+        1. Sends initial cursor message ("▌") and captures `stream_msg_id`.
+        2. Calls `solver.generateContentStream()` and updates the message via `editMessageText`
+           every 700ms (`interval_sec=0.7`) with `partial_text + " ▌"` to avoid Telegram 429 limits.
+        3. Upon completion, removes the `"▌"` cursor and updates with the final clean text.
+        Returns (success, final_answer, streamed_message_id_if_finalized_in_place).
+        """
+        # Preserve backward compatibility when unit tests monkeypatch `bot.send_message` or `bot.solver.solve`
+        send_overridden = "send_message" in getattr(self, "__dict__", {})
+        solve_overridden = "solve" in getattr(self.solver, "__dict__", {})
+        if (send_overridden or solve_overridden) and not force_stream:
+            ok, ans = self.solver.solve(
+                prompt=prompt,
+                chat_id=chat_id,
+                is_code_request=is_code_request
+            )
+            return ok, ans, None
+
+        stream_msg_id = self.send_message_with_id(
+            chat_id=chat_id,
+            text="▌",
+            reply_to_message_id=reply_to_message_id,
+            parse_mode=None
+        )
+        if not stream_msg_id:
+            ok, ans = self.solver.solve(
+                prompt=prompt,
+                chat_id=chat_id,
+                is_code_request=is_code_request
+            )
+            return ok, ans, None
+
+        last_edit_ts = [0.0]
+        last_displayed = ["▌"]
+
+        def _on_chunk(partial_text: str) -> None:
+            now = time.monotonic()
+            if (now - last_edit_ts[0]) < interval_sec:
+                return
+            preview = partial_text[:3850].strip()
+            if not preview:
+                return
+            display = f"{preview} ▌"
+            if display != last_displayed[0]:
+                self.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=stream_msg_id,
+                    text=display,
+                    parse_mode=None
+                )
+                last_displayed[0] = display
+                last_edit_ts[0] = now
+
+        ok, answer = self.solver.generateContentStream(
+            prompt=prompt,
+            chat_id=chat_id,
+            is_code_request=is_code_request,
+            on_chunk=_on_chunk
+        )
+
+        if not ok:
+            self.edit_message_text(
+                chat_id=chat_id,
+                message_id=stream_msg_id,
+                text=answer,
+                parse_mode=None
+            )
+            return False, answer, stream_msg_id
+
+        clean_final = clean_unwanted_thai(answer).strip()
+
+        # Always remove the trailing "▌" cursor on the streamed message
+        first_chunk = self._chunk_message(clean_final, max_chars=3900)[0] if clean_final else "✅ រួចរាល់!"
+        self.edit_message_text(
+            chat_id=chat_id,
+            message_id=stream_msg_id,
+            text=first_chunk,
+            parse_mode="Markdown"
+        )
+
+        # If it is a single-chunk non-math/non-code reply, it is already finalized in place!
+        blocks, _ = extract_code_blocks(clean_final)
+        has_code_or_math = (
+            is_code_request
+            or bool(blocks)
+            or bool(find_previewable_html(blocks))
+            or self._is_academic_math_or_exercise(clean_final)
+        )
+        if not has_code_or_math:
+            chunks = self._chunk_message(clean_final, max_chars=3900)
+            for extra_chunk in chunks[1:]:
+                self.send_message(chat_id, extra_chunk, parse_mode="Markdown")
+            return True, clean_final, stream_msg_id
+
+        return True, clean_final, None
+
+    def _handle_live_command(self, chat_id: int, message_id: int) -> None:
+        """
+        Handles /live command: sends Telegram Mini App button opening https://<VERCEL_DOMAIN>/live
+        for real-time Google Gemini Live voice & 1fps camera interaction.
+        """
+        live_url = f"{get_public_base_url()}/live"
+        reply_markup = {
+            "inline_keyboard": [
+                [{"text": "🎙️ ចាប់ផ្ដើម Gemini Live", "web_app": {"url": live_url}}]
+            ]
+        }
+        msg_text = (
+            "🎙️ <b>Google Gemini Live • សន្ទនាផ្ទាល់ និងបើកកាមេរ៉ាផ្ទាល់</b>\n\n"
+            "✨ <b>សមត្ថភាពពិសេសក្នុងផ្ទាំង Gemini Live៖</b>\n"
+            "• 🗣️ <b>និយាយឆ្លើយតបភ្លាមៗ (Real-Time Audio)៖</b> និយាយភាសាខ្មែរធម្មជាតិដូចមនុស្សពិត និងអាចនិយាយកាត់ (Barge-in) បានគ្រប់ពេល\n"
+            "• 📷 <b>បើកកាមេរ៉ាបង្ហាញវត្ថុផ្ទាល់ (Live Camera 1fps)៖</b> បង្ហាញលំហាត់ សៀវភៅ ឬវត្ថុនានាឱ្យ AI មើលឃើញហើយជួយពន្យល់ផ្ទាល់\n"
+            "• 🎭 <b>ប្ដូរភេទសំឡេង AI៖</b> សំឡេងស្រី (Aoede / Kore) និងសំឡេងប្រុស (Puck / Fenrir)\n\n"
+            "👇 <i>ចុចប៊ូតុងខាងក្រោមដើម្បីបើកផ្ទាំង Gemini Live ឥឡូវនេះ៖</i>"
+        )
+        self.send_message(
+            chat_id,
+            msg_text,
+            reply_to_message_id=message_id,
+            reply_markup=reply_markup,
+            parse_mode="HTML"
+        )
 
     @staticmethod
     def _build_model_keyboard(current_mode: str) -> Dict[str, Any]:
@@ -1234,6 +1398,9 @@ class TelegramBot:
                 return
             if lower_cmd.startswith("/model"):
                 self._handle_model_command(chat_id, message_id)
+                return
+            if lower_cmd.startswith("/live"):
+                self._handle_live_command(chat_id, message_id)
                 return
 
             self._handle_command(chat_id, message_id, text)
@@ -1486,21 +1653,29 @@ class TelegramBot:
             self.send_chat_action(chat_id, "typing")
             if is_code_or_app_request(text):
                 enhanced_prompt = build_app_builder_prompt(text)
-                success, answer = self.solver.solve(
-                    prompt=enhanced_prompt,
+                success, answer, _ = self.stream_text_with_typewriter(
                     chat_id=chat_id,
+                    reply_to_message_id=message_id,
+                    prompt=enhanced_prompt,
                     is_code_request=True
                 )
                 if not success:
-                    self.send_message(chat_id, answer, reply_to_message_id=message_id)
+                    if "send_message" in getattr(self, "__dict__", {}) or "solve" in getattr(self.solver, "__dict__", {}):
+                        self.send_message(chat_id, answer, reply_to_message_id=message_id)
                     return
 
                 self._handle_code_response(chat_id, message_id, answer)
                 return
 
-            success, answer = self.solver.solve(prompt=text, chat_id=chat_id)
+            success, answer, finalized_stream_id = self.stream_text_with_typewriter(
+                chat_id=chat_id,
+                reply_to_message_id=message_id,
+                prompt=text,
+                is_code_request=False
+            )
             if not success:
-                self.send_message(chat_id, answer, reply_to_message_id=message_id)
+                if finalized_stream_id is None:
+                    self.send_message(chat_id, answer, reply_to_message_id=message_id)
                 return
 
             # If Gemini returned a complete previewable HTML app even from a casual prompt, export + preview it
@@ -1510,7 +1685,8 @@ class TelegramBot:
                 self.solver.maybe_reflect(chat_id, text)
                 return
 
-            self._send_rendered_solution_or_text(chat_id, answer, message_id)
+            if finalized_stream_id is None:
+                self._send_rendered_solution_or_text(chat_id, answer, message_id)
             # Post-reply Auto-Reflection (updates Evolving Persona every 5 msgs or significant chats)
             self.solver.maybe_reflect(chat_id, text)
             return

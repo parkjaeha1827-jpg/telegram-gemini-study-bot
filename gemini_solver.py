@@ -1118,6 +1118,220 @@ class GeminiSolver:
 
         return False, f"⚠️ Gemini API កំពុងមានបញ្ហាឆ្លើយតប: {last_error}"
 
+    def generateContentStream(
+        self,
+        prompt: str = "",
+        image_bytes: Optional[bytes] = None,
+        mime_type: str = "image/jpeg",
+        chat_id: Optional[int] = None,
+        is_voice: bool = False,
+        is_code_request: bool = False,
+        on_chunk: Optional[Any] = None
+    ) -> Tuple[bool, str]:
+        """
+        Streams response chunks in real time from Gemini's `:streamGenerateContent?alt=sse`
+        endpoint and invokes `on_chunk(partial_clean_text)` as chunks arrive so TelegramBot
+        can render a live Typewriter Effect (`editMessageText` every 700ms with "▌").
+        Includes full Smart Auto-Model Routing (`selectBestModel`) and 25s Auto-Failover.
+        """
+        if not self.api_key:
+            return False, "❌ Error: GEMINI_API_KEY is not set. Please configure your API key in .env or Vercel Environment Variables."
+
+        current_user_parts: List[Dict[str, Any]] = []
+        if image_bytes:
+            encoded_image = base64.b64encode(image_bytes).decode("utf-8")
+            current_user_parts.append({
+                "inline_data": {
+                    "mime_type": mime_type,
+                    "data": encoded_image
+                }
+            })
+
+        text_content = prompt.strip() if prompt else "សូមដោះស្រាយលំហាត់នេះឱ្យបានលម្អិត។"
+        current_user_parts.append({"text": text_content})
+
+        contents: List[Dict[str, Any]] = []
+        if chat_id is not None:
+            history = self.memory.get_history(chat_id)
+            sanitized_history = []
+            expected_role = "user"
+            for turn in history:
+                role = turn.get("role")
+                if role == expected_role and turn.get("parts"):
+                    sanitized_history.append(turn)
+                    expected_role = "model" if expected_role == "user" else "user"
+            if sanitized_history and sanitized_history[-1].get("role") == "user":
+                sanitized_history.pop()
+            contents.extend(sanitized_history)
+
+        contents.append({"role": "user", "parts": current_user_parts})
+
+        persona_block = ""
+        if chat_id is not None:
+            try:
+                user_persona = self.persona_store.get_persona(chat_id)
+                persona_block = format_persona_for_system_prompt(user_persona)
+            except Exception:
+                pass
+
+        dynamic_sys_instruction = (
+            f"{SYSTEM_INSTRUCTION}\n\n"
+            f"==================================================\n"
+            f"{get_cambodia_datetime_context()}\n"
+            f"=================================================="
+        )
+        if persona_block:
+            dynamic_sys_instruction += f"\n\n{persona_block}\n=================================================="
+
+        payload: Dict[str, Any] = {
+            "contents": contents,
+            "systemInstruction": {"parts": [{"text": dynamic_sys_instruction}]},
+            "generationConfig": {
+                "temperature": 0.7 if is_code_request else 1.0,
+                "maxOutputTokens": 8192,
+            },
+        }
+        if not is_code_request:
+            payload["tools"] = [{"googleSearch": {}}]
+
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": self.api_key,
+        }
+
+        models_to_try = self.resolve_models(
+            prompt=prompt.strip() if prompt else "",
+            has_image=bool(image_bytes and not is_voice),
+            is_voice=is_voice,
+            is_code_request=is_code_request,
+            chat_id=chat_id,
+        )
+
+        last_error = ""
+        for model_name in models_to_try:
+            url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}"
+                f":streamGenerateContent?alt=sse&key={self.api_key}"
+            )
+            model_payload = dict(payload)
+            gen_cfg = dict(payload["generationConfig"])
+            if model_name == FLASH_MODEL:
+                gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+            model_payload["generationConfig"] = gen_cfg
+            req_timeout = 25.0 if model_name == PRO_MODEL else 20.0
+
+            try:
+                resp = requests.post(
+                    url,
+                    headers=headers,
+                    json=model_payload,
+                    stream=True,
+                    timeout=req_timeout
+                )
+
+                if resp.status_code == 400 and "thinkingConfig" in model_payload.get("generationConfig", {}):
+                    nt_cfg = dict(model_payload["generationConfig"])
+                    nt_cfg.pop("thinkingConfig", None)
+                    model_payload = dict(model_payload, generationConfig=nt_cfg)
+                    resp = requests.post(url, headers=headers, json=model_payload, stream=True, timeout=req_timeout)
+
+                if resp.status_code in (400, 429) and "tools" in model_payload:
+                    if resp.status_code == 429 and model_name == PRO_MODEL:
+                        print(f"[Auto-Router] Stream Failover: {model_name} hit HTTP 429 -> switching to {FLASH_MODEL}")
+                        last_error = f"{model_name}: 429"
+                        continue
+                    no_tools = dict(model_payload)
+                    no_tools.pop("tools", None)
+                    resp = requests.post(url, headers=headers, json=no_tools, stream=True, timeout=req_timeout)
+
+                if resp.status_code == 200:
+                    accumulated_chunks: List[str] = []
+                    got_sse = False
+                    if hasattr(resp, "iter_lines"):
+                        for raw_line in resp.iter_lines(decode_unicode=True):
+                            if not raw_line:
+                                continue
+                            line = raw_line if isinstance(raw_line, str) else raw_line.decode("utf-8", errors="replace")
+                            line = line.strip()
+                            if not line.startswith("data:"):
+                                continue
+                            data_str = line[5:].strip()
+                            if not data_str or data_str == "[DONE]":
+                                continue
+                            try:
+                                chunk_obj = json.loads(data_str)
+                                cands = chunk_obj.get("candidates") or []
+                                if cands:
+                                    parts = cands[0].get("content", {}).get("parts") or []
+                                    piece = "".join(
+                                        p.get("text", "") for p in parts
+                                        if isinstance(p, dict) and p.get("text") and not p.get("thought", False)
+                                    )
+                                    if piece:
+                                        got_sse = True
+                                        accumulated_chunks.append(piece)
+                                        if callable(on_chunk):
+                                            partial = clean_unwanted_thai("".join(accumulated_chunks).strip())
+                                            if partial:
+                                                on_chunk(partial)
+                            except Exception:
+                                continue
+
+                    if got_sse and accumulated_chunks:
+                        self.last_model_used = model_name
+                        final_reply = clean_unwanted_thai("".join(accumulated_chunks).strip())
+                        if chat_id is not None:
+                            self.memory.add_turn(chat_id=chat_id, user_text=text_content, model_text=final_reply)
+                            try:
+                                self.persona_store.increment_message_count(chat_id)
+                            except Exception:
+                                pass
+                        return True, final_reply
+
+                    # Fallback if endpoint returned a standard single JSON object instead of SSE lines
+                    try:
+                        ok, raw_text = self._extract_text(resp.json())
+                        if ok:
+                            self.last_model_used = model_name
+                            final_reply = clean_unwanted_thai(raw_text.strip())
+                            if callable(on_chunk) and final_reply:
+                                on_chunk(final_reply)
+                            if chat_id is not None:
+                                self.memory.add_turn(chat_id=chat_id, user_text=text_content, model_text=final_reply)
+                                try:
+                                    self.persona_store.increment_message_count(chat_id)
+                                except Exception:
+                                    pass
+                            return True, final_reply
+                    except Exception:
+                        pass
+
+                if resp.status_code in (429, 503, 404):
+                    print(f"[Auto-Router] Stream Failover: {model_name} hit HTTP {resp.status_code} -> switching to next model")
+                    last_error = f"{model_name}: {resp.status_code}"
+                    continue
+
+                last_error = f"{model_name} ({resp.status_code})"
+            except requests.exceptions.Timeout:
+                print(f"[Auto-Router] Stream Failover: {model_name} timed out ({req_timeout}s) -> switching to next model")
+                last_error = f"{model_name} timed out"
+                continue
+            except Exception as e:
+                last_error = str(e)
+                continue
+
+        # Ultimate fallback to non-streaming solve() if stream failed
+        return self.solve(
+            prompt=prompt,
+            image_bytes=image_bytes,
+            mime_type=mime_type,
+            chat_id=chat_id,
+            is_voice=is_voice,
+            is_code_request=is_code_request
+        )
+
+    solve_stream = generateContentStream
+
     def solve_voice_live(
         self,
         audio_bytes: bytes,

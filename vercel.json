@@ -7,6 +7,18 @@
   },
   "rewrites": [
     {
+      "source": "/live",
+      "destination": "/api/index?route=live"
+    },
+    {
+      "source": "/api/live",
+      "destination": "/api/index?route=live"
+    },
+    {
+      "source": "/api/live-token",
+      "destination": "/api/index?route=live-token"
+    },
+    {
       "source": "/solution",
       "destination": "/api/index?route=solution"
     },

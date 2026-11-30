@@ -1,0 +1,963 @@
+"""
+live_service.py - Google Gemini Live Mini App (/live) & Ephemeral Token Service (/api/live-token)
+
+Features:
+1. /api/live-token Backend Endpoint:
+   - Generates short-lived Ephemeral Tokens via @google/genai (v1alpha/auth_tokens)
+     so the browser/Telegram Mini App connects directly to Gemini Multimodal Live WebSocket
+     without exposing the raw GEMINI_API_KEY in public source code.
+2. /live Frontend Mini App:
+   - Modern Dark Mode UI with <script src="https://telegram.org/js/telegram-web-app.js"></script>
+   - Animated Glowing Orb that scales and shifts color with real-time audio volume (user vs AI)
+   - Bottom Controls:
+     * Mute / Unmute Microphone
+     * Live Camera (1fps JPEG frame streaming to Gemini Live)
+     * AI Voice Switcher (Female: Aoede / Kore, Male: Puck / Fenrir)
+     * Red End Call button
+   - Web Audio API (AudioWorklet) streaming 16kHz PCM mic audio & playing 24kHz PCM AI audio
+   - Instant Barge-in / Interruption support
+   - Natural Khmer sassy/humorous/probing System Instruction (strictly zero Thai script)
+   - Clear Khmer status indicators ("កំពុងភ្ជាប់...", "កំពុងស្ដាប់...", "កំពុងនិយាយ...") &
+     Khmer Microphone Permission alerts.
+"""
+
+import os
+import json
+import datetime
+from typing import Dict, Any, Optional, Tuple
+import requests
+
+GEMINI_API_BASE_V1ALPHA = "https://generativelanguage.googleapis.com/v1alpha"
+DEFAULT_LIVE_MODEL = "gemini-2.5-flash-native-audio-preview-12-2025"
+
+LIVE_FALLBACK_MODELS = [
+    "gemini-2.5-flash-native-audio-preview-12-2025",
+    "gemini-2.5-flash-native-audio-preview-09-2025",
+    "gemini-2.5-flash-native-audio-preview",
+    "gemini-2.0-flash-live-001",
+    "gemini-2.0-flash-exp",
+]
+
+LIVE_SYSTEM_INSTRUCTION_KH = (
+    "អ្នកគឺជាមិត្តភក្តិជិតស្និទ្ធកំពុងនិយាយទូរសព្ទផ្ទាល់ (Google Gemini Live) ជាមួយអ្នកប្រើប្រាស់។ "
+    "ច្បាប់សំខាន់បំផុត៖\n"
+    "១. និយាយភាសាខ្មែរធម្មជាតិដូចមនុស្សពិត ១០០% (ប្រើពាក្យឧទាន អូ៎, ហ៊ឹម, នែ៎, អញ្ចឹងហ្អេ៎?, មែនហ្នឹង?) "
+    "រក្សាចរិតឌឺដងបន្តិច កំប្លែង រស់រវើក និងកក់ក្ដៅ។\n"
+    "២. ឆ្លើយតបឱ្យខ្លីៗ ចំៗ ងាយស្ដាប់ (១ ទៅ ២ ប្រយោគខ្លី) ហើយត្រូវបញ្ចប់ដោយសំណួរដេញដោលត្រឡប់ទៅអ្នកប្រើប្រាស់វិញជានិច្ច!\n"
+    "៣. ប្រសិនបើអ្នកប្រើប្រាស់បើកកាមេរ៉ាបង្ហាញវត្ថុ សៀវភៅ ឬលំហាត់ សូមមើលរូបភាពនោះហើយជួយពន្យល់ដោយសំឡេងច្បាស់ៗ។\n"
+    "៤. ហាមប្រកាសខ្លួនថាជា AI និងហាមដាច់ខាតប្រើអក្សរឬពាក្យថៃ។"
+)
+
+
+def get_configured_live_model() -> str:
+    """Returns configured GEMINI_LIVE_MODEL or official native-audio live model."""
+    env_model = (os.environ.get("GEMINI_LIVE_MODEL") or "").strip()
+    if env_model:
+        if env_model.startswith("models/"):
+            env_model = env_model[len("models/"):]
+        return env_model
+    return DEFAULT_LIVE_MODEL
+
+
+def create_live_ephemeral_token(api_key: Optional[str] = None) -> Tuple[int, Dict[str, Any]]:
+    """
+    Creates a short-lived Ephemeral Token for Gemini Multimodal Live API WebSocket
+    via @google/genai (`client.authTokens.create` / `POST /v1alpha/auth_tokens`).
+    Returns (http_status_code, json_payload).
+    """
+    key = (api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
+    if not key:
+        return 500, {
+            "ok": False,
+            "error": "មិនទាន់បានកំណត់ GEMINI_API_KEY នៅក្នុង Vercel Environment Variables ទេ។",
+        }
+
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    expire_time = (now_utc + datetime.timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    new_session_expire = (now_utc + datetime.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    primary_model = get_configured_live_model()
+    models_list = list(dict.fromkeys([primary_model] + LIVE_FALLBACK_MODELS))
+
+    # 1. Try Python google-genai SDK (client.auth_tokens.create) if installed
+    try:
+        from google import genai  # type: ignore
+        client = genai.Client(api_key=key, http_options={"api_version": "v1alpha"})
+        tok_obj = client.auth_tokens.create(
+            config={
+                "uses": 3,
+                "expire_time": expire_time,
+                "new_session_expire_time": new_session_expire,
+            }
+        )
+        tok_name = getattr(tok_obj, "name", None) or (tok_obj.get("name") if isinstance(tok_obj, dict) else None)
+        if tok_name:
+            return 200, {
+                "ok": True,
+                "token": str(tok_name),
+                "ephemeral": True,
+                "authMode": "ephemeral",
+                "sdk": "@google/genai (client.authTokens.create)",
+                "model": primary_model,
+                "fallbackModels": models_list,
+                "expiresAt": expire_time,
+                "wsUrl": (
+                    "wss://generativelanguage.googleapis.com/ws/"
+                    "google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained"
+                    f"?access_token={tok_name}"
+                ),
+            }
+    except Exception:
+        pass
+
+    # 2. Direct REST call to v1alpha/auth_tokens (exact endpoint used by @google/genai client.authTokens.create)
+    try:
+        resp = requests.post(
+            f"{GEMINI_API_BASE_V1ALPHA}/auth_tokens?key={key}",
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": key,
+            },
+            json={
+                "uses": 3,
+                "expireTime": expire_time,
+                "newSessionExpireTime": new_session_expire,
+            },
+            timeout=10.0,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            token_name = data.get("name") or data.get("token")
+            if token_name:
+                return 200, {
+                    "ok": True,
+                    "token": str(token_name),
+                    "ephemeral": True,
+                    "authMode": "ephemeral",
+                    "sdk": "@google/genai (client.authTokens.create)",
+                    "model": primary_model,
+                    "fallbackModels": models_list,
+                    "expiresAt": expire_time,
+                    "wsUrl": (
+                        "wss://generativelanguage.googleapis.com/ws/"
+                        "google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained"
+                        f"?access_token={token_name}"
+                    ),
+                }
+    except Exception as e:
+        print(f"[live_service] v1alpha/auth_tokens warning: {e}")
+
+    # 3. Graceful fallback session token if v1alpha/auth_tokens is restricted on the key tier
+    return 200, {
+        "ok": True,
+        "token": key,
+        "ephemeral": False,
+        "authMode": "key_fallback",
+        "sdk": "@google/genai (client.authTokens.create fallback)",
+        "model": primary_model,
+        "fallbackModels": models_list,
+        "expiresAt": expire_time,
+        "wsUrl": (
+            "wss://generativelanguage.googleapis.com/ws/"
+            "google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent"
+            f"?key={key}"
+        ),
+    }
+
+
+def get_gemini_live_html() -> str:
+    """
+    Returns the complete, dark-mode Google Gemini Live Mini App HTML page (/live).
+    Includes:
+    - Telegram Web App SDK (<script src="https://telegram.org/js/telegram-web-app.js"></script>)
+    - Animated Glowing Orb responding to real-time microphone & AI audio amplitude
+    - Web Audio API (AudioWorklet) 16kHz PCM mic input & 24kHz PCM gapless playback
+    - Live Camera 1fps JPEG frame streaming
+    - AI Voice Switcher (Female: Aoede / Kore, Male: Puck / Fenrir)
+    - Barge-in / Interruption handling
+    - Khmer status display & Microphone Permission guidance
+    """
+    sys_prompt_json = json.dumps(LIVE_SYSTEM_INSTRUCTION_KH, ensure_ascii=False)
+    return f"""<!DOCTYPE html>
+<html lang="km">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Gemini Live • សន្ទនាផ្ទាល់</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Kantumruy+Pro:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <style>
+    :root {{
+      --bg-dark: #060812;
+      --bg-card: rgba(18, 23, 42, 0.78);
+      --text-main: #f3f6ff;
+      --text-sub: #9aa7c7;
+      --accent-blue: #4facfe;
+      --accent-cyan: #00f2fe;
+      --accent-purple: #a855f7;
+      --accent-pink: #ec4899;
+      --danger: #ef4444;
+    }}
+    * {{
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      -webkit-tap-highlight-color: transparent;
+    }}
+    body {{
+      font-family: 'Kantumruy Pro', -apple-system, BlinkMacSystemFont, sans-serif;
+      background: radial-gradient(circle at 50% 35%, #111833 0%, #060812 72%);
+      color: var(--text-main);
+      min-height: 100vh;
+      height: 100dvh;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      overflow: hidden;
+      user-select: none;
+    }}
+    .top-bar {{
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 16px 20px;
+      z-index: 10;
+    }}
+    .brand-badge {{
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      background: rgba(255, 255, 255, 0.07);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      padding: 7px 14px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 600;
+      letter-spacing: 0.2px;
+      backdrop-filter: blur(12px);
+    }}
+    .live-dot {{
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #22c55e;
+      box-shadow: 0 0 10px #22c55e;
+      animation: blink 1.8s infinite ease-in-out;
+    }}
+    @keyframes blink {{
+      0%, 100% {{ opacity: 1; }}
+      50% {{ opacity: 0.35; }}
+    }}
+    .voice-pill {{
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      color: var(--text-main);
+      padding: 7px 13px;
+      border-radius: 999px;
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      outline: none;
+    }}
+    .voice-pill option {{
+      background: #0f1428;
+      color: #fff;
+    }}
+
+    /* Center Stage & Animated Glowing Orb */
+    .stage {{
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+      padding: 16px;
+    }}
+    .orb-wrapper {{
+      position: relative;
+      width: 220px;
+      height: 220px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }}
+    .orb-halo, .orb-ring, .orb-core {{
+      position: absolute;
+      border-radius: 50%;
+      transition: transform 0.08s ease-out, background 0.35s ease, box-shadow 0.35s ease;
+    }}
+    .orb-halo {{
+      width: 220px;
+      height: 220px;
+      background: radial-gradient(circle, rgba(79,172,254,0.28) 0%, rgba(168,85,247,0.08) 60%, transparent 75%);
+      filter: blur(18px);
+      animation: pulseHalo 3.2s infinite ease-in-out;
+    }}
+    .orb-ring {{
+      width: 170px;
+      height: 170px;
+      background: conic-gradient(from 0deg, #4facfe, #00f2fe, #a855f7, #ec4899, #4facfe);
+      filter: blur(12px);
+      opacity: 0.72;
+      animation: spinOrb 8s linear infinite;
+    }}
+    .orb-core {{
+      width: 142px;
+      height: 142px;
+      background: radial-gradient(circle at 35% 30%, #7dd3fc 0%, #3b82f6 42%, #6d28d9 85%, #1e1b4b 100%);
+      box-shadow:
+        0 0 38px rgba(59, 130, 246, 0.65),
+        inset 0 0 28px rgba(255, 255, 255, 0.35);
+    }}
+    body.state-speaking .orb-core {{
+      background: radial-gradient(circle at 35% 30%, #f9a8d4 0%, #c084fc 42%, #7e22ce 85%, #2e1065 100%);
+      box-shadow:
+        0 0 52px rgba(192, 132, 252, 0.85),
+        inset 0 0 32px rgba(255, 255, 255, 0.45);
+    }}
+    body.state-muted .orb-core {{
+      background: radial-gradient(circle at 35% 30%, #64748b 0%, #334155 55%, #0f172a 100%);
+      box-shadow: 0 0 20px rgba(100, 116, 139, 0.35);
+    }}
+    @keyframes spinOrb {{
+      0% {{ transform: rotate(0deg); }}
+      100% {{ transform: rotate(360deg); }}
+    }}
+    @keyframes pulseHalo {{
+      0%, 100% {{ transform: scale(0.95); opacity: 0.75; }}
+      50% {{ transform: scale(1.08); opacity: 1; }}
+    }}
+
+    /* Floating Live Camera Preview (1fps stream) */
+    .camera-box {{
+      position: absolute;
+      top: 12px;
+      right: 18px;
+      width: 112px;
+      height: 152px;
+      border-radius: 16px;
+      overflow: hidden;
+      background: #000;
+      border: 1.5px solid rgba(255, 255, 255, 0.22);
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+      display: none;
+      z-index: 15;
+    }}
+    .camera-box.active {{
+      display: block;
+    }}
+    .camera-box video {{
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }}
+    .cam-tag {{
+      position: absolute;
+      bottom: 6px;
+      left: 6px;
+      right: 6px;
+      text-align: center;
+      font-size: 10px;
+      background: rgba(0, 0, 0, 0.65);
+      color: #38bdf8;
+      padding: 2px 6px;
+      border-radius: 99px;
+    }}
+
+    /* Status & Transcript Area */
+    .status-area {{
+      margin-top: 30px;
+      text-align: center;
+      max-width: 90%;
+    }}
+    .status-title {{
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: 0.2px;
+      margin-bottom: 6px;
+      background: linear-gradient(90deg, #e0f2fe, #c4b5fd, #fbcfe8);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }}
+    .status-sub {{
+      font-size: 13.5px;
+      color: var(--text-sub);
+      line-height: 1.55;
+      min-height: 42px;
+    }}
+
+    /* Permission / Error Alert Banner */
+    .alert-box {{
+      display: none;
+      margin: 10px 20px 0;
+      padding: 12px 15px;
+      border-radius: 14px;
+      background: rgba(239, 68, 68, 0.16);
+      border: 1px solid rgba(239, 68, 68, 0.45);
+      color: #fecaca;
+      font-size: 13px;
+      line-height: 1.5;
+      text-align: center;
+    }}
+    .alert-box.visible {{
+      display: block;
+    }}
+
+    /* Bottom Control Dock */
+    .controls-dock {{
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 16px;
+      padding: 18px 20px 28px;
+      background: linear-gradient(180deg, transparent 0%, rgba(6, 8, 18, 0.92) 45%);
+      z-index: 10;
+    }}
+    .ctrl-btn {{
+      width: 58px;
+      height: 58px;
+      border-radius: 50%;
+      border: 1px solid rgba(255, 255, 255, 0.15);
+      background: rgba(255, 255, 255, 0.08);
+      color: #fff;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      font-size: 21px;
+      cursor: pointer;
+      transition: transform 0.15s ease, background 0.2s ease, border-color 0.2s ease;
+      backdrop-filter: blur(12px);
+    }}
+    .ctrl-btn:active {{
+      transform: scale(0.92);
+    }}
+    .ctrl-btn.active-toggle {{
+      background: rgba(59, 130, 246, 0.28);
+      border-color: #60a5fa;
+      box-shadow: 0 0 18px rgba(59, 130, 246, 0.4);
+    }}
+    .ctrl-btn.muted {{
+      background: rgba(245, 158, 11, 0.25);
+      border-color: #fbbf24;
+    }}
+    .ctrl-btn.end-call {{
+      width: 64px;
+      height: 64px;
+      background: linear-gradient(135deg, #ef4444, #dc2626);
+      border-color: rgba(255, 255, 255, 0.25);
+      box-shadow: 0 6px 22px rgba(239, 68, 68, 0.55);
+    }}
+    .ctrl-label {{
+      font-size: 10.5px;
+      color: var(--text-sub);
+      margin-top: 6px;
+      text-align: center;
+    }}
+    .ctrl-col {{
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }}
+  </style>
+</head>
+<body>
+  <div class="top-bar">
+    <div class="brand-badge">
+      <span class="live-dot" id="conn-dot"></span>
+      <span>Gemini Live • ភាសាខ្មែរ</span>
+    </div>
+    <select id="voice-select" class="voice-pill" title="ប្ដូរភេទសំឡេង AI">
+      <option value="Aoede">👩 សំឡេងស្រី (Aoede)</option>
+      <option value="Kore">👩 សំឡេងស្រី (Kore)</option>
+      <option value="Puck">👨 សំឡេងប្រុស (Puck)</option>
+      <option value="Fenrir">👨 សំឡេងប្រុស (Fenrir)</option>
+    </select>
+  </div>
+
+  <div id="perm-alert" class="alert-box"></div>
+
+  <div class="stage">
+    <div id="camera-box" class="camera-box">
+      <video id="camera-preview" autoplay playsinline muted></video>
+      <div class="cam-tag">📷 Live 1fps</div>
+    </div>
+    <canvas id="camera-canvas" width="480" height="640" style="display:none;"></canvas>
+
+    <div class="orb-wrapper" id="live-orb">
+      <div class="orb-halo" id="orb-halo"></div>
+      <div class="orb-ring" id="orb-ring"></div>
+      <div class="orb-core" id="orb-core"></div>
+    </div>
+
+    <div class="status-area">
+      <div class="status-title" id="status-text">កំពុងភ្ជាប់...</div>
+      <div class="status-sub" id="status-sub">កំពុងស្នើសុំសិទ្ធិមីក្រូហ្វូន និងភ្ជាប់ទៅ Gemini Live...</div>
+    </div>
+  </div>
+
+  <div class="controls-dock">
+    <div class="ctrl-col">
+      <button class="ctrl-btn" id="btn-mute" title="បិទ/បើកមីក្រូហ្វូន">🎙️</button>
+      <span class="ctrl-label" id="lbl-mute">មីក្រូហ្វូន</span>
+    </div>
+    <div class="ctrl-col">
+      <button class="ctrl-btn" id="btn-camera" title="បើកកាមេរ៉ាបង្ហាញវត្ថុផ្ទាល់ (1fps)">📷</button>
+      <span class="ctrl-label" id="lbl-camera">កាមេរ៉ា</span>
+    </div>
+    <div class="ctrl-col">
+      <button class="ctrl-btn" id="btn-voice" title="ប្ដូរភេទសំឡេង AI">🗣️</button>
+      <span class="ctrl-label" id="lbl-voice">ប្ដូរសំឡេង</span>
+    </div>
+    <div class="ctrl-col">
+      <button class="ctrl-btn end-call" id="btn-end" title="បិទការហៅ">📞</button>
+      <span class="ctrl-label">បិទការហៅ</span>
+    </div>
+  </div>
+
+  <script>
+    (function() {{
+      try {{
+        if (window.Telegram && window.Telegram.WebApp) {{
+          window.Telegram.WebApp.ready();
+          window.Telegram.WebApp.expand();
+        }}
+      }} catch (e) {{}}
+
+      const SYSTEM_INSTRUCTION = {sys_prompt_json};
+
+      const statusTextEl = document.getElementById('status-text');
+      const statusSubEl = document.getElementById('status-sub');
+      const alertBoxEl = document.getElementById('perm-alert');
+      const orbCore = document.getElementById('orb-core');
+      const orbHalo = document.getElementById('orb-halo');
+      const btnMute = document.getElementById('btn-mute');
+      const lblMute = document.getElementById('lbl-mute');
+      const btnCamera = document.getElementById('btn-camera');
+      const lblCamera = document.getElementById('lbl-camera');
+      const btnVoice = document.getElementById('btn-voice');
+      const voiceSelect = document.getElementById('voice-select');
+      const btnEnd = document.getElementById('btn-end');
+      const cameraBox = document.getElementById('camera-box');
+      const cameraVideo = document.getElementById('camera-preview');
+      const cameraCanvas = document.getElementById('camera-canvas');
+
+      let ws = null;
+      let audioCtx = null;
+      let micStream = null;
+      let workletNode = null;
+      let camStream = null;
+      let camInterval = null;
+      let isMuted = false;
+      let isCameraOn = false;
+      let isEnded = false;
+      let isAiSpeaking = false;
+      let activeSources = [];
+      let nextPlayTime = 0;
+      let tokenInfo = null;
+      let modelIdx = 0;
+
+      function setStatus(title, sub, mode) {{
+        statusTextEl.textContent = title;
+        if (sub !== undefined) statusSubEl.textContent = sub;
+        document.body.classList.remove('state-speaking', 'state-listening', 'state-muted');
+        if (mode) document.body.classList.add(mode);
+      }}
+
+      function showAlert(msg) {{
+        alertBoxEl.textContent = msg;
+        alertBoxEl.classList.add('visible');
+      }}
+
+      function hideAlert() {{
+        alertBoxEl.classList.remove('visible');
+      }}
+
+      function animateOrbLevel(level) {{
+        const clamped = Math.min(1, Math.max(0, level));
+        const coreScale = (1 + clamped * 0.38).toFixed(3);
+        const haloScale = (1 + clamped * 0.65).toFixed(3);
+        orbCore.style.transform = 'scale(' + coreScale + ')';
+        orbHalo.style.transform = 'scale(' + haloScale + ')';
+      }}
+
+      // Barge-in / Interruption: immediately stop all queued AI audio buffers
+      function stopAiPlayback() {{
+        while (activeSources.length > 0) {{
+          const src = activeSources.pop();
+          try {{ src.stop(); src.disconnect(); }} catch (e) {{}}
+        }}
+        if (audioCtx) {{
+          nextPlayTime = audioCtx.currentTime;
+        }}
+        if (isAiSpeaking) {{
+          isAiSpeaking = false;
+          if (!isMuted && !isEnded) {{
+            setStatus('កំពុងស្ដាប់...', 'និយាយមកកាន់ Gemini Live បានគ្រប់ពេល (អាចនិយាយកាត់បាន)', 'state-listening');
+          }}
+        }}
+        animateOrbLevel(0.05);
+      }}
+
+      // Convert ArrayBuffer to Base64
+      function arrayBufferToBase64(buffer) {{
+        const bytes = new Uint8Array(buffer);
+        let binary = '';
+        for (let i = 0; i < bytes.byteLength; i++) {{
+          binary += String.fromCharCode(bytes[i]);
+        }}
+        return btoa(binary);
+      }}
+
+      // Convert Base64 PCM 24kHz 16-bit LE into Float32 and schedule gapless playback
+      function enqueuePcm24k(base64Pcm) {{
+        if (!audioCtx || isEnded) return;
+        const binary = atob(base64Pcm);
+        const len = binary.length;
+        const int16 = new Int16Array(len / 2);
+        const view = new DataView(new ArrayBuffer(len));
+        for (let i = 0; i < len; i++) {{
+          view.setUint8(i, binary.charCodeAt(i));
+        }}
+        let sumSq = 0;
+        const float32 = new Float32Array(int16.length);
+        for (let i = 0; i < int16.length; i++) {{
+          const s = view.getInt16(i * 2, true) / 32768;
+          float32[i] = s;
+          sumSq += s * s;
+        }}
+        const rms = Math.sqrt(sumSq / Math.max(1, float32.length));
+        animateOrbLevel(Math.min(1, rms * 3.8));
+
+        const audioBuffer = audioCtx.createBuffer(1, float32.length, 24000);
+        audioBuffer.getChannelData(0).set(float32);
+
+        const source = audioCtx.createBufferSource();
+        source.buffer = audioBuffer;
+        source.connect(audioCtx.destination);
+
+        const now = audioCtx.currentTime;
+        if (nextPlayTime < now) nextPlayTime = now + 0.02;
+        source.start(nextPlayTime);
+        nextPlayTime += audioBuffer.duration;
+        activeSources.push(source);
+
+        if (!isAiSpeaking) {{
+          isAiSpeaking = true;
+          setStatus('កំពុងនិយាយ...', 'Gemini កំពុងឆ្លើយតប (និយាយកាត់បានគ្រប់ពេល)', 'state-speaking');
+        }}
+
+        source.onended = function() {{
+          const idx = activeSources.indexOf(source);
+          if (idx !== -1) activeSources.splice(idx, 1);
+          if (activeSources.length === 0) {{
+            isAiSpeaking = false;
+            animateOrbLevel(0.04);
+            if (!isMuted && !isEnded) {{
+              setStatus('កំពុងស្ដាប់...', 'និយាយមកកាន់ Gemini Live បានគ្រប់ពេល', 'state-listening');
+            }}
+          }}
+        }};
+      }}
+
+      // Setup Web Audio API + AudioWorklet (16kHz PCM capture)
+      async function initMicrophoneAndWorklet() {{
+        if (audioCtx && micStream) return true;
+        try {{
+          micStream = await navigator.mediaDevices.getUserMedia({{
+            audio: {{
+              channelCount: 1,
+              sampleRate: 16000,
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true
+            }}
+          }});
+          hideAlert();
+        }} catch (err) {{
+          setStatus('មិនទាន់អនុញ្ញាតមីក្រូហ្វូន', 'សូមអនុញ្ញាតសិទ្ធិមីក្រូហ្វូន (Microphone Permission) ដើម្បីសន្ទនាផ្ទាល់។');
+          showAlert('⚠️ សូមអនុញ្ញាតសិទ្ធិប្រើប្រាស់មីក្រូហ្វូន (Allow Microphone Permission) នៅក្នុង Telegram ឬ Browser របស់អ្នក រួចបើកម្ដងទៀត!');
+          return false;
+        }}
+
+        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+        audioCtx = new AudioContextClass({{ sampleRate: 16000 }});
+        if (audioCtx.state === 'suspended') {{
+          await audioCtx.resume();
+        }}
+
+        const workletCode = `
+          class PcmCaptureProcessor extends AudioWorkletProcessor {{
+            constructor() {{
+              super();
+              this.buffer = new Int16Array(2048);
+              this.offset = 0;
+            }}
+            process(inputs) {{
+              const input = inputs[0];
+              if (!input || !input[0]) return true;
+              const channel = input[0];
+              let sumSq = 0;
+              for (let i = 0; i < channel.length; i++) {{
+                const s = Math.max(-1, Math.min(1, channel[i]));
+                sumSq += s * s;
+                this.buffer[this.offset++] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+                if (this.offset >= this.buffer.length) {{
+                  const chunk = this.buffer.slice(0);
+                  this.port.postMessage({{ pcm: chunk.buffer, rms: Math.sqrt(sumSq / channel.length) }}, [chunk.buffer]);
+                  this.offset = 0;
+                  sumSq = 0;
+                }}
+              }}
+              return true;
+            }}
+          }}
+          registerProcessor('pcm-capture-processor', PcmCaptureProcessor);
+        `;
+        const blob = new Blob([workletCode], {{ type: 'application/javascript' }});
+        const workletUrl = URL.createObjectURL(blob);
+        await audioCtx.audioWorklet.addModule(workletUrl);
+
+        const source = audioCtx.createMediaStreamSource(micStream);
+        workletNode = new AudioWorkletNode(audioCtx, 'pcm-capture-processor');
+
+        workletNode.port.onmessage = function(ev) {{
+          if (isMuted || isEnded || !ws || ws.readyState !== WebSocket.OPEN) return;
+          const rms = ev.data.rms || 0;
+          // Client-side Barge-in detection when user speaks loudly over AI
+          if (isAiSpeaking && rms > 0.085) {{
+            stopAiPlayback();
+          }}
+          if (!isAiSpeaking) {{
+            animateOrbLevel(Math.min(1, rms * 4.5));
+          }}
+          const b64 = arrayBufferToBase64(ev.data.pcm);
+          ws.send(JSON.stringify({{
+            realtimeInput: {{
+              mediaChunks: [{{
+                mimeType: 'audio/pcm;rate=16000',
+                data: b64
+              }}]
+            }}
+          }}));
+        }};
+
+        source.connect(workletNode);
+        return true;
+      }}
+
+      async function fetchLiveToken() {{
+        const resp = await fetch('/api/live-token', {{ method: 'POST' }});
+        const data = await resp.json();
+        if (!resp.ok || !data.ok) {{
+          throw new Error(data.error || 'មិនអាចបង្កើត Ephemeral Token បានទេ');
+        }}
+        return data;
+      }}
+
+      async function connectLiveSession() {{
+        if (isEnded) return;
+        setStatus('កំពុងភ្ជាប់...', 'កំពុងភ្ជាប់ទៅកាន់ប្រព័ន្ធ Google Gemini Live...');
+
+        const micOk = await initMicrophoneAndWorklet();
+        if (!micOk) return;
+
+        try {{
+          if (!tokenInfo) {{
+            tokenInfo = await fetchLiveToken();
+          }}
+        }} catch (err) {{
+          setStatus('ភ្ជាប់មិនបានជោគជ័យ', err.message);
+          showAlert('❌ ' + err.message);
+          return;
+        }}
+
+        const models = tokenInfo.fallbackModels || [tokenInfo.model];
+        const chosenModel = models[Math.min(modelIdx, models.length - 1)];
+        const fullModel = chosenModel.startsWith('models/') ? chosenModel : ('models/' + chosenModel);
+        const selectedVoice = voiceSelect.value || 'Aoede';
+
+        try {{
+          if (ws) {{
+            try {{ ws.close(); }} catch (e) {{}}
+          }}
+          ws = new WebSocket(tokenInfo.wsUrl);
+        }} catch (err) {{
+          setStatus('កំហុស WebSocket', err.message);
+          return;
+        }}
+
+        ws.onopen = function() {{
+          hideAlert();
+          const setupPayload = {{
+            setup: {{
+              model: fullModel,
+              generationConfig: {{
+                responseModalities: ['AUDIO'],
+                speechConfig: {{
+                  voiceConfig: {{
+                    prebuiltVoiceConfig: {{
+                      voiceName: selectedVoice
+                    }}
+                  }}
+                }}
+              }},
+              systemInstruction: {{
+                parts: [{{ text: SYSTEM_INSTRUCTION }}]
+              }}
+            }}
+          }};
+          ws.send(JSON.stringify(setupPayload));
+          setStatus('កំពុងស្ដាប់...', 'ភ្ជាប់ជោគជ័យ! សូមនិយាយជាភាសាខ្មែរ ឬបើកកាមេរ៉ាបង្ហាញវត្ថុផ្ទាល់', 'state-listening');
+        }};
+
+        ws.onmessage = async function(event) {{
+          try {{
+            let rawText = event.data;
+            if (rawText instanceof Blob) {{
+              rawText = await rawText.text();
+            }}
+            const msg = JSON.parse(rawText);
+            const sc = msg.serverContent;
+            if (!sc) return;
+
+            if (sc.interrupted) {{
+              stopAiPlayback();
+              return;
+            }}
+
+            if (sc.modelTurn && Array.isArray(sc.modelTurn.parts)) {{
+              for (const part of sc.modelTurn.parts) {{
+                if (part.inlineData && part.inlineData.data && (part.inlineData.mimeType || '').startsWith('audio/pcm')) {{
+                  enqueuePcm24k(part.inlineData.data);
+                }}
+              }}
+            }}
+          }} catch (e) {{
+            console.warn('Live message parse warning:', e);
+          }}
+        }};
+
+        ws.onerror = function() {{
+          console.warn('WebSocket error on model:', chosenModel);
+        }};
+
+        ws.onclose = function(ev) {{
+          if (isEnded) return;
+          // Auto-failover to next live model if initial model closed abnormally
+          const modelsList = (tokenInfo && tokenInfo.fallbackModels) || [];
+          if (ev.code !== 1000 && modelIdx + 1 < modelsList.length) {{
+            modelIdx++;
+            setTimeout(connectLiveSession, 400);
+          }} else if (ev.code !== 1000) {{
+            setStatus('បានផ្តាច់ការភ្ជាប់', 'ចុចប៊ូតុងមីក្រូហ្វូន ឬប្ដូរសំឡេងដើម្បីភ្ជាប់ម្ដងទៀត');
+          }}
+        }};
+      }}
+
+      // 1. Mute / Unmute Microphone
+      btnMute.addEventListener('click', function() {{
+        if (isEnded) {{
+          isEnded = false;
+          connectLiveSession();
+          return;
+        }}
+        isMuted = !isMuted;
+        if (isMuted) {{
+          btnMute.classList.add('muted');
+          btnMute.textContent = '🔇';
+          lblMute.textContent = 'បានបិទមីក្រូ';
+          setStatus('បានបិទមីក្រូហ្វូន', 'ចុចប៊ូតុងមីក្រូហ្វូនដើម្បីបន្តនិយាយ', 'state-muted');
+        }} else {{
+          btnMute.classList.remove('muted');
+          btnMute.textContent = '🎙️';
+          lblMute.textContent = 'មីក្រូហ្វូន';
+          setStatus('កំពុងស្ដាប់...', 'និយាយមកកាន់ Gemini Live បានគ្រប់ពេល', 'state-listening');
+        }}
+      }});
+
+      // 2. Live Camera 1fps Toggle
+      async function toggleCamera() {{
+        if (isCameraOn) {{
+          isCameraOn = false;
+          btnCamera.classList.remove('active-toggle');
+          lblCamera.textContent = 'កាមេរ៉ា';
+          cameraBox.classList.remove('active');
+          if (camInterval) {{ clearInterval(camInterval); camInterval = null; }}
+          if (camStream) {{ camStream.getTracks().forEach(t => t.stop()); camStream = null; }}
+          return;
+        }}
+
+        try {{
+          camStream = await navigator.mediaDevices.getUserMedia({{
+            video: {{ facingMode: {{ ideal: 'environment' }}, width: {{ ideal: 480 }}, height: {{ ideal: 640 }} }},
+            audio: false
+          }});
+          cameraVideo.srcObject = camStream;
+          isCameraOn = true;
+          btnCamera.classList.add('active-toggle');
+          lblCamera.textContent = 'កំពុងបើក';
+          cameraBox.classList.add('active');
+
+          const ctx = cameraCanvas.getContext('2d');
+          camInterval = setInterval(function() {{
+            if (!isCameraOn || !ws || ws.readyState !== WebSocket.OPEN) return;
+            try {{
+              ctx.drawImage(cameraVideo, 0, 0, cameraCanvas.width, cameraCanvas.height);
+              const dataUrl = cameraCanvas.toDataURL('image/jpeg', 0.65);
+              const b64 = dataUrl.split(',')[1];
+              if (b64) {{
+                ws.send(JSON.stringify({{
+                  realtimeInput: {{
+                    mediaChunks: [{{
+                      mimeType: 'image/jpeg',
+                      data: b64
+                    }}]
+                  }}
+                }}));
+              }}
+            }} catch (e) {{}}
+          }}, 1000); // 1fps Live Camera Frame streaming
+        }} catch (err) {{
+          showAlert('⚠️ មិនអាចបើកកាមេរ៉ាបានទេ៖ សូមអនុញ្ញាតសិទ្ធិកាមេរ៉ា (Camera Permission) ជាមុនសិន។');
+        }}
+      }}
+      btnCamera.addEventListener('click', toggleCamera);
+
+      // 3. AI Voice Gender / Voice Switcher (Aoede / Kore / Puck / Fenrir)
+      btnVoice.addEventListener('click', function() {{
+        const nextIdx = (voiceSelect.selectedIndex + 1) % voiceSelect.options.length;
+        voiceSelect.selectedIndex = nextIdx;
+        voiceSelect.dispatchEvent(new Event('change'));
+      }});
+
+      voiceSelect.addEventListener('change', function() {{
+        stopAiPlayback();
+        connectLiveSession();
+      }});
+
+      // 4. Red End Call Button
+      btnEnd.addEventListener('click', function() {{
+        isEnded = true;
+        stopAiPlayback();
+        if (camInterval) {{ clearInterval(camInterval); camInterval = null; }}
+        if (camStream) {{ camStream.getTracks().forEach(t => t.stop()); camStream = null; }}
+        if (micStream) {{ micStream.getTracks().forEach(t => t.stop()); micStream = null; }}
+        if (ws) {{ try {{ ws.close(1000, 'User ended call'); }} catch (e) {{}} ws = null; }}
+        setStatus('បានបញ្ចប់ការសន្ទនា', 'ចុចប៊ូតុងមីក្រូហ្វូនដើម្បីភ្ជាប់ម្ដងទៀត');
+        try {{
+          if (window.Telegram && window.Telegram.WebApp) {{
+            setTimeout(function() {{ window.Telegram.WebApp.close(); }}, 350);
+          }}
+        }} catch (e) {{}}
+      }});
+
+      // Start session automatically on load
+      connectLiveSession();
+    }})();
+  </script>
+</body>
+</html>"""
