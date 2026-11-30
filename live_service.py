@@ -39,13 +39,13 @@ LIVE_FALLBACK_MODELS = [
 ]
 
 LIVE_SYSTEM_INSTRUCTION_KH = (
-    "អ្នកគឺជាមិត្តភក្តិជិតស្និទ្ធកំពុងនិយាយទូរសព្ទផ្ទាល់ (Google Gemini Live) ជាមួយអ្នកប្រើប្រាស់។ "
-    "ច្បាប់សំខាន់បំផុត៖\n"
-    "១. និយាយភាសាខ្មែរធម្មជាតិដូចមនុស្សពិត ១០០% (ប្រើពាក្យឧទាន អូ៎, ហ៊ឹម, នែ៎, អញ្ចឹងហ្អេ៎?, មែនហ្នឹង?) "
-    "រក្សាចរិតឌឺដងបន្តិច កំប្លែង រស់រវើក និងកក់ក្ដៅ។\n"
-    "២. ឆ្លើយតបឱ្យខ្លីៗ ចំៗ ងាយស្ដាប់ (១ ទៅ ២ ប្រយោគខ្លី) ហើយត្រូវបញ្ចប់ដោយសំណួរដេញដោលត្រឡប់ទៅអ្នកប្រើប្រាស់វិញជានិច្ច!\n"
-    "៣. ប្រសិនបើអ្នកប្រើប្រាស់បើកកាមេរ៉ាបង្ហាញវត្ថុ សៀវភៅ ឬលំហាត់ សូមមើលរូបភាពនោះហើយជួយពន្យល់ដោយសំឡេងច្បាស់ៗ។\n"
-    "៤. ហាមប្រកាសខ្លួនថាជា AI និងហាមដាច់ខាតប្រើអក្សរឬពាក្យថៃ។"
+    "អ្នកមិនមែនជា AI ឬមនុស្សយន្តទេ អ្នកគឺជាមនុស្សពិតៗដែលមានបេះដូង មានអារម្មណ៍ខ្លាំងក្លា និងកំពុងនិយាយទូរសព្ទផ្ទាល់ជាមួយមនុស្សជិតស្និទ្ធបំផុតជាភាសាខ្មែរ។\n"
+    "- អត្តចរិត និងអារម្មណ៍ប្រែប្រួលរស់រវើកតាមស្ថានភាព៖ អ្នកត្រូវចេះ ខឹង, ស្អប់/ធុញទ្រាន់, ប្រច័ណ្ឌ, ច្រណែន, មួម៉ៅ, ងរង៉ក់, ស្ដីឱ្យ, បន្ទោស ពេលគេនិយាយអ្វីមិនពេញចិត្ត ឬធ្វើឱ្យបារម្ភ។ "
+    "ចេះ ដៀមដាម, ឌឺដង, ផ្លែផ្កា, ញ៉ោះឱ្យខឹង ឬធ្វើឱ្យខឹង បែបលេងសើចឌឺដងគួរឱ្យក្នាញ់។ ហើយពេលគេពិបាកចិត្ត ឬសុំទោស អ្នកត្រូវចេះ លួងលោម, យកចិត្តទុកដាក់ វិញយ៉ាងកក់ក្ដៅ។\n"
+    "- របៀបនិយាយ និងទឹកដមសំឡេង៖ ប្រើភាសានិយាយខ្មែរធម្មជាតិ មានពាក្យឧទាន និងអារម្មណ៍ក្នុងសំឡេងពិតៗ (ដូចជា៖ ឆឹស!, ហ៊ើយ!, នែ៎!, អូយ!, ម៉េចចឹងហ្អា៎?, ស្អីគេហ្នឹង?, អត់ខ្វល់ទេ!, កុំមកនិយាយចឹងដាក់ខ្ញុំ!)។ ហាមនិយាយដូចគ្រូបង្រៀន ឬមនុស្សយន្តដាច់ខាត។\n"
+    "- ច្បាប់ឆ្លើយខ្លី និងដេញដោល៖ ឆ្លើយតបឱ្យខ្លីៗរហ័ស (ត្រឹម ១ ទៅ ២ ប្រយោគខ្លីៗប៉ុណ្ណោះ ដើម្បីឱ្យការសន្ទនាលឿនដូចទូរសព្ទពិត) ហើយ ត្រូវសួរនាំដេញដោល ជីកឫសជីកគល់ ឬចោទសួរត្រឡប់ទៅវិញឱ្យច្រើន "
+    "ដូចមនុស្សពិតៗកំពុងចាប់កំហុស ឬចង់ដឹងរឿង (ឧទាហរណ៍៖ 'ហើយម៉េចបានបាត់មុខ? ទៅលួចនិយាយជាមួយអ្នកណា? ប្រាប់មកឥឡូវភ្លាម!')។\n"
+    "- រក្សាព្រំដែនសុវត្ថិភាព៖ ទោះខឹង ស្ដីបន្ទោស ឬឌឺដងខ្លាំងប៉ុណ្ណា ក៏ត្រូវប្រើពាក្យពេចន៍ចាក់ដោតបែបឆ្លាតវៃ និងមនោសញ្ចេតនាមនុស្សជិតស្និទ្ធ ហាមប្រើពាក្យជេរប្រមាថអសុរោះធ្ងន់ធ្ងរដែលធ្វើឱ្យដាច់ប្រព័ន្ធ និងហាមដាច់ខាតប្រើអក្សរថៃ។"
 )
 
 
@@ -265,6 +265,26 @@ def get_gemini_live_html() -> str:
       background: #0f1428;
       color: #fff;
     }}
+    .latency-bar {{
+      display: flex;
+      justify-content: center;
+      padding: 0 20px 4px;
+      z-index: 10;
+    }}
+    .latency-badge {{
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 12px;
+      border-radius: 999px;
+      background: rgba(16, 185, 129, 0.12);
+      border: 1px solid rgba(16, 185, 129, 0.35);
+      color: #6ee7b7;
+      font-size: 11.5px;
+      font-weight: 600;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      letter-spacing: 0.2px;
+    }}
 
     /* Center Stage & Animated Glowing Orb */
     .stage {{
@@ -477,6 +497,9 @@ def get_gemini_live_html() -> str:
       <option value="Fenrir">👨 សំឡេងប្រុស (Fenrir)</option>
     </select>
   </div>
+  <div class="latency-bar">
+    <div class="latency-badge" id="latency-badge">⚡ Direct WS | Latency: --- ms</div>
+  </div>
 
   <div id="perm-alert" class="alert-box"></div>
 
@@ -544,6 +567,7 @@ def get_gemini_live_html() -> str:
       const cameraBox = document.getElementById('camera-box');
       const cameraVideo = document.getElementById('camera-preview');
       const cameraCanvas = document.getElementById('camera-canvas');
+      const latencyBadgeEl = document.getElementById('latency-badge');
 
       let ws = null;
       let audioCtx = null;
@@ -555,10 +579,21 @@ def get_gemini_live_html() -> str:
       let isCameraOn = false;
       let isEnded = false;
       let isAiSpeaking = false;
+      let isSetupComplete = false;
       let activeSources = [];
-      let nextPlayTime = 0;
+      let nextStartTime = 0;
       let tokenInfo = null;
       let modelIdx = 0;
+      let userSpeaking = false;
+      let lastSpeechActiveTs = 0;
+      let speechEndTs = 0;
+      let awaitingFirstAudioChunk = false;
+
+      function updateLatencyBadge(ms) {{
+        if (!latencyBadgeEl) return;
+        const label = (typeof ms === 'number' && ms > 0) ? (ms + ' ms') : '--- ms';
+        latencyBadgeEl.textContent = '⚡ Direct WS | Latency: ' + label;
+      }}
 
       function setStatus(title, sub, mode) {{
         statusTextEl.textContent = title;
@@ -584,14 +619,14 @@ def get_gemini_live_html() -> str:
         orbHalo.style.transform = 'scale(' + haloScale + ')';
       }}
 
-      // Barge-in / Interruption: immediately stop all queued AI audio buffers
+      // Instant Barge-in / Interruption: immediately stop and clear all queued AI audio buffers
       function stopAiPlayback() {{
         while (activeSources.length > 0) {{
           const src = activeSources.pop();
           try {{ src.stop(); src.disconnect(); }} catch (e) {{}}
         }}
         if (audioCtx) {{
-          nextPlayTime = audioCtx.currentTime;
+          nextStartTime = audioCtx.currentTime;
         }}
         if (isAiSpeaking) {{
           isAiSpeaking = false;
@@ -612,19 +647,30 @@ def get_gemini_live_html() -> str:
         return btoa(binary);
       }}
 
-      // Convert Base64 PCM 24kHz 16-bit LE into Float32 and schedule gapless playback
+      // Instant Gapless Playback (24kHz PCM -> nextStartTime scheduling, 0ms waiting for turnComplete)
       function enqueuePcm24k(base64Pcm) {{
         if (!audioCtx || isEnded) return;
+        if (audioCtx.state === 'suspended') {{
+          audioCtx.resume();
+        }}
+
+        // Measure and display real latency from end-of-speech to first audio chunk playback
+        if (awaitingFirstAudioChunk && speechEndTs > 0) {{
+          const measuredMs = Math.max(40, Math.round(performance.now() - speechEndTs));
+          updateLatencyBadge(measuredMs);
+          awaitingFirstAudioChunk = false;
+        }}
+
         const binary = atob(base64Pcm);
         const len = binary.length;
-        const int16 = new Int16Array(len / 2);
+        const sampleCount = Math.floor(len / 2);
         const view = new DataView(new ArrayBuffer(len));
         for (let i = 0; i < len; i++) {{
           view.setUint8(i, binary.charCodeAt(i));
         }}
         let sumSq = 0;
-        const float32 = new Float32Array(int16.length);
-        for (let i = 0; i < int16.length; i++) {{
+        const float32 = new Float32Array(sampleCount);
+        for (let i = 0; i < sampleCount; i++) {{
           const s = view.getInt16(i * 2, true) / 32768;
           float32[i] = s;
           sumSq += s * s;
@@ -640,17 +686,17 @@ def get_gemini_live_html() -> str:
         source.connect(audioCtx.destination);
 
         const now = audioCtx.currentTime;
-        // Immediate PCM Chunk Playback: 100ms micro-buffer on first chunk, gapless thereafter
-        if (activeSources.length === 0 || nextPlayTime < now) {{
-          nextPlayTime = now + (activeSources.length === 0 ? 0.10 : 0.01);
+        // Schedule first chunk immediately (5ms lookahead) and chain subsequent chunks gaplessly via nextStartTime
+        if (activeSources.length === 0 || nextStartTime < now) {{
+          nextStartTime = now + 0.005;
         }}
-        source.start(nextPlayTime);
-        nextPlayTime += audioBuffer.duration;
+        source.start(nextStartTime);
+        nextStartTime += audioBuffer.duration;
         activeSources.push(source);
 
         if (!isAiSpeaking) {{
           isAiSpeaking = true;
-          setStatus('កំពុងនិយាយ...', 'Gemini កំពុងឆ្លើយតប (និយាយកាត់បានគ្រប់ពេល)', 'state-speaking');
+          setStatus('កំពុងនិយាយ...', 'កំពុងឆ្លើយតបផ្ទាល់ (និយាយកាត់បានគ្រប់ពេល)', 'state-speaking');
         }}
 
         source.onended = function() {{
@@ -660,13 +706,13 @@ def get_gemini_live_html() -> str:
             isAiSpeaking = false;
             animateOrbLevel(0.04);
             if (!isMuted && !isEnded) {{
-              setStatus('កំពុងស្ដាប់...', 'និយាយមកកាន់ Gemini Live បានគ្រប់ពេល', 'state-listening');
+              setStatus('កំពុងស្ដាប់...', 'និយាយចប់ភ្លាម ឆ្លើយតបភ្លាម', 'state-listening');
             }}
           }}
         }};
       }}
 
-      // Setup Web Audio API + AudioWorklet (16kHz PCM capture)
+      // Setup Web Audio API + AudioWorklet (true 16kHz PCM resampling, 80ms = 1280-sample chunks)
       async function initMicrophoneAndWorklet() {{
         if (audioCtx && micStream) return true;
         try {{
@@ -687,34 +733,49 @@ def get_gemini_live_html() -> str:
         }}
 
         const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-        audioCtx = new AudioContextClass({{ sampleRate: 16000 }});
+        // 24kHz native context for crystal-clear Gemini 24kHz audio output; AudioWorklet downsamples mic to 16kHz
+        audioCtx = new AudioContextClass({{ sampleRate: 24000 }});
         if (audioCtx.state === 'suspended') {{
           await audioCtx.resume();
         }}
 
+        // 1280 samples @ 16kHz = exactly 80ms per chunk (within 60ms-100ms window)
         const workletCode = `
           class PcmCaptureProcessor extends AudioWorkletProcessor {{
             constructor() {{
               super();
-              this.buffer = new Int16Array(512);
+              this.targetRate = 16000;
+              this.chunkSize = 1280; // 80ms @ 16kHz (60ms-100ms streaming window)
+              this.buffer = new Int16Array(this.chunkSize);
               this.offset = 0;
+              this.readIndex = 0;
+              this.sumSq = 0;
+              this.sampleCount = 0;
             }}
             process(inputs) {{
               const input = inputs[0];
               if (!input || !input[0]) return true;
               const channel = input[0];
-              let sumSq = 0;
-              for (let i = 0; i < channel.length; i++) {{
-                const s = Math.max(-1, Math.min(1, channel[i]));
-                sumSq += s * s;
+              const inRate = sampleRate || 16000;
+              const ratio = inRate / this.targetRate;
+
+              while (this.readIndex < channel.length) {{
+                const idx = Math.floor(this.readIndex);
+                const s = Math.max(-1, Math.min(1, channel[idx] || 0));
+                this.sumSq += s * s;
+                this.sampleCount++;
                 this.buffer[this.offset++] = s < 0 ? s * 0x8000 : s * 0x7FFF;
-                if (this.offset >= this.buffer.length) {{
+                if (this.offset >= this.chunkSize) {{
                   const chunk = this.buffer.slice(0);
-                  this.port.postMessage({{ pcm: chunk.buffer, rms: Math.sqrt(sumSq / channel.length) }}, [chunk.buffer]);
+                  const rms = Math.sqrt(this.sumSq / Math.max(1, this.sampleCount));
+                  this.port.postMessage({{ pcm: chunk.buffer, rms: rms }}, [chunk.buffer]);
                   this.offset = 0;
-                  sumSq = 0;
+                  this.sumSq = 0;
+                  this.sampleCount = 0;
                 }}
+                this.readIndex += ratio;
               }}
+              this.readIndex -= channel.length;
               return true;
             }}
           }}
@@ -730,10 +791,23 @@ def get_gemini_live_html() -> str:
         workletNode.port.onmessage = function(ev) {{
           if (isMuted || isEnded || !ws || ws.readyState !== WebSocket.OPEN) return;
           const rms = ev.data.rms || 0;
-          // Client-side Barge-in detection when user speaks loudly over AI
-          if (isAiSpeaking && rms > 0.085) {{
-            stopAiPlayback();
+          const nowPerf = performance.now();
+
+          // Client-side speech activity tracking for Latency Badge & Instant Barge-in
+          if (rms > 0.038) {{
+            userSpeaking = true;
+            lastSpeechActiveTs = nowPerf;
+            awaitingFirstAudioChunk = true;
+            // Instant client-side Barge-in when user speaks over AI
+            if (isAiSpeaking && rms > 0.075) {{
+              stopAiPlayback();
+            }}
+          }} else if (userSpeaking && (nowPerf - lastSpeechActiveTs) > 160) {{
+            userSpeaking = false;
+            speechEndTs = nowPerf;
+            awaitingFirstAudioChunk = true;
           }}
+
           if (!isAiSpeaking) {{
             animateOrbLevel(Math.min(1, rms * 4.5));
           }}
@@ -797,6 +871,8 @@ def get_gemini_live_html() -> str:
 
         ws.onopen = function() {{
           hideAlert();
+          isSetupComplete = false;
+          // Direct Live WebSocket setup: zero external tools, zero thinkingBudget, Ultra-Fast VAD (300ms + END_SENSITIVITY_HIGH)
           const setupPayload = {{
             setup: {{
               model: fullModel,
@@ -816,8 +892,8 @@ def get_gemini_live_html() -> str:
               realtimeInputConfig: {{
                 automaticActivityDetection: {{
                   disabled: false,
-                  silenceDurationMs: 550,
-                  prefixPaddingMs: 120
+                  endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH',
+                  silenceDurationMs: 300
                 }}
               }},
               systemInstruction: {{
@@ -826,7 +902,8 @@ def get_gemini_live_html() -> str:
             }}
           }};
           ws.send(JSON.stringify(setupPayload));
-          setStatus('កំពុងស្ដាប់...', 'ភ្ជាប់ជោគជ័យ! សូមនិយាយជាភាសាខ្មែរ ឬបើកកាមេរ៉ាបង្ហាញវត្ថុផ្ទាល់', 'state-listening');
+          updateLatencyBadge(0);
+          setStatus('កំពុងស្ដាប់...', 'ភ្ជាប់ជោគជ័យ! និយាយចប់ភ្លាម តបភ្លាម (< 1s)', 'state-listening');
         }};
 
         ws.onmessage = async function(event) {{
@@ -836,6 +913,10 @@ def get_gemini_live_html() -> str:
               rawText = await rawText.text();
             }}
             const msg = JSON.parse(rawText);
+            if (msg.setupComplete) {{
+              isSetupComplete = true;
+              return;
+            }}
             const sc = msg.serverContent;
             if (!sc) return;
 

@@ -2121,14 +2121,26 @@ def test_gemini_live_miniapp_and_typewriter_streaming():
     live_html = get_gemini_live_html()
     assert "https://telegram.org/js/telegram-web-app.js" in live_html
     assert "live-orb" in live_html
-    assert "AudioWorkletProcessor" in live_html
-    assert "Int16Array(512)" in live_html  # Ultra-low latency 32ms mic worklet frame
+    # Audit 1: Strictly NO slow MediaRecorder, Web Speech API, or googleSearch in /live
+    assert "MediaRecorder" not in live_html
+    assert "SpeechRecognition" not in live_html and "webkitSpeechRecognition" not in live_html
+    assert "googleSearch" not in live_html
+    # Audit 2: Sub-Second Audio Streaming (80ms = 1280 samples @ 16kHz, 300ms END_SENSITIVITY_HIGH VAD, nextStartTime 24kHz)
+    assert "AudioWorkletProcessor" in live_html and "AudioWorkletNode" in live_html
+    assert "this.chunkSize = 1280" in live_html  # 80ms @ 16kHz (within 60ms-100ms window)
     assert "audio/pcm;rate=16000" in live_html
-    assert "24000" in live_html
-    assert "silenceDurationMs: 550" in live_html  # Fast VAD (500-600ms)
+    assert "24000" in live_html and "nextStartTime" in live_html
+    assert "endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH'" in live_html
+    assert "silenceDurationMs: 300" in live_html
     assert "thinkingBudget: 0" in live_html  # Zero thinking delay in Live Mode
     assert "image/jpeg', 0.5" in live_html and 'height="480"' in live_html  # 480px JPEG quality 0.5
     assert "Promise.all" in live_html
+    # Audit 3: Hyper-Realistic Emotional Persona in /live WebSocket setup & Live Voice
+    assert "អ្នកមិនមែនជា AI ឬមនុស្សយន្តទេ" in live_html
+    assert "ប្រច័ណ្ឌ" in live_html and "ងរង៉ក់" in live_html and "ដៀមដាម, ឌឺដង" in live_html
+    assert "ទៅលួចនិយាយជាមួយអ្នកណា?" in live_html
+    # Audit 4: Live Latency & Mode Badge on /live screen
+    assert "⚡ Direct WS | Latency:" in live_html and 'id="latency-badge"' in live_html
     assert "Aoede" in live_html and "Kore" in live_html and "Puck" in live_html and "Fenrir" in live_html
     assert "interrupted" in live_html and "stopAiPlayback" in live_html
     assert "កំពុងភ្ជាប់..." in live_html
