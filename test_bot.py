@@ -2550,6 +2550,230 @@ def test_fullstack_ultra_fast_optimization():
     print("✓ Full-Stack Ultra-Fast Optimization tests passed (Cold start, SIN1, Caches, Parallel IO, Deferred Stream & SSE).")
 
 
+def test_complete_upgrade_suite():
+    print("Testing Multi-Key Rotation, UTF-8 Headers, Proactive Daily Care (/autochat), Khmer Essays (/essay), & Health PPG (/health)...")
+    import io
+    import tempfile
+    import subprocess
+    from unittest.mock import MagicMock, patch
+    import api.index as api_index
+    import bot_core
+    import proactive_service
+    import health_service
+    from prompts.khmer_essay import (
+        KHMER_ESSAY_STRUCTURES,
+        GRADE_LITERATURE_CORPUS,
+        parse_essay_intent,
+        build_essay_prompt,
+    )
+    from gemini_solver import (
+        GeminiSolver,
+        ChatMemory,
+        get_gemini_api_keys,
+        get_next_gemini_api_key,
+        selectBestModel,
+    )
+
+    # 1. Verify GEMINI_API_KEYS rotation + 429 key-failover + Content-Type charset=utf-8
+    with patch.dict(os.environ, {"GEMINI_API_KEYS": "key_alpha, key_beta", "GEMINI_API_KEY": ""}, clear=False):
+        keys = get_gemini_api_keys()
+        assert keys == ["key_alpha", "key_beta"], keys
+        k_a = get_next_gemini_api_key()
+        k_b = get_next_gemini_api_key()
+        assert k_a != k_b and {k_a, k_b} == {"key_alpha", "key_beta"}
+
+        solver = GeminiSolver()
+        mock_429 = MagicMock(status_code=429, text="quota exceeded")
+        mock_ok = MagicMock(status_code=200)
+        mock_ok.json.return_value = {"candidates": [{"content": {"parts": [{"text": "តបដោយជោគជ័យ!"}]}}]}
+        called_urls = []
+
+        def _rot_post(url, **kwargs):
+            called_urls.append(url)
+            if len(called_urls) == 1:
+                return mock_429
+            return mock_ok
+
+        with patch("requests.post", side_effect=_rot_post):
+            ok_rot, ans_rot = solver.solve("សួស្តី", chat_id=10101)
+            assert ok_rot is True and "ជោគជ័យ" in ans_rot
+            assert len(called_urls) == 2
+            assert called_urls[0] != called_urls[1]
+
+    # Verify Telegram JSON UTF-8 header on send_message
+    bot = bot_core.TelegramBot(token="test_tok")
+    with patch("requests.post", return_value=MagicMock(status_code=200)) as mock_tg:
+        bot.send_message(10102, "សួស្តី ❤️")
+        assert mock_tg.called
+        assert mock_tg.call_args.kwargs.get("headers", {}).get("Content-Type") == "application/json; charset=utf-8"
+
+    # 2. Verify vercel.json crons + /api/proactive + /health-check routes
+    vercel_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vercel.json")
+    with open(vercel_path, "r", encoding="utf-8") as vf:
+        vcfg = json.load(vf)
+    crons = vcfg.get("crons") or []
+    assert any(c.get("path") == "/api/proactive?slot=morning" and c.get("schedule") == "0 0 * * *" for c in crons), crons
+    assert any(c.get("path") == "/api/proactive?slot=night" and c.get("schedule") == "0 15 * * *" for c in crons), crons
+    rewrites = vcfg.get("rewrites") or []
+    assert any(r.get("source") == "/api/proactive" for r in rewrites)
+    assert any(r.get("source") == "/health-check" for r in rewrites)
+
+    class _BytesSocket:
+        def __init__(self, raw_req: bytes):
+            self._rfile = io.BytesIO(raw_req)
+            self.wfile = io.BytesIO()
+
+        def makefile(self, mode: str, *args, **kwargs):
+            return self._rfile if "r" in mode else self.wfile
+
+        def sendall(self, data: bytes):
+            self.wfile.write(data)
+
+        def close(self):
+            pass
+
+    def _run_http(raw_req: bytes) -> str:
+        sock = _BytesSocket(raw_req)
+        api_index.handler(sock, ("127.0.0.1", 12346), None)
+        return sock.wfile.getvalue().decode("utf-8", errors="replace")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ac_path = os.path.join(tmpdir, "ac.json")
+        mem_path = os.path.join(tmpdir, "mem.json")
+        proactive_service.clear_autochat_cache()
+        ac_store = proactive_service.AutoChatStore(storage_path=ac_path)
+        mem = ChatMemory(max_messages=20, storage_path=mem_path)
+
+        # Register 2 users, opt out user 2
+        ac_store.set_enabled(11001, True)
+        ac_store.set_enabled(11002, False)
+        assert ac_store.get_enabled_chat_ids() == [11001]
+
+        # Test all 3 slots + daily deduplication + chat_history sync
+        tg_posts = []
+
+        def _fake_proactive_post(url, **kwargs):
+            tg_posts.append((url, kwargs.get("json"), kwargs.get("headers")))
+            r = MagicMock()
+            r.status_code = 200
+            r.json.return_value = {"ok": True}
+            return r
+
+        with patch("requests.post", side_effect=_fake_proactive_post):
+            for slot_name in ("morning", "lunch", "night"):
+                res = proactive_service.run_proactive_broadcast(
+                    slot=slot_name,
+                    bot_token="tg_tok",
+                    store=ac_store,
+                    memory=mem,
+                )
+                assert res["ok"] is True and res["sent_count"] == 1
+                assert res["message"] == proactive_service.PROACTIVE_MESSAGES[slot_name]
+            # Calling morning again same day -> deduplicated (sent_count == 0)
+            dup = proactive_service.run_proactive_broadcast(
+                slot="morning",
+                bot_token="tg_tok",
+                store=ac_store,
+                memory=mem,
+            )
+            assert dup["sent_count"] == 0 and dup["skipped_count"] == 1
+
+        assert len(tg_posts) == 3
+        assert tg_posts[0][2].get("Content-Type") == "application/json; charset=utf-8"
+        hist = mem.get_history(11001)
+        assert any("Good morning" in (h.get("parts") or [{}])[0].get("text", "") for h in hist)
+        assert any("Good night" in (h.get("parts") or [{}])[0].get("text", "") for h in hist)
+
+        # Verify HTTP /api/proactive auth rejection & acceptance
+        with patch.dict(os.environ, {"CRON_SECRET": "top_secret_123"}, clear=False):
+            unauth = _run_http(b"GET /api/proactive?slot=morning HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            assert "401" in unauth
+
+            with patch.object(api_index, "run_proactive_broadcast", return_value={"ok": True, "slot": "lunch", "sent_count": 1}) as mock_rb:
+                auth_ok = _run_http(
+                    b"GET /api/proactive?slot=lunch HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer top_secret_123\r\n\r\n"
+                )
+                assert "200 OK" in auth_ok and '"sent_count": 1' in auth_ok
+                mock_rb.assert_called_once_with(slot="lunch", force=False)
+
+        # Verify /autochat command & callback toggle
+        bot.autochat_store = ac_store
+        sent_ac = []
+        bot.send_message = lambda cid, txt, **kw: sent_ac.append((cid, txt, kw.get("reply_markup"))) or True
+        bot.handle_update({"message": {"chat": {"id": 11001}, "message_id": 5, "text": "/autochat off"}})
+        assert ac_store.is_enabled(11001) is False
+        bot.handle_update({"callback_query": {"id": "cq1", "data": "autochat:on", "message": {"chat": {"id": 11001}, "message_id": 5}}})
+        assert ac_store.is_enabled(11001) is True
+
+    # 3. Verify Khmer Essay Grades 10-12 (MoEYS outlines, /essay menu, Pro routing, ~3800 chunking)
+    assert set(KHMER_ESSAY_STRUCTURES.keys()) == {"explain", "discuss", "compare"}
+    assert set(GRADE_LITERATURE_CORPUS.keys()) == {"10", "11", "12"}
+    assert "រាមកេរ្តិ៍" in GRADE_LITERATURE_CORPUS["10"]
+    assert "ទុំទាវ" in GRADE_LITERATURE_CORPUS["11"]
+    assert "ផ្កាស្រពោន" in GRADE_LITERATURE_CORPUS["12"]
+
+    e_info = parse_essay_intent("/essay បែបពិភាក្សាថ្នាក់ទី១១ ទុំទាវ")
+    assert e_info and e_info["essay_type"] == "discuss" and e_info["grade"] == "11"
+    e_prompt = build_essay_prompt(e_info["topic"], essay_type="discuss", grade="11")
+    assert "គម្រោងតែងសេចក្ដីបែបពិភាក្សា" in e_prompt
+    assert selectBestModel(e_prompt) == "gemini-2.5-pro"
+
+    # Menu on bare /essay + Multi-chunk long essay delivery (never truncated or rendered as PNG)
+    bot_essay = bot_core.TelegramBot(token="test_tok")
+    essay_msgs = []
+    bot_essay.send_message = lambda cid, txt, **kw: essay_msgs.append((cid, txt, kw.get("reply_markup"))) or True
+    bot_essay.handle_update({"message": {"chat": {"id": 12001}, "message_id": 1, "text": "/essay"}})
+    assert essay_msgs and "inline_keyboard" in (essay_msgs[-1][2] or {})
+
+    long_essay = "**១. សេចក្ដីផ្ដើម**\n" + ("អក្សរសិល្ប៍ខ្មែរមានតម្លៃអប់រំខ្ពស់ណាស់។\n" * 260)
+    assert len(long_essay) > 7600
+    assert bot_essay._is_academic_math_or_exercise(long_essay) is False
+    # Verify real chunking splits long essay into ~3800 char messages cleanly
+    chunks = bot_essay._chunk_message(long_essay, max_chars=3800)
+    assert len(chunks) >= 3 and all(len(c) <= 3800 for c in chunks)
+
+    # 4. Verify Health Checker (/health, /health-check PPG Mini App, WHO guidelines)
+    resp_hc = _run_http(b"GET /health-check HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    assert "200 OK" in resp_hc
+    assert "public, max-age=3600, stale-while-revalidate=86400" in resp_hc
+    assert "getUserMedia" in resp_hc and "torch" in resp_hc and "ppgWave" in resp_hc
+    assert 'new TextDecoder("utf-8")' in resp_hc
+
+    bp_high = health_service.evaluate_blood_pressure_who(148, 96)
+    assert bp_high["level"] == "high"
+    glu_dm = health_service.evaluate_glucose_who(132, fasting=True)
+    assert glu_dm["level"] == "high"
+    hr_norm = health_service.evaluate_heart_rate_who(74)
+    assert hr_norm["level"] == "normal"
+
+    h_prompt = health_service.build_health_analysis_prompt("145/95 ជាតិស្ករ 130 bpm 108", has_photo=False)
+    assert "WHO" in h_prompt and selectBestModel(h_prompt) == "gemini-2.5-pro"
+
+    bot_health = bot_core.TelegramBot(token="test_tok")
+    health_msgs = []
+    bot_health.send_message = lambda cid, txt, **kw: health_msgs.append((cid, txt, kw.get("reply_markup"))) or True
+    bot_health.handle_update({"message": {"chat": {"id": 13001}, "message_id": 2, "text": "/health"}})
+    assert health_msgs and "/health-check" in json.dumps(health_msgs[-1][2])
+
+    # 5. Verify fresh cold-start still skips new lazy modules (proactive, health, essays)
+    cold_script2 = (
+        "import sys, api.index, bot_core\n"
+        "heavy = [m for m in ('PIL','edge_tts','pytubefix','proactive_service','health_service','prompts.khmer_essay','weather_service','live_service') if m in sys.modules]\n"
+        "assert not heavy, f'Loaded heavy on cold start: {heavy}'\n"
+        "print('COLD_START_2_OK')\n"
+    )
+    proc2 = subprocess.run(
+        [sys.executable, "-c", cold_script2],
+        cwd=os.path.dirname(os.path.abspath(__file__)),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "COLD_START_2_OK" in proc2.stdout
+
+    print("✓ Complete Upgrade Suite passed (Multi-Key, UTF-8, Proactive Cron + /autochat, Essays Gr10-12 + /essay, Health PPG/WHO + /health-check).")
+
+
 if __name__ == "__main__":
     print("========================================")
     print("🧪 Running Verification Tests")
@@ -2582,6 +2806,7 @@ if __name__ == "__main__":
     test_gemini_live_miniapp_and_typewriter_streaming()
     test_auto_language_mirroring_and_multilang_tts()
     test_fullstack_ultra_fast_optimization()
+    test_complete_upgrade_suite()
     print("========================================")
     print("🎉 ALL TESTS PASSED SUCCESSFULLY!")
     print("========================================")

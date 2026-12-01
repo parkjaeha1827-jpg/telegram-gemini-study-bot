@@ -36,6 +36,9 @@ _LAZY_EXPORTS = {
     "get_gemini_live_html": "live_service",
     "iter_web_chat_sse_events": "live_service",
     "flush_background_tasks": "gemini_solver",
+    "is_authorized_proactive_request": "proactive_service",
+    "run_proactive_broadcast": "proactive_service",
+    "get_health_check_html": "health_service",
 }
 
 
@@ -83,6 +86,29 @@ class handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
 
+    def _serve_proactive(self, query_params):
+        """Cron endpoint for morning (07:00 ICT), lunch (11:00 ICT), and night (22:00 ICT) daily care."""
+        ok_auth, reason = _lazy("is_authorized_proactive_request")(self.headers, query_params)
+        if not ok_auth:
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(json.dumps({"ok": False, "error": reason}, ensure_ascii=False).encode("utf-8"))
+            return
+
+        slot_vals = query_params.get("slot") or []
+        slot = slot_vals[0] if slot_vals else None
+        force_vals = query_params.get("force") or []
+        force = bool(force_vals and str(force_vals[0]).lower() in ("1", "true", "yes"))
+
+        result = _lazy("run_proactive_broadcast")(slot=slot, force=force)
+        status = 200 if result.get("ok") else 500
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.end_headers()
+        self.wfile.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+
     def _serve_chat_stream(self):
         """Real-time UTF-8 Server-Sent Events (SSE) chat endpoint for Web App / Mini App."""
         try:
@@ -119,12 +145,27 @@ class handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         query_params = urllib.parse.parse_qs(parsed.query)
 
-        # 1. Handle /api/live-token (Ephemeral Token endpoint - lazy loads live_service only)
+        # 1. Handle /api/proactive (Scheduled Daily Care Cron & Manual Slot Trigger)
+        if self._is_route("proactive", ("/api/proactive", "/proactive")):
+            self._serve_proactive(query_params)
+            return
+
+        # 2. Handle /api/live-token (Ephemeral Token endpoint - lazy loads live_service only)
         if self._is_route("live-token", ("/api/live-token", "/live-token")):
             self._serve_live_token()
             return
 
-        # 2. Handle /live (Google Gemini Live Mini App UI with stale-while-revalidate caching)
+        # 3. Handle /health-check (PPG Camera Heart Rate & WHO Biometrics Mini App UI)
+        if self._is_route("health-check", ("/health-check", "/api/health-check")):
+            html_health = _lazy("get_health_check_html")()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", STATIC_HTML_CACHE_HEADER)
+            self.end_headers()
+            self.wfile.write(html_health.encode("utf-8"))
+            return
+
+        # 4. Handle /live (Google Gemini Live Mini App UI with stale-while-revalidate caching)
         if self._is_route("live", ("/live", "/api/live")):
             html_live = _lazy("get_gemini_live_html")()
             self.send_response(200)
@@ -212,13 +253,23 @@ class handler(BaseHTTPRequestHandler):
             "service": "Telegram Gemini Study Bot",
             "region": "sin1",
             "model": "auto (gemini-2.5-flash / gemini-2.5-pro)",
-            "ready": bool(os.environ.get("TELEGRAM_BOT_TOKEN") and os.environ.get("GEMINI_API_KEY")),
+            "ready": bool(
+                os.environ.get("TELEGRAM_BOT_TOKEN")
+                and (os.environ.get("GEMINI_API_KEY") or os.environ.get("GEMINI_API_KEYS"))
+            ),
             "message": "Send POST requests with Telegram update payloads to /api/webhook or /"
         }
         self.wfile.write(json.dumps(status_data, indent=2, ensure_ascii=False).encode("utf-8"))
 
     def do_POST(self):
-        """Processes incoming Telegram Webhook updates, /api/live-token, and /api/chat-stream."""
+        """Processes incoming Telegram Webhook updates, /api/live-token, /api/chat-stream, and /api/proactive."""
+        parsed = urllib.parse.urlparse(self.path)
+        query_params = urllib.parse.parse_qs(parsed.query)
+
+        if self._is_route("proactive", ("/api/proactive", "/proactive")):
+            self._serve_proactive(query_params)
+            return
+
         if self._is_route("live-token", ("/api/live-token", "/live-token")):
             self._serve_live_token()
             return

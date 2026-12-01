@@ -66,13 +66,16 @@ def create_live_ephemeral_token(api_key: Optional[str] = None) -> Tuple[int, Dic
     """
     Creates a short-lived Ephemeral Token for Gemini Multimodal Live API WebSocket
     via @google/genai (`client.authTokens.create` / `POST /v1alpha/auth_tokens`).
+    Supports multi-key rotation via `GEMINI_API_KEYS` (comma-separated) or `GEMINI_API_KEY`.
     Returns (http_status_code, json_payload).
     """
-    key = (api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
+    from gemini_solver import get_gemini_api_keys, get_next_gemini_api_key
+    keys = get_gemini_api_keys(api_key)
+    key = get_next_gemini_api_key(api_key) if keys else ""
     if not key:
         return 500, {
             "ok": False,
-            "error": "មិនទាន់បានកំណត់ GEMINI_API_KEY នៅក្នុង Vercel Environment Variables ទេ។",
+            "error": "មិនទាន់បានកំណត់ GEMINI_API_KEY ឬ GEMINI_API_KEYS នៅក្នុង Vercel Environment Variables ទេ។",
         }
 
     now_utc = datetime.datetime.now(datetime.timezone.utc)

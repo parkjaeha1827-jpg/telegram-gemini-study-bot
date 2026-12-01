@@ -589,6 +589,9 @@ def geocode_cambodia_address(address_text: str, api_key: str) -> Tuple[bool, Dic
     If exact village coordinates are not available, instructs Gemini to return the center of
     the Commune (ឃុំ/សង្កាត់) or District (ស្រុក/ខណ្ឌ) so weather is 100% accurate.
     """
+    if not api_key:
+        from gemini_solver import get_next_gemini_api_key
+        api_key = get_next_gemini_api_key()
     clean_addr = _clean_no_thai(address_text)
     if not clean_addr:
         return False, {"error": "សូមបញ្ចូលឈ្មោះទីតាំង (ភូមិ ឃុំ ស្រុក ខេត្ត)។"}

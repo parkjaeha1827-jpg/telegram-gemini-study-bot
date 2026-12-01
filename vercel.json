@@ -24,6 +24,18 @@
       "destination": "/api/index?route=chat-stream"
     },
     {
+      "source": "/api/proactive",
+      "destination": "/api/index?route=proactive"
+    },
+    {
+      "source": "/health-check",
+      "destination": "/api/index?route=health-check"
+    },
+    {
+      "source": "/api/health-check",
+      "destination": "/api/index?route=health-check"
+    },
+    {
       "source": "/solution",
       "destination": "/api/index?route=solution"
     },
@@ -38,6 +50,16 @@
     {
       "source": "/(.*)",
       "destination": "/api/index"
+    }
+  ],
+  "crons": [
+    {
+      "path": "/api/proactive?slot=morning",
+      "schedule": "0 0 * * *"
+    },
+    {
+      "path": "/api/proactive?slot=night",
+      "schedule": "0 15 * * *"
     }
   ]
 }

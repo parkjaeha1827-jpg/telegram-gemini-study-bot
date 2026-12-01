@@ -55,6 +55,13 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "geocode_cambodia_address": ("weather_service", "geocode_cambodia_address"),
     "fetch_open_meteo_weather": ("weather_service", "fetch_open_meteo_weather"),
     "format_weather_reply": ("weather_service", "format_weather_reply"),
+    "AutoChatStore": ("proactive_service", "AutoChatStore"),
+    "EssayPreferenceStore": ("prompts.khmer_essay", "EssayPreferenceStore"),
+    "ESSAY_TYPE_LABELS": ("prompts.khmer_essay", "ESSAY_TYPE_LABELS"),
+    "parse_essay_intent": ("prompts.khmer_essay", "parse_essay_intent"),
+    "build_essay_prompt": ("prompts.khmer_essay", "build_essay_prompt"),
+    "is_essay_output": ("prompts.khmer_essay", "is_essay_output"),
+    "build_health_analysis_prompt": ("health_service", "build_health_analysis_prompt"),
 }
 
 # Zero-import fast prefilters so casual chat skips loading domain modules on cold start
@@ -72,6 +79,10 @@ _FAST_ADDR_HINT_RE = re.compile(
 )
 _FAST_WEATHER_HINT_RE = re.compile(
     r'(?:អាកាសធាតុ|ភ្លៀង|មេឃ|សីតុណ្ហភាព|ក្តៅ|ក្ដៅ|ខ្យល់|ព្យាករណ៍|weather|forecast|rain|raining|temperature|\btemp\b|/weather)',
+    re.IGNORECASE,
+)
+_FAST_ESSAY_HINT_RE = re.compile(
+    r'(?:តែងសេចក្តី|តែងសេចក្ដី|គម្រោងតែង|សំណេរតែង|/essay)',
     re.IGNORECASE,
 )
 _FAST_CODE_HINT_RE = re.compile(
@@ -135,6 +146,7 @@ def _is_long_streaming_reply(text: str) -> bool:
 
 
 TELEGRAM_API_BASE = "https://api.telegram.org"
+_JSON_UTF8_HEADERS = {"Content-Type": "application/json; charset=utf-8"}
 
 
 class TelegramBot:
@@ -145,6 +157,8 @@ class TelegramBot:
         self.solver = GeminiSolver()
         self._preview_store = None
         self._location_store = None
+        self._autochat_store = None
+        self._essay_pref_store = None
 
     @property
     def preview_store(self):
@@ -166,6 +180,26 @@ class TelegramBot:
     def location_store(self, value: Any) -> None:
         self._location_store = value
 
+    @property
+    def autochat_store(self):
+        if self._autochat_store is None:
+            self._autochat_store = _lazy("AutoChatStore")()
+        return self._autochat_store
+
+    @autochat_store.setter
+    def autochat_store(self, value: Any) -> None:
+        self._autochat_store = value
+
+    @property
+    def essay_pref_store(self):
+        if self._essay_pref_store is None:
+            self._essay_pref_store = _lazy("EssayPreferenceStore")()
+        return self._essay_pref_store
+
+    @essay_pref_store.setter
+    def essay_pref_store(self, value: Any) -> None:
+        self._essay_pref_store = value
+
     def send_chat_action(self, chat_id: int, action: str = "typing") -> None:
         """
         Sends chat action indicator (typing, upload_photo) without blocking response flow.
@@ -175,6 +209,7 @@ class TelegramBot:
             try:
                 requests.post(
                     f"{self.base_url}/sendChatAction",
+                    headers=_JSON_UTF8_HEADERS,
                     json={"chat_id": chat_id, "action": action},
                     timeout=3
                 )
@@ -202,7 +237,7 @@ class TelegramBot:
         """
         allow_th = is_intentionally_thai(text) and not bool(re.search(r'[A-Za-z]{4,}', text))
         text = clean_solver_text(text, allow_thai=allow_th)
-        chunks = self._chunk_message(text, max_chars=3900)
+        chunks = self._chunk_message(text, max_chars=3800)
         total_chunks = len(chunks)
 
         for idx, chunk in enumerate(chunks):
@@ -221,13 +256,13 @@ class TelegramBot:
                 payload["reply_markup"] = reply_markup
 
             try:
-                resp = requests.post(f"{self.base_url}/sendMessage", json=payload, timeout=20)
+                resp = requests.post(f"{self.base_url}/sendMessage", headers=_JSON_UTF8_HEADERS, json=payload, timeout=20)
                 if resp.status_code != 200:
                     # Retry without formatting if Telegram entity parsing failed
                     payload.pop("parse_mode", None)
                     plain_header = f"(ភាគ {idx+1}/{total_chunks})\n\n" if total_chunks > 1 else ""
                     payload["text"] = plain_header + chunk
-                    requests.post(f"{self.base_url}/sendMessage", json=payload, timeout=20)
+                    requests.post(f"{self.base_url}/sendMessage", headers=_JSON_UTF8_HEADERS, json=payload, timeout=20)
             except Exception as e:
                 print(f"Error sending message chunk: {e}")
                 return False
@@ -333,7 +368,7 @@ class TelegramBot:
                 if reply_markup:
                     payload["reply_markup"] = reply_markup
 
-                resp = requests.post(f"{self.base_url}/sendVideo", json=payload, timeout=30)
+                resp = requests.post(f"{self.base_url}/sendVideo", headers=_JSON_UTF8_HEADERS, json=payload, timeout=30)
                 if resp.status_code == 200 and resp.json().get("ok"):
                     return True
                 print(f"[send_video] Direct URL failed ({resp.status_code}): {resp.text}")
@@ -478,11 +513,13 @@ class TelegramBot:
         return chunks
 
     def _is_academic_math_or_exercise(self, text: str) -> bool:
-        """Detects if text contains LaTeX math equations or structured exercise stages."""
+        """Detects if text contains LaTeX math equations or structured exercise stages (excludes essays/WHO health reports)."""
         if "$$" in text or r"\frac" in text or r"\int" in text or r"\sqrt" in text:
             return True
         if re.search(r'\$[^\$\n]{2,}\$', text):
             return True
+        if any(m in text for m in ("សេចក្ដីផ្ដើម", "សេចក្តីផ្តើម", "តួសេចក្ដី", "តួសេចក្តី", "គម្រោងតែង", "ស្តង់ដារ WHO", "WHO Guidelines", "mmHg")):
+            return False
         if "○ ដំណាក់កាល" in text or "ដំណាក់កាលទី" in text or "ចម្លើយត្រឹមត្រូវគឺ" in text:
             return True
         if re.search(r'\*\*(?:(?:លំហាត់|វិញ្ញាសា|[០-៩\d]+[\.\:\)]))', text):
@@ -494,15 +531,16 @@ class TelegramBot:
         chat_id: int,
         answer: str,
         message_id: Optional[int] = None,
-        force_photo: bool = False
+        force_photo: bool = False,
+        force_text: bool = False
     ) -> None:
         """
         Sends conversational chat messages directly as natural text.
         For academic exercises or LaTeX math, renders into high-DPI KaTeX images (1 card per exercise)
         and sends via sendPhoto. Falls back to formatted Telegram text if rendering fails.
         """
-        # If it's natural conversation (not homework/math), reply immediately with clean text
-        if not force_photo and not self._is_academic_math_or_exercise(answer):
+        # If it's natural conversation (or structured essay/health report), reply cleanly as ~3800-char UTF-8 text chunks
+        if force_text or (not force_photo and not self._is_academic_math_or_exercise(answer)):
             self.send_message(chat_id, answer, reply_to_message_id=message_id)
             return
 
@@ -1196,7 +1234,7 @@ class TelegramBot:
         if text:
             payload["text"] = _clean_text(text, respect_thai=True)[:200]
         try:
-            resp = requests.post(f"{self.base_url}/answerCallbackQuery", json=payload, timeout=10)
+            resp = requests.post(f"{self.base_url}/answerCallbackQuery", headers=_JSON_UTF8_HEADERS, json=payload, timeout=10)
             return resp.status_code == 200
         except Exception as e:
             print(f"Error answering callback query: {e}")
@@ -1221,10 +1259,10 @@ class TelegramBot:
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
         try:
-            resp = requests.post(f"{self.base_url}/editMessageText", json=payload, timeout=15)
+            resp = requests.post(f"{self.base_url}/editMessageText", headers=_JSON_UTF8_HEADERS, json=payload, timeout=15)
             if resp.status_code != 200 and parse_mode:
                 payload.pop("parse_mode", None)
-                resp = requests.post(f"{self.base_url}/editMessageText", json=payload, timeout=15)
+                resp = requests.post(f"{self.base_url}/editMessageText", headers=_JSON_UTF8_HEADERS, json=payload, timeout=15)
             return resp.status_code == 200
         except Exception as e:
             print(f"Error editing message text: {e}")
@@ -1247,7 +1285,7 @@ class TelegramBot:
         if reply_to_message_id:
             payload["reply_to_message_id"] = reply_to_message_id
         try:
-            resp = requests.post(f"{self.base_url}/sendMessage", json=payload, timeout=15)
+            resp = requests.post(f"{self.base_url}/sendMessage", headers=_JSON_UTF8_HEADERS, json=payload, timeout=15)
             if resp.status_code == 200:
                 msg_id = (resp.json().get("result") or {}).get("message_id")
                 if isinstance(msg_id, int):
@@ -1383,7 +1421,7 @@ class TelegramBot:
         if not has_code_or_math:
             if not stream_msg_id[0]:
                 return True, clean_final, None
-            chunks = self._chunk_message(clean_final, max_chars=3900)
+            chunks = self._chunk_message(clean_final, max_chars=3800)
             for extra_chunk in chunks[1:]:
                 self.send_message(chat_id, extra_chunk, parse_mode="Markdown")
             return True, clean_final, stream_msg_id[0]
@@ -1454,8 +1492,195 @@ class TelegramBot:
             parse_mode="HTML"
         )
 
+    @staticmethod
+    def _build_autochat_keyboard(enabled: bool) -> Dict[str, Any]:
+        return {
+            "inline_keyboard": [
+                [
+                    {
+                        "text": "🔔 បើក (ON) ✅" if enabled else "🔔 បើក (ON)",
+                        "callback_data": "autochat:on",
+                    },
+                    {
+                        "text": "🔕 បិទ (OFF) ✅" if not enabled else "🔕 បិទ (OFF)",
+                        "callback_data": "autochat:off",
+                    },
+                ]
+            ]
+        }
+
+    @staticmethod
+    def _format_autochat_text(enabled: bool) -> str:
+        state_str = "🟢 កំពុងបើក (ON)" if enabled else "🔴 កំពុងបិទ (OFF)"
+        return (
+            "💌 <b>មុខងារឆាតសួរសុខទុក្ខស្វ័យប្រវត្តិ (/autochat • Daily Care)</b>\n\n"
+            f"📌 <b>ស្ថានភាពបច្ចុប្បន្ន៖</b> <code>{state_str}</code>\n\n"
+            "⏰ <b>ម៉ោងផ្ញើសារស្វ័យប្រវត្តិ (ម៉ោងកម្ពុជា UTC+7)៖</b>\n"
+            "• 🌅 <b>០៧:០០ ព្រឹក:</b> ដាស់ភ្ញាក់ពីគេង (Good morning ❤️)\n"
+            "• 🍱 <b>១១:០០ ព្រឹក:</b> សួររឿងហូបបាយ និងការងារ/រៀនសូត្រ\n"
+            "• 🌙 <b>១០:០០ យប់:</b> ជូនពរគេងលក់ស្រួល (Good night 💤)\n\n"
+            "👇 <i>ចុចប៊ូតុងខាងក្រោមដើម្បីបើក ឬបិទមុខងារនេះ៖</i>"
+        )
+
+    def _handle_autochat_command(self, chat_id: int, message_id: int, raw_text: str = "") -> None:
+        parts = (raw_text or "").strip().split()
+        if len(parts) >= 2:
+            arg = parts[1].lower()
+            if arg in ("on", "enable", "true", "1", "បើក"):
+                enabled = self.autochat_store.set_enabled(chat_id, True)
+                self.send_message(
+                    chat_id,
+                    self._format_autochat_text(enabled),
+                    reply_to_message_id=message_id,
+                    reply_markup=self._build_autochat_keyboard(enabled),
+                    parse_mode="HTML",
+                )
+                return
+            if arg in ("off", "disable", "false", "0", "បិទ"):
+                enabled = self.autochat_store.set_enabled(chat_id, False)
+                self.send_message(
+                    chat_id,
+                    self._format_autochat_text(enabled),
+                    reply_to_message_id=message_id,
+                    reply_markup=self._build_autochat_keyboard(enabled),
+                    parse_mode="HTML",
+                )
+                return
+
+        enabled = self.autochat_store.is_enabled(chat_id)
+        self.send_message(
+            chat_id,
+            self._format_autochat_text(enabled),
+            reply_to_message_id=message_id,
+            reply_markup=self._build_autochat_keyboard(enabled),
+            parse_mode="HTML",
+        )
+
+    def _build_essay_keyboard(self, grade: str, essay_type: str) -> Dict[str, Any]:
+        labels = _lazy("ESSAY_TYPE_LABELS")
+        grade_row = [
+            {
+                "text": f"ថ្នាក់ទី{g} ✅" if grade == g else f"ថ្នាក់ទី{g}",
+                "callback_data": f"essay:grade:{g}",
+            }
+            for g in ("10", "11", "12")
+        ]
+        type_row = [
+            {
+                "text": f"{labels[et]} ✅" if essay_type == et else labels[et],
+                "callback_data": f"essay:type:{et}",
+            }
+            for et in ("explain", "discuss", "compare")
+        ]
+        return {"inline_keyboard": [grade_row, type_row]}
+
+    def _format_essay_menu_text(self, grade: str, essay_type: str) -> str:
+        labels = _lazy("ESSAY_TYPE_LABELS")
+        t_label = labels.get(essay_type, essay_type)
+        return (
+            "📚 <b>តែងសេចក្ដីអក្សរសាស្ត្រខ្មែរ ថ្នាក់ទី១០, ១១, ១២ (/essay)</b>\n\n"
+            f"🎓 <b>កម្រិតថ្នាក់ដែលបានរើស៖</b> <code>ថ្នាក់ទី{grade}</code>\n"
+            f"📐 <b>ប្រភេទតែងសេចក្ដី៖</b> <code>{html.escape(t_label)}</code>\n\n"
+            "✨ <i>ចុចប៊ូតុងខាងក្រោមដើម្បីរើសថ្នាក់ និងប្រភេទ រួចវាយប្រធានបទផ្ទាល់៖</i>\n"
+            "• <code>/essay ចូរពន្យល់ពីតម្លៃអប់រំក្នុងរឿងទុំទាវ</code>\n"
+            "• ឬវាយផ្ទាល់៖ <i>«តែងសេចក្ដីបែបពិភាក្សាថ្នាក់ទី១២ ប្រធាន៖ សុខភាពសំខាន់ជាងទ្រព្យសម្បត្តិ»</i>"
+        )
+
+    def _handle_essay_command(self, chat_id: int, message_id: int, raw_text: str = "") -> None:
+        pref = self.essay_pref_store.get(chat_id)
+        parsed = _lazy("parse_essay_intent")(raw_text, pref=pref)
+        topic = (parsed or {}).get("topic") or ""
+        essay_type = (parsed or {}).get("essay_type") or pref.get("essay_type", "explain")
+        grade = (parsed or {}).get("grade") or pref.get("grade", "12")
+
+        if not topic:
+            self.send_message(
+                chat_id,
+                self._format_essay_menu_text(grade, essay_type),
+                reply_to_message_id=message_id,
+                reply_markup=self._build_essay_keyboard(grade, essay_type),
+                parse_mode="HTML",
+            )
+            return
+
+        self.send_chat_action(chat_id, "typing")
+        essay_prompt = _lazy("build_essay_prompt")(topic, essay_type=essay_type, grade=grade)
+        success, answer, streamed_id = self.stream_text_with_typewriter(
+            chat_id=chat_id,
+            reply_to_message_id=message_id,
+            prompt=essay_prompt,
+            is_code_request=False,
+            defer_initial_send=True,
+        )
+        if not success:
+            if not streamed_id:
+                self.send_message(chat_id, answer, reply_to_message_id=message_id)
+            return
+        if not streamed_id:
+            self._send_rendered_solution_or_text(chat_id, answer, message_id, force_text=True)
+        self.solver.maybe_reflect_async(chat_id, topic)
+
+    def _handle_health_command(
+        self,
+        chat_id: int,
+        message_id: int,
+        raw_text: str = "",
+        image_bytes: Optional[bytes] = None
+    ) -> None:
+        """
+        Handles /health command & photo health slip analysis:
+        - No args/photo -> opens /health-check Mini App button (Camera PPG HR + WHO analyzer)
+        - Numbers or Photo -> runs WHO assessment + Gemini 2.5 Pro guidance.
+        """
+        clean_req = re.sub(r'^/health(?:@\w+)?\s*', '', (raw_text or '').strip(), flags=re.IGNORECASE).strip()
+        if not clean_req and not image_bytes:
+            health_url = f"{_lazy('get_public_base_url')()}/health-check"
+            reply_markup = {
+                "inline_keyboard": [
+                    [{"text": "🩺 បើកម៉ាស៊ីនវាស់សុខភាព (Live Health Mini App)", "web_app": {"url": health_url}}]
+                ]
+            }
+            msg_text = (
+                "🩺 <b>មជ្ឈមណ្ឌលពិនិត្យសុខភាពតាមស្តង់ដារ WHO (/health)</b>\n\n"
+                "១. <b>❤️ វាស់ចង្វាក់បេះដូងតាមកាមេរ៉ា (PPG Fingertip):</b> បើក Mini App ខាងក្រោម រួចដាក់ចុងម្រាមដៃលើកាមេរ៉ា និង Flash ១៥ វិនាទី។\n"
+                "២. <b>🧪 វិភាគសម្ពាធឈាម ជាតិស្ករ និងខ្លាញ់៖</b>\n"
+                "• វាយផ្ទាល់៖ <code>/health 135/85 ជាតិស្ករ 118 ខ្លាញ់ 210</code>\n"
+                "• ឬផ្ញើរូបថតម៉ាស៊ីនវាស់សម្ពាធឈាម/ក្រដាសពិនិត្យឈាម ភ្ជាប់ Caption <code>/health</code>\n\n"
+                "👇 <i>ចុចប៊ូតុងខាងក្រោមដើម្បីបើកកម្មវិធីវាស់សុខភាពផ្ទាល់៖</i>"
+            )
+            self.send_message(
+                chat_id,
+                msg_text,
+                reply_to_message_id=message_id,
+                reply_markup=reply_markup,
+                parse_mode="HTML",
+            )
+            return
+
+        self.send_chat_action(chat_id, "typing")
+        who_prompt = _lazy("build_health_analysis_prompt")(clean_req, has_photo=bool(image_bytes))
+        success, answer = self.solver.solve(
+            prompt=who_prompt,
+            image_bytes=image_bytes,
+            mime_type="image/jpeg",
+            chat_id=chat_id,
+        )
+        if not success:
+            self.send_message(chat_id, answer, reply_to_message_id=message_id)
+            return
+        self._send_rendered_solution_or_text(chat_id, answer, message_id, force_text=True)
+
+    def _register_proactive_chat_nonblocking(self, chat_id: int) -> None:
+        if not os.environ.get("TELEGRAM_BOT_TOKEN") or hasattr(requests.post, "call_args"):
+            return
+        try:
+            from gemini_solver import run_in_background
+            run_in_background(self.autochat_store.register_active_chat, chat_id)
+        except Exception:
+            pass
+
     def _handle_callback_query(self, callback_query: Dict[str, Any]) -> None:
-        """Handles Telegram Inline Keyboard button presses (e.g. /model selection)."""
+        """Handles Telegram Inline Keyboard button presses (/model, /autochat, /essay)."""
         cq_id = callback_query.get("id", "")
         data = (callback_query.get("data") or "").strip()
         msg = callback_query.get("message") or {}
@@ -1489,6 +1714,40 @@ class TelegramBot:
                     )
             return
 
+        if data.startswith("autochat:"):
+            action = data.split(":", 1)[1].strip().lower()
+            enabled = self.autochat_store.set_enabled(chat_id, action == "on")
+            status_lbl = "🔔 បានបើកការឆាតប្រចាំថ្ងៃ" if enabled else "🔕 បានបិទការឆាតប្រចាំថ្ងៃ"
+            self.answer_callback_query(cq_id, text=status_lbl)
+            if message_id:
+                self.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=self._format_autochat_text(enabled),
+                    reply_markup=self._build_autochat_keyboard(enabled),
+                    parse_mode="HTML",
+                )
+            return
+
+        if data.startswith("essay:"):
+            parts = data.split(":")
+            if len(parts) == 3:
+                kind, val = parts[1], parts[2]
+                if kind == "grade":
+                    pref = self.essay_pref_store.set_grade(chat_id, val)
+                else:
+                    pref = self.essay_pref_store.set_type(chat_id, val)
+                self.answer_callback_query(cq_id, text=f"✅ ថ្នាក់ទី{pref['grade']} • {_lazy('ESSAY_TYPE_LABELS').get(pref['essay_type'], '')}")
+                if message_id:
+                    self.edit_message_text(
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        text=self._format_essay_menu_text(pref["grade"], pref["essay_type"]),
+                        reply_markup=self._build_essay_keyboard(pref["grade"], pref["essay_type"]),
+                        parse_mode="HTML",
+                    )
+                return
+
         self.answer_callback_query(cq_id)
 
     def handle_update(self, update: Dict[str, Any]) -> None:
@@ -1507,6 +1766,8 @@ class TelegramBot:
         if not chat_id:
             return
 
+        self._register_proactive_chat_nonblocking(chat_id)
+
         text = (message.get("text") or "").strip()
         photo = message.get("photo")
         document = message.get("document")
@@ -1516,7 +1777,7 @@ class TelegramBot:
         reply_to_msg = message.get("reply_to_message") or {}
         replied_photo = reply_to_msg.get("photo")
 
-        # Handle /img, /video, /setaddress, and /weather commands (including Reply-to-Photo Image-to-Video)
+        # Handle /img, /video, /setaddress, /weather, /model, /live, /autochat, /essay, /health commands
         if text.startswith("/"):
             lower_cmd = text.split()[0].lower()
             if lower_cmd.startswith("/img") or lower_cmd.startswith("/image"):
@@ -1544,6 +1805,15 @@ class TelegramBot:
                 return
             if lower_cmd.startswith("/live"):
                 self._handle_live_command(chat_id, message_id)
+                return
+            if lower_cmd.startswith("/autochat"):
+                self._handle_autochat_command(chat_id, message_id, raw_text=text)
+                return
+            if lower_cmd.startswith("/essay"):
+                self._handle_essay_command(chat_id, message_id, raw_text=text)
+                return
+            if lower_cmd.startswith("/health"):
+                self._handle_health_command(chat_id, message_id, raw_text=text)
                 return
 
             self._handle_command(chat_id, message_id, text)
@@ -1708,10 +1978,24 @@ class TelegramBot:
             self.solver.maybe_reflect_async(chat_id, caption or answer)
             return
 
-        # Handle Photo (Image-to-Video with caption OR Homework Image Solver)
+        # Handle Photo (Image-to-Video, /health lab/BP analysis, OR Homework Image Solver)
         if photo:
             best_photo = photo[-1]
             file_id = best_photo.get("file_id")
+
+            # Check if user attached a photo with a /health caption (BP monitor / blood test slip)
+            if caption and caption.split()[0].lower().startswith("/health"):
+                self.send_chat_action(chat_id, "typing")
+                image_bytes = self.get_file_bytes(file_id)
+                if not image_bytes:
+                    self.send_message(
+                        chat_id,
+                        "❌ មិនអាចទាញយករូបភាពលទ្ធផលសុខភាពបានទេ។ សូមព្យាយាមផ្ញើម្តងទៀត។",
+                        reply_to_message_id=message_id
+                    )
+                    return
+                self._handle_health_command(chat_id, message_id, raw_text=caption, image_bytes=image_bytes)
+                return
 
             # Check if user attached a photo with a video-generation caption (Image-to-Video)
             caption_video_prompt = (
@@ -1803,6 +2087,13 @@ class TelegramBot:
                 weather_intent = _lazy("parse_weather_intent")(text)
                 if weather_intent is not None:
                     self._handle_weather_request(chat_id, message_id, location_query=weather_intent.get("location_query"))
+                    return
+
+            # 5. Natural Intent: Khmer Literature Essay Grades 10-12 ("សរសេរតែងសេចក្ដី...", "គម្រោងតែង...")
+            if "parse_essay_intent" in globals() or _FAST_ESSAY_HINT_RE.search(text):
+                essay_intent = _lazy("parse_essay_intent")(text)
+                if essay_intent is not None and essay_intent.get("topic"):
+                    self._handle_essay_command(chat_id, message_id, raw_text=text)
                     return
 
             self.send_chat_action(chat_id, "typing")

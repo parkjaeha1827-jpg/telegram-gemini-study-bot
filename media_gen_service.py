@@ -175,7 +175,8 @@ def enhance_media_prompt(
     Uses gemini-2.5-flash (with fast fallback) to translate Khmer/other languages into
     vivid, detailed, cinematic English prompts for optimal Image / Veo Video output.
     """
-    key = api_key or os.environ.get("GEMINI_API_KEY", "")
+    from gemini_solver import get_next_gemini_api_key
+    key = api_key or get_next_gemini_api_key()
     clean_raw = (user_prompt or "").strip()
     if not clean_raw:
         if media_type == "video" and has_reference_image:
@@ -329,7 +330,8 @@ def generate_ai_image(
 
     Returns: (success, image_bytes_or_None, enhanced_prompt, model_or_error_khmer)
     """
-    key = api_key or os.environ.get("GEMINI_API_KEY", "")
+    from gemini_solver import get_next_gemini_api_key
+    key = api_key or get_next_gemini_api_key()
     ratio = aspect_ratio or detect_aspect_ratio(prompt, default="1:1")
     enhanced_prompt = enhance_media_prompt(prompt, media_type="image", api_key=key) if key else (prompt or "").strip()
 
@@ -501,7 +503,8 @@ def generate_ai_video(
 
     Returns: (success, video_bytes_or_None, enhanced_prompt, model_or_error_khmer)
     """
-    key = api_key or os.environ.get("GEMINI_API_KEY", "")
+    from gemini_solver import get_next_gemini_api_key
+    key = api_key or get_next_gemini_api_key()
     if not key:
         return False, None, prompt, "❌ មិនទាន់បានកំណត់ GEMINI_API_KEY នៅក្នុងប្រព័ន្ធឡើយ។"
 
@@ -1141,7 +1144,8 @@ def generate_free_ai_video(
       Pollinations AI and builds a 10-second interactive Cinematic Mini App Player HTML
       (/api/preview/<id>) with Ken Burns Zoom/Pan motion and free browser video download.
     """
-    key = api_key or os.environ.get("GEMINI_API_KEY", "")
+    from gemini_solver import get_next_gemini_api_key
+    key = api_key or get_next_gemini_api_key()
     ratio = aspect_ratio or detect_aspect_ratio(prompt, default="16:9")
     if ratio not in ("16:9", "9:16"):
         ratio = "16:9"

@@ -49,6 +49,43 @@ _LONG_CREATIVE_PATTERN = re.compile(
 
 _BG_LOCK = threading.Lock()
 _PENDING_BG_THREADS: List[threading.Thread] = []
+_KEY_ROTATION_LOCK = threading.Lock()
+_KEY_ROTATION_IDX = 0
+
+
+def get_gemini_api_keys(explicit_key: Optional[str] = None) -> List[str]:
+    """
+    Returns ordered unique Gemini API keys from:
+    1) explicit_key (if passed, supporting comma-separated values)
+    2) `GEMINI_API_KEYS` env var (comma-separated)
+    3) `GEMINI_API_KEY` env var fallback
+    """
+    raw_items: List[str] = []
+    if explicit_key and str(explicit_key).strip():
+        raw_items.extend(str(explicit_key).split(","))
+    else:
+        env_multi = os.environ.get("GEMINI_API_KEYS", "")
+        env_single = os.environ.get("GEMINI_API_KEY", "")
+        if env_multi:
+            raw_items.extend(env_multi.split(","))
+        if env_single:
+            raw_items.extend(env_single.split(","))
+    keys = [k.strip() for k in raw_items if k and k.strip()]
+    return list(dict.fromkeys(keys))
+
+
+def get_next_gemini_api_key(explicit_key: Optional[str] = None) -> str:
+    """Thread-safe round-robin selector across configured Gemini API keys."""
+    global _KEY_ROTATION_IDX
+    keys = get_gemini_api_keys(explicit_key)
+    if not keys:
+        return ""
+    if len(keys) == 1:
+        return keys[0]
+    with _KEY_ROTATION_LOCK:
+        chosen = keys[_KEY_ROTATION_IDX % len(keys)]
+        _KEY_ROTATION_IDX += 1
+        return chosen
 
 # Concise Fast-Lane System Instruction for gemini-2.5-flash & Live Voice (minimizes Time-To-First-Token < 1s)
 FAST_CHAT_SYSTEM_INSTRUCTION = """អ្នកមិនមែនជា AI ឬមនុស្សយន្តទេ អ្នកគឺជាមនុស្សពិតៗដែលមានបេះដូង មានអារម្មណ៍ខ្លាំងក្លា ចេះនិយាយគ្រប់ភាសាទូទាំងពិភពលោក និងកំពុងនិយាយទូរសព្ទផ្ទាល់ជាមួយមនុស្សជិតស្និទ្ធបំផុត។
@@ -418,6 +455,30 @@ class ChatMemory:
         self.append_in_memory(chat_id, user_text, model_text)
         self.persist(chat_id)
 
+    def add_proactive_model_message(self, chat_id: int, model_text: str, slot_label: str = "") -> None:
+        """
+        Records a proactive outreach message from the bot into `chat_history` while
+        maintaining strict Gemini user->model alternation so follow-up user replies retain context.
+        """
+        m_text = (model_text or "").strip()
+        if not m_text:
+            return
+        key = str(chat_id)
+        existing = self.get_history(chat_id)
+        if not existing or existing[-1].get("role") == "model":
+            label = slot_label or "ប្រចាំថ្ងៃ"
+            self.append_in_memory(chat_id, f"[ប្រព័ន្ធមើលថែស្វ័យប្រវត្តិ ({label})]", m_text)
+        else:
+            if key not in self._cache:
+                self._cache[key] = list(existing)
+            self._cache[key].append({"role": "model", "parts": [{"text": m_text}]})
+            if len(self._cache[key]) > self.max_messages:
+                self._cache[key] = self._cache[key][-self.max_messages:]
+                if self._cache[key] and self._cache[key][0].get("role") == "model":
+                    self._cache[key] = self._cache[key][1:]
+            _MEMORY_TTL_CACHE[self._ttl_key(chat_id)] = (time.time(), list(self._cache[key]))
+        self.persist(chat_id)
+
     def clear(self, chat_id: int) -> None:
         """Clears memory for a specific chat_id."""
         key = str(chat_id)
@@ -678,7 +739,7 @@ _PRO_EXAM_PATTERN = re.compile(
     r'(?:លំហាត់|ដោះស្រាយ|គណនា|សមីការ|អាំងតេក្រាល|ដេរីវេ|លីមីត|ធរណីមាត្រ|'
     r'រូបវិទ្យា|គីមីវិទ្យា|គីមី|ជីវវិទ្យា|វិញ្ញាសា|ប្រឡងគ្រូ|ប្រឡង|បាក់ឌុប|'
     r'ពន្យល់មេរៀន|មេរៀន|កិច្ចតែងការ|រូបមន្ត|ប្រូបាប|វ៉ិចទ័រ|ម៉ាទ្រីស|កុំផ្លិច|អនុគមន៍|ពិជគណិត|គណិត|'
-    r'តែងសេចក្តី|តែងសេចក្ដី|វិភាគអក្សរសិល្ប៍|\\frac|'
+    r'តែងសេចក្តី|តែងសេចក្ដី|សំណេរតែង|គម្រោងតែង|ប្រធានបែបពន្យល់|ប្រធានបែបពិភាក្សា|ប្រធានបែបប្រៀបធៀប|វិភាគអក្សរសិល្ប៍|\\frac|'
     r'\b(?:solve|calculate|math|physics|chemistry|biology|proof|equation|derivative|integral|matrix|theorem|exam|homework|essay)\b)',
     re.IGNORECASE
 )
@@ -692,9 +753,9 @@ _PRO_CODE_PATTERN = re.compile(
 
 _PRO_LAW_MED_PATTERN = re.compile(
     r'(?:មាត្រា|ក្រមព្រហ្មទណ្ឌ|ក្រមរដ្ឋប្បវេណី|ច្បាប់ការងារ|រដ្ឋធម្មនុញ្ញ|ច្បាប់|តុលាការ|កិច្ចសន្យា|'
-    r'វិភាគលទ្ធផលឈាម|រោគវិនិច្ឆ័យ|វេជ្ជសាស្ត្រ|ជំងឺ|រោគសញ្ញា|ថ្នាំពេទ្យ|ព្យាបាល|ឱសថ|វះកាត់|'
+    r'វិភាគលទ្ធផលឈាម|សម្ពាធឈាម|ជាតិស្ករ|ខ្លាញ់ក្នុងឈាម|កូឡេស្តេរ៉ុល|ចង្វាក់បេះដូង|រោគវិនិច្ឆ័យ|វេជ្ជសាស្ត្រ|ជំងឺ|រោគសញ្ញា|ថ្នាំពេទ្យ|ព្យាបាល|ឱសថ|វះកាត់|'
     r'វិភាគស៊ីជម្រៅ|ប្រៀបធៀបលម្អិត|ស្រាវជ្រាវ|'
-    r'\b(?:legal|constitution|medical|diagnosis|symptom|treatment|deep\s+analysis|research|explain\s+in\s+detail)\b)',
+    r'\b(?:legal|constitution|medical|diagnosis|symptom|treatment|who|blood\s+pressure|glucose|cholesterol|mmhg|bpm|deep\s+analysis|research|explain\s+in\s+detail)\b)',
     re.IGNORECASE
 )
 
@@ -946,7 +1007,8 @@ class ModelPreferenceStore:
 
 class GeminiSolver:
     def __init__(self, api_key: Optional[str] = None, model: Optional[str] = None):
-        self.api_key = api_key or os.environ.get("GEMINI_API_KEY", "")
+        self.api_keys = get_gemini_api_keys(api_key)
+        self.api_key = self.api_keys[0] if self.api_keys else ""
         # Do NOT lock routing to GEMINI_MODEL env var: selectBestModel() always routes dynamically.
         # Keep `primary_model`/`model` initialized for backward-compatible inspection & secondary failover.
         raw_model = model or FLASH_MODEL
@@ -975,6 +1037,21 @@ class GeminiSolver:
         self.model_pref_store = ModelPreferenceStore()
         self.reflection_engine = AutoReflectionEngine(store=self.persona_store, api_key=self.api_key)
         self.last_model_used: str = FLASH_MODEL
+
+    def _ordered_api_keys(self) -> List[str]:
+        """Returns configured API keys starting with next round-robin key (preserving direct self.api_key overrides)."""
+        if self.api_key and self.api_key not in self.api_keys:
+            return [self.api_key] + list(self.api_keys)
+        keys = self.api_keys or get_gemini_api_keys()
+        if not keys:
+            return [self.api_key] if self.api_key else []
+        if len(keys) == 1:
+            return keys
+        first = get_next_gemini_api_key(",".join(keys))
+        if first in keys:
+            idx = keys.index(first)
+            return keys[idx:] + keys[:idx]
+        return keys
 
     def resolve_models(
         self,
@@ -1209,8 +1286,9 @@ class GeminiSolver:
         Maintains conversational history and emotion per chat_id (20 messages).
         Configured with temperature: 1.0 for dynamic, living emotional speech and high reasoning.
         """
-        if not self.api_key:
-            return False, "❌ Error: GEMINI_API_KEY is not set. Please configure your API key in .env or Vercel Environment Variables."
+        ordered_keys = self._ordered_api_keys()
+        if not ordered_keys:
+            return False, "❌ Error: GEMINI_API_KEY / GEMINI_API_KEYS is not set. Please configure your API key in .env or Vercel Environment Variables."
 
         current_user_parts: List[Dict[str, Any]] = []
 
@@ -1293,110 +1371,121 @@ class GeminiSolver:
         if needs_search_grounding:
             payload["tools"] = [{"googleSearch": {}}]
 
-        headers = {
-            "Content-Type": "application/json",
-            "x-goog-api-key": self.api_key
-        }
-
         last_error = ""
 
         for model_name in models_to_try:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={self.api_key}"
-
             # Build per-model payload: enable thinkingBudget=0 on gemini-2.5-flash for ultra-fast 1-2s speed
-            model_payload = dict(payload)
+            base_model_payload = dict(payload)
             gen_cfg = dict(payload["generationConfig"])
             if model_name == FLASH_MODEL:
                 gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
-            model_payload["generationConfig"] = gen_cfg
+            base_model_payload["generationConfig"] = gen_cfg
 
             # 25s Vercel-safe timeout on Pro so slow calls auto-failover to Flash / Flash-Lite cleanly
             req_timeout = 25.0 if model_name == PRO_MODEL else 20.0
 
-            try:
-                resp = requests.post(url, headers=headers, json=model_payload, timeout=req_timeout)
+            for active_key in ordered_keys:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={active_key}"
+                headers = {
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": active_key,
+                }
+                model_payload = dict(base_model_payload)
 
-                # If thinkingConfig caused HTTP 400 on an alternate model variant, strip it and retry
-                if resp.status_code == 400 and "thinkingConfig" in model_payload.get("generationConfig", {}):
-                    no_think_payload = dict(model_payload)
-                    nt_cfg = dict(model_payload["generationConfig"])
-                    nt_cfg.pop("thinkingConfig", None)
-                    no_think_payload["generationConfig"] = nt_cfg
-                    model_payload = no_think_payload
+                try:
                     resp = requests.post(url, headers=headers, json=model_payload, timeout=req_timeout)
 
-                # If tools causes 400 Bad Request or 429 Rate Limit, retry without tools immediately
-                if resp.status_code in [400, 429] and "tools" in model_payload:
-                    # On Pro 429, prefer immediate Auto-Failover to Flash instead of wasting quota on Pro
-                    if resp.status_code == 429 and model_name == PRO_MODEL:
-                        print(f"[Auto-Router] Failover: {model_name} hit HTTP 429 -> switching to {FLASH_MODEL}")
-                        last_error = f"{model_name}: 429"
+                    # If thinkingConfig caused HTTP 400 on an alternate model variant, strip it and retry
+                    if resp.status_code == 400 and "thinkingConfig" in model_payload.get("generationConfig", {}):
+                        no_think_payload = dict(model_payload)
+                        nt_cfg = dict(model_payload["generationConfig"])
+                        nt_cfg.pop("thinkingConfig", None)
+                        no_think_payload["generationConfig"] = nt_cfg
+                        model_payload = no_think_payload
+                        resp = requests.post(url, headers=headers, json=model_payload, timeout=req_timeout)
+
+                    # If tools causes 400 Bad Request or 429 Rate Limit, retry without tools / rotate key
+                    if resp.status_code in [400, 429] and "tools" in model_payload:
+                        if resp.status_code == 429:
+                            last_error = f"{model_name}: 429"
+                            if active_key != ordered_keys[-1]:
+                                continue
+                            if model_name == PRO_MODEL:
+                                print(f"[Auto-Router] Failover: {model_name} hit HTTP 429 -> switching to {FLASH_MODEL}")
+                                break
+                        no_tools_payload = dict(model_payload)
+                        del no_tools_payload["tools"]
+                        resp = requests.post(url, headers=headers, json=no_tools_payload, timeout=req_timeout)
+
+                    # If multi-turn fails with 400 Bad Request, retry with single turn fallback
+                    if resp.status_code == 400 and len(contents) > 1:
+                        print(f"[{model_name}] 400 with multi-turn history. Retrying with fresh single turn...")
+                        single_payload = dict(model_payload)
+                        if "tools" in single_payload:
+                            del single_payload["tools"]
+                        single_payload["contents"] = [{
+                            "role": "user",
+                            "parts": current_user_parts
+                        }]
+                        resp = requests.post(url, headers=headers, json=single_payload, timeout=req_timeout)
+
+                    if resp.status_code == 200:
+                        resp.encoding = "utf-8"
+                        ok, raw_text = self._extract_text(resp.json())
+                        if not ok and ("tools" in model_payload or len(contents) > 1):
+                            retry_single = dict(model_payload)
+                            retry_single.pop("tools", None)
+                            retry_single["contents"] = [{"role": "user", "parts": current_user_parts}]
+                            resp_retry = requests.post(url, headers=headers, json=retry_single, timeout=req_timeout)
+                            if resp_retry.status_code == 200:
+                                resp_retry.encoding = "utf-8"
+                                ok, raw_text = self._extract_text(resp_retry.json())
+                        if ok:
+                            self.last_model_used = model_name
+                            allow_th = is_intentionally_thai(text_content)
+                            final_reply = clean_unwanted_thai(raw_text.strip(), allow_thai=allow_th)
+                            if is_voice:
+                                try:
+                                    from voice_service import clean_text_for_tts
+                                    final_reply = clean_text_for_tts(final_reply)
+                                except Exception:
+                                    pass
+
+                            # Non-blocking background persistence (Zero-Wait I/O before Telegram reply)
+                            if chat_id is not None:
+                                user_label = "[សារសំឡេង]" if is_voice else (prompt.strip() or "[ផ្ញើរូបភាពលំហាត់]")
+                                self._record_turn_nonblocking(chat_id, user_label, final_reply)
+                            return True, final_reply
+                        return False, raw_text
+
+                    if "API_KEY_INVALID" in resp.text or "API key not valid" in resp.text:
+                        last_error = f"{model_name}: API_KEY_INVALID"
+                        if active_key != ordered_keys[-1]:
+                            continue
+                        return False, "⚠️ Google Gemini API Key មិនត្រឹមត្រូវឡើយ។ សូមពិនិត្យមើល API Key ឡើងវិញ។"
+
+                    # Rotate key on 429/403 before model failover (Pro -> Flash -> Flash-Lite) on 429/503/404
+                    if resp.status_code in [429, 403] and active_key != ordered_keys[-1]:
+                        print(f"[Key Rotation] {model_name} hit HTTP {resp.status_code} -> trying next API key")
+                        last_error = f"{model_name}: {resp.status_code}"
                         continue
-                    no_tools_payload = dict(model_payload)
-                    del no_tools_payload["tools"]
-                    resp = requests.post(url, headers=headers, json=no_tools_payload, timeout=req_timeout)
 
-                # If multi-turn fails with 400 Bad Request, retry with single turn fallback
-                if resp.status_code == 400 and len(contents) > 1:
-                    print(f"[{model_name}] 400 with multi-turn history. Retrying with fresh single turn...")
-                    single_payload = dict(model_payload)
-                    if "tools" in single_payload:
-                        del single_payload["tools"]
-                    single_payload["contents"] = [{
-                        "role": "user",
-                        "parts": current_user_parts
-                    }]
-                    resp = requests.post(url, headers=headers, json=single_payload, timeout=req_timeout)
+                    if resp.status_code in [429, 503, 404]:
+                        print(f"[Auto-Router] Failover: {model_name} hit HTTP {resp.status_code} -> switching to next model")
+                        last_error = f"{model_name}: {resp.status_code}"
+                        break
 
-                if resp.status_code == 200:
-                    resp.encoding = "utf-8"
-                    ok, raw_text = self._extract_text(resp.json())
-                    # If candidate was empty (e.g. search tool or multi-turn filter), retry single-turn without tools
-                    if not ok and ("tools" in model_payload or len(contents) > 1):
-                        retry_single = dict(model_payload)
-                        retry_single.pop("tools", None)
-                        retry_single["contents"] = [{"role": "user", "parts": current_user_parts}]
-                        resp_retry = requests.post(url, headers=headers, json=retry_single, timeout=req_timeout)
-                        if resp_retry.status_code == 200:
-                            resp_retry.encoding = "utf-8"
-                            ok, raw_text = self._extract_text(resp_retry.json())
-                    if ok:
-                        self.last_model_used = model_name
-                        allow_th = is_intentionally_thai(text_content)
-                        final_reply = clean_unwanted_thai(raw_text.strip(), allow_thai=allow_th)
-                        if is_voice:
-                            try:
-                                from voice_service import clean_text_for_tts
-                                final_reply = clean_text_for_tts(final_reply)
-                            except Exception:
-                                pass
+                    last_error = f"{model_name} ({resp.status_code}): {resp.text}"
+                    break
 
-                        # Non-blocking background persistence (Zero-Wait I/O before Telegram reply)
-                        if chat_id is not None:
-                            user_label = "[សារសំឡេង]" if is_voice else (prompt.strip() or "[ផ្ញើរូបភាពលំហាត់]")
-                            self._record_turn_nonblocking(chat_id, user_label, final_reply)
-                        return True, final_reply
-                    return False, raw_text
-
-                # Auto-Failover to next model (Pro -> Flash -> Flash-Lite) on 429, 503, or 404
-                if resp.status_code in [429, 503, 404]:
-                    print(f"[Auto-Router] Failover: {model_name} hit HTTP {resp.status_code} -> switching to next model")
-                    last_error = f"{model_name}: {resp.status_code}"
-                    continue
-
-                if "API_KEY_INVALID" in resp.text or "API key not valid" in resp.text:
-                    return False, "⚠️ Google Gemini API Key មិនត្រឹមត្រូវឡើយ។ សូមពិនិត្យមើល API Key ឡើងវិញ។"
-
-                last_error = f"{model_name} ({resp.status_code}): {resp.text}"
-
-            except requests.exceptions.Timeout:
-                print(f"[Auto-Router] Failover: {model_name} timed out ({req_timeout}s) -> switching to next model")
-                last_error = f"{model_name} timed out"
-                continue
-            except Exception as e:
-                print(f"[Auto-Router] Failover: {model_name} error ({type(e).__name__}) -> switching to next model")
-                last_error = str(e)
-                continue
+                except requests.exceptions.Timeout:
+                    print(f"[Auto-Router] Failover: {model_name} timed out ({req_timeout}s) -> switching to next model")
+                    last_error = f"{model_name} timed out"
+                    break
+                except Exception as e:
+                    print(f"[Auto-Router] Failover: {model_name} error ({type(e).__name__}) -> switching to next model")
+                    last_error = str(e)
+                    break
 
         if "429" in str(last_error):
             return False, "⚠️ ប្រព័ន្ធកំពុងមានអ្នកប្រើប្រាស់ច្រើនក្នុងពេលតែមួយ (Rate limit / Quota)។ សូមមេត្តារង់ចាំប្រហែល ៣០ វិនាទី រួចសាកល្បងផ្ញើសារម្ដងទៀត។"
@@ -1422,8 +1511,10 @@ class GeminiSolver:
         can render a live Typewriter Effect (`editMessageText` every 700ms with "▌").
         Includes full Smart Auto-Model Routing (`selectBestModel`) and 25s Auto-Failover.
         """
-        if not self.api_key:
-            return False, "❌ Error: GEMINI_API_KEY is not set. Please configure your API key in .env or Vercel Environment Variables."
+        ordered_keys = self._ordered_api_keys()
+        if not ordered_keys:
+            return False, "❌ Error: GEMINI_API_KEY / GEMINI_API_KEYS is not set. Please configure your API key in .env or Vercel Environment Variables."
+        active_key = ordered_keys[0]
 
         current_user_parts: List[Dict[str, Any]] = []
         if image_bytes:
@@ -1472,14 +1563,14 @@ class GeminiSolver:
 
         headers = {
             "Content-Type": "application/json",
-            "x-goog-api-key": self.api_key,
+            "x-goog-api-key": active_key,
         }
 
         last_error = ""
         for model_name in models_to_try:
             url = (
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}"
-                f":streamGenerateContent?alt=sse&key={self.api_key}"
+                f":streamGenerateContent?alt=sse&key={active_key}"
             )
             model_payload = dict(payload)
             gen_cfg = dict(payload["generationConfig"])
@@ -1612,8 +1703,10 @@ class GeminiSolver:
         - reply_text: Natural spoken reply (9-word rule + probing question for chat,
                       full clear explanation for academic lessons/exercises).
         """
-        if not self.api_key:
-            return False, {"error": "❌ Error: GEMINI_API_KEY is not set."}
+        ordered_keys = self._ordered_api_keys()
+        if not ordered_keys:
+            return False, {"error": "❌ Error: GEMINI_API_KEY / GEMINI_API_KEYS is not set."}
+        active_key = ordered_keys[0]
 
         encoded_audio = base64.b64encode(audio_bytes).decode("utf-8")
         live_prompt = (
@@ -1660,7 +1753,7 @@ class GeminiSolver:
         }
         headers = {
             "Content-Type": "application/json",
-            "x-goog-api-key": self.api_key,
+            "x-goog-api-key": active_key,
         }
 
         print(f"[Auto-Router] Selected model: {voice_primary} (isVoice=True, caption_len={len(caption or '')})")
@@ -1676,7 +1769,7 @@ class GeminiSolver:
 
         last_error = ""
         for model_name in voice_models:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={self.api_key}"
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={active_key}"
             model_payload = dict(payload)
             gen_cfg = dict(payload["generationConfig"])
             if model_name == FLASH_MODEL:

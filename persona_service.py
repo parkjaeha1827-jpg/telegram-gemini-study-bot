@@ -453,8 +453,9 @@ class AutoReflectionEngine:
     """
 
     def __init__(self, store: Optional[EvolvingPersonaStore] = None, api_key: Optional[str] = None):
+        from gemini_solver import get_next_gemini_api_key
         self.store = store or EvolvingPersonaStore()
-        self.api_key = api_key or os.environ.get("GEMINI_API_KEY", "")
+        self.api_key = api_key or get_next_gemini_api_key()
 
     def reflect_and_update(
         self,
@@ -466,7 +467,8 @@ class AutoReflectionEngine:
         Runs Auto-Reflection on recent turns (up to last 10 messages) and updates Evolving Persona in DB.
         Returns the updated persona dict, or None if reflection could not run.
         """
-        key = api_key or self.api_key or os.environ.get("GEMINI_API_KEY", "")
+        from gemini_solver import get_next_gemini_api_key
+        key = api_key or self.api_key or get_next_gemini_api_key()
         if not key or not recent_history:
             return None
 
