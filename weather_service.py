@@ -34,14 +34,17 @@ import urllib.parse
 from typing import Optional, Dict, Any, Tuple, List
 import requests
 
-# 30-Minute In-Memory Weather Cache (avoids 1-2s Open-Meteo HTTP call on repeated queries)
+# 30-Minute In-Memory Weather & Home Location TTL Cache (avoids repeated API / Disk / DB calls)
 WEATHER_CACHE_TTL_SEC = 30 * 60  # 1800 seconds (30 minutes)
+HOME_LOC_CACHE_TTL_SEC = 30 * 60  # 1800 seconds (30 minutes)
 _WEATHER_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_HOME_LOC_TTL_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
 
 def clear_weather_cache() -> None:
     """Clears the in-memory 30-minute Open-Meteo weather cache."""
     _WEATHER_CACHE.clear()
+    _HOME_LOC_TTL_CACHE.clear()
 
 
 def _weather_cache_key(lat: float, lon: float) -> str:
@@ -467,23 +470,34 @@ class HomeLocationStore:
             print(f"[HomeLocation Firestore Write Warning] {e}")
             return False
 
+    def _ttl_key(self, chat_id: int) -> str:
+        return f"{os.path.abspath(self.storage_path)}:{chat_id}"
+
     def get_home_location(self, chat_id: int) -> Optional[Dict[str, Any]]:
-        """Loads user's saved `home_location` from cache, KV, or Firestore."""
+        """Loads user's saved `home_location` from 30-min TTL RAM cache, instance cache, KV, or Firestore."""
         key = str(chat_id)
+        t_key = self._ttl_key(chat_id)
+        if t_key in _HOME_LOC_TTL_CACHE:
+            ts, cached_loc = _HOME_LOC_TTL_CACHE[t_key]
+            if (time.time() - ts) < HOME_LOC_CACHE_TTL_SEC:
+                return dict(cached_loc)
+
         if key in self._cache:
             norm = self._normalize_location(self._cache[key])
             if norm:
+                _HOME_LOC_TTL_CACHE[t_key] = (time.time(), dict(norm))
                 return norm
 
         remote = self._kv_get(chat_id) or self._firestore_get(chat_id)
         if remote:
             self._cache[key] = {"home_location": remote}
+            _HOME_LOC_TTL_CACHE[t_key] = (time.time(), dict(remote))
             self._save_local_all()
             return remote
         return None
 
     def save_home_location(self, chat_id: int, lat: float, lon: float, formatted_address: str) -> Dict[str, Any]:
-        """Persists user's `home_location` across cache, local JSON, Vercel KV, and Firestore."""
+        """Persists user's `home_location` across 30-min TTL RAM cache, local JSON, Vercel KV, and Firestore."""
         loc = {
             "lat": round(float(lat), 6),
             "lon": round(float(lon), 6),
@@ -491,6 +505,7 @@ class HomeLocationStore:
             "updated_at": _get_cambodia_now().strftime("%Y-%m-%d %H:%M:%S"),
         }
         self._cache[str(chat_id)] = {"home_location": loc}
+        _HOME_LOC_TTL_CACHE[self._ttl_key(chat_id)] = (time.time(), dict(loc))
         self._save_local_all()
         self._kv_set(chat_id, loc)
         self._firestore_set(chat_id, loc)

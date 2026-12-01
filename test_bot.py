@@ -2352,6 +2352,204 @@ def test_auto_language_mirroring_and_multilang_tts():
     print("✓ Auto Language Mirroring, 8-Language Opposite-Gender Edge TTS & UTF-8 Safety passed.")
 
 
+def test_fullstack_ultra_fast_optimization():
+    print("Testing Full-Stack Ultra-Fast Optimization (Cold Start, SIN1, Caches, Parallel IO, Deferred Stream, SSE)...")
+    import io
+    import subprocess
+    from unittest.mock import MagicMock, patch
+    import api.index as api_index
+    import bot_core
+    import live_service
+    import weather_service
+    from gemini_solver import (
+        GeminiSolver,
+        FAST_HISTORY_LIMIT,
+        flush_background_tasks,
+        _MEMORY_TTL_CACHE,
+        _MODEL_PREF_TTL_CACHE,
+    )
+
+    # 1. Verify vercel.json targets Singapore (sin1) & /api/chat-stream rewrite
+    vercel_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vercel.json")
+    with open(vercel_path, "r", encoding="utf-8") as vf:
+        vcfg = json.load(vf)
+    assert vcfg.get("regions") == ["sin1"], vcfg
+    rewrites = vcfg.get("rewrites") or []
+    assert any(
+        r.get("source") == "/api/chat-stream" and r.get("destination") == "/api/index?route=chat-stream"
+        for r in rewrites
+    ), rewrites
+
+    # 2. Verify fresh cold-start of api.index + bot_core + casual chat does NOT import heavy libs
+    cold_script = (
+        "import sys, api.index, bot_core\n"
+        "bot = bot_core.TelegramBot(token='t')\n"
+        "bot.send_message = lambda *a, **kw: True\n"
+        "bot.solver.solve = lambda **kw: (True, 'អរគុណ!')\n"
+        "bot.solver.maybe_reflect_async = lambda *a, **kw: None\n"
+        "bot.handle_update({'message': {'chat': {'id': 7711}, 'message_id': 1, 'text': 'សួស្តី'}})\n"
+        "heavy = [m for m in ('PIL','edge_tts','pytubefix','renderer','voice_service','video_service','preview_service','media_gen_service','weather_service','live_service') if m in sys.modules]\n"
+        "assert not heavy, f'Unexpected heavy imports: {heavy}'\n"
+        "print('COLD_START_OK')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", cold_script],
+        cwd=os.path.dirname(os.path.abspath(__file__)),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "COLD_START_OK" in proc.stdout
+
+    # Helper to execute api.index.handler against raw HTTP bytes
+    class _BytesSocket:
+        def __init__(self, raw_req: bytes):
+            self._rfile = io.BytesIO(raw_req)
+            self.wfile = io.BytesIO()
+
+        def makefile(self, mode: str, *args, **kwargs):
+            if "r" in mode:
+                return self._rfile
+            return self.wfile
+
+        def sendall(self, data: bytes):
+            self.wfile.write(data)
+
+        def close(self):
+            pass
+
+    def _run_http(raw_req: bytes) -> str:
+        sock = _BytesSocket(raw_req)
+        api_index.handler(sock, ("127.0.0.1", 12345), None)
+        return sock.wfile.getvalue().decode("utf-8", errors="replace")
+
+    # 3. Verify GET / region=sin1 & GET /live Cache-Control + <head> pre-fetch
+    resp_root = _run_http(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    assert "200 OK" in resp_root and '"region": "sin1"' in resp_root
+
+    resp_live = _run_http(b"GET /live HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    assert "200 OK" in resp_live
+    assert "public, max-age=3600, stale-while-revalidate=86400" in resp_live
+    assert "window.__LIVE_TOKEN_PROMISE__" in resp_live
+    live_html = live_service.get_gemini_live_html()
+    head_part = live_html.split("</head>", 1)[0]
+    assert "window.__LIVE_TOKEN_PROMISE__" in head_part
+    assert "/api/live-token" in head_part
+
+    # 4. Verify POST /api/chat-stream SSE UTF-8 streaming
+    mock_sse = MagicMock()
+    mock_sse.status_code = 200
+    mock_sse.iter_lines.return_value = [
+        'data: {"candidates":[{"content":{"parts":[{"text":"សួស្តី"}]}}]}',
+        'data: {"candidates":[{"content":{"parts":[{"text":" បង!"}]}}]}',
+    ]
+    sse_payload = json.dumps({"prompt": "សួស្តី", "chat_id": 9901}, ensure_ascii=False).encode("utf-8")
+    sse_req = (
+        f"POST /api/chat-stream HTTP/1.1\r\n"
+        f"Host: localhost\r\n"
+        f"Content-Type: application/json\r\n"
+        f"Content-Length: {len(sse_payload)}\r\n\r\n"
+    ).encode("utf-8") + sse_payload
+    with patch("requests.post", return_value=mock_sse):
+        resp_sse = _run_http(sse_req)
+    assert "200 OK" in resp_sse
+    assert "text/event-stream; charset=utf-8" in resp_sse
+    assert "សួស្តី បង!" in resp_sse
+    assert "data: [DONE]" in resp_sse
+
+    # 5. Verify FAST_HISTORY_LIMIT == 6, compact maxOutputTokens=512, parallel context, & non-blocking persistence
+    assert FAST_HISTORY_LIMIT == 6
+    _MEMORY_TTL_CACHE.clear()
+    _MODEL_PREF_TTL_CACHE.clear()
+    solver = GeminiSolver(api_key="fake_key")
+    chat_id = 9902
+    solver.memory.clear(chat_id)
+    for idx in range(5):
+        solver.memory.append_in_memory(chat_id, f"Q{idx}", f"A{idx}")  # 10 messages total
+
+    mode, hist, persona_block = solver._load_all_context_parallel(chat_id)
+    assert mode in ("auto", "flash", "pro")
+    assert len(hist) == 10
+
+    mock_fast_ok = MagicMock()
+    mock_fast_ok.status_code = 200
+    mock_fast_ok.json.return_value = {
+        "candidates": [{"content": {"parts": [{"text": "ហ៊ើយ និយាយលឿនណាស់!"}]}}]
+    }
+    with patch("requests.post", return_value=mock_fast_ok) as mock_fast_post:
+        ok_f, ans_f = solver.solve("សួស្តី", chat_id=chat_id, is_code_request=False)
+        assert ok_f is True
+        assert "លឿន" in ans_f
+        posted = mock_fast_post.call_args.kwargs["json"]
+        # 6 recent history messages + 1 new user prompt = 7 contents max
+        assert len(posted["contents"]) == 7, len(posted["contents"])
+        assert posted["generationConfig"]["maxOutputTokens"] == 512
+        assert posted["generationConfig"]["thinkingConfig"]["thinkingBudget"] == 0
+
+    # Background non-blocking turn write -> instant RAM + async persist + flush
+    solver.memory.clear(chat_id)
+    with patch("requests.post", return_value=mock_fast_ok):
+        solver._record_turn_nonblocking(chat_id, "សួរភ្លាម", "ឆ្លើយភ្លាម", force_bg=True)
+        # RAM is updated instantaneously with 0ms wait
+        immediate_hist = solver.memory.get_history(chat_id)
+        assert len(immediate_hist) == 2
+        flush_background_tasks(timeout=2.5)
+
+    # 6. Verify HomeLocationStore 30-min TTL cache avoids repeated file/KV reads across instances
+    weather_service.clear_weather_cache()
+    loc_store = weather_service.HomeLocationStore()
+    loc_store.save_home_location(9903, 11.5564, 104.9282, "ភ្នំពេញ")
+    loc_store2 = weather_service.HomeLocationStore()
+    with patch.object(loc_store2, "_kv_get", side_effect=AssertionError("Should hit TTL cache")):
+        cached_loc = loc_store2.get_home_location(9903)
+        assert cached_loc and cached_loc["formatted_address"] == "ភ្នំពេញ"
+
+    # 7. Verify defer_initial_send=True on long essays (no empty "▌" message before chunk 1)
+    bot = bot_core.TelegramBot(token="test_tok")
+    sent_payloads = []
+    edited_payloads = []
+
+    def _side_effect_stream(*args, **kwargs):
+        url = args[0] if args else kwargs.get("url", "")
+        if "streamGenerateContent" in url:
+            r = MagicMock()
+            r.status_code = 200
+            r.iter_lines.return_value = [
+                'data: {"candidates":[{"content":{"parts":[{"text":"សេចក្ដីផ្ដើម៖ គុណមាតាបិតាធំធេងណាស់"}]}}]}',
+                'data: {"candidates":[{"content":{"parts":[{"text":" មិនអាចកាត់ថ្លៃបានឡើយ។"}]}}]}',
+            ]
+            return r
+        if "sendMessage" in url:
+            sent_payloads.append(kwargs.get("json", {}).get("text", ""))
+            r = MagicMock()
+            r.status_code = 200
+            r.json.return_value = {"ok": True, "result": {"message_id": 555}}
+            return r
+        if "editMessageText" in url:
+            edited_payloads.append(kwargs.get("json", {}).get("text", ""))
+            r = MagicMock()
+            r.status_code = 200
+            return r
+        r = MagicMock()
+        r.status_code = 200
+        return r
+
+    with patch("requests.post", side_effect=_side_effect_stream):
+        bot.handle_update({
+            "message": {
+                "chat": {"id": 9904},
+                "message_id": 10,
+                "text": "សូមជួយសរសេរតែងសេចក្ដីអំពីគុណមាតាបិតា"
+            }
+        })
+    assert sent_payloads, "Expected Chunk 1 message to be sent"
+    assert sent_payloads[0] != "▌", f"Lonely cursor bubble detected: {sent_payloads}"
+    assert "សេចក្ដីផ្ដើម" in sent_payloads[0]
+    assert edited_payloads and not edited_payloads[-1].endswith("▌"), edited_payloads
+
+    print("✓ Full-Stack Ultra-Fast Optimization tests passed (Cold start, SIN1, Caches, Parallel IO, Deferred Stream & SSE).")
+
+
 if __name__ == "__main__":
     print("========================================")
     print("🧪 Running Verification Tests")
@@ -2383,6 +2581,7 @@ if __name__ == "__main__":
     test_smart_dual_model_routing_and_model_command()
     test_gemini_live_miniapp_and_typewriter_streaming()
     test_auto_language_mirroring_and_multilang_tts()
+    test_fullstack_ultra_fast_optimization()
     print("========================================")
     print("🎉 ALL TESTS PASSED SUCCESSFULLY!")
     print("========================================")

@@ -19,7 +19,6 @@ import base64
 import urllib.parse
 import requests
 from typing import Optional, List
-from PIL import Image, ImageChops
 
 VERCEL_HOST = os.environ.get("VERCEL_HOST", "https://telegram-gemini-study-bot-w6jg.vercel.app")
 
@@ -117,6 +116,7 @@ def auto_crop_png_card(png_data: bytes, padding: int = 26) -> bytes:
     Guarantees that every image has an optimal aspect ratio and never looks like a stretched strip.
     """
     try:
+        from PIL import Image, ImageChops
         im = Image.open(io.BytesIO(png_data))
         rgb = im.convert("RGB")
         bg = Image.new("RGB", im.size, (255, 255, 255))

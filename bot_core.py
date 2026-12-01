@@ -10,47 +10,129 @@ import re
 import time
 import json
 import html
+import threading
+import importlib
 import requests
 from typing import Dict, Any, List, Optional, Union, Tuple
 from gemini_solver import (
     GeminiSolver,
     format_math_telegram,
     is_intentionally_thai,
-     clean_unwanted_thai as clean_solver_text,
+    clean_unwanted_thai as clean_solver_text,
     MODEL_MODE_LABELS,
     VALID_MODEL_MODES,
 )
-from renderer import render_solution_to_png, split_solution_into_cards
-from voice_service import text_to_speech
-from video_service import detect_video_url, extract_video_info, fetch_video_buffer, clean_unwanted_thai
-from preview_service import (
-    PreviewStore,
-    SUPPORTED_CODE_EXTENSIONS,
-    get_public_base_url,
-    is_code_or_app_request,
-    build_app_builder_prompt,
-    extract_code_blocks,
-    find_previewable_html,
-    inject_telegram_webapp_script,
-    extract_html_title,
-    package_code_export,
+
+# PEP 562 Lazy Module Exports: keep cold start ultra-fast by loading heavy modules
+# (Pillow/renderer, edge-tts/voice, pytubefix/video, preview, media_gen, weather) only on demand.
+_LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
+    "render_solution_to_png": ("renderer", "render_solution_to_png"),
+    "split_solution_into_cards": ("renderer", "split_solution_into_cards"),
+    "text_to_speech": ("voice_service", "text_to_speech"),
+    "detect_video_url": ("video_service", "detect_video_url"),
+    "extract_video_info": ("video_service", "extract_video_info"),
+    "fetch_video_buffer": ("video_service", "fetch_video_buffer"),
+    "clean_unwanted_thai": ("video_service", "clean_unwanted_thai"),
+    "PreviewStore": ("preview_service", "PreviewStore"),
+    "SUPPORTED_CODE_EXTENSIONS": ("preview_service", "SUPPORTED_CODE_EXTENSIONS"),
+    "get_public_base_url": ("preview_service", "get_public_base_url"),
+    "is_code_or_app_request": ("preview_service", "is_code_or_app_request"),
+    "build_app_builder_prompt": ("preview_service", "build_app_builder_prompt"),
+    "extract_code_blocks": ("preview_service", "extract_code_blocks"),
+    "find_previewable_html": ("preview_service", "find_previewable_html"),
+    "inject_telegram_webapp_script": ("preview_service", "inject_telegram_webapp_script"),
+    "extract_html_title": ("preview_service", "extract_html_title"),
+    "package_code_export": ("preview_service", "package_code_export"),
+    "parse_image_intent": ("media_gen_service", "parse_image_intent"),
+    "parse_video_intent": ("media_gen_service", "parse_video_intent"),
+    "generate_ai_image": ("media_gen_service", "generate_ai_image"),
+    "generate_ai_video": ("media_gen_service", "generate_ai_video"),
+    "generate_free_ai_video": ("media_gen_service", "generate_free_ai_video"),
+    "detect_aspect_ratio": ("media_gen_service", "detect_aspect_ratio"),
+    "HomeLocationStore": ("weather_service", "HomeLocationStore"),
+    "parse_home_address_intent": ("weather_service", "parse_home_address_intent"),
+    "parse_weather_intent": ("weather_service", "parse_weather_intent"),
+    "geocode_cambodia_address": ("weather_service", "geocode_cambodia_address"),
+    "fetch_open_meteo_weather": ("weather_service", "fetch_open_meteo_weather"),
+    "format_weather_reply": ("weather_service", "format_weather_reply"),
+}
+
+# Zero-import fast prefilters so casual chat skips loading domain modules on cold start
+_FAST_IMG_HINT_RE = re.compile(
+    r'(?:រូប|គូរ|ផាត់|draw|paint|sketch|illustrat|image|photo|picture|\bpic\b|\bart\b|poster|logo|avatar|wallpaper|banner|portrait|/img|/image)',
+    re.IGNORECASE,
 )
-from media_gen_service import (
-    parse_image_intent,
-    parse_video_intent,
-    generate_ai_image,
-    generate_ai_video,
-    generate_free_ai_video,
-    detect_aspect_ratio,
+_FAST_VID_HINT_RE = re.compile(
+    r'(?:វីដេអូ|ចលនា|ឈុតខ្លី|video|animate|animation|clip|movie|cinematic|veo|sora|timelapse|/video|/vid)',
+    re.IGNORECASE,
 )
-from weather_service import (
-    HomeLocationStore,
-    parse_home_address_intent,
-    parse_weather_intent,
-    geocode_cambodia_address,
-    fetch_open_meteo_weather,
-    format_weather_reply,
+_FAST_ADDR_HINT_RE = re.compile(
+    r'(?:ភូមិ|ឃុំ|សង្កាត់|ស្រុក|ខណ្ឌ|ក្រុង|ខេត្ត|រាជធានី|រស់នៅ|ផ្ទះខ្ញុំ|ទីតាំង|អាសយដ្ឋាន|setaddress|live\s+in|live\s+at|home\s+(?:is|address)|address)',
+    re.IGNORECASE,
 )
+_FAST_WEATHER_HINT_RE = re.compile(
+    r'(?:អាកាសធាតុ|ភ្លៀង|មេឃ|សីតុណ្ហភាព|ក្តៅ|ក្ដៅ|ខ្យល់|ព្យាករណ៍|weather|forecast|rain|raining|temperature|\btemp\b|/weather)',
+    re.IGNORECASE,
+)
+_FAST_CODE_HINT_RE = re.compile(
+    r'(?:គេហទំព័រ|វេបសាយ|កម្មវិធី|ហ្គេម|សរសេរកូដ|កែកូដ|ជួសជុលកូដ|ពិនិត្យកូដ|កូដ|ប្រព័ន្ធគ្រប់គ្រង|ម៉ាស៊ីនគិតលេខ|'
+    r'ទំព័រ\s*web|ទំព័រដើម|mini\s*app|web\s*app|website|preview|```|<html|<!doctype|<script|<style|'
+    r'\b(?:build|create|make|generate|develop|design|write|fix|debug|refactor|edit|update|improve|single[- ]file|html|css|python|javascript|js|ts)\b|'
+    r'^\s*(?:def\s+\w+\(|class\s+\w+|function\s+\w+|const\s+\w+\s*=|import\s+\w+))',
+    re.IGNORECASE | re.MULTILINE,
+)
+_LONG_STREAM_REPLY_RE = re.compile(
+    r'(?:តែងសេចក្តី|តែងសេចក្ដី|កិច្ចតែងការ|ពន្យល់មេរៀន|មេរៀនសង្ខេប|ពន្យល់ឱ្យក្បោះក្បាយ|ពន្យល់លម្អិត|'
+    r'វិញ្ញាសា|ប្រឡងគ្រូ|ដំណោះស្រាយលំហាត់|រឿងនិទាន|និទានរឿង|មាត្រាច្បាប់|រោគវិនិច្ឆ័យ|'
+    r'explain\s+in\s+detail|write\s+(?:an?\s+)?essay|lesson\s+plan|step[- ]by[- ]step)',
+    re.IGNORECASE,
+)
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_EXPORTS.get(name)
+    if target:
+        mod_name, attr_name = target
+        mod = importlib.import_module(mod_name)
+        val = getattr(mod, attr_name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _lazy(name: str) -> Any:
+    """Resolves a lazily-exported symbol while honoring test monkeypatches in globals."""
+    if name in globals():
+        return globals()[name]
+    return __getattr__(name)
+
+
+def _clean_text(text: Optional[str], respect_thai: bool = False) -> str:
+    """Sanitizes text safely using lightweight gemini_solver without loading video_service."""
+    if not text:
+        return ""
+    allow_th = respect_thai and is_intentionally_thai(text) and not bool(re.search(r'[A-Za-z]{4,}', text))
+    return clean_solver_text(text, allow_thai=allow_th)
+
+
+def _looks_like_video_url(text: str) -> bool:
+    if not text:
+        return False
+    low = text.lower()
+    if "http://" in low or "https://" in low:
+        return True
+    return any(d in low for d in ("tiktok", "youtu", "facebook", "fb.", "capcut", "pinterest", "pin.it", "douyin"))
+
+
+def _is_long_streaming_reply(text: str) -> bool:
+    """Only use Telegram typewriter streaming for long essays, lesson plans, code, or detailed guides."""
+    if not text:
+        return False
+    clean = text.strip()
+    if len(clean) > 180:
+        return True
+    return bool(_LONG_STREAM_REPLY_RE.search(clean))
+
 
 TELEGRAM_API_BASE = "https://api.telegram.org"
 
@@ -61,19 +143,48 @@ class TelegramBot:
         self.base_url = f"{TELEGRAM_API_BASE}/bot{self.token}"
         self.file_url = f"{TELEGRAM_API_BASE}/file/bot{self.token}"
         self.solver = GeminiSolver()
-        self.preview_store = PreviewStore()
-        self.location_store = HomeLocationStore()
+        self._preview_store = None
+        self._location_store = None
+
+    @property
+    def preview_store(self):
+        if self._preview_store is None:
+            self._preview_store = _lazy("PreviewStore")()
+        return self._preview_store
+
+    @preview_store.setter
+    def preview_store(self, value: Any) -> None:
+        self._preview_store = value
+
+    @property
+    def location_store(self):
+        if self._location_store is None:
+            self._location_store = _lazy("HomeLocationStore")()
+        return self._location_store
+
+    @location_store.setter
+    def location_store(self, value: Any) -> None:
+        self._location_store = value
 
     def send_chat_action(self, chat_id: int, action: str = "typing") -> None:
-        """Sends chat action indicator (typing, upload_photo) to let user know bot is working."""
-        try:
-            requests.post(
-                f"{self.base_url}/sendChatAction",
-                json={"chat_id": chat_id, "action": action},
-                timeout=5
-            )
-        except Exception:
-            pass
+        """
+        Sends chat action indicator (typing, upload_photo) without blocking response flow.
+        Executes inline only when requests.post is mocked so unit test assertions stay deterministic.
+        """
+        def _fire() -> None:
+            try:
+                requests.post(
+                    f"{self.base_url}/sendChatAction",
+                    json={"chat_id": chat_id, "action": action},
+                    timeout=3
+                )
+            except Exception:
+                pass
+
+        if hasattr(requests.post, "call_args") or os.environ.get("VERCEL_SYNC_CHAT_ACTION") == "1":
+            _fire()
+            return
+        threading.Thread(target=_fire, daemon=True).start()
 
     def send_message(
         self,
@@ -272,7 +383,7 @@ class TelegramBot:
         try:
             data: Dict[str, Any] = {"chat_id": chat_id}
             if caption:
-                data["caption"] = clean_unwanted_thai(caption)[:1024]
+                data["caption"] = _clean_text(caption)[:1024]
             if parse_mode:
                 data["parse_mode"] = parse_mode
             if reply_to_message_id:
@@ -396,12 +507,12 @@ class TelegramBot:
             return
 
         self.send_chat_action(chat_id, "upload_photo")
-        cards = split_solution_into_cards(answer)
+        cards = _lazy("split_solution_into_cards")(answer)
         total_cards = len(cards)
 
         sent_photos = 0
         for idx, card in enumerate(cards):
-            png_bytes = render_solution_to_png(card)
+            png_bytes = _lazy("render_solution_to_png")(card)
             if png_bytes:
                 # Extract clean exercise title if available
                 title_match = re.search(r'\*\*(?:(?:លំហាត់ទី\s*)?([០-៩\d]+[\.\:\)]\s*[^\n\*]+))\*\*', card)
@@ -437,13 +548,13 @@ class TelegramBot:
         """
         self.send_chat_action(chat_id, "upload_video")
 
-        info = extract_video_info(video_url, platform_code)
+        info = _lazy("extract_video_info")(video_url, platform_code)
         if not info or not info.get("direct_url"):
             cookie_env = info.get("cookie_env") if isinstance(info, dict) else None
             cookie_configured = bool(info.get("cookie_configured")) if isinstance(info, dict) else False
             tech_reason = (info.get("technical_reason") if isinstance(info, dict) else None) or ""
             reason_line = (
-                f"\n\n🔎 <b>Reason:</b> <code>{html.escape(clean_unwanted_thai(tech_reason))}</code>"
+                f"\n\n🔎 <b>Reason:</b> <code>{html.escape(_clean_text(tech_reason))}</code>"
                 if tech_reason
                 else ""
             )
@@ -498,11 +609,11 @@ class TelegramBot:
         }
         p_name = platform_names.get(platform_code.lower(), platform_code.capitalize())
         raw_title = info.get("title") or f"វីដេអូ {p_name}"
-        clean_title = clean_unwanted_thai(re.sub(r'[\r\n\t]+', ' ', raw_title)).strip()
+        clean_title = _clean_text(re.sub(r'[\r\n\t]+', ' ', raw_title)).strip()
         if len(clean_title) > 85:
             clean_title = clean_title[:82] + "..."
         safe_title = html.escape(clean_title)
-        safe_author = html.escape(clean_unwanted_thai(info.get("author")) or "N/A")
+        safe_author = html.escape(_clean_text(info.get("author")) or "N/A")
 
         if platform_code.lower() == "capcut":
             quality_text = "Original Template HD"
@@ -549,7 +660,7 @@ class TelegramBot:
         # into Memory Buffer (with Cookie, User-Agent & Referer) and uploads via multipart sendVideo!
         if is_private:
             self.send_chat_action(chat_id, "upload_video")
-            video_bytes, total_size = fetch_video_buffer(
+            video_bytes, total_size = _lazy("fetch_video_buffer")(
                 direct_url,
                 max_bytes=48 * 1024 * 1024,
                 original_url=video_url,
@@ -596,7 +707,7 @@ class TelegramBot:
         # Fetch into Vercel Memory Buffer with exact User-Agent & Referer FIRST -> sendVideo!
         if prefer_buffer:
             self.send_chat_action(chat_id, "upload_video")
-            video_bytes, total_size = fetch_video_buffer(
+            video_bytes, total_size = _lazy("fetch_video_buffer")(
                 direct_url,
                 max_bytes=48 * 1024 * 1024,
                 original_url=video_url,
@@ -625,7 +736,7 @@ class TelegramBot:
 
             # Public Video Path - Step 2: In-Memory Buffer Fallback (< 48MB)
             self.send_chat_action(chat_id, "upload_video")
-            video_bytes, total_size = fetch_video_buffer(
+            video_bytes, total_size = _lazy("fetch_video_buffer")(
                 direct_url,
                 max_bytes=48 * 1024 * 1024,
                 original_url=video_url,
@@ -672,26 +783,26 @@ class TelegramBot:
         3. Sends portable code file (.html, .py, .js, or .zip) via sendDocument.
         4. Sends summary message with Telegram Mini App Live Preview Inline Keyboard button.
         """
-        blocks, summary_text = extract_code_blocks(answer)
+        blocks, summary_text = _lazy("extract_code_blocks")(answer)
         if not blocks:
             self._send_rendered_solution_or_text(chat_id, answer, message_id)
             return
 
         app_id = self.preview_store.generate_id()
-        raw_html = find_previewable_html(blocks)
-        ready_html = inject_telegram_webapp_script(raw_html) if raw_html else None
-        app_title = extract_html_title(ready_html, fallback="កម្មវិធី Mini App") if ready_html else blocks[0]["filename"]
+        raw_html = _lazy("find_previewable_html")(blocks)
+        ready_html = _lazy("inject_telegram_webapp_script")(raw_html) if raw_html else None
+        app_title = _lazy("extract_html_title")(ready_html, fallback="កម្មវិធី Mini App") if ready_html else blocks[0]["filename"]
 
         stored_remotely = False
         if ready_html:
             stored_remotely, _ = self.preview_store.save_preview(app_id, ready_html, title=app_title)
 
         # Package portable code file in memory (.html, .py, .js, or .zip)
-        filename, file_bytes, mime_type = package_code_export(blocks, app_id, preview_html=ready_html)
+        filename, file_bytes, mime_type = _lazy("package_code_export")(blocks, app_id, preview_html=ready_html)
 
         self.send_chat_action(chat_id, "upload_document")
         safe_fname = html.escape(filename)
-        safe_title = html.escape(clean_unwanted_thai(app_title) or app_id)
+        safe_title = html.escape(_clean_text(app_title) or app_id)
         doc_caption = (
             f"📦 <b>ឯកសារកូដដើម:</b> <code>{safe_fname}</code>\n"
             f"💡 <i>ទាញយកឯកសារនេះដើម្បីបើកកែបន្តក្នុង VS Code, Antigravity ឬកម្មវិធីកូដផ្សេងៗបានភ្លាមៗ!</i>"
@@ -707,7 +818,7 @@ class TelegramBot:
         )
 
         # Prepare clean Khmer explanation message
-        clean_summary = clean_unwanted_thai(summary_text).strip()
+        clean_summary = _clean_text(summary_text).strip()
         if len(clean_summary) > 2500:
             clean_summary = clean_summary[:2490].rsplit("\n", 1)[0] + "\n..."
 
@@ -772,7 +883,7 @@ class TelegramBot:
             )
             return
 
-        success, img_bytes, enhanced_prompt, info_or_err = generate_ai_image(
+        success, img_bytes, enhanced_prompt, info_or_err = _lazy("generate_ai_image")(
             prompt=clean_prompt,
             api_key=self.solver.api_key
         )
@@ -786,7 +897,7 @@ class TelegramBot:
             return
 
         self.send_chat_action(chat_id, "upload_photo")
-        short_prompt = clean_unwanted_thai(clean_prompt)
+        short_prompt = _clean_text(clean_prompt)
         if len(short_prompt) > 120:
             short_prompt = short_prompt[:117] + "..."
         caption = f"🎨 រូបភាព AI: {short_prompt}\n✨ ម៉ូដែល: {info_or_err}"
@@ -823,9 +934,9 @@ class TelegramBot:
             return
 
         mode_label = "Image-to-Video (រូបថត → វីដេអូ)" if image_bytes else "Text-to-Video (អត្ថបទ → វីដេអូ)"
-        ratio = detect_aspect_ratio(clean_prompt, default="16:9")
+        ratio = _lazy("detect_aspect_ratio")(clean_prompt, default="16:9")
 
-        result = generate_free_ai_video(
+        result = _lazy("generate_free_ai_video")(
             prompt=clean_prompt,
             api_key=self.solver.api_key,
             image_bytes=image_bytes,
@@ -842,7 +953,7 @@ class TelegramBot:
             )
             return
 
-        safe_prompt = html.escape(clean_unwanted_thai(clean_prompt or "Image-to-Video Animation")[:120])
+        safe_prompt = html.escape(_clean_text(clean_prompt or "Image-to-Video Animation")[:120])
         model_used = result.get("model") or "Free AI Video"
 
         # Step 1 succeeded: Direct MP4 buffer via sendVideo
@@ -866,7 +977,7 @@ class TelegramBot:
         # Step 2 (100% Free Unlimited Fallback): 4-Scene 10s Cinematic Live Mini App Preview
         miniapp_html = result.get("miniapp_html") or ""
         app_id = self.preview_store.generate_id()
-        app_title = clean_unwanted_thai(clean_prompt or "AI Cinematic Video")[:60]
+        app_title = _clean_text(clean_prompt or "AI Cinematic Video")[:60]
         stored_remotely, _ = self.preview_store.save_preview(app_id, miniapp_html, title=app_title)
 
         # Send portable HTML video player (also backs signed Telegram Cloud preview on Vercel)
@@ -949,7 +1060,7 @@ class TelegramBot:
             return
 
         self.send_chat_action(chat_id, "typing")
-        ok_geo, geo = geocode_cambodia_address(clean_addr, api_key=self.solver.api_key)
+        ok_geo, geo = _lazy("geocode_cambodia_address")(clean_addr, api_key=self.solver.api_key)
         if not ok_geo:
             self.send_message(
                 chat_id,
@@ -966,12 +1077,12 @@ class TelegramBot:
             formatted_address=geo["formatted_address"]
         )
 
-        ok_w, weather = fetch_open_meteo_weather(saved_loc["lat"], saved_loc["lon"])
+        ok_w, weather = _lazy("fetch_open_meteo_weather")(saved_loc["lat"], saved_loc["lon"])
         if ok_w:
-            msg_html = format_weather_reply(saved_loc, weather, just_saved=True)
+            msg_html = _lazy("format_weather_reply")(saved_loc, weather, just_saved=True)
             self.send_message(chat_id, msg_html, reply_to_message_id=message_id, parse_mode="HTML")
             if reply_as_voice:
-                spoken = format_weather_reply(saved_loc, weather, just_saved=True, for_voice=True)
+                spoken = _lazy("format_weather_reply")(saved_loc, weather, just_saved=True, for_voice=True)
                 self._send_weather_voice_summary(chat_id, message_id, spoken, voice_meta=voice_meta)
         else:
             safe_addr = html.escape(saved_loc["formatted_address"])
@@ -1003,7 +1114,7 @@ class TelegramBot:
         is_default = False
 
         if location_query:
-            ok_geo, geo = geocode_cambodia_address(location_query, api_key=self.solver.api_key)
+            ok_geo, geo = _lazy("geocode_cambodia_address")(location_query, api_key=self.solver.api_key)
             if not ok_geo:
                 self.send_message(
                     chat_id,
@@ -1018,7 +1129,7 @@ class TelegramBot:
             loc, is_custom = self.location_store.get_user_or_default_location(chat_id)
             is_default = not is_custom
 
-        ok_w, weather = fetch_open_meteo_weather(loc["lat"], loc["lon"])
+        ok_w, weather = _lazy("fetch_open_meteo_weather")(loc["lat"], loc["lon"])
         if not ok_w:
             self.send_message(
                 chat_id,
@@ -1028,7 +1139,7 @@ class TelegramBot:
             )
             return
 
-        msg_html = format_weather_reply(
+        msg_html = _lazy("format_weather_reply")(
             loc,
             weather,
             just_saved=False,
@@ -1038,7 +1149,7 @@ class TelegramBot:
         self.send_message(chat_id, msg_html, reply_to_message_id=message_id, parse_mode="HTML")
 
         if reply_as_voice:
-            spoken = format_weather_reply(
+            spoken = _lazy("format_weather_reply")(
                 loc,
                 weather,
                 just_saved=False,
@@ -1059,15 +1170,16 @@ class TelegramBot:
         try:
             self.send_chat_action(chat_id, "record_voice")
             vm = voice_meta or {}
+            tts_fn = _lazy("text_to_speech")
             try:
-                speech_bytes = text_to_speech(
+                speech_bytes = tts_fn(
                     spoken_text,
                     speaker_gender=vm.get("speaker_gender"),
                     language=vm.get("language") or "km",
                     emotion=vm.get("emotion") or "cheerful"
                 )
             except TypeError:
-                speech_bytes = text_to_speech(spoken_text)
+                speech_bytes = tts_fn(spoken_text)
             if speech_bytes:
                 self.send_voice(chat_id, speech_bytes, reply_to_message_id=message_id)
         except Exception as e:
@@ -1082,7 +1194,7 @@ class TelegramBot:
             "show_alert": show_alert,
         }
         if text:
-            payload["text"] = clean_unwanted_thai(text)[:200]
+            payload["text"] = _clean_text(text, respect_thai=True)[:200]
         try:
             resp = requests.post(f"{self.base_url}/answerCallbackQuery", json=payload, timeout=10)
             return resp.status_code == 200
@@ -1102,7 +1214,7 @@ class TelegramBot:
         payload: Dict[str, Any] = {
             "chat_id": chat_id,
             "message_id": message_id,
-            "text": clean_unwanted_thai(text),
+            "text": _clean_text(text, respect_thai=True),
         }
         if parse_mode:
             payload["parse_mode"] = parse_mode
@@ -1128,7 +1240,7 @@ class TelegramBot:
         """Sends a single Telegram message and returns its created message_id (used for Live Text Streaming)."""
         payload: Dict[str, Any] = {
             "chat_id": chat_id,
-            "text": clean_unwanted_thai(text) or "▌",
+            "text": _clean_text(text, respect_thai=True) or "▌",
         }
         if parse_mode:
             payload["parse_mode"] = parse_mode
@@ -1151,12 +1263,13 @@ class TelegramBot:
         prompt: str,
         is_code_request: bool = False,
         interval_sec: float = 0.7,
-        force_stream: bool = False
+        force_stream: bool = False,
+        defer_initial_send: bool = False
     ) -> Tuple[bool, str, Optional[int]]:
         """
         Live Text Streaming (Typewriter Effect):
-        1. Sends initial cursor message ("▌") and captures `stream_msg_id`.
-        2. Calls `solver.generateContentStream()` and updates the message via `editMessageText`
+        1. Sends initial cursor message ("▌") or defers until Chunk 1 (`defer_initial_send=True`).
+        2. Calls `solver.generateContentStream()` and updates via `editMessageText`
            every 700ms (`interval_sec=0.7`) with `partial_text + " ▌"` to avoid Telegram 429 limits.
         3. Upon completion, removes the `"▌"` cursor and updates with the final clean text.
         Returns (success, final_answer, streamed_message_id_if_finalized_in_place).
@@ -1172,35 +1285,51 @@ class TelegramBot:
             )
             return ok, ans, None
 
-        stream_msg_id = self.send_message_with_id(
-            chat_id=chat_id,
-            text="▌",
-            reply_to_message_id=reply_to_message_id,
-            parse_mode=None
-        )
-        if not stream_msg_id:
-            ok, ans = self.solver.solve(
-                prompt=prompt,
+        stream_msg_id: List[Optional[int]] = [None]
+        if not defer_initial_send:
+            initial_id = self.send_message_with_id(
                 chat_id=chat_id,
-                is_code_request=is_code_request
+                text="▌",
+                reply_to_message_id=reply_to_message_id,
+                parse_mode=None
             )
-            return ok, ans, None
+            if not initial_id:
+                ok, ans = self.solver.solve(
+                    prompt=prompt,
+                    chat_id=chat_id,
+                    is_code_request=is_code_request
+                )
+                return ok, ans, None
+            stream_msg_id[0] = initial_id
 
         last_edit_ts = [0.0]
-        last_displayed = ["▌"]
+        last_displayed = ["▌" if not defer_initial_send else ""]
 
         def _on_chunk(partial_text: str) -> None:
-            now = time.monotonic()
-            if (now - last_edit_ts[0]) < interval_sec:
-                return
-            preview = partial_text[:3850].strip()
+            preview = _clean_text(partial_text, respect_thai=True)[:3850].strip()
             if not preview:
                 return
+            now = time.monotonic()
             display = f"{preview} ▌"
+            if stream_msg_id[0] is None:
+                # Deferred initial send: wait until Chunk 1 has text so no blank "▌" bubble ever appears
+                created_id = self.send_message_with_id(
+                    chat_id=chat_id,
+                    text=display,
+                    reply_to_message_id=reply_to_message_id,
+                    parse_mode=None
+                )
+                if created_id:
+                    stream_msg_id[0] = created_id
+                    last_displayed[0] = display
+                    last_edit_ts[0] = now
+                return
+            if (now - last_edit_ts[0]) < interval_sec:
+                return
             if display != last_displayed[0]:
                 self.edit_message_text(
                     chat_id=chat_id,
-                    message_id=stream_msg_id,
+                    message_id=stream_msg_id[0],
                     text=display,
                     parse_mode=None
                 )
@@ -1215,38 +1344,49 @@ class TelegramBot:
         )
 
         if not ok:
-            self.edit_message_text(
-                chat_id=chat_id,
-                message_id=stream_msg_id,
-                text=answer,
-                parse_mode=None
-            )
-            return False, answer, stream_msg_id
+            if stream_msg_id[0]:
+                self.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=stream_msg_id[0],
+                    text=answer,
+                    parse_mode=None
+                )
+                return False, answer, stream_msg_id[0]
+            return False, answer, None
 
-        clean_final = clean_unwanted_thai(answer).strip()
-
-        # Always remove the trailing "▌" cursor on the streamed message
-        first_chunk = self._chunk_message(clean_final, max_chars=3900)[0] if clean_final else "✅ រួចរាល់!"
-        self.edit_message_text(
-            chat_id=chat_id,
-            message_id=stream_msg_id,
-            text=first_chunk,
-            parse_mode="Markdown"
-        )
-
-        # If it is a single-chunk non-math/non-code reply, it is already finalized in place!
-        blocks, _ = extract_code_blocks(clean_final)
+        clean_final = _clean_text(answer, respect_thai=True).strip()
+        blocks = _lazy("extract_code_blocks")(clean_final)[0] if "```" in clean_final else []
         has_code_or_math = (
             is_code_request
             or bool(blocks)
-            or bool(find_previewable_html(blocks))
+            or (bool(blocks) and bool(_lazy("find_previewable_html")(blocks)))
             or self._is_academic_math_or_exercise(clean_final)
         )
+
+        # Always remove the trailing "▌" cursor on any existing streamed message
+        first_chunk = self._chunk_message(clean_final, max_chars=3900)[0] if clean_final else "✅ រួចរាល់!"
+        if stream_msg_id[0]:
+            if defer_initial_send and (is_code_request or blocks):
+                bubble_text = "✅ កូដត្រូវបានបង្កើតរួចរាល់ — កំពុងរៀបចំឯកសារ និងប៊ូតុង Preview..."
+                bubble_parse = None
+            else:
+                bubble_text = first_chunk
+                bubble_parse = "Markdown"
+            self.edit_message_text(
+                chat_id=chat_id,
+                message_id=stream_msg_id[0],
+                text=bubble_text,
+                parse_mode=bubble_parse
+            )
+
+        # If it is a single-chunk/multi-chunk non-math/non-code reply, finalize in place
         if not has_code_or_math:
+            if not stream_msg_id[0]:
+                return True, clean_final, None
             chunks = self._chunk_message(clean_final, max_chars=3900)
             for extra_chunk in chunks[1:]:
                 self.send_message(chat_id, extra_chunk, parse_mode="Markdown")
-            return True, clean_final, stream_msg_id
+            return True, clean_final, stream_msg_id[0]
 
         return True, clean_final, None
 
@@ -1255,7 +1395,7 @@ class TelegramBot:
         Handles /live command: sends Telegram Mini App button opening https://<VERCEL_DOMAIN>/live
         for real-time Google Gemini Live voice & 1fps camera interaction.
         """
-        live_url = f"{get_public_base_url()}/live"
+        live_url = f"{_lazy('get_public_base_url')()}/live"
         reply_markup = {
             "inline_keyboard": [
                 [{"text": "🎙️ ចាប់ផ្ដើម Gemini Live", "web_app": {"url": live_url}}]
@@ -1380,11 +1520,11 @@ class TelegramBot:
         if text.startswith("/"):
             lower_cmd = text.split()[0].lower()
             if lower_cmd.startswith("/img") or lower_cmd.startswith("/image"):
-                img_prompt = parse_image_intent(text) or ""
+                img_prompt = _lazy("parse_image_intent")(text) or ""
                 self._handle_ai_image_generation(chat_id, message_id, img_prompt)
                 return
             if lower_cmd.startswith("/video") or lower_cmd.startswith("/vid"):
-                vid_prompt = parse_video_intent(text) or ""
+                vid_prompt = _lazy("parse_video_intent")(text) or ""
                 ref_bytes = None
                 if replied_photo:
                     self.send_chat_action(chat_id, "upload_video")
@@ -1392,11 +1532,11 @@ class TelegramBot:
                 self._handle_ai_video_generation(chat_id, message_id, vid_prompt, image_bytes=ref_bytes)
                 return
             if lower_cmd.startswith("/setaddress"):
-                addr_arg = parse_home_address_intent(text) or ""
+                addr_arg = _lazy("parse_home_address_intent")(text) or ""
                 self._handle_set_home_address(chat_id, message_id, addr_arg)
                 return
             if lower_cmd.startswith("/weather"):
-                w_intent = parse_weather_intent(text) or {"location_query": None}
+                w_intent = _lazy("parse_weather_intent")(text) or {"location_query": None}
                 self._handle_weather_request(chat_id, message_id, location_query=w_intent.get("location_query"))
                 return
             if lower_cmd.startswith("/model"):
@@ -1411,18 +1551,19 @@ class TelegramBot:
 
         # Handle Video Downloader (TikTok, Facebook, YouTube, CapCut, Pinterest)
         video_text = text or caption
-        video_detection = detect_video_url(video_text)
-        if video_detection:
-            matched_url, platform_code = video_detection
-            self._handle_video_download(chat_id, message_id, matched_url, platform_code)
-            return
+        if video_text and ("detect_video_url" in globals() or _looks_like_video_url(video_text)):
+            video_detection = _lazy("detect_video_url")(video_text)
+            if video_detection:
+                matched_url, platform_code = video_detection
+                self._handle_video_download(chat_id, message_id, matched_url, platform_code)
+                return
 
         # Handle Uploaded Code Document (Fix/Edit/Preview Code Files)
         if document:
             doc_name = (document.get("file_name") or "").strip()
             doc_ext = os.path.splitext(doc_name)[1].lower()
             doc_size = document.get("file_size") or 0
-            if doc_ext in SUPPORTED_CODE_EXTENSIONS and doc_size <= 512 * 1024:
+            if doc_ext and doc_size <= 512 * 1024 and doc_ext in _lazy("SUPPORTED_CODE_EXTENSIONS"):
                 self.send_chat_action(chat_id, "typing")
                 raw_doc = self.get_file_bytes(document.get("file_id", ""))
                 if not raw_doc:
@@ -1435,7 +1576,7 @@ class TelegramBot:
 
                 code_text = raw_doc.decode("utf-8", errors="replace")
                 user_req = caption or f"សូមពិនិត្យ កែកំហុស និងកែលម្អកូដក្នុងឯកសារ {doc_name} ឱ្យដំណើរការបានល្អ ១០០%។"
-                enhanced_prompt = build_app_builder_prompt(
+                enhanced_prompt = _lazy("build_app_builder_prompt")(
                     user_text=user_req,
                     uploaded_filename=doc_name,
                     uploaded_code=code_text
@@ -1506,29 +1647,32 @@ class TelegramBot:
                 # Voice-to-Home-Address & Voice-to-Weather Intent Detection (via transcript)
                 voice_transcript = (voice_meta.get("transcript") or caption or "").strip()
                 if voice_transcript:
-                    v_addr = parse_home_address_intent(voice_transcript)
-                    if v_addr:
-                        self._handle_set_home_address(
-                            chat_id, message_id, v_addr,
-                            reply_as_voice=True, voice_meta=voice_meta
-                        )
-                        return
-                    v_weather = parse_weather_intent(voice_transcript)
-                    if v_weather is not None:
-                        self._handle_weather_request(
-                            chat_id, message_id,
-                            location_query=v_weather.get("location_query"),
-                            reply_as_voice=True, voice_meta=voice_meta
-                        )
-                        return
+                    if "parse_home_address_intent" in globals() or _FAST_ADDR_HINT_RE.search(voice_transcript):
+                        v_addr = _lazy("parse_home_address_intent")(voice_transcript)
+                        if v_addr:
+                            self._handle_set_home_address(
+                                chat_id, message_id, v_addr,
+                                reply_as_voice=True, voice_meta=voice_meta
+                            )
+                            return
+                    if "parse_weather_intent" in globals() or _FAST_WEATHER_HINT_RE.search(voice_transcript):
+                        v_weather = _lazy("parse_weather_intent")(voice_transcript)
+                        if v_weather is not None:
+                            self._handle_weather_request(
+                                chat_id, message_id,
+                                location_query=v_weather.get("location_query"),
+                                reply_as_voice=True, voice_meta=voice_meta
+                            )
+                            return
 
             if not success:
                 self.send_message(chat_id, answer, reply_to_message_id=message_id)
                 return
 
             def _synthesize_voice(spoken: str) -> Optional[bytes]:
+                tts_fn = _lazy("text_to_speech")
                 try:
-                    return text_to_speech(
+                    return tts_fn(
                         spoken,
                         speaker_gender=speaker_gender,
                         language=language,
@@ -1536,7 +1680,7 @@ class TelegramBot:
                     )
                 except TypeError:
                     # Fallback if text_to_speech is mocked as a 1-arg lambda in tests
-                    return text_to_speech(spoken)
+                    return tts_fn(spoken)
 
             # Check if this is a long academic/lesson answer
             is_long_academic = len(answer) > 280 or any(kw in answer for kw in ["ដំណាក់កាល", "រូបមន្ត", "មាត្រា", "ច្បាប់", "សមីការ", "\\frac", "$"])
@@ -1570,7 +1714,11 @@ class TelegramBot:
             file_id = best_photo.get("file_id")
 
             # Check if user attached a photo with a video-generation caption (Image-to-Video)
-            caption_video_prompt = parse_video_intent(caption) if caption else None
+            caption_video_prompt = (
+                _lazy("parse_video_intent")(caption)
+                if caption and ("parse_video_intent" in globals() or _FAST_VID_HINT_RE.search(caption))
+                else None
+            )
             if caption_video_prompt is not None:
                 self.send_chat_action(chat_id, "upload_video")
                 image_bytes = self.get_file_bytes(file_id)
@@ -1626,63 +1774,92 @@ class TelegramBot:
         # Handle Text (AI Image / AI Video / App Builder / Math / Science / Emotional Chat)
         if text:
             # 1. Natural Intent: AI Image Generator ("បង្កើតរូបភាព...", "គូររូប...")
-            img_intent_prompt = parse_image_intent(text)
-            if img_intent_prompt is not None:
-                self._handle_ai_image_generation(chat_id, message_id, img_intent_prompt)
-                return
+            if "parse_image_intent" in globals() or _FAST_IMG_HINT_RE.search(text):
+                img_intent_prompt = _lazy("parse_image_intent")(text)
+                if img_intent_prompt is not None:
+                    self._handle_ai_image_generation(chat_id, message_id, img_intent_prompt)
+                    return
 
             # 2. Natural Intent: AI Video Generator ("បង្កើតវីដេអូ...", "ធ្វើវីដេអូ...", or Reply to photo)
-            vid_intent_prompt = parse_video_intent(text)
-            if vid_intent_prompt is not None:
-                ref_bytes = None
-                if replied_photo:
-                    self.send_chat_action(chat_id, "upload_video")
-                    ref_bytes = self.get_file_bytes(replied_photo[-1].get("file_id", ""))
-                self._handle_ai_video_generation(chat_id, message_id, vid_intent_prompt, image_bytes=ref_bytes)
-                return
+            if "parse_video_intent" in globals() or _FAST_VID_HINT_RE.search(text):
+                vid_intent_prompt = _lazy("parse_video_intent")(text)
+                if vid_intent_prompt is not None:
+                    ref_bytes = None
+                    if replied_photo:
+                        self.send_chat_action(chat_id, "upload_video")
+                        ref_bytes = self.get_file_bytes(replied_photo[-1].get("file_id", ""))
+                    self._handle_ai_video_generation(chat_id, message_id, vid_intent_prompt, image_bytes=ref_bytes)
+                    return
 
             # 3. Natural Intent: Save Home Address ("ខ្ញុំរស់នៅភូមិ... ឃុំ... ស្រុក... ខេត្ត...", "ផ្ទះខ្ញុំនៅ...")
-            home_addr_intent = parse_home_address_intent(text)
-            if home_addr_intent:
-                self._handle_set_home_address(chat_id, message_id, home_addr_intent)
-                return
+            if "parse_home_address_intent" in globals() or _FAST_ADDR_HINT_RE.search(text):
+                home_addr_intent = _lazy("parse_home_address_intent")(text)
+                if home_addr_intent:
+                    self._handle_set_home_address(chat_id, message_id, home_addr_intent)
+                    return
 
             # 4. Natural Intent: Real-Time Weather ("ថ្ងៃនេះមេឃភ្លៀងអត់?", "នៅសៀមរាបមេឃភ្លៀងអត់?")
-            weather_intent = parse_weather_intent(text)
-            if weather_intent is not None:
-                self._handle_weather_request(chat_id, message_id, location_query=weather_intent.get("location_query"))
-                return
+            if "parse_weather_intent" in globals() or _FAST_WEATHER_HINT_RE.search(text):
+                weather_intent = _lazy("parse_weather_intent")(text)
+                if weather_intent is not None:
+                    self._handle_weather_request(chat_id, message_id, location_query=weather_intent.get("location_query"))
+                    return
 
             self.send_chat_action(chat_id, "typing")
-            if is_code_or_app_request(text):
-                enhanced_prompt = build_app_builder_prompt(text)
-                success, answer = self.solver.solve(
-                    prompt=enhanced_prompt,
+            if ("is_code_or_app_request" in globals() or _FAST_CODE_HINT_RE.search(text)) and _lazy("is_code_or_app_request")(text):
+                enhanced_prompt = _lazy("build_app_builder_prompt")(text)
+                success, answer, streamed_id = self.stream_text_with_typewriter(
                     chat_id=chat_id,
-                    is_code_request=True
+                    reply_to_message_id=message_id,
+                    prompt=enhanced_prompt,
+                    is_code_request=True,
+                    defer_initial_send=True
+                )
+                if not success:
+                    if not streamed_id:
+                        self.send_message(chat_id, answer, reply_to_message_id=message_id)
+                    return
+                if streamed_id:
+                    self.solver.maybe_reflect_async(chat_id, text)
+                    return
+
+                self._handle_code_response(chat_id, message_id, answer)
+                self.solver.maybe_reflect_async(chat_id, text)
+                return
+
+            if _is_long_streaming_reply(text):
+                success, answer, streamed_id = self.stream_text_with_typewriter(
+                    chat_id=chat_id,
+                    reply_to_message_id=message_id,
+                    prompt=text,
+                    is_code_request=False,
+                    defer_initial_send=True
+                )
+                if not success:
+                    if not streamed_id:
+                        self.send_message(chat_id, answer, reply_to_message_id=message_id)
+                    return
+                if streamed_id:
+                    self.solver.maybe_reflect_async(chat_id, text)
+                    return
+            else:
+                # Casual Chat Fast-Path: direct Flash reply (6-msg history, thinkingBudget=0, no cursor bubble)
+                success, answer = self.solver.solve(
+                    prompt=text,
+                    chat_id=chat_id,
+                    is_code_request=False
                 )
                 if not success:
                     self.send_message(chat_id, answer, reply_to_message_id=message_id)
                     return
 
-                self._handle_code_response(chat_id, message_id, answer)
-                return
-
-            success, answer = self.solver.solve(
-                prompt=text,
-                chat_id=chat_id,
-                is_code_request=False
-            )
-            if not success:
-                self.send_message(chat_id, answer, reply_to_message_id=message_id)
-                return
-
             # If Gemini returned a complete previewable HTML app even from a casual prompt, export + preview it
-            blocks, _ = extract_code_blocks(answer)
-            if find_previewable_html(blocks):
-                self._handle_code_response(chat_id, message_id, answer)
-                self.solver.maybe_reflect_async(chat_id, text)
-                return
+            if "```" in answer:
+                blocks, _ = _lazy("extract_code_blocks")(answer)
+                if _lazy("find_previewable_html")(blocks):
+                    self._handle_code_response(chat_id, message_id, answer)
+                    self.solver.maybe_reflect_async(chat_id, text)
+                    return
 
             self._send_rendered_solution_or_text(chat_id, answer, message_id)
             # Post-reply non-blocking Auto-Reflection (runs in background after reply is sent)

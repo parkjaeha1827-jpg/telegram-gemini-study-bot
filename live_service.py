@@ -186,6 +186,12 @@ def get_gemini_live_html() -> str:
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>Gemini Live • សន្ទនាផ្ទាល់</title>
+  <script>
+    // Pre-fetch Ephemeral Token immediately on HTML parse (0ms head start before user clicks or mic resolves)
+    window.__LIVE_TOKEN_PROMISE__ = fetch('/api/live-token', {{ method: 'POST', cache: 'no-store' }})
+      .then(function(r) {{ return r.json().then(function(d) {{ return {{ ok: r.ok, data: d }}; }}); }})
+      .catch(function() {{ return null; }});
+  </script>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -830,7 +836,14 @@ def get_gemini_live_html() -> str:
       }}
 
       async function fetchLiveToken() {{
-        const resp = await fetch('/api/live-token', {{ method: 'POST' }});
+        if (window.__LIVE_TOKEN_PROMISE__) {{
+          const prefetched = await window.__LIVE_TOKEN_PROMISE__;
+          window.__LIVE_TOKEN_PROMISE__ = null;
+          if (prefetched && prefetched.ok && prefetched.data && prefetched.data.ok) {{
+            return prefetched.data;
+          }}
+        }}
+        const resp = await fetch('/api/live-token', {{ method: 'POST', cache: 'no-store' }});
         const data = await resp.json();
         if (!resp.ok || !data.ok) {{
           throw new Error(data.error || 'មិនអាចបង្កើត Ephemeral Token បានទេ');
@@ -1060,3 +1073,45 @@ def get_gemini_live_html() -> str:
   </script>
 </body>
 </html>"""
+
+
+def iter_web_chat_sse_events(prompt: str, chat_id: Optional[int] = None):
+    """
+    Real-Time Server-Sent Events (SSE) generator for Web App / Mini App text chat (/api/chat-stream).
+    Yields UTF-8 encoded `data: {...}\\n\\n` bytes chunks as soon as Gemini emits tokens (<1s TTFT)
+    instead of waiting for a full buffered JSON payload.
+    """
+    from gemini_solver import GeminiSolver, clean_unwanted_thai, is_intentionally_thai
+
+    solver = GeminiSolver()
+    chunks_buffer = []
+    last_len = [0]
+
+    def _on_chunk(partial_text: str) -> None:
+        new_part = partial_text[last_len[0]:]
+        if new_part:
+            last_len[0] = len(partial_text)
+            chunks_buffer.append(new_part)
+
+    ok, final_text = solver.generateContentStream(
+        prompt=prompt or "",
+        chat_id=chat_id,
+        on_chunk=_on_chunk,
+    )
+
+    if chunks_buffer:
+        for delta in chunks_buffer:
+            evt = json.dumps({"chunk": delta, "model": solver.last_model_used}, ensure_ascii=False)
+            yield f"data: {evt}\n\n".encode("utf-8")
+    elif final_text:
+        allow_th = is_intentionally_thai(prompt or "")
+        safe = clean_unwanted_thai(final_text, allow_thai=allow_th)
+        evt = json.dumps({"chunk": safe, "model": solver.last_model_used}, ensure_ascii=False)
+        yield f"data: {evt}\n\n".encode("utf-8")
+
+    done_evt = json.dumps(
+        {"done": True, "ok": ok, "model": solver.last_model_used, "full_text": final_text},
+        ensure_ascii=False,
+    )
+    yield f"data: {done_evt}\n\n".encode("utf-8")
+    yield b"data: [DONE]\n\n"

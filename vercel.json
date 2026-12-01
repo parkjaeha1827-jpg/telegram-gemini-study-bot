@@ -1,5 +1,6 @@
 {
   "version": 2,
+  "regions": ["sin1"],
   "functions": {
     "api/index.py": {
       "maxDuration": 60
@@ -17,6 +18,10 @@
     {
       "source": "/api/live-token",
       "destination": "/api/index?route=live-token"
+    },
+    {
+      "source": "/api/chat-stream",
+      "destination": "/api/index?route=chat-stream"
     },
     {
       "source": "/solution",

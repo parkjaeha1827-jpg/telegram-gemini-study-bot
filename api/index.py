@@ -1,12 +1,19 @@
 """
-Vercel Serverless Function Entrypoint
+Vercel Serverless Function Entrypoint (Cold-Start & Region Optimized)
 File: api/index.py
-Handles both GET (health check & /solution card HTML) and POST (Telegram webhook updates).
+Handles GET (health, /live, /api/live-token, /api/preview/<id>, /solution)
+and POST (Telegram webhook, /api/live-token, /api/chat-stream SSE).
+
+Performance architecture:
+- Zero heavy static imports at module load time (lazy PEP 562 dynamic loading per route).
+- Static HTML Mini App & Solution routes emit Cache-Control: public, max-age=3600, stale-while-revalidate=86400.
+- Webhook POST delivers Telegram response immediately and flushes non-blocking DB saves post-response.
 """
 
 import os
 import sys
 import json
+import importlib
 import urllib.parse
 from http.server import BaseHTTPRequestHandler
 
@@ -16,10 +23,38 @@ parent_dir = os.path.dirname(current_dir)
 if parent_dir not in sys.path:
     sys.path.insert(0, parent_dir)
 
-from bot_core import TelegramBot
-from renderer import decode_solution_payload, get_solution_html
-from preview_service import PreviewStore, render_preview_not_found_html
-from live_service import create_live_ephemeral_token, get_gemini_live_html
+STATIC_HTML_CACHE_HEADER = "public, max-age=3600, stale-while-revalidate=86400"
+
+# Dynamic lazy import map (avoids loading Pillow, Edge-TTS, pytubefix, etc. on unrelated cold-start routes)
+_LAZY_EXPORTS = {
+    "TelegramBot": "bot_core",
+    "decode_solution_payload": "renderer",
+    "get_solution_html": "renderer",
+    "PreviewStore": "preview_service",
+    "render_preview_not_found_html": "preview_service",
+    "create_live_ephemeral_token": "live_service",
+    "get_gemini_live_html": "live_service",
+    "iter_web_chat_sse_events": "live_service",
+    "flush_background_tasks": "gemini_solver",
+}
+
+
+def __getattr__(name: str):
+    """PEP 562 dynamic attribute loader: imports target module only when actually accessed."""
+    mod_name = _LAZY_EXPORTS.get(name)
+    if mod_name:
+        mod = importlib.import_module(mod_name)
+        val = getattr(mod, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _lazy(name: str):
+    """Resolves exported helper via globals() first (preserving unit-test mocks) or dynamic import."""
+    if name in globals():
+        return globals()[name]
+    return __getattr__(name)
 
 
 class handler(BaseHTTPRequestHandler):
@@ -41,34 +76,65 @@ class handler(BaseHTTPRequestHandler):
         return False
 
     def _serve_live_token(self):
-        status_code, payload = create_live_ephemeral_token()
+        status_code, payload = _lazy("create_live_ephemeral_token")()
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
         self.end_headers()
         self.wfile.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
 
+    def _serve_chat_stream(self):
+        """Real-time UTF-8 Server-Sent Events (SSE) chat endpoint for Web App / Mini App."""
+        try:
+            content_length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(content_length) if content_length > 0 else b"{}"
+            req = json.loads(body.decode("utf-8")) if body else {}
+        except Exception:
+            req = {}
+
+        prompt = str(req.get("prompt") or req.get("message") or "").strip()
+        chat_id = req.get("chat_id")
+        if not prompt:
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(json.dumps({"ok": False, "error": "Missing prompt"}, ensure_ascii=False).encode("utf-8"))
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-transform")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+
+        for sse_bytes in _lazy("iter_web_chat_sse_events")(prompt, chat_id=chat_id):
+            self.wfile.write(sse_bytes)
+            try:
+                self.wfile.flush()
+            except Exception:
+                pass
+
     def do_GET(self):
         """Health check endpoint, Gemini Live Mini App (/live), /api/live-token, Live Preview, and KaTeX renderer."""
         parsed = urllib.parse.urlparse(self.path)
         query_params = urllib.parse.parse_qs(parsed.query)
 
-        # 1. Handle /api/live-token (Ephemeral Token endpoint)
+        # 1. Handle /api/live-token (Ephemeral Token endpoint - lazy loads live_service only)
         if self._is_route("live-token", ("/api/live-token", "/live-token")):
             self._serve_live_token()
             return
 
-        # 2. Handle /live (Google Gemini Live Mini App UI)
+        # 2. Handle /live (Google Gemini Live Mini App UI with stale-while-revalidate caching)
         if self._is_route("live", ("/live", "/api/live")):
-            html_live = get_gemini_live_html()
+            html_live = _lazy("get_gemini_live_html")()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Cache-Control", STATIC_HTML_CACHE_HEADER)
             self.end_headers()
             self.wfile.write(html_live.encode("utf-8"))
             return
 
-        # Handle Telegram Mini App Live Preview route: /api/preview/<id> or /preview/<id>
+        # 3. Handle Telegram Mini App Live Preview route: /api/preview/<id> or /preview/<id>
         preview_id = None
         if query_params.get("route") == ["preview"] and query_params.get("id"):
             preview_id = query_params["id"][0]
@@ -94,24 +160,24 @@ class handler(BaseHTTPRequestHandler):
             fid = fid_list[0] if fid_list else None
             sig = sig_list[0] if sig_list else None
 
-            store = PreviewStore()
+            store = _lazy("PreviewStore")()
             html_content = store.get_preview(preview_id, file_id=fid, sig=sig)
             if html_content:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Cache-Control", "public, max-age=300")
+                self.send_header("Cache-Control", STATIC_HTML_CACHE_HEADER)
                 self.end_headers()
                 self.wfile.write(html_content.encode("utf-8"))
                 return
 
-            not_found_html = render_preview_not_found_html(preview_id)
+            not_found_html = _lazy("render_preview_not_found_html")(preview_id)
             self.send_response(404)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
             self.wfile.write(not_found_html.encode("utf-8"))
             return
 
-        # Handle KaTeX solution HTML render route
+        # 4. Handle KaTeX solution HTML render route
         is_solution = (
             parsed.path in ("/solution", "/api/solution")
             or parsed.path.startswith("/solution")
@@ -124,19 +190,19 @@ class handler(BaseHTTPRequestHandler):
         if is_solution:
             c_list = query_params.get("c", [])
             payload = c_list[0] if c_list else ""
-            markdown_text = decode_solution_payload(payload)
+            markdown_text = _lazy("decode_solution_payload")(payload)
             if not markdown_text:
                 markdown_text = "## មិនមានទិន្នន័យដំណោះស្រាយ (No solution content)"
 
-            html = get_solution_html(markdown_text)
+            html_sol = _lazy("get_solution_html")(markdown_text)
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Cache-Control", "public, max-age=3600")
+            self.send_header("Cache-Control", STATIC_HTML_CACHE_HEADER)
             self.end_headers()
-            self.wfile.write(html.encode("utf-8"))
+            self.wfile.write(html_sol.encode("utf-8"))
             return
 
-        # Default Health check response
+        # 5. Default Health check response (ultra-fast: zero heavy module imports!)
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.end_headers()
@@ -144,6 +210,7 @@ class handler(BaseHTTPRequestHandler):
         status_data = {
             "status": "online",
             "service": "Telegram Gemini Study Bot",
+            "region": "sin1",
             "model": "auto (gemini-2.5-flash / gemini-2.5-pro)",
             "ready": bool(os.environ.get("TELEGRAM_BOT_TOKEN") and os.environ.get("GEMINI_API_KEY")),
             "message": "Send POST requests with Telegram update payloads to /api/webhook or /"
@@ -151,9 +218,13 @@ class handler(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(status_data, indent=2, ensure_ascii=False).encode("utf-8"))
 
     def do_POST(self):
-        """Processes incoming Telegram Webhook updates and POST /api/live-token requests."""
+        """Processes incoming Telegram Webhook updates, /api/live-token, and /api/chat-stream."""
         if self._is_route("live-token", ("/api/live-token", "/live-token")):
             self._serve_live_token()
+            return
+
+        if self._is_route("chat-stream", ("/api/chat-stream", "/chat-stream")):
+            self._serve_chat_stream()
             return
 
         # Check optional webhook secret header for security
@@ -172,13 +243,24 @@ class handler(BaseHTTPRequestHandler):
 
         try:
             update = json.loads(body.decode("utf-8"))
-            bot = TelegramBot()
+            bot = _lazy("TelegramBot")()
             bot.handle_update(update)
         except Exception as e:
             print(f"[Webhook Error] {e}")
 
-        # Always return 200 OK so Telegram considers the update delivered
+        # Always return 200 OK immediately so Telegram webhook closes cleanly
         self.send_response(200)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", "application/json; charset=utf-8")
         self.end_headers()
         self.wfile.write(b'{"ok": true}')
+        try:
+            self.wfile.flush()
+        except Exception:
+            pass
+
+        # Flush non-blocking DB writes AFTER Telegram reply & webhook 200 OK were already sent
+        if "gemini_solver" in sys.modules:
+            try:
+                _lazy("flush_background_tasks")(timeout=2.5)
+            except Exception:
+                pass

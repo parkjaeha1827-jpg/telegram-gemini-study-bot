@@ -18,11 +18,16 @@ Features:
 
 import os
 import re
+import time
 import json
 import datetime
 import urllib.parse
 from typing import Optional, List, Dict, Any, Tuple
 import requests
+
+# 10-minute in-memory TTL cache per (storage_path, chat_id) to skip redundant DB/disk reads on warm Vercel instances
+PERSONA_CACHE_TTL_SEC = 10 * 60
+_PERSONA_TTL_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
 REFLECTION_MODELS = [
     "gemini-2.5-flash",
@@ -296,9 +301,18 @@ class EvolvingPersonaStore:
             print(f"[EvolvingPersona Firestore Write Warning] {e}")
             return False
 
+    def _ttl_key(self, chat_id: int) -> str:
+        return f"{os.path.abspath(self.storage_path)}:{chat_id}"
+
     def get_persona(self, chat_id: int) -> Dict[str, Any]:
-        """Fetches user's Evolving Persona from cache, KV, or Firestore."""
+        """Fetches user's Evolving Persona from 10-min TTL RAM cache, instance cache, KV, or Firestore."""
         key = str(chat_id)
+        t_key = self._ttl_key(chat_id)
+        if t_key in _PERSONA_TTL_CACHE:
+            ts, cached_p = _PERSONA_TTL_CACHE[t_key]
+            if (time.time() - ts) < PERSONA_CACHE_TTL_SEC:
+                return dict(cached_p)
+
         if key not in self._cache:
             remote = self._kv_get(chat_id) or self._firestore_get(chat_id)
             if remote:
@@ -306,14 +320,17 @@ class EvolvingPersonaStore:
                 self._save_local_all()
             else:
                 self._cache[key] = default_persona(chat_id)
-        return dict(self._cache[key])
+        res = dict(self._cache[key])
+        _PERSONA_TTL_CACHE[t_key] = (time.time(), dict(res))
+        return res
 
     def save_persona(self, chat_id: int, persona: Dict[str, Any]) -> Dict[str, Any]:
-        """Normalizes and saves user's Evolving Persona to local cache and remote DB (KV / Firestore)."""
+        """Normalizes and saves user's Evolving Persona to 10-min TTL cache, local JSON, KV & Firestore."""
         key = str(chat_id)
         normalized = self._normalize_persona(chat_id, persona)
         normalized["last_updated_date"] = _get_cambodia_now().strftime("%Y-%m-%d")
         self._cache[key] = normalized
+        _PERSONA_TTL_CACHE[self._ttl_key(chat_id)] = (time.time(), dict(normalized))
         self._save_local_all()
         self._kv_set(chat_id, normalized)
         self._firestore_set(chat_id, normalized)

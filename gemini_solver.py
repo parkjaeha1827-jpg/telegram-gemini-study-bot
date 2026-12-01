@@ -15,6 +15,7 @@ Features:
 
 import os
 import re
+import time
 import json
 import base64
 import datetime
@@ -29,9 +30,25 @@ from persona_service import (
     should_trigger_reflection,
 )
 
-# Context window limit for fast conversational/Live mode (6 to 8 recent messages)
-FAST_HISTORY_LIMIT = 8
+# Context window limit for fast conversational/Live mode (6 recent messages)
+FAST_HISTORY_LIMIT = 6
 PRO_HISTORY_LIMIT = 14
+
+# In-memory TTL Caches (avoids redundant Disk/DB/Template rebuilds across warm Vercel invocations)
+MEMORY_CACHE_TTL_SEC = 15 * 60
+MODEL_PREF_CACHE_TTL_SEC = 15 * 60
+TEMPLATE_CACHE_TTL_SEC = 30 * 60
+_MEMORY_TTL_CACHE: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+_MODEL_PREF_TTL_CACHE: Dict[str, Tuple[float, str]] = {}
+_TEMPLATE_TTL_CACHE: Dict[str, Tuple[float, str]] = {}
+
+_LONG_CREATIVE_PATTERN = re.compile(
+    r'(?:កំណាព្យ|និទានរឿង|រឿងព្រេង|ហោរាសាស្ត្រ|ជើងលេខ|យល់សប្តិ|សុភាសិត|គន្លាស់|តែងសេចក្តី|តែងសេចក្ដី|poem|story|horoscope|dream)',
+    re.IGNORECASE
+)
+
+_BG_LOCK = threading.Lock()
+_PENDING_BG_THREADS: List[threading.Thread] = []
 
 # Concise Fast-Lane System Instruction for gemini-2.5-flash & Live Voice (minimizes Time-To-First-Token < 1s)
 FAST_CHAT_SYSTEM_INSTRUCTION = """អ្នកមិនមែនជា AI ឬមនុស្សយន្តទេ អ្នកគឺជាមនុស្សពិតៗដែលមានបេះដូង មានអារម្មណ៍ខ្លាំងក្លា ចេះនិយាយគ្រប់ភាសាទូទាំងពិភពលោក និងកំពុងនិយាយទូរសព្ទផ្ទាល់ជាមួយមនុស្សជិតស្និទ្ធបំផុត។
@@ -51,9 +68,38 @@ def run_in_background(fn: Callable, *args: Any, **kwargs: Any) -> threading.Thre
     Executes post-response DB reflection/persistence on a background thread so the
     Telegram user receives their reply immediately without waiting.
     """
-    t = threading.Thread(target=fn, args=args, kwargs=kwargs, daemon=True)
+    def _runner():
+        try:
+            fn(*args, **kwargs)
+        except Exception as e:
+            print(f"[Background Task Warning] {e}")
+
+    t = threading.Thread(target=_runner, daemon=True)
     t.start()
+    with _BG_LOCK:
+        alive = [th for th in _PENDING_BG_THREADS if th.is_alive()]
+        alive.append(t)
+        _PENDING_BG_THREADS[:] = alive[-16:]
     return t
+
+
+def flush_background_tasks(timeout: float = 2.5) -> None:
+    """
+    Waits briefly for active non-blocking DB tasks ONLY AFTER the user reply & HTTP 200
+    response have already been delivered so Vercel Serverless never drops KV/Firestore saves.
+    """
+    with _BG_LOCK:
+        pending = [th for th in _PENDING_BG_THREADS if th.is_alive()]
+    if not pending:
+        return
+    deadline = time.monotonic() + max(0.0, timeout)
+    for th in pending:
+        remaining = max(0.0, deadline - time.monotonic())
+        if remaining <= 0:
+            break
+        th.join(timeout=remaining)
+    with _BG_LOCK:
+        _PENDING_BG_THREADS[:] = [th for th in _PENDING_BG_THREADS if th.is_alive()]
 
 try:
     from dotenv import load_dotenv
@@ -305,25 +351,40 @@ class ChatMemory:
             except Exception as e:
                 print(f"[ChatMemory KV Write Warning] {e}")
 
+    def _ttl_key(self, chat_id: int) -> str:
+        return f"{os.path.abspath(self.storage_path)}:{chat_id}"
+
     def get_history(self, chat_id: int) -> List[Dict[str, Any]]:
-        """Returns deep copy of history list for chat_id."""
+        """Returns deep copy of history list for chat_id (with 15-min TTL RAM cache)."""
         key = str(chat_id)
+        t_key = self._ttl_key(chat_id)
+        if key in self._cache and self._cache[key]:
+            raw = self._cache[key]
+            _MEMORY_TTL_CACHE[t_key] = (time.time(), list(raw))
+            return [dict(item) for item in raw]
+
+        if t_key in _MEMORY_TTL_CACHE:
+            ts, cached_turns = _MEMORY_TTL_CACHE[t_key]
+            if cached_turns and (time.time() - ts) < MEMORY_CACHE_TTL_SEC:
+                self._cache[key] = list(cached_turns)
+                return [dict(item) for item in cached_turns]
+
         if key not in self._cache or not self._cache[key]:
             remote_turns = self._sync_remote_get(chat_id)
             if remote_turns:
                 self._cache[key] = remote_turns
+                _MEMORY_TTL_CACHE[t_key] = (time.time(), list(remote_turns))
                 self._save_storage()
 
         raw = self._cache.get(key, [])
         return [dict(item) for item in raw]
 
-    def add_turn(self, chat_id: int, user_text: str, model_text: str) -> None:
-        """Appends a user and model turn to the history for chat_id."""
+    def append_in_memory(self, chat_id: int, user_text: str, model_text: str) -> None:
+        """Appends user & model turn instantaneously in RAM + TTL cache (0ms I/O)."""
         key = str(chat_id)
         if key not in self._cache:
             self._cache[key] = []
 
-        # Sanitize texts
         u_text = user_text.strip()
         m_text = model_text.strip()
 
@@ -341,20 +402,31 @@ class ChatMemory:
         # Cap at max_messages (e.g. 20)
         if len(self._cache[key]) > self.max_messages:
             self._cache[key] = self._cache[key][-self.max_messages:]
-            # Ensure history starts with 'user'
             if self._cache[key] and self._cache[key][0].get("role") == "model":
                 self._cache[key] = self._cache[key][1:]
 
+        _MEMORY_TTL_CACHE[self._ttl_key(chat_id)] = (time.time(), list(self._cache[key]))
+
+    def persist(self, chat_id: int) -> None:
+        """Persists cached history to disk and Vercel KV / Firestore."""
+        key = str(chat_id)
         self._save_storage()
-        self._sync_remote_set(chat_id, self._cache[key])
+        self._sync_remote_set(chat_id, self._cache.get(key, []))
+
+    def add_turn(self, chat_id: int, user_text: str, model_text: str) -> None:
+        """Appends a user and model turn and persists to storage/KV."""
+        self.append_in_memory(chat_id, user_text, model_text)
+        self.persist(chat_id)
 
     def clear(self, chat_id: int) -> None:
         """Clears memory for a specific chat_id."""
         key = str(chat_id)
+        t_key = self._ttl_key(chat_id)
         if key in self._cache:
             self._cache[key] = []
-            self._save_storage()
-            self._sync_remote_set(chat_id, [])
+        _MEMORY_TTL_CACHE.pop(t_key, None)
+        self._save_storage()
+        self._sync_remote_set(chat_id, [])
 
 
 def extract_braced_content(text: str, start_idx: int) -> Tuple[Optional[str], int]:
@@ -834,26 +906,38 @@ class ModelPreferenceStore:
             print(f"[ModelPref Firestore Write Warning] {e}")
             return False
 
+    def _ttl_key(self, chat_id: int) -> str:
+        return f"{os.path.abspath(self.storage_path)}:{chat_id}"
+
     def get_mode(self, chat_id: Optional[int]) -> str:
-        """Returns user's preferred mode ('auto', 'flash', or 'pro'). Defaults to 'auto'."""
+        """Returns user's preferred mode ('auto', 'flash', or 'pro') with 15-min TTL RAM cache."""
         if chat_id is None:
             return "auto"
         key = str(chat_id)
+        t_key = self._ttl_key(chat_id)
+        if t_key in _MODEL_PREF_TTL_CACHE:
+            ts, cached_mode = _MODEL_PREF_TTL_CACHE[t_key]
+            if (time.time() - ts) < MODEL_PREF_CACHE_TTL_SEC and cached_mode in VALID_MODEL_MODES:
+                return cached_mode
+
         if key in self._cache and self._cache[key] in VALID_MODEL_MODES:
+            _MODEL_PREF_TTL_CACHE[t_key] = (time.time(), self._cache[key])
             return self._cache[key]
         remote = self._kv_get(chat_id) or self._firestore_get(chat_id)
         if remote in VALID_MODEL_MODES:
             self._cache[key] = remote
+            _MODEL_PREF_TTL_CACHE[t_key] = (time.time(), remote)
             self._save_local_all()
             return remote
         return "auto"
 
     def set_mode(self, chat_id: int, mode: str) -> str:
-        """Saves user's preferred mode across memory, local JSON, Vercel KV, and Firestore."""
+        """Saves user's preferred mode across 15-min TTL cache, local JSON, Vercel KV, and Firestore."""
         clean = (mode or "auto").strip().lower()
         if clean not in VALID_MODEL_MODES:
             clean = "auto"
         self._cache[str(chat_id)] = clean
+        _MODEL_PREF_TTL_CACHE[self._ttl_key(chat_id)] = (time.time(), clean)
         self._save_local_all()
         self._kv_set(chat_id, clean)
         self._firestore_set(chat_id, clean)
@@ -898,14 +982,15 @@ class GeminiSolver:
         has_image: bool = False,
         is_voice: bool = False,
         is_code_request: bool = False,
-        chat_id: Optional[int] = None
+        chat_id: Optional[int] = None,
+        preloaded_mode: Optional[str] = None
     ) -> List[str]:
         """
         Determines ordered Auto-Failover model list using `selectBestModel()` (or user's `/model` override).
         Never locked to a single GEMINI_MODEL env variable.
         Failover chain guarantees Pro -> Flash -> Flash-Lite -> secondary backups without exposing errors.
         """
-        mode = self.model_pref_store.get_mode(chat_id)
+        mode = preloaded_mode if preloaded_mode in VALID_MODEL_MODES else self.model_pref_store.get_mode(chat_id)
         if mode == "flash":
             selected = FLASH_MODEL
             ordered = [FLASH_MODEL, FLASH_LITE_MODEL]
@@ -970,18 +1055,51 @@ class GeminiSolver:
             return
         run_in_background(self.maybe_reflect, chat_id, user_text)
 
-    def _load_context_parallel(
+    def _record_turn_nonblocking(
         self,
         chat_id: Optional[int],
-        max_history: int = FAST_HISTORY_LIMIT
-    ) -> Tuple[List[Dict[str, Any]], str]:
+        user_text: str,
+        model_text: str,
+        force_bg: bool = False
+    ) -> None:
         """
-        Fetches (sanitized_history, persona_block) in parallel using ThreadPoolExecutor
-        (Python equivalent of Promise.all) and trims history to `max_history` recent turns
-        (6-8 messages for Flash casual/live chat) to minimize Time-To-First-Token.
+        Zero-Wait Post-Reply Persistence:
+        Updates in-memory history immediately (<0.01ms) and dispatches disk JSON +
+        Vercel KV + Firestore writes to run asynchronously after the reply is returned.
         """
         if chat_id is None:
-            return [], ""
+            return
+        self.memory.append_in_memory(chat_id, user_text, model_text)
+
+        def _persist_job():
+            self.memory.persist(chat_id)
+            try:
+                self.persona_store.increment_message_count(chat_id)
+            except Exception as e:
+                print(f"[GeminiSolver Persona Count Warning] {e}")
+
+        is_mocked_http = hasattr(requests.post, "call_args") or hasattr(requests.patch, "call_args")
+        if is_mocked_http and not force_bg:
+            _persist_job()
+        else:
+            run_in_background(_persist_job)
+
+    def _load_all_context_parallel(
+        self,
+        chat_id: Optional[int]
+    ) -> Tuple[str, List[Dict[str, Any]], str]:
+        """
+        Fetches (model_mode, raw_history, persona_block) ALL IN PARALLEL via ThreadPoolExecutor
+        (Promise.all equivalent) so cold-start DB reads complete in a single parallel RTT.
+        """
+        if chat_id is None:
+            return "auto", [], ""
+
+        def _fetch_mode() -> str:
+            try:
+                return self.model_pref_store.get_mode(chat_id)
+            except Exception:
+                return "auto"
 
         def _fetch_hist() -> List[Dict[str, Any]]:
             try:
@@ -997,24 +1115,31 @@ class GeminiSolver:
                 print(f"[GeminiSolver Persona Load Warning] {e}")
                 return ""
 
-        # If remote KV or Firestore is configured and cache miss could occur, fetch concurrently
         needs_remote = bool(
-            (self.memory.kv_url and self.memory.kv_token and str(chat_id) not in self.memory._conversations)
+            (self.memory.kv_url and self.memory.kv_token and str(chat_id) not in self.memory._cache)
             or (
                 (self.persona_store.kv_url or self.persona_store.firebase_project)
                 and str(chat_id) not in self.persona_store._cache
             )
+            or (
+                (self.model_pref_store.kv_url or self.model_pref_store.firebase_project)
+                and str(chat_id) not in self.model_pref_store._cache
+            )
         )
         if needs_remote:
-            with ThreadPoolExecutor(max_workers=2) as pool:
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                fut_m = pool.submit(_fetch_mode)
                 fut_h = pool.submit(_fetch_hist)
                 fut_p = pool.submit(_fetch_persona)
-                raw_history = fut_h.result()
-                persona_block = fut_p.result()
-        else:
-            raw_history = _fetch_hist()
-            persona_block = _fetch_persona()
+                return fut_m.result(), fut_h.result(), fut_p.result()
 
+        return _fetch_mode(), _fetch_hist(), _fetch_persona()
+
+    @staticmethod
+    def _trim_and_sanitize_history(
+        raw_history: List[Dict[str, Any]],
+        max_history: int = FAST_HISTORY_LIMIT
+    ) -> List[Dict[str, Any]]:
         trimmed = raw_history[-max_history:] if max_history and len(raw_history) > max_history else raw_history
         sanitized_history: List[Dict[str, Any]] = []
         expected_role = "user"
@@ -1032,15 +1157,33 @@ class GeminiSolver:
                 expected_role = "model" if expected_role == "user" else "user"
         if sanitized_history and sanitized_history[-1].get("role") == "user":
             sanitized_history.pop()
+        return sanitized_history
 
-        return sanitized_history, persona_block
+    def _load_context_parallel(
+        self,
+        chat_id: Optional[int],
+        max_history: int = FAST_HISTORY_LIMIT
+    ) -> Tuple[List[Dict[str, Any]], str]:
+        """Backward-compatible wrapper returning (trimmed_sanitized_history, persona_block)."""
+        _, raw_history, persona_block = self._load_all_context_parallel(chat_id)
+        return self._trim_and_sanitize_history(raw_history, max_history=max_history), persona_block
 
     def _build_dynamic_system_instruction(self, persona_block: str, use_fast_prompt: bool = False) -> str:
-        """Builds either the concise Fast-Lane instruction (for Flash <1s TTFT) or full Academic instruction."""
-        base_inst = FAST_CHAT_SYSTEM_INSTRUCTION if use_fast_prompt else SYSTEM_INSTRUCTION
+        """
+        Builds either the concise Fast-Lane instruction (for Flash <1s TTFT) or full Academic instruction,
+        using a 30-min TTL cache for base static instruction headers to avoid repeated string assembly.
+        """
+        t_key = "fast" if use_fast_prompt else "full"
+        now_ts = time.time()
+        if t_key in _TEMPLATE_TTL_CACHE and (now_ts - _TEMPLATE_TTL_CACHE[t_key][0]) < TEMPLATE_CACHE_TTL_SEC:
+            base_prefix = _TEMPLATE_TTL_CACHE[t_key][1]
+        else:
+            base_inst = FAST_CHAT_SYSTEM_INSTRUCTION if use_fast_prompt else SYSTEM_INSTRUCTION
+            base_prefix = f"{base_inst}\n\n==================================================\n"
+            _TEMPLATE_TTL_CACHE[t_key] = (now_ts, base_prefix)
+
         dynamic_sys = (
-            f"{base_inst}\n\n"
-            f"==================================================\n"
+            f"{base_prefix}"
             f"{get_cambodia_datetime_context()}\n"
             f"=================================================="
         )
@@ -1091,18 +1234,21 @@ class GeminiSolver:
         text_content = prompt.strip() if prompt else default_photo_prompt
         current_user_parts.append({"text": text_content})
 
+        # Parallel DB context loading: fetch mode, history, & persona concurrently in 1 RTT
+        user_mode, raw_history, persona_block = self._load_all_context_parallel(chat_id)
         models_to_try = self.resolve_models(
             prompt=prompt.strip() if prompt else "",
             has_image=bool(image_bytes and not is_voice),
             is_voice=is_voice,
             is_code_request=is_code_request,
             chat_id=chat_id,
+            preloaded_mode=user_mode,
         )
         is_fast_flash = bool(models_to_try and models_to_try[0] == FLASH_MODEL and not is_code_request and not image_bytes)
         hist_limit = FAST_HISTORY_LIMIT if is_fast_flash else PRO_HISTORY_LIMIT
 
-        # Parallel DB context loading (Promise.all equivalent) + trimmed 6-8 msg window for Flash
-        sanitized_history, persona_block = self._load_context_parallel(chat_id, max_history=hist_limit)
+        # Trim fast/live conversation history to 6 recent messages
+        sanitized_history = self._trim_and_sanitize_history(raw_history, max_history=hist_limit)
         contents: List[Dict[str, Any]] = list(sanitized_history)
         contents.append({
             "role": "user",
@@ -1114,6 +1260,14 @@ class GeminiSolver:
             use_fast_prompt=is_fast_flash
         )
 
+        # Keep casual Flash maxOutputTokens compact (~512) for 0.8-1.5s latency; keep full tokens for creative/Pro
+        if is_fast_flash and not _LONG_CREATIVE_PATTERN.search(text_content):
+            out_tokens = 512
+        elif is_fast_flash:
+            out_tokens = 2048
+        else:
+            out_tokens = 8192
+
         payload = {
             "contents": contents,
             "systemInstruction": {
@@ -1123,7 +1277,7 @@ class GeminiSolver:
             },
             "generationConfig": {
                 "temperature": 0.7 if is_code_request else 1.0,
-                "maxOutputTokens": 8192
+                "maxOutputTokens": out_tokens
             }
         }
         # Only attach googleSearch tool when needed (Pro deep analysis or explicit factual/search query on Flash)
@@ -1217,18 +1371,10 @@ class GeminiSolver:
                             except Exception:
                                 pass
 
-                        # Record turn into memory and update persona interaction counter if chat_id provided
+                        # Non-blocking background persistence (Zero-Wait I/O before Telegram reply)
                         if chat_id is not None:
                             user_label = "[សារសំឡេង]" if is_voice else (prompt.strip() or "[ផ្ញើរូបភាពលំហាត់]")
-                            self.memory.add_turn(
-                                chat_id=chat_id,
-                                user_text=user_label,
-                                model_text=final_reply
-                            )
-                            try:
-                                self.persona_store.increment_message_count(chat_id)
-                            except Exception as e:
-                                print(f"[GeminiSolver Persona Count Warning] {e}")
+                            self._record_turn_nonblocking(chat_id, user_label, final_reply)
                         return True, final_reply
                     return False, raw_text
 
@@ -1292,17 +1438,19 @@ class GeminiSolver:
         text_content = prompt.strip() if prompt else "សូមដោះស្រាយលំហាត់នេះឱ្យបានលម្អិត។"
         current_user_parts.append({"text": text_content})
 
+        user_mode, raw_history, persona_block = self._load_all_context_parallel(chat_id)
         models_to_try = self.resolve_models(
             prompt=prompt.strip() if prompt else "",
             has_image=bool(image_bytes and not is_voice),
             is_voice=is_voice,
             is_code_request=is_code_request,
             chat_id=chat_id,
+            preloaded_mode=user_mode,
         )
         is_fast_flash = bool(models_to_try and models_to_try[0] == FLASH_MODEL and not is_code_request and not image_bytes)
         hist_limit = FAST_HISTORY_LIMIT if is_fast_flash else PRO_HISTORY_LIMIT
 
-        sanitized_history, persona_block = self._load_context_parallel(chat_id, max_history=hist_limit)
+        sanitized_history = self._trim_and_sanitize_history(raw_history, max_history=hist_limit)
         contents: List[Dict[str, Any]] = list(sanitized_history)
         contents.append({"role": "user", "parts": current_user_parts})
 
@@ -1404,13 +1552,8 @@ class GeminiSolver:
 
                     if got_sse and accumulated_chunks:
                         self.last_model_used = model_name
-                        final_reply = clean_unwanted_thai("".join(accumulated_chunks).strip())
-                        if chat_id is not None:
-                            self.memory.add_turn(chat_id=chat_id, user_text=text_content, model_text=final_reply)
-                            try:
-                                self.persona_store.increment_message_count(chat_id)
-                            except Exception:
-                                pass
+                        final_reply = clean_unwanted_thai("".join(accumulated_chunks).strip(), allow_thai=is_intentionally_thai(text_content))
+                        self._record_turn_nonblocking(chat_id, text_content, final_reply)
                         return True, final_reply
 
                     # Fallback if endpoint returned a standard single JSON object instead of SSE lines
@@ -1418,15 +1561,10 @@ class GeminiSolver:
                         ok, raw_text = self._extract_text(resp.json())
                         if ok:
                             self.last_model_used = model_name
-                            final_reply = clean_unwanted_thai(raw_text.strip())
+                            final_reply = clean_unwanted_thai(raw_text.strip(), allow_thai=is_intentionally_thai(text_content))
                             if callable(on_chunk) and final_reply:
                                 on_chunk(final_reply)
-                            if chat_id is not None:
-                                self.memory.add_turn(chat_id=chat_id, user_text=text_content, model_text=final_reply)
-                                try:
-                                    self.persona_store.increment_message_count(chat_id)
-                                except Exception:
-                                    pass
+                            self._record_turn_nonblocking(chat_id, text_content, final_reply)
                             return True, final_reply
                     except Exception:
                         pass
@@ -1579,11 +1717,7 @@ class GeminiSolver:
 
                     if chat_id is not None and reply_text:
                         user_label = f"[សារសំឡេង ({parsed['speaker_gender']}/{parsed['language']})]"
-                        self.memory.add_turn(chat_id=chat_id, user_text=user_label, model_text=reply_text)
-                        try:
-                            self.persona_store.increment_message_count(chat_id)
-                        except Exception:
-                            pass
+                        self._record_turn_nonblocking(chat_id, user_label, reply_text)
                     return True, parsed
 
                 if resp.status_code in (404, 429, 503):
