@@ -6,6 +6,7 @@ Multi-exercise answers are strictly split by exercise boundary (1 Exercise = 1 F
 """
 
 import os
+import sys
 import re
 import time
 import json
@@ -66,6 +67,7 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "is_essay_output": ("prompts.khmer_essay", "is_essay_output"),
     "build_health_analysis_prompt": ("health_service", "build_health_analysis_prompt"),
     "VoiceCloneStore": ("voice_clone_service", "VoiceCloneStore"),
+    "has_pending_voice_fast": ("voice_clone_service", "has_pending_voice_fast"),
     "register_voice_elevenlabs": ("voice_clone_service", "register_voice_elevenlabs"),
     "synthesize_cloned_voice": ("voice_clone_service", "synthesize_cloned_voice"),
 }
@@ -2313,16 +2315,8 @@ class TelegramBot:
             self._handle_command(chat_id, message_id, text)
             return
 
-        # Handle Video Downloader (TikTok, Facebook, YouTube, CapCut, Pinterest)
-        video_text = text or caption
-        if video_text and ("detect_video_url" in globals() or _looks_like_video_url(video_text)):
-            video_detection = _lazy("detect_video_url")(video_text)
-            if video_detection:
-                matched_url, platform_code = video_detection
-                self._handle_video_download(chat_id, message_id, matched_url, platform_code)
-                return
-
-        # Handle Audio Document or Voice/Audio upload with `/setvoice` caption OR pending `/setvoice`
+        # 1. PRIORITY FIRST: Check /setvoice caption OR persistent `pending_setvoice:{chat_id}`
+        # for incoming voice / audio messages BEFORE normal voice chat or URL handlers.
         attached_audio = self._extract_audio_media(message)
         if attached_audio:
             if caption and caption.split()[0].lower().startswith("/setvoice"):
@@ -2334,14 +2328,29 @@ class TelegramBot:
                 )
                 return
 
-            # Fast zero-I/O guard: check pending /setvoice name only if voice store active or remote DB configured
+            vc_file = (
+                "/tmp/voice_clones.json"
+                if os.environ.get("VERCEL")
+                else os.path.join(os.path.dirname(os.path.abspath(__file__)), "voice_clones.json")
+            )
+            has_fast_pending = (
+                "voice_clone_service" in sys.modules
+                and _lazy("has_pending_voice_fast")(chat_id)
+            )
             should_check_pending = (
                 self._voice_clone_store is not None
+                or has_fast_pending
+                or os.path.exists(vc_file)
                 or bool(
-                    os.environ.get("KV_REST_API_URL")
-                    or os.environ.get("UPSTASH_REDIS_REST_URL")
+                    (
+                        (os.environ.get("KV_REST_API_URL") or os.environ.get("UPSTASH_REDIS_REST_URL"))
+                        and (os.environ.get("KV_REST_API_TOKEN") or os.environ.get("UPSTASH_REDIS_REST_TOKEN"))
+                    )
                     or os.environ.get("FIREBASE_PROJECT_ID")
                     or os.environ.get("FIRESTORE_PROJECT_ID")
+                    or os.environ.get("NEXT_PUBLIC_FIREBASE_PROJECT_ID")
+                    or os.environ.get("FIREBASE_DATABASE_URL")
+                    or os.environ.get("FIREBASE_RTDB_URL")
                 )
             )
             if should_check_pending:
@@ -2349,6 +2358,15 @@ class TelegramBot:
                 if pending_name:
                     self._complete_voice_registration(chat_id, message_id, pending_name, attached_audio)
                     return
+
+        # Handle Video Downloader (TikTok, Facebook, YouTube, CapCut, Pinterest)
+        video_text = text or caption
+        if video_text and ("detect_video_url" in globals() or _looks_like_video_url(video_text)):
+            video_detection = _lazy("detect_video_url")(video_text)
+            if video_detection:
+                matched_url, platform_code = video_detection
+                self._handle_video_download(chat_id, message_id, matched_url, platform_code)
+                return
 
         # Handle Uploaded Code Document (Fix/Edit/Preview Code Files)
         if document:

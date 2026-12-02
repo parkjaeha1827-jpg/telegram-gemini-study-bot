@@ -32,10 +32,12 @@ DEFAULT_FREE_CLONE_SPACES = [
     "https://fishaudio-fish-speech-1.hf.space",
 ]
 
-# In-memory TTL & Pending Name Cache (0ms check before processing normal voice messages)
+# In-memory TTL & Pending Name Cache
 VOICE_CLONE_CACHE_TTL_SEC = 1800
+PENDING_VOICE_TTL_SEC = 600  # 10 minutes
+PENDING_VOICE_KEY_PREFIX = "pending_setvoice"
 _VOICE_PROFILE_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
-_PENDING_VOICE_CACHE: Dict[str, str] = {}
+_PENDING_VOICE_CACHE: Dict[str, Tuple[str, float]] = {}
 
 
 def clear_voice_clone_cache() -> None:
@@ -62,8 +64,15 @@ def contains_khmer_script(text: str) -> bool:
 
 
 def has_pending_voice_fast(chat_id: int, storage_path: Optional[str] = None) -> bool:
-    """Zero-I/O quick check in warm RAM before touching remote DB on regular voice chats."""
-    return str(chat_id) in _PENDING_VOICE_CACHE
+    """Zero-I/O quick check in warm RAM before touching local storage when no remote DB is used."""
+    entry = _PENDING_VOICE_CACHE.get(str(chat_id))
+    if not entry:
+        return False
+    name, exp = entry
+    if exp <= time.time():
+        _PENDING_VOICE_CACHE.pop(str(chat_id), None)
+        return False
+    return bool(name)
 
 
 class VoiceCloneStore:
@@ -101,21 +110,37 @@ class VoiceCloneStore:
             or os.environ.get("NEXT_PUBLIC_FIREBASE_API_KEY")
             or ""
         ).strip()
+        self.rtdb_url = (
+            os.environ.get("FIREBASE_DATABASE_URL")
+            or os.environ.get("FIREBASE_RTDB_URL")
+            or ""
+        ).strip().rstrip("/")
+        self.rtdb_secret = (os.environ.get("FIREBASE_DATABASE_SECRET") or "").strip()
         self._local_data: Optional[Dict[str, Dict[str, Any]]] = None
+        self._local_mtime: float = -1.0
+
+    def _has_remote_db(self) -> bool:
+        return bool((self.kv_url and self.kv_token) or self.firebase_project or self.rtdb_url)
 
     def _load_local(self) -> Dict[str, Dict[str, Any]]:
-        if self._local_data is not None:
-            return self._local_data
         if os.path.exists(self.storage_path):
+            try:
+                mtime = os.path.getmtime(self.storage_path)
+            except Exception:
+                mtime = 0.0
+            if self._local_data is not None and mtime == self._local_mtime:
+                return self._local_data
             try:
                 with open(self.storage_path, "r", encoding="utf-8") as f:
                     raw = json.load(f)
                     if isinstance(raw, dict):
                         self._local_data = raw
+                        self._local_mtime = mtime
                         return self._local_data
             except Exception:
                 pass
-        self._local_data = {}
+        if self._local_data is None:
+            self._local_data = {}
         return self._local_data
 
     def _save_local(self) -> None:
@@ -124,6 +149,10 @@ class VoiceCloneStore:
         try:
             with open(self.storage_path, "w", encoding="utf-8") as f:
                 json.dump(self._local_data, f, ensure_ascii=False, indent=2)
+            try:
+                self._local_mtime = os.path.getmtime(self.storage_path)
+            except Exception:
+                pass
         except Exception as e:
             print(f"[VoiceClone Local Save Warning] {e}")
 
@@ -233,26 +262,301 @@ class VoiceCloneStore:
             print(f"[VoiceClone Firestore Write Warning] {e}")
             return False
 
+    # ------------------------------------------------------------------
+    # Dedicated Persistent `pending_setvoice:{chat_id}` (TTL = 10 mins)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _pending_kv_key(chat_id: int) -> str:
+        return f"{PENDING_VOICE_KEY_PREFIX}:{chat_id}"
+
+    @staticmethod
+    def _parse_pending_value(raw: Any) -> Optional[str]:
+        if raw is None:
+            return None
+        if isinstance(raw, dict):
+            return str(raw.get("voice_name") or raw.get("value") or "").strip() or None
+        if isinstance(raw, str):
+            s = raw.strip()
+            if not s:
+                return None
+            if s.startswith("{") and s.endswith("}"):
+                try:
+                    parsed = json.loads(s)
+                    if isinstance(parsed, dict):
+                        return str(parsed.get("voice_name") or parsed.get("value") or "").strip() or None
+                except Exception:
+                    pass
+            return s
+        return str(raw).strip() or None
+
+    def _kv_set_pending(self, chat_id: int, voice_name: str, ttl_sec: int = PENDING_VOICE_TTL_SEC) -> bool:
+        if not (self.kv_url and self.kv_token):
+            return False
+        key = self._pending_kv_key(chat_id)
+        auth_hdr = {"Authorization": f"Bearer {self.kv_token}"}
+        # Upstash / Vercel KV REST JSON command array supports arbitrary UTF-8 & EX TTL atomically
+        try:
+            resp = requests.post(
+                self.kv_url,
+                headers={**auth_hdr, "Content-Type": "application/json; charset=utf-8"},
+                json=["SET", key, voice_name, "EX", int(ttl_sec)],
+                timeout=3.0,
+            )
+            if resp.status_code == 200:
+                try:
+                    body = resp.json()
+                    if not (isinstance(body, dict) and body.get("error")):
+                        return True
+                except Exception:
+                    return True
+        except Exception as e:
+            print(f"[VoiceClone Pending KV Write Warning] {e}")
+        # Fallback path-based Upstash/KV REST endpoint: POST /set/<key>?EX=600
+        try:
+            resp2 = requests.post(
+                f"{self.kv_url}/set/{key}",
+                params={"EX": int(ttl_sec)},
+                headers={**auth_hdr, "Content-Type": "text/plain; charset=utf-8"},
+                data=voice_name.encode("utf-8"),
+                timeout=3.0,
+            )
+            return resp2.status_code == 200
+        except Exception as e:
+            print(f"[VoiceClone Pending KV Fallback Warning] {e}")
+            return False
+
+    def _kv_get_pending(self, chat_id: int) -> Tuple[bool, Optional[str]]:
+        if not (self.kv_url and self.kv_token):
+            return False, None
+        key = self._pending_kv_key(chat_id)
+        auth_hdr = {"Authorization": f"Bearer {self.kv_token}"}
+        try:
+            resp = requests.get(f"{self.kv_url}/get/{key}", headers=auth_hdr, timeout=3.0)
+            if resp.status_code == 200:
+                data = resp.json()
+                if not (isinstance(data, dict) and data.get("error")):
+                    return True, self._parse_pending_value(data.get("result") if isinstance(data, dict) else data)
+        except Exception as e:
+            print(f"[VoiceClone Pending KV Read Warning] {e}")
+        try:
+            resp2 = requests.post(
+                self.kv_url,
+                headers={**auth_hdr, "Content-Type": "application/json; charset=utf-8"},
+                json=["GET", key],
+                timeout=3.0,
+            )
+            if resp2.status_code == 200:
+                data2 = resp2.json()
+                if not (isinstance(data2, dict) and data2.get("error")):
+                    return True, self._parse_pending_value(data2.get("result") if isinstance(data2, dict) else data2)
+        except Exception:
+            pass
+        return False, None
+
+    def _kv_del_pending(self, chat_id: int) -> bool:
+        if not (self.kv_url and self.kv_token):
+            return False
+        key = self._pending_kv_key(chat_id)
+        auth_hdr = {"Authorization": f"Bearer {self.kv_token}"}
+        try:
+            resp = requests.post(f"{self.kv_url}/del/{key}", headers=auth_hdr, timeout=3.0)
+            if resp.status_code == 200:
+                return True
+        except Exception as e:
+            print(f"[VoiceClone Pending KV Delete Warning] {e}")
+        try:
+            resp2 = requests.post(
+                self.kv_url,
+                headers={**auth_hdr, "Content-Type": "application/json; charset=utf-8"},
+                json=["DEL", key],
+                timeout=3.0,
+            )
+            return resp2.status_code == 200
+        except Exception:
+            return False
+
+    def _firestore_pending_url(self, chat_id: int) -> str:
+        import urllib.parse
+        url = (
+            f"https://firestore.googleapis.com/v1/projects/{self.firebase_project}"
+            f"/databases/(default)/documents/voice_clone_pending/{chat_id}"
+        )
+        if self.firebase_api_key:
+            url += f"?key={urllib.parse.quote(self.firebase_api_key)}"
+        return url
+
+    def _firestore_set_pending(self, chat_id: int, voice_name: str, expires_at: float) -> bool:
+        if not self.firebase_project:
+            return False
+        try:
+            body = {
+                "fields": {
+                    "chat_id": {"stringValue": str(chat_id)},
+                    "voice_name": {"stringValue": voice_name},
+                    "expires_at": {"doubleValue": float(expires_at)},
+                }
+            }
+            resp = requests.patch(self._firestore_pending_url(chat_id), json=body, timeout=3.0)
+            return resp.status_code in (200, 201)
+        except Exception as e:
+            print(f"[VoiceClone Firestore Pending Write Warning] {e}")
+            return False
+
+    def _firestore_get_pending(self, chat_id: int) -> Tuple[bool, Optional[str]]:
+        if not self.firebase_project:
+            return False, None
+        try:
+            resp = requests.get(self._firestore_pending_url(chat_id), timeout=3.0)
+            if resp.status_code == 404:
+                return True, None
+            if resp.status_code == 200:
+                fields = resp.json().get("fields", {})
+                vname = str(fields.get("voice_name", {}).get("stringValue") or "").strip()
+                exp_raw = fields.get("expires_at", {}).get("doubleValue") or fields.get("expires_at", {}).get("integerValue") or 0
+                try:
+                    exp = float(exp_raw)
+                except Exception:
+                    exp = 0.0
+                if vname and (exp <= 0.0 or exp > time.time()):
+                    return True, vname
+                return True, None
+        except Exception as e:
+            print(f"[VoiceClone Firestore Pending Read Warning] {e}")
+        return False, None
+
+    def _firestore_del_pending(self, chat_id: int) -> bool:
+        if not self.firebase_project:
+            return False
+        try:
+            resp = requests.delete(self._firestore_pending_url(chat_id), timeout=3.0)
+            return resp.status_code in (200, 204, 404)
+        except Exception:
+            return False
+
+    def _rtdb_pending_url(self, chat_id: int) -> str:
+        import urllib.parse
+        url = f"{self.rtdb_url}/{PENDING_VOICE_KEY_PREFIX}/{chat_id}.json"
+        if self.rtdb_secret:
+            url += f"?auth={urllib.parse.quote(self.rtdb_secret)}"
+        return url
+
+    def _rtdb_profile_url(self, chat_id: int) -> str:
+        import urllib.parse
+        url = f"{self.rtdb_url}/voice_clone/{chat_id}.json"
+        if self.rtdb_secret:
+            url += f"?auth={urllib.parse.quote(self.rtdb_secret)}"
+        return url
+
+    def _rtdb_get(self, chat_id: int) -> Optional[Dict[str, Any]]:
+        if not self.rtdb_url:
+            return None
+        try:
+            resp = requests.get(self._rtdb_profile_url(chat_id), timeout=3.0)
+            if resp.status_code == 200:
+                raw = resp.json()
+                if isinstance(raw, dict):
+                    return raw
+        except Exception as e:
+            print(f"[VoiceClone RTDB Read Warning] {e}")
+        return None
+
+    def _rtdb_set(self, chat_id: int, profile: Dict[str, Any]) -> bool:
+        if not self.rtdb_url:
+            return False
+        try:
+            resp = requests.put(self._rtdb_profile_url(chat_id), json=profile, timeout=3.0)
+            return resp.status_code in (200, 201)
+        except Exception as e:
+            print(f"[VoiceClone RTDB Write Warning] {e}")
+            return False
+
+    def _rtdb_set_pending(self, chat_id: int, voice_name: str, expires_at: float) -> bool:
+        if not self.rtdb_url:
+            return False
+        try:
+            resp = requests.put(
+                self._rtdb_pending_url(chat_id),
+                json={"voice_name": voice_name, "expires_at": float(expires_at)},
+                timeout=3.0,
+            )
+            return resp.status_code in (200, 201)
+        except Exception:
+            return False
+
+    def _rtdb_get_pending(self, chat_id: int) -> Tuple[bool, Optional[str]]:
+        if not self.rtdb_url:
+            return False, None
+        try:
+            resp = requests.get(self._rtdb_pending_url(chat_id), timeout=3.0)
+            if resp.status_code == 200:
+                raw = resp.json()
+                if isinstance(raw, dict):
+                    vname = str(raw.get("voice_name") or "").strip()
+                    exp = float(raw.get("expires_at") or 0.0)
+                    if vname and (exp <= 0.0 or exp > time.time()):
+                        return True, vname
+                return True, None
+        except Exception:
+            pass
+        return False, None
+
+    def _rtdb_del_pending(self, chat_id: int) -> bool:
+        if not self.rtdb_url:
+            return False
+        try:
+            resp = requests.delete(self._rtdb_pending_url(chat_id), timeout=3.0)
+            return resp.status_code in (200, 204)
+        except Exception:
+            return False
+
+    def _clear_local_pending(self, chat_id: int) -> Optional[str]:
+        s_id = str(chat_id)
+        found: Optional[str] = None
+        entry = _PENDING_VOICE_CACHE.pop(s_id, None)
+        if isinstance(entry, tuple) and len(entry) == 2:
+            name, exp = entry
+            if name and exp > time.time():
+                found = name
+        elif isinstance(entry, str) and entry.strip():
+            found = entry.strip()
+
+        local = self._load_local()
+        rec = local.get(s_id)
+        if isinstance(rec, dict) and (rec.get("pending_voice_name") or rec.get("pending_voice_expires_at")):
+            if not found:
+                vname = str(rec.get("pending_voice_name") or "").strip()
+                exp_val = float(rec.get("pending_voice_expires_at") or 0.0)
+                if vname and (exp_val <= 0.0 or exp_val > time.time()):
+                    found = vname
+            rec["pending_voice_name"] = ""
+            rec.pop("pending_voice_expires_at", None)
+            self._save_local()
+        return found
+
     def get_profile(self, chat_id: int) -> Dict[str, Any]:
         t_key = self._ttl_key(chat_id)
+        s_id = str(chat_id)
+        local = self._load_local()
+
+        # When remote DB is configured, query remote FIRST so multi-container Vercel never reads stale RAM/tmp
+        if self._has_remote_db():
+            remote = self._kv_get(chat_id) or self._firestore_get(chat_id) or self._rtdb_get(chat_id)
+            if isinstance(remote, dict):
+                local[s_id] = remote
+                self._save_local()
+                _VOICE_PROFILE_CACHE[t_key] = (time.time(), dict(remote))
+                return dict(remote, voices=[dict(v) for v in remote.get("voices") or []])
+
         if t_key in _VOICE_PROFILE_CACHE:
             ts, cached = _VOICE_PROFILE_CACHE[t_key]
             if (time.time() - ts) < VOICE_CLONE_CACHE_TTL_SEC:
                 return dict(cached, voices=[dict(v) for v in cached.get("voices") or []])
 
-        local = self._load_local()
-        s_id = str(chat_id)
         if s_id in local and isinstance(local[s_id], dict):
             prof = dict(local[s_id])
             _VOICE_PROFILE_CACHE[t_key] = (time.time(), dict(prof))
             return prof
-
-        remote = self._kv_get(chat_id) or self._firestore_get(chat_id)
-        if isinstance(remote, dict):
-            local[s_id] = remote
-            self._save_local()
-            _VOICE_PROFILE_CACHE[t_key] = (time.time(), dict(remote))
-            return dict(remote)
 
         return self._empty_profile(chat_id)
 
@@ -270,30 +574,68 @@ class VoiceCloneStore:
         self._save_local()
         self._kv_set(chat_id, clean)
         self._firestore_set(chat_id, clean)
+        self._rtdb_set(chat_id, clean)
         return clean
 
-    def set_pending_voice(self, chat_id: int, voice_name: str) -> None:
+    def set_pending_voice(self, chat_id: int, voice_name: str, ttl_sec: int = PENDING_VOICE_TTL_SEC) -> None:
         clean_name = (voice_name or "").strip()[:60]
-        _PENDING_VOICE_CACHE[str(chat_id)] = clean_name
-        prof = self.get_profile(chat_id)
-        prof["pending_voice_name"] = clean_name
-        self._save_profile(chat_id, prof)
+        if not clean_name:
+            return
+        expires_at = time.time() + int(ttl_sec)
+        s_id = str(chat_id)
+        _VOICE_PROFILE_CACHE.pop(self._ttl_key(chat_id), None)
+
+        # Persist in permanent DB with 10-minute TTL FIRST (Redis/Upstash, Firestore, RTDB)
+        self._kv_set_pending(chat_id, clean_name, ttl_sec=ttl_sec)
+        self._firestore_set_pending(chat_id, clean_name, expires_at)
+        self._rtdb_set_pending(chat_id, clean_name, expires_at)
+
+        # Local / RAM fallback (only authoritative when no remote DB exists)
+        _PENDING_VOICE_CACHE[s_id] = (clean_name, expires_at)
+        local = self._load_local()
+        rec = dict(local.get(s_id) or self._empty_profile(chat_id))
+        rec["pending_voice_name"] = clean_name
+        rec["pending_voice_expires_at"] = expires_at
+        local[s_id] = rec
+        self._save_local()
 
     def pop_pending_voice(self, chat_id: int) -> Optional[str]:
-        s_id = str(chat_id)
-        pending = _PENDING_VOICE_CACHE.pop(s_id, None)
-        if not pending and (self.kv_url or self.firebase_project or os.path.exists(self.storage_path)):
-            prof = self.get_profile(chat_id)
-            pending = (prof.get("pending_voice_name") or "").strip()
-            if pending:
-                prof["pending_voice_name"] = ""
-                self._save_profile(chat_id, prof)
-        elif pending:
-            prof = self.get_profile(chat_id)
-            if prof.get("pending_voice_name"):
-                prof["pending_voice_name"] = ""
-                self._save_profile(chat_id, prof)
-        return pending or None
+        # 1. Always check Redis / Upstash `pending_setvoice:{chat_id}` FIRST across Vercel containers
+        if self.kv_url and self.kv_token:
+            kv_ok, kv_pending = self._kv_get_pending(chat_id)
+            if kv_pending:
+                self._kv_del_pending(chat_id)
+                self._firestore_del_pending(chat_id)
+                self._rtdb_del_pending(chat_id)
+                self._clear_local_pending(chat_id)
+                return kv_pending
+            if kv_ok:
+                self._clear_local_pending(chat_id)
+                return None
+
+        # 2. Check Firebase Firestore / RTDB pending state when configured
+        if self.firebase_project:
+            fs_ok, fs_pending = self._firestore_get_pending(chat_id)
+            if fs_pending:
+                self._firestore_del_pending(chat_id)
+                self._clear_local_pending(chat_id)
+                return fs_pending
+            if fs_ok:
+                self._clear_local_pending(chat_id)
+                return None
+
+        if self.rtdb_url:
+            rt_ok, rt_pending = self._rtdb_get_pending(chat_id)
+            if rt_pending:
+                self._rtdb_del_pending(chat_id)
+                self._clear_local_pending(chat_id)
+                return rt_pending
+            if rt_ok:
+                self._clear_local_pending(chat_id)
+                return None
+
+        # 3. Local JSON / RAM fallback (honors 10-minute TTL)
+        return self._clear_local_pending(chat_id)
 
     def save_voice(
         self,
@@ -306,6 +648,12 @@ class VoiceCloneStore:
         elevenlabs_voice_id: str = ""
     ) -> Dict[str, Any]:
         """Saves or replaces a voice profile and sets it as active_voice immediately."""
+        # Clear any lingering pending_setvoice state (e.g. if user replied /setvoice to an audio)
+        self._kv_del_pending(chat_id)
+        self._firestore_del_pending(chat_id)
+        self._rtdb_del_pending(chat_id)
+        self._clear_local_pending(chat_id)
+
         prof = self.get_profile(chat_id)
         voices = [dict(v) for v in (prof.get("voices") or [])]
 
@@ -339,7 +687,6 @@ class VoiceCloneStore:
         prof["voices"] = voices
         prof["active_voice"] = clean_name
         prof["pending_voice_name"] = ""
-        _PENDING_VOICE_CACHE.pop(str(chat_id), None)
         saved_prof = self._save_profile(chat_id, prof)
         return saved_prof
 

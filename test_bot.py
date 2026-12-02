@@ -3099,6 +3099,192 @@ def test_voice_cloning_tts():
             })
         assert any("ELEVENLABS_API_KEY" in m[1] and "Queue full" in m[1] for m in sent_msgs), sent_msgs
 
+        # 7. Simulate Vercel Serverless Multi-Container `/setvoice` via Upstash Redis (`pending_setvoice:{chat_id}`, TTL 600s)
+        redis_db = {}
+        redis_ttls = {}
+        redis_ops = []
+
+        def _fake_redis_post(url, **kwargs):
+            r = MagicMock(status_code=200)
+            payload = kwargs.get("json")
+            if isinstance(payload, list) and payload:
+                cmd = str(payload[0]).upper()
+                redis_ops.append(payload)
+                if cmd == "SET" and len(payload) >= 3:
+                    k, v = str(payload[1]), str(payload[2])
+                    ttl = int(payload[4]) if len(payload) >= 5 and str(payload[3]).upper() == "EX" else None
+                    redis_db[k] = v
+                    if ttl is not None:
+                        redis_ttls[k] = ttl
+                    r.json.return_value = {"result": "OK"}
+                    return r
+                if cmd == "GET" and len(payload) >= 2:
+                    r.json.return_value = {"result": redis_db.get(str(payload[1]))}
+                    return r
+                if cmd == "DEL" and len(payload) >= 2:
+                    k = str(payload[1])
+                    deleted = 1 if k in redis_db else 0
+                    redis_db.pop(k, None)
+                    redis_ttls.pop(k, None)
+                    r.json.return_value = {"result": deleted}
+                    return r
+            if "/set/" in url:
+                k = url.split("/set/", 1)[1].split("?", 1)[0]
+                raw_data = kwargs.get("data", b"")
+                val = raw_data.decode("utf-8") if isinstance(raw_data, bytes) else str(raw_data)
+                ex_val = (kwargs.get("params") or {}).get("EX")
+                redis_db[k] = val
+                if ex_val is not None:
+                    redis_ttls[k] = int(ex_val)
+                redis_ops.append(["POST_SET", k, val, ex_val])
+                r.json.return_value = {"result": "OK"}
+                return r
+            if "/del/" in url:
+                k = url.split("/del/", 1)[1].split("?", 1)[0]
+                deleted = 1 if k in redis_db else 0
+                redis_db.pop(k, None)
+                redis_ttls.pop(k, None)
+                redis_ops.append(["DEL", k])
+                r.json.return_value = {"result": deleted}
+                return r
+            r.json.return_value = {"result": None}
+            return r
+
+        def _fake_redis_get(url, **kwargs):
+            r = MagicMock(status_code=200)
+            if "/get/" in url:
+                k = url.split("/get/", 1)[1].split("?", 1)[0]
+                redis_ops.append(["GET", k])
+                r.json.return_value = {"result": redis_db.get(k)}
+                return r
+            r.json.return_value = {"result": None}
+            return r
+
+        upstash_env = {
+            "UPSTASH_REDIS_REST_URL": "https://mock-upstash.upstash.io",
+            "UPSTASH_REDIS_REST_TOKEN": "mock_upstash_tok",
+            "ELEVENLABS_API_KEY": "",
+        }
+        container_a_path = os.path.join(tmpdir, "container_a.json")
+        container_b_path = os.path.join(tmpdir, "container_b.json")
+
+        with patch.dict(os.environ, upstash_env, clear=False), \
+             patch("requests.post", side_effect=_fake_redis_post), \
+             patch("requests.get", side_effect=_fake_redis_get):
+            # Request 1 hits Container A: `/setvoice សំឡេងលីណា` (no reply)
+            voice_clone_service.clear_voice_clone_cache()
+            bot_a = bot_core.TelegramBot(token="tok_a")
+            bot_a.voice_clone_store = voice_clone_service.VoiceCloneStore(storage_path=container_a_path)
+            a_msgs = []
+            bot_a.send_message = lambda cid, txt, **kw: a_msgs.append((cid, txt)) or True
+            bot_a.handle_update({
+                "message": {"chat": {"id": 77001}, "message_id": 20, "text": "/setvoice សំឡេងលីណា"}
+            })
+            assert redis_db.get("pending_setvoice:77001") == "សំឡេងលីណា", redis_db
+            assert redis_ttls.get("pending_setvoice:77001") == 600, redis_ttls
+            assert any("រង់ចាំសំឡេងគំរូ" in m[1] for m in a_msgs)
+
+            # Wipe all Python RAM caches -> Request 2 hits cold Container B (different /tmp file & fresh Bot)
+            voice_clone_service.clear_voice_clone_cache()
+            bot_b = bot_core.TelegramBot(token="tok_b")
+            bot_b.voice_clone_store = voice_clone_service.VoiceCloneStore(storage_path=container_b_path)
+            # Pre-seed stale RAM + local profile on Container B to ensure Redis still takes precedence!
+            stale_prof = bot_b.voice_clone_store._empty_profile(77001)
+            bot_b.voice_clone_store._load_local()["77001"] = stale_prof
+            voice_clone_service._VOICE_PROFILE_CACHE[bot_b.voice_clone_store._ttl_key(77001)] = (9e12, stale_prof)
+
+            b_msgs = []
+            live_calls = []
+            tts_calls = []
+            bot_b.send_message = lambda cid, txt, **kw: b_msgs.append((cid, txt)) or True
+            bot_b.send_voice = lambda cid, b, **kw: tts_calls.append((cid, b)) or True
+            bot_b.get_file_bytes = lambda fid: b"OggS\x00\x02VOICE_SAMPLE" + (b"v" * 200)
+            bot_b.solver.solve_voice_live = lambda **kw: live_calls.append(kw) or (True, {
+                "speaker_gender": "female", "language": "km", "emotion": "friendly",
+                "transcript": "សួស្តី", "reply_text": "សួស្តីចា៎!"
+            })
+
+            # Send voice note right after `/setvoice` -> MUST save sample & NEVER call Gemini Voice Chat
+            bot_b.handle_update({
+                "message": {
+                    "chat": {"id": 77001},
+                    "message_id": 21,
+                    "voice": {"file_id": "tg_sample_lina_1", "mime_type": "audio/ogg", "duration": 9},
+                }
+            })
+            assert len(live_calls) == 0, f"Gemini Voice Chat must NOT run when pending_setvoice exists! {live_calls}"
+            assert "pending_setvoice:77001" not in redis_db, "pending_setvoice:{chat_id} must be deleted after capture"
+            assert any("បានរក្សាទុកសំឡេងគំរូ" in m[1] and "សំឡេងលីណា" in m[1] for m in b_msgs), b_msgs
+            b_active = bot_b.voice_clone_store.get_active_voice(77001)
+            assert b_active is not None and b_active["voice_name"] == "សំឡេងលីណា"
+            assert b_active["telegram_file_id"] == "tg_sample_lina_1"
+
+            # Next normal voice message (no pending key left) -> MUST route to Gemini Voice Chat normally
+            with patch.object(bot_core, "text_to_speech", return_value=b"NORMAL_CHAT_TTS"):
+                bot_b.handle_update({
+                    "message": {
+                        "chat": {"id": 77001},
+                        "message_id": 22,
+                        "voice": {"file_id": "tg_normal_chat_2", "mime_type": "audio/ogg", "duration": 4},
+                    }
+                })
+            assert len(live_calls) == 1, "Subsequent normal voice note should route to Gemini Voice Chat"
+            assert len(tts_calls) == 1
+
+            # Verify Reply-to-audio clears any old pending_setvoice key
+            bot_b.handle_update({
+                "message": {"chat": {"id": 77001}, "message_id": 23, "text": "/setvoice OldPending"}
+            })
+            assert redis_db.get("pending_setvoice:77001") == "OldPending"
+            bot_b.handle_update({
+                "message": {
+                    "chat": {"id": 77001},
+                    "message_id": 24,
+                    "text": "/setvoice QuickAudio",
+                    "reply_to_message": {
+                        "message_id": 23,
+                        "audio": {"file_id": "tg_quick_audio", "file_name": "q.mp3", "mime_type": "audio/mpeg", "duration": 7},
+                    },
+                }
+            })
+            assert "pending_setvoice:77001" not in redis_db
+            q_active = bot_b.voice_clone_store.get_active_voice(77001)
+            assert q_active is not None and q_active["voice_name"] == "QuickAudio"
+
+            # Verify truly cold lazy TelegramBot (`_voice_clone_store is None`) triggers `pending_setvoice` via env
+            redis_db["pending_setvoice:77003"] = "សំឡេងត្រជាក់"
+            bot_lazy = bot_core.TelegramBot(token="tok_lazy")
+            assert bot_lazy._voice_clone_store is None
+            lazy_msgs = []
+            lazy_live = []
+            bot_lazy.send_message = lambda cid, txt, **kw: lazy_msgs.append((cid, txt)) or True
+            bot_lazy.get_file_bytes = lambda fid: b"OggS\x00\x02COLD_SAMPLE" + (b"c" * 200)
+            bot_lazy.solver.solve_voice_live = lambda **kw: lazy_live.append(kw) or (True, {"reply_text": "nope"})
+            try:
+                bot_lazy.handle_update({
+                    "message": {
+                        "chat": {"id": 77003},
+                        "message_id": 25,
+                        "audio": {"file_id": "tg_cold_audio_3", "file_name": "cold.mp3", "mime_type": "audio/mpeg", "duration": 6},
+                    }
+                })
+                assert len(lazy_live) == 0
+                assert "pending_setvoice:77003" not in redis_db
+                assert any("សំឡេងត្រជាក់" in m[1] for m in lazy_msgs), lazy_msgs
+            finally:
+                default_vc_file = os.path.join(os.path.dirname(os.path.abspath(bot_core.__file__)), "voice_clones.json")
+                if os.path.exists(default_vc_file):
+                    try:
+                        os.remove(default_vc_file)
+                    except Exception:
+                        pass
+
+        # 8. Verify 10-minute (600s) local TTL expiry prevents stale capture
+        voice_clone_service.clear_voice_clone_cache()
+        ttl_store = voice_clone_service.VoiceCloneStore(storage_path=os.path.join(tmpdir, "ttl.json"))
+        ttl_store.set_pending_voice(77002, "ExpiredVoice", ttl_sec=-5)
+        assert ttl_store.pop_pending_voice(77002) is None
+
     print("✓ Voice Cloning TTS (/setvoice, /voices, /say, /clone, ElevenLabs, Free Zero-Shot Space & UTF-8) passed.")
 
 
