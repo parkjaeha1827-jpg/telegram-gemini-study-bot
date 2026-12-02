@@ -2562,6 +2562,7 @@ def test_complete_upgrade_suite():
     import re
     import tempfile
     import subprocess
+    import threading
     from unittest.mock import MagicMock, patch
     import api.index as api_index
     import bot_core
@@ -2594,8 +2595,13 @@ def test_complete_upgrade_suite():
         mock_ok = MagicMock(status_code=200)
         mock_ok.json.return_value = {"candidates": [{"content": {"parts": [{"text": "តបដោយជោគជ័យ!"}]}}]}
         called_urls = []
+        main_tid = threading.get_ident()
 
         def _rot_post(url, **kwargs):
+            if threading.get_ident() != main_tid:
+                bg_resp = MagicMock(status_code=200)
+                bg_resp.json.return_value = {}
+                return bg_resp
             called_urls.append(url)
             if len(called_urls) == 1:
                 return mock_429
@@ -2960,7 +2966,8 @@ def test_voice_cloning_tts():
                 }
             })
         active = vc_store.get_active_voice(55001)
-        assert active and active["voice_name"] == "សំឡេងខ្ញុំ"
+        assert active is not None
+        assert active["voice_name"] == "សំឡេងខ្ញុំ"
         assert active["telegram_file_id"] == "tg_voice_file_1"
         assert "សំឡេងខ្ញុំ" in sent_msgs[-1][1]
 
@@ -2998,7 +3005,9 @@ def test_voice_cloning_tts():
                 "message": {"chat": {"id": 55001}, "message_id": 13},
             }
         })
-        assert vc_store.get_active_voice(55001)["voice_name"] == "សំឡេងខ្ញុំ"
+        active_used = vc_store.get_active_voice(55001)
+        assert active_used is not None
+        assert active_used["voice_name"] == "សំឡេងខ្ញុំ"
         bot.handle_update({
             "callback_query": {
                 "id": "cq_vc_2",
@@ -3034,7 +3043,9 @@ def test_voice_cloning_tts():
             })
         assert len(sent_voices) == 1
         assert sent_voices[0][1].startswith(b"ID3")
-        assert vc_store.get_active_voice(55001)["elevenlabs_voice_id"] == "el_cloned_999"
+        active_el = vc_store.get_active_voice(55001)
+        assert active_el is not None
+        assert active_el["elevenlabs_voice_id"] == "el_cloned_999"
         tts_call = [c for c in el_requests if "/text-to-speech/" in c[0]][0]
         assert tts_call[1]["json"]["model_id"] == "eleven_multilingual_v2"
 
