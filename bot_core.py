@@ -65,6 +65,9 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "build_essay_prompt": ("prompts.khmer_essay", "build_essay_prompt"),
     "is_essay_output": ("prompts.khmer_essay", "is_essay_output"),
     "build_health_analysis_prompt": ("health_service", "build_health_analysis_prompt"),
+    "VoiceCloneStore": ("voice_clone_service", "VoiceCloneStore"),
+    "register_voice_elevenlabs": ("voice_clone_service", "register_voice_elevenlabs"),
+    "synthesize_cloned_voice": ("voice_clone_service", "synthesize_cloned_voice"),
 }
 
 # Zero-import fast prefilters so casual chat skips loading domain modules on cold start
@@ -162,6 +165,7 @@ class TelegramBot:
         self._location_store = None
         self._autochat_store = None
         self._essay_pref_store = None
+        self._voice_clone_store = None
 
     @property
     def preview_store(self):
@@ -202,6 +206,16 @@ class TelegramBot:
     @essay_pref_store.setter
     def essay_pref_store(self, value: Any) -> None:
         self._essay_pref_store = value
+
+    @property
+    def voice_clone_store(self):
+        if self._voice_clone_store is None:
+            self._voice_clone_store = _lazy("VoiceCloneStore")()
+        return self._voice_clone_store
+
+    @voice_clone_store.setter
+    def voice_clone_store(self, value: Any) -> None:
+        self._voice_clone_store = value
 
     def send_chat_action(self, chat_id: int, action: str = "typing") -> None:
         """
@@ -312,18 +326,20 @@ class TelegramBot:
         chat_id: int,
         voice_bytes: bytes,
         caption: Optional[str] = None,
-        reply_to_message_id: Optional[int] = None
+        reply_to_message_id: Optional[int] = None,
+        filename: str = "voice.mp3",
+        mime_type: str = "audio/mpeg"
     ) -> bool:
         """Sends an audio file as a playable voice message via sendVoice."""
         try:
             data = {"chat_id": chat_id}
             if caption:
-                data["caption"] = caption
+                data["caption"] = _clean_text(caption, respect_thai=True)[:1024]
             if reply_to_message_id:
                 data["reply_to_message_id"] = reply_to_message_id
 
             files = {
-                "voice": ("voice.mp3", voice_bytes, "audio/mpeg")
+                "voice": (filename or "voice.mp3", voice_bytes, mime_type or "audio/mpeg")
             }
 
             resp = requests.post(
@@ -338,6 +354,43 @@ class TelegramBot:
             return False
         except Exception as e:
             print(f"Exception sending voice: {e}")
+            return False
+
+    def send_audio(
+        self,
+        chat_id: int,
+        audio_bytes: bytes,
+        filename: str = "cloned.wav",
+        mime_type: str = "audio/wav",
+        caption: Optional[str] = None,
+        reply_to_message_id: Optional[int] = None,
+        title: Optional[str] = None
+    ) -> bool:
+        """Sends a playable audio file (WAV/MP3/OGG) to Telegram chat via sendAudio."""
+        try:
+            data: Dict[str, Any] = {"chat_id": chat_id}
+            if caption:
+                data["caption"] = _clean_text(caption, respect_thai=True)[:1024]
+            if reply_to_message_id:
+                data["reply_to_message_id"] = reply_to_message_id
+            if title:
+                data["title"] = _clean_text(title, respect_thai=True)[:100]
+
+            files = {
+                "audio": (filename or "cloned.wav", audio_bytes, mime_type or "audio/wav")
+            }
+            resp = requests.post(
+                f"{self.base_url}/sendAudio",
+                data=data,
+                files=files,
+                timeout=35
+            )
+            if resp.status_code == 200:
+                return True
+            print(f"Error sending audio ({resp.status_code}): {resp.text}")
+            return False
+        except Exception as e:
+            print(f"Exception sending audio: {e}")
             return False
 
     def send_video(
@@ -1727,6 +1780,295 @@ class TelegramBot:
             return
         self._send_rendered_solution_or_text(chat_id, answer, message_id, force_text=True)
 
+    @staticmethod
+    def _extract_audio_media(msg_obj: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Extracts voice/audio/audio-document descriptor from a Telegram message dict."""
+        if not isinstance(msg_obj, dict):
+            return None
+        v = msg_obj.get("voice")
+        if isinstance(v, dict) and v.get("file_id"):
+            return {
+                "file_id": v["file_id"],
+                "mime_type": v.get("mime_type") or "audio/ogg",
+                "filename": "voice.ogg",
+                "duration": int(v.get("duration") or 0),
+            }
+        a = msg_obj.get("audio")
+        if isinstance(a, dict) and a.get("file_id"):
+            return {
+                "file_id": a["file_id"],
+                "mime_type": a.get("mime_type") or "audio/mpeg",
+                "filename": a.get("file_name") or "sample.mp3",
+                "duration": int(a.get("duration") or 0),
+            }
+        doc = msg_obj.get("document")
+        if isinstance(doc, dict) and doc.get("file_id"):
+            fname = (doc.get("file_name") or "").strip()
+            ext = os.path.splitext(fname)[1].lower()
+            mtype = (doc.get("mime_type") or "").lower()
+            if ext in (".mp3", ".ogg", ".oga", ".wav", ".m4a", ".aac", ".opus") or mtype.startswith("audio/"):
+                return {
+                    "file_id": doc["file_id"],
+                    "mime_type": mtype or "audio/ogg",
+                    "filename": fname or "sample.ogg",
+                    "duration": 0,
+                }
+        return None
+
+    def _complete_voice_registration(
+        self,
+        chat_id: int,
+        message_id: int,
+        voice_name: str,
+        media: Dict[str, Any]
+    ) -> None:
+        """Persists voice sample metadata (plus ElevenLabs voice_id when API key exists) and sets active."""
+        self.send_chat_action(chat_id, "typing")
+        clean_name = (voice_name or "").strip()[:60] or "MyVoice"
+        file_id = media["file_id"]
+        mime_type = media.get("mime_type") or "audio/ogg"
+        filename = media.get("filename") or "voice.ogg"
+        duration = int(media.get("duration") or 0)
+
+        el_key = (os.environ.get("ELEVENLABS_API_KEY") or "").strip()
+        el_voice_id = ""
+        el_note = ""
+        if el_key:
+            sample_bytes = self.get_file_bytes(file_id)
+            if sample_bytes:
+                el_vid, el_err = _lazy("register_voice_elevenlabs")(
+                    voice_name=clean_name,
+                    audio_bytes=sample_bytes,
+                    filename=filename,
+                    mime_type=mime_type,
+                    api_key=el_key,
+                )
+                if el_vid:
+                    el_voice_id = el_vid
+                    el_note = f"\n⚡ <b>ElevenLabs Voice ID:</b> <code>{html.escape(el_vid)}</code>"
+                elif el_err:
+                    el_note = "\nℹ️ <i>បានរក្សាទុកជា Telegram Sample (ElevenLabs បណ្ដោះអាសន្នរវល់)</i>"
+        else:
+            el_note = "\n🌐 <b>របៀបប្រើប្រាស់៖</b> Free Zero-Shot Cloud (ឬដាក់ <code>ELEVENLABS_API_KEY</code>)"
+
+        dur_note = ""
+        if duration and duration < 4:
+            dur_note = f"\n⚠️ <i>សំឡេងគំរូខ្លីបន្តិច ({duration}s) — ណែនាំ ៥ ទៅ ២០ វិនាទីដើម្បីឱ្យដូចសំឡេងដើម ១០០%!</i>"
+
+        self.voice_clone_store.save_voice(
+            chat_id=chat_id,
+            voice_name=clean_name,
+            telegram_file_id=file_id,
+            mime_type=mime_type,
+            filename=filename,
+            duration=duration,
+            elevenlabs_voice_id=el_voice_id,
+        )
+
+        self.send_message(
+            chat_id,
+            (
+                f"🎙️ <b>បានរក្សាទុកសំឡេងគំរូ «{html.escape(clean_name)}» និងដាក់ឱ្យប្រើភ្លាមៗ!</b>\n"
+                f"🆔 <b>File ID:</b> <code>{html.escape(file_id[:28])}...</code>"
+                f"{el_note}{dur_note}\n\n"
+                f"👉 <i>សាកល្បងឥឡូវ៖</i> <code>/say Hello everyone, how are you today?</code>\n"
+                f"📋 <i>មើលបញ្ជីសំឡេងទាំងអស់៖</i> /voices"
+            ),
+            reply_to_message_id=message_id,
+            parse_mode="HTML",
+        )
+
+    def _handle_setvoice_command(
+        self,
+        chat_id: int,
+        message_id: int,
+        raw_text: str = "",
+        reply_to_msg: Optional[Dict[str, Any]] = None,
+        attached_media: Optional[Dict[str, Any]] = None
+    ) -> None:
+        """Handles `/setvoice <voice_name>` (both reply-to-voice and send-name-then-voice flows)."""
+        voice_name = re.sub(r'^/setvoice(?:@\w+)?\s*', '', (raw_text or '').strip(), flags=re.IGNORECASE).strip()
+        media = attached_media or self._extract_audio_media(reply_to_msg)
+
+        if media:
+            if not voice_name:
+                prof = self.voice_clone_store.get_profile(chat_id)
+                voice_name = f"សំឡេងទី {len(prof.get('voices') or []) + 1}"
+            self._complete_voice_registration(chat_id, message_id, voice_name, media)
+            return
+
+        if not voice_name:
+            self.send_message(
+                chat_id,
+                "🎙️ <b>របៀបរក្សាទុកសំឡេងគំរូសម្រាប់ Voice Cloning (/setvoice)៖</b>\n\n"
+                "១. <b>Reply លើសារសំឡេង ឬឯកសារ (.mp3/.ogg/.wav ៥-២០ វិនាទី)៖</b>\n"
+                "   វាយ <code>/setvoice សំឡេងខ្ញុំ</code>\n"
+                "២. <b>ឬវាយឈ្មោះមុន រួចផ្ញើសំឡេងតាមក្រោយ៖</b>\n"
+                "   វាយ <code>/setvoice Dara</code> រួចថត Voice ផ្ញើមក!\n\n"
+                "👉 មើលបញ្ជីសំឡេងដែលបានរក្សាទុក៖ /voices\n"
+                "👉 បម្លែងអក្សរជាសំឡេង៖ <code>/say Hello, nice to meet you!</code>",
+                reply_to_message_id=message_id,
+                parse_mode="HTML",
+            )
+            return
+
+        self.voice_clone_store.set_pending_voice(chat_id, voice_name)
+        self.send_message(
+            chat_id,
+            (
+                f"🎤 <b>រួចរាល់! កំពុងរង់ចាំសំឡេងគំរូសម្រាប់ «{html.escape(voice_name)}»</b>\n\n"
+                "សូមផ្ញើ <b>សារសំឡេង (Voice Message)</b> ឬ <b>ឯកសារសំឡេង (.mp3 / .ogg / .wav)</b> "
+                "រយៈពេល ៥ ទៅ ២០ វិនាទី មកឥឡូវនេះ!"
+            ),
+            reply_to_message_id=message_id,
+            parse_mode="HTML",
+        )
+
+    @staticmethod
+    def _format_voices_menu(profile: Dict[str, Any]) -> Tuple[str, Optional[Dict[str, Any]]]:
+        voices = profile.get("voices") or []
+        active = (profile.get("active_voice") or "").strip()
+        if not voices:
+            return (
+                "🎙️ <b>មិនទាន់មានសំឡេងគំរូក្នុងប្រព័ន្ធទេ</b>\n\n"
+                "👉 សូម Reply លើ Voice/Audio (៥-២០ វិនាទី) ដោយវាយ <code>/setvoice ឈ្មោះសំឡេង</code> ជាមុនសិន!",
+                None,
+            )
+
+        lines = [
+            "🎙️ <b>បញ្ជីសំឡេង Clone ដែលបានរក្សាទុក (/voices)</b>",
+            f"⭐ <b>កំពុងប្រើ (Active Voice)៖</b> <code>{html.escape(active or voices[-1]['voice_name'])}</code>\n",
+        ]
+        rows: List[List[Dict[str, str]]] = []
+        for idx, v in enumerate(voices, start=1):
+            v_id = v.get("voice_id") or str(idx)
+            v_name = v.get("voice_name") or f"Voice {idx}"
+            is_act = v_name.strip().lower() == active.lower()
+            badge = "ElevenLabs ⚡" if v.get("elevenlabs_voice_id") else "Free Cloud 🌐"
+            mark = "✅ " if is_act else f"{idx}. "
+            lines.append(f"{mark}<b>{html.escape(v_name)}</b> — <i>{badge}</i>")
+
+            short_lbl = v_name if len(v_name) <= 16 else (v_name[:14] + "…")
+            sel_text = f"✅ កំពុងប្រើ: {short_lbl}" if is_act else f"✅ ជ្រើសរើស: {short_lbl}"
+            rows.append([
+                {"text": sel_text, "callback_data": f"vc:use:{v_id}"},
+                {"text": "🗑️ លុប", "callback_data": f"vc:del:{v_id}"},
+            ])
+
+        lines.append("\n👇 <i>ចុចប៊ូតុងដើម្បីប្ដូរប្រើ ឬលុប រួចវាយ <code>/say &lt;អត្ថបទ&gt;</code> ដើម្បីនិយាយ!</i>")
+        return "\n".join(lines), {"inline_keyboard": rows}
+
+    def _handle_voices_command(self, chat_id: int, message_id: int) -> None:
+        """Displays all saved cloned voices with Inline Keyboard select/delete controls."""
+        prof = self.voice_clone_store.get_profile(chat_id)
+        txt, markup = self._format_voices_menu(prof)
+        self.send_message(
+            chat_id,
+            txt,
+            reply_to_message_id=message_id,
+            reply_markup=markup,
+            parse_mode="HTML",
+        )
+
+    def _handle_say_command(
+        self,
+        chat_id: int,
+        message_id: int,
+        raw_text: str = "",
+        reply_to_msg: Optional[Dict[str, Any]] = None
+    ) -> None:
+        """Handles `/say <text>` and `/clone <text>` voice cloning TTS synthesis."""
+        spoken_text = re.sub(r'^/(?:say|clone)(?:@\w+)?\s*', '', (raw_text or '').strip(), flags=re.IGNORECASE).strip()
+        if not spoken_text and isinstance(reply_to_msg, dict):
+            spoken_text = (reply_to_msg.get("text") or reply_to_msg.get("caption") or "").strip()
+
+        if not spoken_text:
+            self.send_message(
+                chat_id,
+                "🗣️ <b>របៀបប្រើ /say ឬ /clone (បម្លែងអក្សរជាសំឡេង Clone)៖</b>\n\n"
+                "• វាយ <code>/say Hello! Nice to meet you today.</code>\n"
+                "• ឬ Reply លើសារអត្ថបទណាមួយដោយវាយ <code>/say</code>\n\n"
+                "📌 <i>ត្រូវកំណត់សំឡេងគំរូជាមុនតាម /setvoice ឬជ្រើសរើសតាម /voices ។</i>",
+                reply_to_message_id=message_id,
+                parse_mode="HTML",
+            )
+            return
+
+        active_voice = self.voice_clone_store.get_active_voice(chat_id)
+        if not active_voice:
+            self.send_message(
+                chat_id,
+                "⚠️ <b>អ្នកមិនទាន់បានកំណត់សំឡេងគំរូ (Active Voice) នៅឡើយទេ!</b>\n\n"
+                "👉 សូមផ្ញើសារសំឡេងគំរូ ៥-២០ វិនាទី ជាមួយពាក្យបញ្ជា <code>/setvoice ឈ្មោះសំឡេង</code> ជាមុនសិន។",
+                reply_to_message_id=message_id,
+                parse_mode="HTML",
+            )
+            return
+
+        self.send_chat_action(chat_id, "record_voice")
+        res = _lazy("synthesize_cloned_voice")(
+            text=spoken_text,
+            voice_entry=active_voice,
+            get_file_bytes_fn=self.get_file_bytes,
+            chat_id=chat_id,
+            store=self.voice_clone_store,
+        )
+
+        # Polite warning when user enters Khmer text in Free Zero-Shot Space mode
+        if res.get("khmer_warning"):
+            self.send_message(
+                chat_id,
+                "⚠️ <i>ប្រព័ន្ធ Clone សំឡេងឥតគិតថ្លៃបច្ចុប្បន្នអានច្បាស់តែភាសាបរទេស (អង់គ្លេស, ចិន, ជប៉ុន, កូរ៉េ...) ប៉ុណ្ណោះ "
+                "ចំពោះអក្សរខ្មែរអាចបញ្ចេញសំឡេងមិនទាន់ច្បាស់ ១០០% ទេ</i>",
+                reply_to_message_id=message_id,
+                parse_mode="HTML",
+            )
+
+        if not res.get("success") or not res.get("audio_bytes"):
+            self.send_message(
+                chat_id,
+                res.get("error") or "❌ មិនអាចបង្កើតសំឡេង Clone បានទេ សូមសាកល្បងម្ដងទៀត។",
+                reply_to_message_id=message_id,
+                parse_mode="HTML",
+            )
+            return
+
+        audio_bytes = res["audio_bytes"]
+        fname = res.get("filename") or "cloned.ogg"
+        mtype = res.get("mime_type") or "audio/ogg"
+        cap = f"🎙️ {active_voice.get('voice_name', 'Cloned Voice')} • {res.get('engine', '')}"[:200]
+
+        # Try sendVoice (for playable Telegram voice note), fall back cleanly to sendAudio
+        sent = False
+        if fname.endswith((".ogg", ".mp3")):
+            sent = self.send_voice(
+                chat_id,
+                audio_bytes,
+                caption=cap,
+                reply_to_message_id=message_id,
+                filename=fname,
+                mime_type=mtype,
+            )
+        if not sent:
+            sent = self.send_audio(
+                chat_id,
+                audio_bytes,
+                filename=fname,
+                mime_type=mtype,
+                caption=cap,
+                reply_to_message_id=message_id,
+                title=active_voice.get("voice_name") or "Cloned Voice",
+            )
+        if not sent:
+            self.send_voice(
+                chat_id,
+                audio_bytes,
+                caption=cap,
+                reply_to_message_id=message_id,
+                filename=fname,
+                mime_type=mtype,
+            )
+
     def _register_proactive_chat_nonblocking(
         self,
         chat_id: int,
@@ -1837,6 +2179,33 @@ class TelegramBot:
                     )
                 return
 
+        if data.startswith("vc:"):
+            parts = data.split(":", 2)
+            if len(parts) == 3:
+                action, v_id = parts[1], parts[2]
+                if action == "use":
+                    chosen = self.voice_clone_store.select_voice_by_id(chat_id, v_id)
+                    if chosen:
+                        self.answer_callback_query(cq_id, text=f"✅ បានជ្រើសរើស {chosen['voice_name']}")
+                    else:
+                        self.answer_callback_query(cq_id, text="❌ រកមិនឃើញសំឡេងនេះទេ")
+                elif action == "del":
+                    removed = self.voice_clone_store.delete_voice_by_id(chat_id, v_id)
+                    if removed:
+                        self.answer_callback_query(cq_id, text=f"🗑️ បានលុប {removed['voice_name']}")
+                    else:
+                        self.answer_callback_query(cq_id, text="❌ រកមិនឃើញសំឡេងនេះទេ")
+                if message_id:
+                    txt, markup = self._format_voices_menu(self.voice_clone_store.get_profile(chat_id))
+                    self.edit_message_text(
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        text=txt,
+                        reply_markup=markup,
+                        parse_mode="HTML",
+                    )
+                return
+
         self.answer_callback_query(cq_id)
 
     def handle_update(self, update: Dict[str, Any]) -> None:
@@ -1921,6 +2290,25 @@ class TelegramBot:
             if lower_cmd.startswith("/health"):
                 self._handle_health_command(chat_id, message_id, raw_text=text)
                 return
+            if lower_cmd.startswith("/setvoice"):
+                self._handle_setvoice_command(
+                    chat_id,
+                    message_id,
+                    raw_text=text,
+                    reply_to_msg=reply_to_msg,
+                )
+                return
+            if lower_cmd.startswith("/voices"):
+                self._handle_voices_command(chat_id, message_id)
+                return
+            if lower_cmd.startswith("/say") or lower_cmd.startswith("/clone"):
+                self._handle_say_command(
+                    chat_id,
+                    message_id,
+                    raw_text=text,
+                    reply_to_msg=reply_to_msg,
+                )
+                return
 
             self._handle_command(chat_id, message_id, text)
             return
@@ -1933,6 +2321,34 @@ class TelegramBot:
                 matched_url, platform_code = video_detection
                 self._handle_video_download(chat_id, message_id, matched_url, platform_code)
                 return
+
+        # Handle Audio Document or Voice/Audio upload with `/setvoice` caption OR pending `/setvoice`
+        attached_audio = self._extract_audio_media(message)
+        if attached_audio:
+            if caption and caption.split()[0].lower().startswith("/setvoice"):
+                self._handle_setvoice_command(
+                    chat_id,
+                    message_id,
+                    raw_text=caption,
+                    attached_media=attached_audio,
+                )
+                return
+
+            # Fast zero-I/O guard: check pending /setvoice name only if voice store active or remote DB configured
+            should_check_pending = (
+                self._voice_clone_store is not None
+                or bool(
+                    os.environ.get("KV_REST_API_URL")
+                    or os.environ.get("UPSTASH_REDIS_REST_URL")
+                    or os.environ.get("FIREBASE_PROJECT_ID")
+                    or os.environ.get("FIRESTORE_PROJECT_ID")
+                )
+            )
+            if should_check_pending:
+                pending_name = self.voice_clone_store.pop_pending_voice(chat_id)
+                if pending_name:
+                    self._complete_voice_registration(chat_id, message_id, pending_name, attached_audio)
+                    return
 
         # Handle Uploaded Code Document (Fix/Edit/Preview Code Files)
         if document:

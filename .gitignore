@@ -25,6 +25,7 @@ evolving_personas.json
 home_locations.json
 model_preferences.json
 autochat_prefs.json
+voice_clones.json
 .preview_cache/
 *.png
 *.mp3

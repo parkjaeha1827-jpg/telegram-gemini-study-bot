@@ -1,0 +1,716 @@
+"""
+Lightweight Cloud Voice Cloning & TTS Service (Vercel Serverless Safe)
+File: voice_clone_service.py
+Constraint: Uses ONLY pure Python stdlib + `requests` (ZERO heavy ML libraries like torch/TTS/scipy).
+
+Supports:
+1. Sample Voice Persistence (`/setvoice <name>`, `/voices`):
+   - Stores per-user voice profiles (`voice_name`, `telegram_file_id`, `elevenlabs_voice_id`, `active_voice`)
+     across Vercel KV / Upstash Redis, Firebase Firestore, and local/tmp JSON fallback.
+2. Dual-Engine Cloned TTS Synthesis (`/say <text>`, `/clone <text>`):
+   - Option 1 (Premium Quality): ElevenLabs Instant Voice Cloning API
+     (`POST /v1/voices/add` & `POST /v1/text-to-speech/{voice_id}` with `eleven_multilingual_v2`)
+     when `ELEVENLABS_API_KEY` is configured.
+   - Option 2 (100% Free Zero-Shot Cloud Fallback): Downloads user's sample audio via Telegram
+     `getFile` and submits it to a Free Hugging Face Gradio Zero-Shot Voice Cloning Space
+     (`VOICE_CLONE_SPACE_URL` or public Chatterbox / F5-TTS / Fish-Speech spaces).
+3. Smart Khmer Warning & Clear Rate-Limit / Queue Error Handling in UTF-8 Khmer.
+"""
+
+import os
+import re
+import json
+import time
+import uuid
+import requests
+from typing import Dict, Any, List, Optional, Tuple
+
+ELEVENLABS_API_BASE = "https://api.elevenlabs.io/v1"
+DEFAULT_FREE_CLONE_SPACES = [
+    "https://resembleai-chatterbox.hf.space",
+    "https://mrfakename-f5-tts.hf.space",
+    "https://fishaudio-fish-speech-1.hf.space",
+]
+
+# In-memory TTL & Pending Name Cache (0ms check before processing normal voice messages)
+VOICE_CLONE_CACHE_TTL_SEC = 1800
+_VOICE_PROFILE_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_PENDING_VOICE_CACHE: Dict[str, str] = {}
+
+
+def clear_voice_clone_cache() -> None:
+    _VOICE_PROFILE_CACHE.clear()
+    _PENDING_VOICE_CACHE.clear()
+
+
+def _detect_audio_ext_and_mime(audio_bytes: bytes, fallback_name: str = "voice.ogg", fallback_mime: str = "audio/ogg") -> Tuple[str, str]:
+    if not audio_bytes:
+        return fallback_name, fallback_mime
+    if audio_bytes.startswith(b"RIFF") and b"WAVE" in audio_bytes[:16]:
+        return "cloned.wav", "audio/wav"
+    if audio_bytes.startswith(b"OggS"):
+        return "cloned.ogg", "audio/ogg"
+    if audio_bytes.startswith(b"ID3") or audio_bytes[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2"):
+        return "cloned.mp3", "audio/mpeg"
+    if len(audio_bytes) >= 12 and audio_bytes[4:8] == b"ftyp":
+        return "cloned.m4a", "audio/mp4"
+    return fallback_name, fallback_mime
+
+
+def contains_khmer_script(text: str) -> bool:
+    return bool(text and re.search(r'[\u1780-\u17FF]', text))
+
+
+def has_pending_voice_fast(chat_id: int, storage_path: Optional[str] = None) -> bool:
+    """Zero-I/O quick check in warm RAM before touching remote DB on regular voice chats."""
+    return str(chat_id) in _PENDING_VOICE_CACHE
+
+
+class VoiceCloneStore:
+    """
+    Stores cloned voice sample metadata and active selection per `chat_id`
+    across Vercel KV / Upstash Redis, Firebase Firestore, and local JSON fallback.
+    """
+
+    def __init__(self, storage_path: Optional[str] = None):
+        if storage_path:
+            self.storage_path = storage_path
+        elif os.environ.get("VERCEL"):
+            self.storage_path = "/tmp/voice_clones.json"
+        else:
+            self.storage_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "voice_clones.json")
+
+        self.kv_url = (
+            os.environ.get("KV_REST_API_URL")
+            or os.environ.get("UPSTASH_REDIS_REST_URL")
+            or ""
+        ).rstrip("/")
+        self.kv_token = (
+            os.environ.get("KV_REST_API_TOKEN")
+            or os.environ.get("UPSTASH_REDIS_REST_TOKEN")
+            or ""
+        )
+        self.firebase_project = (
+            os.environ.get("FIREBASE_PROJECT_ID")
+            or os.environ.get("FIRESTORE_PROJECT_ID")
+            or os.environ.get("NEXT_PUBLIC_FIREBASE_PROJECT_ID")
+            or ""
+        ).strip()
+        self.firebase_api_key = (
+            os.environ.get("FIREBASE_API_KEY")
+            or os.environ.get("NEXT_PUBLIC_FIREBASE_API_KEY")
+            or ""
+        ).strip()
+        self._local_data: Optional[Dict[str, Dict[str, Any]]] = None
+
+    def _load_local(self) -> Dict[str, Dict[str, Any]]:
+        if self._local_data is not None:
+            return self._local_data
+        if os.path.exists(self.storage_path):
+            try:
+                with open(self.storage_path, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+                    if isinstance(raw, dict):
+                        self._local_data = raw
+                        return self._local_data
+            except Exception:
+                pass
+        self._local_data = {}
+        return self._local_data
+
+    def _save_local(self) -> None:
+        if self._local_data is None:
+            return
+        try:
+            with open(self.storage_path, "w", encoding="utf-8") as f:
+                json.dump(self._local_data, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            print(f"[VoiceClone Local Save Warning] {e}")
+
+    def _ttl_key(self, chat_id: int) -> str:
+        return f"{os.path.abspath(self.storage_path)}:{chat_id}"
+
+    @staticmethod
+    def _empty_profile(chat_id: int) -> Dict[str, Any]:
+        return {
+            "chat_id": str(chat_id),
+            "active_voice": "",
+            "pending_voice_name": "",
+            "voices": [],
+            "updated_at": time.time(),
+        }
+
+    def _kv_get(self, chat_id: int) -> Optional[Dict[str, Any]]:
+        if not (self.kv_url and self.kv_token):
+            return None
+        try:
+            resp = requests.get(
+                f"{self.kv_url}/get/voice_clone:{chat_id}",
+                headers={"Authorization": f"Bearer {self.kv_token}"},
+                timeout=3.0,
+            )
+            if resp.status_code == 200:
+                res = resp.json().get("result")
+                if isinstance(res, str):
+                    try:
+                        parsed = json.loads(res)
+                        if isinstance(parsed, dict):
+                            return parsed
+                    except Exception:
+                        pass
+                elif isinstance(res, dict):
+                    return res
+        except Exception as e:
+            print(f"[VoiceClone KV Read Warning] {e}")
+        return None
+
+    def _kv_set(self, chat_id: int, profile: Dict[str, Any]) -> bool:
+        if not (self.kv_url and self.kv_token):
+            return False
+        try:
+            payload = json.dumps(profile, ensure_ascii=False)
+            resp = requests.post(
+                f"{self.kv_url}/set/voice_clone:{chat_id}",
+                headers={"Authorization": f"Bearer {self.kv_token}"},
+                data=payload.encode("utf-8"),
+                timeout=3.0,
+            )
+            return resp.status_code == 200
+        except Exception as e:
+            print(f"[VoiceClone KV Write Warning] {e}")
+            return False
+
+    def _firestore_url(self, chat_id: int) -> str:
+        import urllib.parse
+        url = (
+            f"https://firestore.googleapis.com/v1/projects/{self.firebase_project}"
+            f"/databases/(default)/documents/voice_clone_profiles/{chat_id}"
+        )
+        if self.firebase_api_key:
+            url += f"?key={urllib.parse.quote(self.firebase_api_key)}"
+        return url
+
+    def _firestore_get(self, chat_id: int) -> Optional[Dict[str, Any]]:
+        if not self.firebase_project:
+            return None
+        try:
+            resp = requests.get(self._firestore_url(chat_id), timeout=3.0)
+            if resp.status_code == 200:
+                fields = resp.json().get("fields", {})
+                voices_raw = fields.get("voices_json", {}).get("stringValue", "[]")
+                try:
+                    voices = json.loads(voices_raw)
+                    if not isinstance(voices, list):
+                        voices = []
+                except Exception:
+                    voices = []
+                return {
+                    "chat_id": str(chat_id),
+                    "active_voice": str(fields.get("active_voice", {}).get("stringValue") or ""),
+                    "pending_voice_name": str(fields.get("pending_voice_name", {}).get("stringValue") or ""),
+                    "voices": voices,
+                    "updated_at": time.time(),
+                }
+        except Exception as e:
+            print(f"[VoiceClone Firestore Read Warning] {e}")
+        return None
+
+    def _firestore_set(self, chat_id: int, profile: Dict[str, Any]) -> bool:
+        if not self.firebase_project:
+            return False
+        try:
+            body = {
+                "fields": {
+                    "chat_id": {"stringValue": str(chat_id)},
+                    "active_voice": {"stringValue": str(profile.get("active_voice") or "")},
+                    "pending_voice_name": {"stringValue": str(profile.get("pending_voice_name") or "")},
+                    "voices_json": {"stringValue": json.dumps(profile.get("voices") or [], ensure_ascii=False)},
+                }
+            }
+            resp = requests.patch(self._firestore_url(chat_id), json=body, timeout=3.0)
+            return resp.status_code in (200, 201)
+        except Exception as e:
+            print(f"[VoiceClone Firestore Write Warning] {e}")
+            return False
+
+    def get_profile(self, chat_id: int) -> Dict[str, Any]:
+        t_key = self._ttl_key(chat_id)
+        if t_key in _VOICE_PROFILE_CACHE:
+            ts, cached = _VOICE_PROFILE_CACHE[t_key]
+            if (time.time() - ts) < VOICE_CLONE_CACHE_TTL_SEC:
+                return dict(cached, voices=[dict(v) for v in cached.get("voices") or []])
+
+        local = self._load_local()
+        s_id = str(chat_id)
+        if s_id in local and isinstance(local[s_id], dict):
+            prof = dict(local[s_id])
+            _VOICE_PROFILE_CACHE[t_key] = (time.time(), dict(prof))
+            return prof
+
+        remote = self._kv_get(chat_id) or self._firestore_get(chat_id)
+        if isinstance(remote, dict):
+            local[s_id] = remote
+            self._save_local()
+            _VOICE_PROFILE_CACHE[t_key] = (time.time(), dict(remote))
+            return dict(remote)
+
+        return self._empty_profile(chat_id)
+
+    def _save_profile(self, chat_id: int, profile: Dict[str, Any]) -> Dict[str, Any]:
+        clean = {
+            "chat_id": str(chat_id),
+            "active_voice": str(profile.get("active_voice") or "").strip(),
+            "pending_voice_name": str(profile.get("pending_voice_name") or "").strip(),
+            "voices": [dict(v) for v in (profile.get("voices") or [])][-20:],
+            "updated_at": time.time(),
+        }
+        local = self._load_local()
+        local[str(chat_id)] = clean
+        _VOICE_PROFILE_CACHE[self._ttl_key(chat_id)] = (time.time(), dict(clean))
+        self._save_local()
+        self._kv_set(chat_id, clean)
+        self._firestore_set(chat_id, clean)
+        return clean
+
+    def set_pending_voice(self, chat_id: int, voice_name: str) -> None:
+        clean_name = (voice_name or "").strip()[:60]
+        _PENDING_VOICE_CACHE[str(chat_id)] = clean_name
+        prof = self.get_profile(chat_id)
+        prof["pending_voice_name"] = clean_name
+        self._save_profile(chat_id, prof)
+
+    def pop_pending_voice(self, chat_id: int) -> Optional[str]:
+        s_id = str(chat_id)
+        pending = _PENDING_VOICE_CACHE.pop(s_id, None)
+        if not pending and (self.kv_url or self.firebase_project or os.path.exists(self.storage_path)):
+            prof = self.get_profile(chat_id)
+            pending = (prof.get("pending_voice_name") or "").strip()
+            if pending:
+                prof["pending_voice_name"] = ""
+                self._save_profile(chat_id, prof)
+        elif pending:
+            prof = self.get_profile(chat_id)
+            if prof.get("pending_voice_name"):
+                prof["pending_voice_name"] = ""
+                self._save_profile(chat_id, prof)
+        return pending or None
+
+    def save_voice(
+        self,
+        chat_id: int,
+        voice_name: str,
+        telegram_file_id: str,
+        mime_type: str = "audio/ogg",
+        filename: str = "voice.ogg",
+        duration: int = 0,
+        elevenlabs_voice_id: str = ""
+    ) -> Dict[str, Any]:
+        """Saves or replaces a voice profile and sets it as active_voice immediately."""
+        prof = self.get_profile(chat_id)
+        voices = [dict(v) for v in (prof.get("voices") or [])]
+
+        clean_name = (voice_name or "").strip()[:60] or f"Voice-{len(voices) + 1}"
+        # Keep existing voice_id if overwriting same name
+        existing_idx = next(
+            (i for i, v in enumerate(voices) if (v.get("voice_name") or "").strip().lower() == clean_name.lower()),
+            None,
+        )
+        short_id = (
+            voices[existing_idx].get("voice_id")
+            if existing_idx is not None and voices[existing_idx].get("voice_id")
+            else uuid.uuid4().hex[:8]
+        )
+
+        entry = {
+            "voice_id": short_id,
+            "voice_name": clean_name,
+            "telegram_file_id": telegram_file_id,
+            "mime_type": mime_type or "audio/ogg",
+            "filename": filename or "voice.ogg",
+            "duration": int(duration or 0),
+            "elevenlabs_voice_id": elevenlabs_voice_id or "",
+            "created_at": time.time(),
+        }
+        if existing_idx is not None:
+            voices[existing_idx] = entry
+        else:
+            voices.append(entry)
+
+        prof["voices"] = voices
+        prof["active_voice"] = clean_name
+        prof["pending_voice_name"] = ""
+        _PENDING_VOICE_CACHE.pop(str(chat_id), None)
+        saved_prof = self._save_profile(chat_id, prof)
+        return saved_prof
+
+    def update_elevenlabs_id(self, chat_id: int, voice_name: str, elevenlabs_voice_id: str) -> None:
+        if not elevenlabs_voice_id:
+            return
+        prof = self.get_profile(chat_id)
+        changed = False
+        for v in prof.get("voices") or []:
+            if (v.get("voice_name") or "").strip().lower() == voice_name.strip().lower():
+                v["elevenlabs_voice_id"] = elevenlabs_voice_id
+                changed = True
+        if changed:
+            self._save_profile(chat_id, prof)
+
+    def get_active_voice(self, chat_id: int) -> Optional[Dict[str, Any]]:
+        prof = self.get_profile(chat_id)
+        voices = prof.get("voices") or []
+        if not voices:
+            return None
+        active_name = (prof.get("active_voice") or "").strip().lower()
+        for v in voices:
+            if (v.get("voice_name") or "").strip().lower() == active_name:
+                return dict(v)
+        return dict(voices[-1])
+
+    def select_voice_by_id(self, chat_id: int, voice_id: str) -> Optional[Dict[str, Any]]:
+        prof = self.get_profile(chat_id)
+        for v in prof.get("voices") or []:
+            if v.get("voice_id") == voice_id:
+                prof["active_voice"] = v["voice_name"]
+                self._save_profile(chat_id, prof)
+                return dict(v)
+        return None
+
+    def delete_voice_by_id(self, chat_id: int, voice_id: str) -> Optional[Dict[str, Any]]:
+        prof = self.get_profile(chat_id)
+        voices = list(prof.get("voices") or [])
+        removed = None
+        kept = []
+        for v in voices:
+            if v.get("voice_id") == voice_id and removed is None:
+                removed = dict(v)
+            else:
+                kept.append(v)
+        if removed is None:
+            return None
+        prof["voices"] = kept
+        if (prof.get("active_voice") or "").strip().lower() == (removed.get("voice_name") or "").strip().lower():
+            prof["active_voice"] = kept[-1]["voice_name"] if kept else ""
+        self._save_profile(chat_id, prof)
+        return removed
+
+
+# ---------------------------------------------------------------------------
+# ElevenLabs Instant Voice Cloning API (Option 1 when ELEVENLABS_API_KEY is set)
+# ---------------------------------------------------------------------------
+
+def register_voice_elevenlabs(
+    voice_name: str,
+    audio_bytes: bytes,
+    filename: str = "sample.ogg",
+    mime_type: str = "audio/ogg",
+    api_key: Optional[str] = None
+) -> Tuple[Optional[str], str]:
+    """
+    Uploads sample audio to ElevenLabs `/v1/voices/add` for instant cloning.
+    Returns `(elevenlabs_voice_id, error_msg)`.
+    """
+    key = (api_key or os.environ.get("ELEVENLABS_API_KEY") or "").strip()
+    if not key:
+        return None, "missing_key"
+    if not audio_bytes:
+        return None, "empty_audio"
+
+    ext_name, det_mime = _detect_audio_ext_and_mime(audio_bytes, fallback_name=filename, fallback_mime=mime_type)
+    try:
+        resp = requests.post(
+            f"{ELEVENLABS_API_BASE}/voices/add",
+            headers={"xi-api-key": key},
+            data={
+                "name": voice_name[:60],
+                "description": "Cloned via Telegram Bot /setvoice",
+                "remove_background_noise": "true",
+            },
+            files={"files": (ext_name, audio_bytes, det_mime)},
+            timeout=25.0,
+        )
+        if resp.status_code in (200, 201):
+            vid = resp.json().get("voice_id")
+            if vid:
+                return str(vid), ""
+        return None, f"HTTP {resp.status_code}: {resp.text[:160]}"
+    except Exception as e:
+        return None, str(e)
+
+
+def synthesize_elevenlabs_tts(
+    text: str,
+    elevenlabs_voice_id: str,
+    api_key: Optional[str] = None
+) -> Tuple[Optional[bytes], str]:
+    """Synthesizes speech using ElevenLabs `eleven_multilingual_v2` model."""
+    key = (api_key or os.environ.get("ELEVENLABS_API_KEY") or "").strip()
+    if not key or not elevenlabs_voice_id:
+        return None, "missing_key_or_voice"
+
+    try:
+        resp = requests.post(
+            f"{ELEVENLABS_API_BASE}/text-to-speech/{elevenlabs_voice_id}",
+            headers={
+                "xi-api-key": key,
+                "Content-Type": "application/json",
+                "Accept": "audio/mpeg",
+            },
+            json={
+                "text": text,
+                "model_id": "eleven_multilingual_v2",
+                "voice_settings": {
+                    "stability": 0.5,
+                    "similarity_boost": 0.8,
+                },
+            },
+            timeout=25.0,
+        )
+        if resp.status_code == 200 and resp.content and len(resp.content) > 500:
+            return resp.content, ""
+        return None, f"HTTP {resp.status_code}: {resp.text[:180]}"
+    except Exception as e:
+        return None, str(e)
+
+
+# ---------------------------------------------------------------------------
+# Free Public Hugging Face Gradio Zero-Shot Voice Cloning (Option 2)
+# ---------------------------------------------------------------------------
+
+def _upload_audio_to_gradio(space_url: str, audio_bytes: bytes, filename: str, mime_type: str) -> Optional[str]:
+    base = space_url.rstrip("/")
+    ext_name, det_mime = _detect_audio_ext_and_mime(audio_bytes, fallback_name=filename, fallback_mime=mime_type)
+    for upload_path in ("/gradio_api/upload", "/upload"):
+        try:
+            resp = requests.post(
+                f"{base}{upload_path}",
+                files={"files": (ext_name, audio_bytes, det_mime)},
+                timeout=15.0,
+            )
+            if resp.status_code == 200:
+                paths = resp.json()
+                if isinstance(paths, list) and paths:
+                    return str(paths[0])
+        except Exception:
+            continue
+    return None
+
+
+def _extract_audio_url_from_gradio_data(space_url: str, data_items: Any) -> Optional[str]:
+    base = space_url.rstrip("/")
+    if not isinstance(data_items, list):
+        return None
+    for item in data_items:
+        if isinstance(item, dict):
+            url = item.get("url")
+            if url:
+                return str(url) if str(url).startswith("http") else f"{base}{url}"
+            path = item.get("path")
+            if path:
+                return f"{base}/gradio_api/file={path}"
+        elif isinstance(item, str) and (".wav" in item or ".mp3" in item or ".ogg" in item or item.startswith("http")):
+            if item.startswith("http"):
+                return item
+            if item.startswith("/"):
+                return f"{base}/gradio_api/file={item}"
+    return None
+
+
+def _call_gradio_space_tts(
+    space_url: str,
+    text: str,
+    ref_audio_bytes: bytes,
+    ref_filename: str = "voice.ogg",
+    ref_mime: str = "audio/ogg"
+) -> Tuple[Optional[bytes], str]:
+    """
+    Calls a Hugging Face Gradio Zero-Shot Voice Cloning Space via lightweight HTTP:
+    1) Upload sample audio -> Gradio FileData path
+    2) Submit async queue job (`/gradio_api/call/<fn>`)
+    3) Stream UTF-8 SSE result and download synthesized audio bytes
+    """
+    base = space_url.rstrip("/")
+    uploaded_path = _upload_audio_to_gradio(base, ref_audio_bytes, ref_filename, ref_mime)
+    if not uploaded_path:
+        return None, f"{base}: upload_failed"
+
+    file_data = {"path": uploaded_path, "meta": {"_type": "gradio.FileData"}}
+    low = base.lower()
+
+    if "chatterbox" in low:
+        candidates = [("/gradio_api/call/generate_tts_audio", [text, file_data, 0.5, 0.8, 0, 0.5])]
+    elif "f5-tts" in low or "f5_tts" in low:
+        candidates = [("/gradio_api/call/basic_tts", [file_data, "", text, False, 0.15, 1.0])]
+    elif "fish" in low:
+        candidates = [("/gradio_api/call/inference", [text, True, file_data, "", 0, 0.7, 1.2, 0.7, 200, "on", "en"])]
+    else:
+        candidates = [
+            ("/gradio_api/call/predict", [text, file_data]),
+            ("/gradio_api/call/generate_tts_audio", [text, file_data, 0.5, 0.8, 0, 0.5]),
+            ("/gradio_api/call/basic_tts", [file_data, "", text, False, 0.15, 1.0]),
+        ]
+
+    last_err = "queue_timeout_or_busy"
+    for call_ep, fn_args in candidates:
+        try:
+            submit = requests.post(
+                f"{base}{call_ep}",
+                headers={"Content-Type": "application/json"},
+                json={"data": fn_args},
+                timeout=10.0,
+            )
+            if submit.status_code not in (200, 201, 202):
+                last_err = f"HTTP {submit.status_code}"
+                continue
+            event_id = (submit.json() or {}).get("event_id")
+            if not event_id:
+                last_err = "missing_event_id"
+                continue
+
+            sse = requests.get(f"{base}{call_ep}/{event_id}", stream=True, timeout=22.0)
+            if sse.status_code != 200:
+                last_err = f"SSE HTTP {sse.status_code}"
+                continue
+            sse.encoding = "utf-8"
+
+            cur_event = ""
+            audio_url = None
+            for raw_line in sse.iter_lines(decode_unicode=False):
+                if not raw_line:
+                    continue
+                line = raw_line.decode("utf-8", errors="replace").strip() if isinstance(raw_line, bytes) else str(raw_line).strip()
+                if line.startswith("event:"):
+                    cur_event = line[6:].strip()
+                elif line.startswith("data:"):
+                    payload_str = line[5:].strip()
+                    if cur_event == "error":
+                        last_err = f"space_error: {payload_str[:120]}"
+                        break
+                    if cur_event == "complete":
+                        try:
+                            data_items = json.loads(payload_str)
+                            audio_url = _extract_audio_url_from_gradio_data(base, data_items)
+                        except Exception:
+                            pass
+                        break
+
+            if audio_url:
+                dl = requests.get(audio_url, timeout=18.0)
+                if dl.status_code == 200 and dl.content and len(dl.content) > 500:
+                    return dl.content, ""
+        except Exception as e:
+            last_err = str(e)
+            continue
+
+    return None, f"{base}: {last_err}"
+
+
+def synthesize_cloned_voice(
+    text: str,
+    voice_entry: Dict[str, Any],
+    get_file_bytes_fn: Any,
+    chat_id: int,
+    store: Optional[VoiceCloneStore] = None
+) -> Dict[str, Any]:
+    """
+    End-to-end voice clone synthesis dispatcher:
+    1. Option 1: ElevenLabs `eleven_multilingual_v2` if `ELEVENLABS_API_KEY` is configured.
+       (Auto-enrolls sample into ElevenLabs `/v1/voices/add` if only `telegram_file_id` existed.)
+    2. Option 2: 100% Free Cloud Zero-Shot Gradio Space fallback (`VOICE_CLONE_SPACE_URL` or public spaces).
+    Returns rich result dict:
+      {"success": bool, "audio_bytes": bytes|None, "filename": str, "mime_type": str,
+       "engine": str, "khmer_warning": bool, "error": str}
+    """
+    clean_text = (text or "").strip()
+    if not clean_text:
+        return {"success": False, "error": "សូមបញ្ចូលអត្ថបទបន្ទាប់ពី /say ឬ /clone ។"}
+
+    el_key = (os.environ.get("ELEVENLABS_API_KEY") or "").strip()
+    el_voice_id = (voice_entry.get("elevenlabs_voice_id") or "").strip()
+    tg_file_id = (voice_entry.get("telegram_file_id") or "").strip()
+    v_name = voice_entry.get("voice_name") or "Cloned Voice"
+    ref_bytes: Optional[bytes] = None
+
+    # Option 1: ElevenLabs Instant Voice Cloning (High quality multilingual including best attempt)
+    if el_key:
+        if not el_voice_id and tg_file_id:
+            ref_bytes = get_file_bytes_fn(tg_file_id)
+            if ref_bytes:
+                new_vid, _ = register_voice_elevenlabs(
+                    voice_name=v_name,
+                    audio_bytes=ref_bytes,
+                    filename=voice_entry.get("filename") or "voice.ogg",
+                    mime_type=voice_entry.get("mime_type") or "audio/ogg",
+                    api_key=el_key,
+                )
+                if new_vid:
+                    el_voice_id = new_vid
+                    if store:
+                        store.update_elevenlabs_id(chat_id, v_name, new_vid)
+
+        if el_voice_id:
+            el_audio, el_err = synthesize_elevenlabs_tts(clean_text, el_voice_id, api_key=el_key)
+            if el_audio:
+                fname, mtype = _detect_audio_ext_and_mime(el_audio, "cloned.mp3", "audio/mpeg")
+                return {
+                    "success": True,
+                    "audio_bytes": el_audio,
+                    "filename": fname,
+                    "mime_type": mtype,
+                    "engine": "ElevenLabs Multilingual v2",
+                    "khmer_warning": False,
+                    "error": "",
+                }
+
+    # Option 2: 100% Free Public Zero-Shot Space (requires reference audio via getFile)
+    if ref_bytes is None and tg_file_id:
+        ref_bytes = get_file_bytes_fn(tg_file_id)
+
+    if not ref_bytes:
+        return {
+            "success": False,
+            "error": (
+                "❌ មិនអាចទាញយកឯកសារសំឡេងគំរូពី Telegram បានទេ។ "
+                "សូមផ្ញើសំឡេងគំរូថ្មីម្ដងទៀតតាម /setvoice ។"
+            ),
+        }
+
+    is_khmer = contains_khmer_script(clean_text)
+    custom_space = (os.environ.get("VOICE_CLONE_SPACE_URL") or "").strip()
+    spaces = ([custom_space] if custom_space else []) + [
+        s for s in DEFAULT_FREE_CLONE_SPACES if s != custom_space
+    ]
+
+    ref_fname = voice_entry.get("filename") or "voice.ogg"
+    ref_mime = voice_entry.get("mime_type") or "audio/ogg"
+    last_err = ""
+    for sp in spaces:
+        audio_out, sp_err = _call_gradio_space_tts(
+            space_url=sp,
+            text=clean_text,
+            ref_audio_bytes=ref_bytes,
+            ref_filename=ref_fname,
+            ref_mime=ref_mime,
+        )
+        if audio_out:
+            fname, mtype = _detect_audio_ext_and_mime(audio_out, "cloned.wav", "audio/wav")
+            return {
+                "success": True,
+                "audio_bytes": audio_out,
+                "filename": fname,
+                "mime_type": mtype,
+                "engine": f"Free Zero-Shot Space ({sp})",
+                "khmer_warning": is_khmer,
+                "error": "",
+            }
+        last_err = sp_err
+
+    return {
+        "success": False,
+        "khmer_warning": is_khmer,
+        "error": (
+            "⏳ <b>Server Clone សំឡេងឥតគិតថ្លៃកំពុងជាប់រវល់ ឬពេញជួររង់ចាំ (Queue full / Timeout)</b>\n\n"
+            "• សូមសាកល្បងម្ដងទៀតក្នុងពេលបន្តិចទៀត ឬ\n"
+            "• ដាក់ <code>ELEVENLABS_API_KEY</code> ក្នុង Vercel Environment Variables ដើម្បីទទួលបានសំឡេងច្បាស់ លឿន និងដើរគ្រប់ពេល។\n\n"
+            f"🔎 <i>លម្អិត៖ {last_err[:120]}</i>"
+        ),
+    }

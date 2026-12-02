@@ -49,6 +49,7 @@ def test_gemini_solver_init():
 
 def test_chat_memory():
     print("Testing ChatMemory multi-turn history and limit...")
+    import re
     import tempfile
     with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
         tmp_path = f.name
@@ -771,6 +772,7 @@ def test_expressive_tts_and_music_notes():
 
 def test_app_builder_live_preview_and_code_export():
     print("Testing Full-Stack App Builder, Live Mini App Preview (/api/preview/<id>), and Portable Code Export...")
+    import re
     import tempfile
     import zipfile
     from unittest.mock import patch, MagicMock
@@ -943,6 +945,7 @@ def test_app_builder_live_preview_and_code_export():
 
 def test_self_evolving_personality_and_daily_learning():
     print("Testing Self-Evolving Personality, Firestore/KV storage, Auto-Reflection Engine, and System Prompt injection...")
+    import re
     import tempfile
     from unittest.mock import patch, MagicMock
     from persona_service import (
@@ -1204,6 +1207,7 @@ def test_ai_image_and_veo_video_generator():
         assert "Google AI Studio" in err_kh
 
     # 6. Verify TelegramBot end-to-end routing (/img, Free MP4 Video, Free 10s Cinematic Mini App Fallback, Image-to-Video)
+    import re
     import tempfile
     from preview_service import PreviewStore
     from media_gen_service import generate_free_ai_video
@@ -1717,6 +1721,7 @@ def test_youtube_multilayer_extractor_and_error_reasons():
 
 def test_cambodia_weather_and_home_address():
     print("Testing Cambodia Village/Commune/District/Province Geocoding, Persistent Home Address & Open-Meteo Weather...")
+    import re
     import tempfile
     from unittest.mock import patch, MagicMock
     from weather_service import (
@@ -1926,6 +1931,7 @@ def test_cambodia_weather_and_home_address():
 
 def test_smart_dual_model_routing_and_model_command():
     print("Testing Smart Auto-Model Router selectBestModel(), 25s Auto-Failover (Pro->Flash->Flash-Lite) & /model...")
+    import re
     import tempfile
     import io as io_mod
     import contextlib
@@ -2553,6 +2559,7 @@ def test_fullstack_ultra_fast_optimization():
 def test_complete_upgrade_suite():
     print("Testing Multi-Key Rotation, UTF-8 Headers, Proactive Daily Care (/autochat), Khmer Essays (/essay), & Health PPG (/health)...")
     import io
+    import re
     import tempfile
     import subprocess
     from unittest.mock import MagicMock, patch
@@ -2885,6 +2892,205 @@ def test_complete_upgrade_suite():
     print("✓ Complete Upgrade Suite passed (Multi-Key, UTF-8, Proactive Cron + /autochat, Essays Gr10-12 + /essay, Health PPG/WHO + /health-check).")
 
 
+def test_voice_cloning_tts():
+    print("Testing Voice Cloning TTS (/setvoice, /voices, /say, /clone, ElevenLabs & Free Zero-Shot Space)...")
+    import re
+    import tempfile
+    import subprocess
+    from unittest.mock import MagicMock, patch
+    import bot_core
+    import voice_clone_service
+
+    # 1. Verify requirements.txt forbids heavy ML libs (torch, torchaudio, TTS, transformers, scipy)
+    req_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "requirements.txt")
+    with open(req_path, "r", encoding="utf-8") as rf:
+        pkg_names = {
+            re.split(r'[<>=!~\s]', ln.strip())[0].lower()
+            for ln in rf.read().splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        }
+    for banned in ("torch", "torchaudio", "tts", "transformers", "scipy"):
+        assert banned not in pkg_names, f"Banned heavy package '{banned}' found in requirements.txt"
+
+    # Verify cold-start does not import voice_clone_service
+    cold_vc = (
+        "import sys, api.index, bot_core\n"
+        "assert 'voice_clone_service' not in sys.modules\n"
+        "print('VC_COLD_OK')\n"
+    )
+    proc_vc = subprocess.run(
+        [sys.executable, "-c", cold_vc],
+        cwd=os.path.dirname(os.path.abspath(__file__)),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "VC_COLD_OK" in proc_vc.stdout
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        voice_clone_service.clear_voice_clone_cache()
+        vc_store = voice_clone_service.VoiceCloneStore(storage_path=os.path.join(tmpdir, "vc.json"))
+        bot = bot_core.TelegramBot(token="test_tok")
+        bot.voice_clone_store = vc_store
+
+        sent_msgs = []
+        edited_msgs = []
+        sent_voices = []
+        sent_audios = []
+        cb_answers = []
+
+        bot.send_message = lambda chat_id, text, **kw: sent_msgs.append((chat_id, text, kw.get("reply_markup"))) or True
+        bot.edit_message_text = lambda chat_id, message_id, text, **kw: edited_msgs.append((chat_id, message_id, text, kw.get("reply_markup"))) or True
+        bot.answer_callback_query = lambda cq_id, text="", **kw: cb_answers.append(text) or True
+        bot.send_voice = lambda cid, b, **kw: sent_voices.append((cid, b, kw)) or True
+        bot.send_audio = lambda cid, b, **kw: sent_audios.append((cid, b, kw)) or True
+        bot.get_file_bytes = lambda fid: b"OggS\x00\x02FAKE_SAMPLE_OGG_AUDIO_BYTES_5_TO_20_SEC" + (b"x" * 600)
+
+        # 2a. Flow A: Reply to a voice message with /setvoice សំឡេងខ្ញុំ (no ElevenLabs key -> Free Cloud mode)
+        with patch.dict(os.environ, {"ELEVENLABS_API_KEY": ""}, clear=False):
+            bot.handle_update({
+                "message": {
+                    "chat": {"id": 55001},
+                    "message_id": 10,
+                    "text": "/setvoice សំឡេងខ្ញុំ",
+                    "reply_to_message": {
+                        "message_id": 9,
+                        "voice": {"file_id": "tg_voice_file_1", "mime_type": "audio/ogg", "duration": 8},
+                    },
+                }
+            })
+        active = vc_store.get_active_voice(55001)
+        assert active and active["voice_name"] == "សំឡេងខ្ញុំ"
+        assert active["telegram_file_id"] == "tg_voice_file_1"
+        assert "សំឡេងខ្ញុំ" in sent_msgs[-1][1]
+
+        # 2b. Flow B: Send `/setvoice Dara Pro` first, then follow up with an audio file
+        with patch.dict(os.environ, {"ELEVENLABS_API_KEY": ""}, clear=False):
+            bot.handle_update({
+                "message": {"chat": {"id": 55001}, "message_id": 11, "text": "/setvoice Dara Pro"}
+            })
+            assert "រង់ចាំសំឡេងគំរូ" in sent_msgs[-1][1]
+            bot.handle_update({
+                "message": {
+                    "chat": {"id": 55001},
+                    "message_id": 12,
+                    "audio": {"file_id": "tg_audio_file_2", "file_name": "dara.mp3", "mime_type": "audio/mpeg", "duration": 12},
+                }
+            })
+        prof = vc_store.get_profile(55001)
+        assert len(prof["voices"]) == 2 and prof["active_voice"] == "Dara Pro"
+
+        # 3. Verify /voices menu, callback_data <= 64 bytes, select & delete callbacks
+        sent_msgs.clear()
+        bot.handle_update({"message": {"chat": {"id": 55001}, "message_id": 13, "text": "/voices"}})
+        markup = sent_msgs[-1][2]
+        assert markup and len(markup["inline_keyboard"]) == 2
+        for row in markup["inline_keyboard"]:
+            for btn in row:
+                assert len(btn["callback_data"].encode("utf-8")) <= 64
+
+        first_vid = prof["voices"][0]["voice_id"]
+        second_vid = prof["voices"][1]["voice_id"]
+        bot.handle_update({
+            "callback_query": {
+                "id": "cq_vc_1",
+                "data": f"vc:use:{first_vid}",
+                "message": {"chat": {"id": 55001}, "message_id": 13},
+            }
+        })
+        assert vc_store.get_active_voice(55001)["voice_name"] == "សំឡេងខ្ញុំ"
+        bot.handle_update({
+            "callback_query": {
+                "id": "cq_vc_2",
+                "data": f"vc:del:{second_vid}",
+                "message": {"chat": {"id": 55001}, "message_id": 13},
+            }
+        })
+        assert len(vc_store.get_profile(55001)["voices"]) == 1
+
+        # 4. Option 1: ElevenLabs Instant Cloning + eleven_multilingual_v2 synthesis on `/say`
+        el_requests = []
+
+        def _fake_elevenlabs(url, **kwargs):
+            el_requests.append((url, kwargs))
+            r = MagicMock()
+            if "/voices/add" in url:
+                r.status_code = 200
+                r.json.return_value = {"voice_id": "el_cloned_999"}
+                return r
+            if "/text-to-speech/el_cloned_999" in url:
+                r.status_code = 200
+                r.content = b"ID3\x03\x00" + (b"\xaa" * 900)
+                return r
+            r.status_code = 404
+            r.text = "not found"
+            return r
+
+        sent_voices.clear()
+        with patch.dict(os.environ, {"ELEVENLABS_API_KEY": "el_secret_key"}, clear=False), \
+             patch("requests.post", side_effect=_fake_elevenlabs):
+            bot.handle_update({
+                "message": {"chat": {"id": 55001}, "message_id": 14, "text": "/say Hello! Welcome to Cambodia."}
+            })
+        assert len(sent_voices) == 1
+        assert sent_voices[0][1].startswith(b"ID3")
+        assert vc_store.get_active_voice(55001)["elevenlabs_voice_id"] == "el_cloned_999"
+        tts_call = [c for c in el_requests if "/text-to-speech/" in c[0]][0]
+        assert tts_call[1]["json"]["model_id"] == "eleven_multilingual_v2"
+
+        # 5. Option 2: Free Zero-Shot Gradio Space + Khmer Warning + `/clone` command
+        vc_store.save_voice(55002, "FreeVoice", "tg_free_fid", mime_type="audio/ogg", filename="ref.ogg")
+        gradio_post_calls = []
+
+        def _fake_gradio_post(url, **kwargs):
+            gradio_post_calls.append(url)
+            r = MagicMock()
+            r.status_code = 200
+            if url.endswith("/gradio_api/upload"):
+                r.json.return_value = ["/tmp/gradio/ref_sample.ogg"]
+            else:
+                r.json.return_value = {"event_id": "evt_777"}
+            return r
+
+        def _fake_gradio_get(url, **kwargs):
+            r = MagicMock()
+            r.status_code = 200
+            if "evt_777" in url:
+                r.iter_lines.return_value = [
+                    b'event: complete',
+                    b'data: [{"url": "https://resembleai-chatterbox.hf.space/gradio_api/file=/tmp/out.wav"}]',
+                ]
+            else:
+                r.content = b"RIFF\x24\x08\x00\x00WAVEfmt " + (b"\x01" * 900)
+            return r
+
+        sent_msgs.clear()
+        sent_audios.clear()
+        sent_voices.clear()
+        with patch.dict(os.environ, {"ELEVENLABS_API_KEY": "", "VOICE_CLONE_SPACE_URL": "https://resembleai-chatterbox.hf.space"}, clear=False), \
+             patch("requests.post", side_effect=_fake_gradio_post), \
+             patch("requests.get", side_effect=_fake_gradio_get):
+            # Test Khmer text -> shows polite Khmer warning AND still produces & sends cloned WAV!
+            bot.handle_update({
+                "message": {"chat": {"id": 55002}, "message_id": 15, "text": "/clone សួស្តីអ្នកទាំងអស់គ្នា"}
+            })
+        assert any("អានច្បាស់តែភាសាបរទេស" in m[1] for m in sent_msgs), sent_msgs
+        assert len(sent_audios) == 1 and sent_audios[0][1].startswith(b"RIFF")
+        assert sent_audios[0][2]["filename"] == "cloned.wav"
+
+        # 6. Verify Queue Full / Timeout fallback message encourages retry or ELEVENLABS_API_KEY
+        sent_msgs.clear()
+        with patch.dict(os.environ, {"ELEVENLABS_API_KEY": ""}, clear=False), \
+             patch("requests.post", side_effect=RuntimeError("Queue full")), \
+             patch("requests.get", side_effect=RuntimeError("Queue full")):
+            bot.handle_update({
+                "message": {"chat": {"id": 55002}, "message_id": 16, "text": "/say Testing busy fallback"}
+            })
+        assert any("ELEVENLABS_API_KEY" in m[1] and "Queue full" in m[1] for m in sent_msgs), sent_msgs
+
+    print("✓ Voice Cloning TTS (/setvoice, /voices, /say, /clone, ElevenLabs, Free Zero-Shot Space & UTF-8) passed.")
+
+
 if __name__ == "__main__":
     print("========================================")
     print("🧪 Running Verification Tests")
@@ -2918,6 +3124,7 @@ if __name__ == "__main__":
     test_auto_language_mirroring_and_multilang_tts()
     test_fullstack_ultra_fast_optimization()
     test_complete_upgrade_suite()
+    test_voice_cloning_tts()
     print("========================================")
     print("🎉 ALL TESTS PASSED SUCCESSFULLY!")
     print("========================================")
