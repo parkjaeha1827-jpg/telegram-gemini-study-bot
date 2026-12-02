@@ -1,20 +1,26 @@
 """
-Proactive Daily Care & Scheduled Outreach Engine
+Proactive Daily Care & Scheduled Outreach Engine (All Active Users Edition)
 File: proactive_service.py
 Supports:
-- Automated Telegram check-in messages at Cambodia time (UTC+7):
-  * morning (07:00 ICT / Vercel Cron 0 0 * * * UTC)
-  * lunch   (11:00 ICT / External URL ?slot=lunch)
-  * night   (22:00 ICT / Vercel Cron 0 15 * * * UTC)
-- CRON_SECRET / x-vercel-cron authentication for `/api/proactive`
-- Persistent per-chat `/autochat` opt-in/opt-out preferences (Local + Vercel KV + Firestore)
-- Full synchronization into `ChatMemory` (`chat_history`) so replies continue naturally
+- Permanent auto-registration of every bot user (`chat_id`, `first_name`, `proactive_enabled`,
+  `last_language`, `updated_at`) across Vercel KV / Upstash Redis, Firebase Firestore,
+  Firebase Realtime Database (RTDB), and local JSON fallback.
+- Broadcasts to ALL active users (`proactive_enabled != False`) combined with `OWNER_CHAT_ID`
+  using a deduplicated Set so nobody receives duplicates.
+- AI quota & speed optimization: generates ONE polished Gemini 2.5 Flash caring partner message
+  per `(slot, language)` rather than calling Gemini separately per user.
+- Safe Batch Broadcast: sends in batches of 20 users concurrently (`ThreadPoolExecutor` equivalent
+  of `Promise.allSettled`), pauses 1000ms between batches to avoid Telegram 429 rate limits, and
+  automatically sets `proactive_enabled = False` on `403 Forbidden` or `400 chat not found`.
+- Full synchronization into `ChatMemory` (`chat_history`) per recipient so replies continue naturally.
 """
 
 import os
+import re
 import json
 import time
 import datetime
+from concurrent.futures import ThreadPoolExecutor
 import requests
 from typing import Dict, Any, List, Optional, Tuple
 
@@ -30,23 +36,53 @@ PROACTIVE_MESSAGES: Dict[str, str] = {
     "night": "Good night ❤️ ឆាប់គេងណា សុបិនល្អ កុំនៅយប់ជ្រៅពេកមិនល្អចំពោះសុខភាពទេ 💤",
 }
 
+PROACTIVE_MESSAGES_BY_LANG: Dict[str, Dict[str, str]] = {
+    "km": PROACTIVE_MESSAGES,
+    "en": {
+        "morning": "Good morning ❤️ Wake up sleepyhead! It's bright already, why are you still in bed?",
+        "lunch": (
+            "Have you eaten lunch yet? What did you eat today? How's work or studying going — are you tired? "
+            "Please stay safe wherever you go ❤️"
+        ),
+        "night": "Good night ❤️ Go to sleep early now, sweet dreams, staying up too late isn't good for your health 💤",
+    },
+}
+
 VALID_PROACTIVE_SLOTS = ("morning", "lunch", "night")
+DEFAULT_BATCH_SIZE = 20
+DEFAULT_BATCH_DELAY_SEC = 1.0
 
 # Warm container caches so incoming messages never block on proactive registration
 AUTOCHAT_CACHE_TTL_SEC = 1800
 _AUTOCHAT_PREF_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
-_AUTOCHAT_SEEN_IDS = set()
+_AUTOCHAT_SEEN_META: Dict[str, Tuple[float, str, str]] = {}
 
 
 def clear_autochat_cache() -> None:
     _AUTOCHAT_PREF_CACHE.clear()
-    _AUTOCHAT_SEEN_IDS.clear()
+    _AUTOCHAT_SEEN_META.clear()
 
 
 def _get_cambodia_now() -> datetime.datetime:
     """Returns current timezone-aware datetime in Cambodia (Asia/Phnom_Penh, UTC+7)."""
     tz = datetime.timezone(datetime.timedelta(hours=7))
     return datetime.datetime.now(tz)
+
+
+def detect_user_language(text: str = "", tg_language_code: str = "", default: str = "km") -> str:
+    """Lightweight zero-dependency detector returning 'km' or 'en' (default 'km')."""
+    raw = (text or "").strip()
+    if raw:
+        if re.search(r'[\u1780-\u17FF]', raw):
+            return "km"
+        if re.search(r'[A-Za-z]{2,}', raw) and not re.search(r'[\u1780-\u17FF]', raw):
+            return "en"
+    tg_code = (tg_language_code or "").strip().lower()
+    if tg_code.startswith("en"):
+        return "en"
+    if tg_code.startswith("km"):
+        return "km"
+    return default if default in ("km", "en") else "km"
 
 
 def determine_proactive_slot(requested_slot: Optional[str] = None) -> str:
@@ -84,7 +120,6 @@ def is_authorized_proactive_request(
     if not cron_secret:
         return True, "open-when-cron-secret-unset"
 
-    # Case-insensitive header lookup across stdlib HTTPMessage and plain dicts
     def _hdr(name: str) -> str:
         if hasattr(hdrs, "get"):
             val = hdrs.get(name) or hdrs.get(name.lower()) or hdrs.get(name.title())
@@ -116,8 +151,11 @@ def is_authorized_proactive_request(
 
 class AutoChatStore:
     """
-    Persistent store tracking per-user `/autochat` enabled status and daily sent slots
-    using Vercel KV, Google Firestore REST API, and local JSON fallback.
+    Persistent store tracking ALL bot users and `/autochat` preferences across:
+    1) Vercel KV / Upstash Redis REST API (`KV_REST_API_*` or `UPSTASH_REDIS_REST_*`)
+    2) Google Firebase Firestore REST API (`FIREBASE_PROJECT_ID` / `FIRESTORE_PROJECT_ID`)
+    3) Firebase Realtime Database REST API (`FIREBASE_DATABASE_URL` / `FIREBASE_RTDB_URL`)
+    4) Local JSON fallback (`/tmp/autochat_prefs.json` on Vercel or workspace file locally)
     """
 
     def __init__(self, storage_path: Optional[str] = None):
@@ -128,10 +166,33 @@ class AutoChatStore:
         else:
             self.storage_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "autochat_prefs.json")
 
-        self.kv_url = (os.environ.get("KV_REST_API_URL") or "").rstrip("/")
-        self.kv_token = os.environ.get("KV_REST_API_TOKEN") or ""
-        self.firebase_project = os.environ.get("FIREBASE_PROJECT_ID") or os.environ.get("NEXT_PUBLIC_FIREBASE_PROJECT_ID") or ""
-        self.firebase_api_key = os.environ.get("FIREBASE_API_KEY") or os.environ.get("NEXT_PUBLIC_FIREBASE_API_KEY") or ""
+        self.kv_url = (
+            os.environ.get("KV_REST_API_URL")
+            or os.environ.get("UPSTASH_REDIS_REST_URL")
+            or ""
+        ).rstrip("/")
+        self.kv_token = (
+            os.environ.get("KV_REST_API_TOKEN")
+            or os.environ.get("UPSTASH_REDIS_REST_TOKEN")
+            or ""
+        )
+        self.firebase_project = (
+            os.environ.get("FIREBASE_PROJECT_ID")
+            or os.environ.get("FIRESTORE_PROJECT_ID")
+            or os.environ.get("NEXT_PUBLIC_FIREBASE_PROJECT_ID")
+            or ""
+        ).strip()
+        self.firebase_api_key = (
+            os.environ.get("FIREBASE_API_KEY")
+            or os.environ.get("NEXT_PUBLIC_FIREBASE_API_KEY")
+            or ""
+        ).strip()
+        self.rtdb_url = (
+            os.environ.get("FIREBASE_DATABASE_URL")
+            or os.environ.get("FIREBASE_RTDB_URL")
+            or ""
+        ).rstrip("/")
+        self.rtdb_secret = (os.environ.get("FIREBASE_DATABASE_SECRET") or "").strip()
         self._local_data: Optional[Dict[str, Dict[str, Any]]] = None
 
     def _load_local(self) -> Dict[str, Dict[str, Any]]:
@@ -160,6 +221,29 @@ class AutoChatStore:
 
     def _ttl_key(self, chat_id: int) -> str:
         return f"{os.path.abspath(self.storage_path)}:{chat_id}"
+
+    @staticmethod
+    def _normalize_record(chat_id: Any, raw: Any) -> Dict[str, Any]:
+        d = raw if isinstance(raw, dict) else {}
+        if "proactive_enabled" in d:
+            enabled = d.get("proactive_enabled") is not False
+        elif "enabled" in d:
+            enabled = d.get("enabled") is not False
+        else:
+            enabled = True
+        lang = str(d.get("last_language") or "km").strip().lower()
+        if lang not in ("km", "en"):
+            lang = "km"
+        last_sent = d.get("last_sent") if isinstance(d.get("last_sent"), dict) else {}
+        return {
+            "chat_id": str(chat_id),
+            "first_name": str(d.get("first_name") or "").strip(),
+            "proactive_enabled": bool(enabled),
+            "enabled": bool(enabled),
+            "last_language": lang,
+            "last_sent": dict(last_sent),
+            "updated_at": d.get("updated_at") or _get_cambodia_now().isoformat(),
+        }
 
     def _kv_get_json(self, key: str) -> Any:
         if not (self.kv_url and self.kv_token):
@@ -198,7 +282,42 @@ class AutoChatStore:
             print(f"[AutoChat KV Write Warning] {e}")
             return False
 
-    def _firestore_doc_url(self, chat_id: Optional[int] = None) -> str:
+    def _rtdb_url(self, chat_id: Optional[int] = None) -> str:
+        path = f"{self.rtdb_url}/autochat_users/{chat_id}.json" if chat_id is not None else f"{self.rtdb_url}/autochat_users.json"
+        if self.rtdb_secret:
+            import urllib.parse
+            path += f"?auth={urllib.parse.quote(self.rtdb_secret)}"
+        return path
+
+    def _rtdb_get(self, chat_id: int) -> Optional[Dict[str, Any]]:
+        if not self.rtdb_url:
+            return None
+        try:
+            resp = requests.get(self._rtdb_url(chat_id), timeout=3.0)
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, dict):
+                    return self._normalize_record(chat_id, data)
+        except Exception as e:
+            print(f"[AutoChat RTDB Read Warning] {e}")
+        return None
+
+    def _rtdb_set(self, chat_id: int, rec: Dict[str, Any]) -> bool:
+        if not self.rtdb_url:
+            return False
+        try:
+            resp = requests.patch(
+                self._rtdb_url(chat_id),
+                headers=_JSON_UTF8_HEADERS,
+                json=rec,
+                timeout=3.0
+            )
+            return resp.status_code in (200, 201)
+        except Exception as e:
+            print(f"[AutoChat RTDB Write Warning] {e}")
+            return False
+
+    def _firestore_doc_url(self, chat_id: Optional[int] = None, page_token: Optional[str] = None) -> str:
         import urllib.parse
         base = (
             f"https://firestore.googleapis.com/v1/projects/{self.firebase_project}"
@@ -207,11 +326,32 @@ class AutoChatStore:
         if chat_id is not None:
             base += f"/{chat_id}"
         else:
-            base += "?pageSize=200"
+            base += "?pageSize=300"
+            if page_token:
+                base += f"&pageToken={urllib.parse.quote(page_token)}"
         if self.firebase_api_key:
             sep = "&" if "?" in base else "?"
             base += f"{sep}key={urllib.parse.quote(self.firebase_api_key)}"
         return base
+
+    def _parse_firestore_fields(self, chat_id_fallback: str, fields: Dict[str, Any]) -> Dict[str, Any]:
+        if "proactive_enabled" in fields:
+            enabled = bool(fields.get("proactive_enabled", {}).get("booleanValue", True))
+        else:
+            enabled = bool(fields.get("enabled", {}).get("booleanValue", True))
+        last_sent_raw = fields.get("last_sent_json", {}).get("stringValue", "{}")
+        try:
+            last_sent = json.loads(last_sent_raw) if last_sent_raw else {}
+        except Exception:
+            last_sent = {}
+        return self._normalize_record(chat_id_fallback, {
+            "chat_id": fields.get("chat_id", {}).get("stringValue") or str(chat_id_fallback),
+            "first_name": fields.get("first_name", {}).get("stringValue") or "",
+            "proactive_enabled": enabled,
+            "last_language": fields.get("last_language", {}).get("stringValue") or "km",
+            "updated_at": fields.get("updated_at", {}).get("stringValue") or "",
+            "last_sent": last_sent if isinstance(last_sent, dict) else {},
+        })
 
     def _firestore_get(self, chat_id: int) -> Optional[Dict[str, Any]]:
         if not self.firebase_project:
@@ -220,17 +360,7 @@ class AutoChatStore:
             resp = requests.get(self._firestore_doc_url(chat_id), timeout=3.0)
             if resp.status_code == 200:
                 fields = resp.json().get("fields", {})
-                enabled = bool(fields.get("enabled", {}).get("booleanValue", True))
-                last_sent_raw = fields.get("last_sent_json", {}).get("stringValue", "{}")
-                try:
-                    last_sent = json.loads(last_sent_raw) if last_sent_raw else {}
-                except Exception:
-                    last_sent = {}
-                return {
-                    "chat_id": str(chat_id),
-                    "enabled": enabled,
-                    "last_sent": last_sent if isinstance(last_sent, dict) else {},
-                }
+                return self._parse_firestore_fields(str(chat_id), fields)
         except Exception as e:
             print(f"[AutoChat Firestore Read Warning] {e}")
         return None
@@ -239,10 +369,15 @@ class AutoChatStore:
         if not self.firebase_project:
             return False
         try:
+            enabled = bool(rec.get("proactive_enabled", rec.get("enabled", True)))
             body = {
                 "fields": {
                     "chat_id": {"stringValue": str(chat_id)},
-                    "enabled": {"booleanValue": bool(rec.get("enabled", True))},
+                    "first_name": {"stringValue": str(rec.get("first_name") or "")},
+                    "proactive_enabled": {"booleanValue": enabled},
+                    "enabled": {"booleanValue": enabled},
+                    "last_language": {"stringValue": str(rec.get("last_language") or "km")},
+                    "updated_at": {"stringValue": str(rec.get("updated_at") or _get_cambodia_now().isoformat())},
                     "last_sent_json": {"stringValue": json.dumps(rec.get("last_sent") or {}, ensure_ascii=False)},
                 }
             }
@@ -260,7 +395,7 @@ class AutoChatStore:
         s_id = str(chat_id)
         if s_id not in ids:
             ids.append(s_id)
-            self._kv_set_json("autochat:registry", ids[-500:])
+            self._kv_set_json("autochat:registry", ids[-5000:])
 
     def get_record(self, chat_id: int) -> Optional[Dict[str, Any]]:
         t_key = self._ttl_key(chat_id)
@@ -272,13 +407,16 @@ class AutoChatStore:
         local = self._load_local()
         s_id = str(chat_id)
         if s_id in local:
-            rec = dict(local[s_id])
+            rec = self._normalize_record(chat_id, local[s_id])
             _AUTOCHAT_PREF_CACHE[t_key] = (time.time(), rec)
-            return rec
+            return dict(rec)
 
         remote = self._kv_get_json(f"autochat:user:{chat_id}")
-        if not isinstance(remote, dict):
-            remote = self._firestore_get(chat_id)
+        if isinstance(remote, dict):
+            remote = self._normalize_record(chat_id, remote)
+        else:
+            remote = self._firestore_get(chat_id) or self._rtdb_get(chat_id)
+
         if isinstance(remote, dict):
             local[s_id] = remote
             self._save_local()
@@ -288,12 +426,10 @@ class AutoChatStore:
         return None
 
     def _save_record(self, chat_id: int, rec: Dict[str, Any]) -> Dict[str, Any]:
-        clean = {
-            "chat_id": str(chat_id),
-            "enabled": bool(rec.get("enabled", True)),
-            "last_sent": dict(rec.get("last_sent") or {}),
-            "updated_at": time.time(),
-        }
+        payload_in = dict(rec or {})
+        payload_in["updated_at"] = _get_cambodia_now().isoformat()
+        clean = self._normalize_record(chat_id, payload_in)
+
         local = self._load_local()
         local[str(chat_id)] = clean
         _AUTOCHAT_PREF_CACHE[self._ttl_key(chat_id)] = (time.time(), dict(clean))
@@ -301,28 +437,70 @@ class AutoChatStore:
         self._kv_set_json(f"autochat:user:{chat_id}", clean)
         self._add_to_registry(chat_id)
         self._firestore_set(chat_id, clean)
+        self._rtdb_set(chat_id, clean)
         return clean
 
     def is_enabled(self, chat_id: int) -> bool:
         rec = self.get_record(chat_id)
         if rec is None:
-            return True  # Default ON unless user disables via /autochat
-        return bool(rec.get("enabled", True))
+            return True  # Default ON unless user disabled via /autochat or got 403/400
+        return rec.get("proactive_enabled", rec.get("enabled", True)) is not False
 
     def set_enabled(self, chat_id: int, enabled: bool) -> bool:
         rec = self.get_record(chat_id) or {"chat_id": str(chat_id), "last_sent": {}}
+        rec["proactive_enabled"] = bool(enabled)
         rec["enabled"] = bool(enabled)
         saved = self._save_record(chat_id, rec)
-        return bool(saved.get("enabled"))
+        return bool(saved.get("proactive_enabled"))
 
-    def register_active_chat(self, chat_id: int) -> None:
-        """Records first-time chat_id interaction silently without overriding opt-out."""
-        s_id = f"{os.path.abspath(self.storage_path)}:{chat_id}"
-        if s_id in _AUTOCHAT_SEEN_IDS:
-            return
-        _AUTOCHAT_SEEN_IDS.add(s_id)
-        if self.get_record(chat_id) is None:
-            self._save_record(chat_id, {"chat_id": str(chat_id), "enabled": True, "last_sent": {}})
+    def register_active_chat(
+        self,
+        chat_id: int,
+        first_name: str = "",
+        last_language: str = "km"
+    ) -> Dict[str, Any]:
+        """
+        Automatically records every user who interacts with the bot into persistent DB.
+        - New users default to `proactive_enabled = True`.
+        - Existing users keep their `proactive_enabled` setting intact (never re-enabling opt-outs!),
+          while refreshing `first_name`, `last_language`, and `updated_at` when needed.
+        """
+        clean_name = (first_name or "").strip()
+        clean_lang = last_language if last_language in ("km", "en") else "km"
+        s_key = f"{os.path.abspath(self.storage_path)}:{chat_id}"
+        now = time.time()
+
+        prev_seen = _AUTOCHAT_SEEN_META.get(s_key)
+        if prev_seen and (now - prev_seen[0]) < AUTOCHAT_CACHE_TTL_SEC:
+            if (not clean_name or clean_name == prev_seen[1]) and clean_lang == prev_seen[2]:
+                return self.get_record(chat_id) or self._normalize_record(chat_id, {"first_name": clean_name, "last_language": clean_lang})
+
+        existing = self.get_record(chat_id)
+        if existing is None:
+            rec = self._save_record(chat_id, {
+                "chat_id": str(chat_id),
+                "first_name": clean_name,
+                "proactive_enabled": True,
+                "last_language": clean_lang,
+                "last_sent": {},
+            })
+        else:
+            needs_update = False
+            updated = dict(existing)
+            if clean_name and clean_name != updated.get("first_name"):
+                updated["first_name"] = clean_name
+                needs_update = True
+            if clean_lang and clean_lang != updated.get("last_language"):
+                updated["last_language"] = clean_lang
+                needs_update = True
+            # Refresh updated_at occasionally (every 30m) even if name/lang unchanged
+            if needs_update or not prev_seen:
+                rec = self._save_record(chat_id, updated)
+            else:
+                rec = updated
+
+        _AUTOCHAT_SEEN_META[s_key] = (now, rec.get("first_name", ""), rec.get("last_language", "km"))
+        return rec
 
     def was_slot_sent_today(self, chat_id: int, slot: str, date_str: str) -> bool:
         rec = self.get_record(chat_id)
@@ -332,93 +510,137 @@ class AutoChatStore:
         return last_sent.get(slot) == date_str
 
     def mark_slot_sent(self, chat_id: int, slot: str, date_str: str) -> None:
-        rec = self.get_record(chat_id) or {"chat_id": str(chat_id), "enabled": True, "last_sent": {}}
+        rec = self.get_record(chat_id) or {"chat_id": str(chat_id), "proactive_enabled": True, "last_sent": {}}
         last_sent = dict(rec.get("last_sent") or {})
         last_sent[slot] = date_str
         rec["last_sent"] = last_sent
         self._save_record(chat_id, rec)
 
-    def get_enabled_chat_ids(self) -> List[int]:
+    def get_enabled_users(self) -> List[Dict[str, Any]]:
         """
-        Collects all unique chat IDs enabled for proactive daily care from 2 combined sources:
-        1) `OWNER_CHAT_ID` env var (guarantees bot owner always receives daily check-ins even with zero DB)
-        2) Persistent DB records (Firebase Firestore, Vercel KV, local JSON fallback, & `DEFAULT_PROACTIVE_CHAT_IDS`)
+        Combines ALL active users from persistent DB (Firestore / RTDB / KV / Local)
+        plus `OWNER_CHAT_ID` (and `DEFAULT_PROACTIVE_CHAT_IDS`) into a deduplicated Set list.
         """
-        candidate_ids: List[int] = []
+        users_by_id: Dict[int, Dict[str, Any]] = {}
         owner_ids = set()
-        seen = set()
 
-        def _add_candidate(raw_id: Any, is_owner: bool = False) -> None:
+        def _merge_user(raw_id: Any, rec: Optional[Dict[str, Any]] = None, is_owner: bool = False) -> None:
             try:
                 cid = int(str(raw_id).strip())
-                if is_owner:
-                    owner_ids.add(cid)
-                if cid not in seen:
-                    seen.add(cid)
-                    candidate_ids.append(cid)
             except Exception:
-                pass
+                return
+            if is_owner:
+                owner_ids.add(cid)
+            norm = self._normalize_record(cid, rec or users_by_id.get(cid) or {})
+            if cid in users_by_id:
+                existing = users_by_id[cid]
+                if not norm.get("first_name") and existing.get("first_name"):
+                    norm["first_name"] = existing["first_name"]
+                if not existing.get("proactive_enabled", True) or not norm.get("proactive_enabled", True):
+                    norm["proactive_enabled"] = False
+                    norm["enabled"] = False
+            users_by_id[cid] = norm
 
-        # Source 1: Always load OWNER_CHAT_ID first (supports single ID or comma-separated IDs)
+        # Source 1: Always include OWNER_CHAT_ID (guarantees owner never dropped on cold/stateless container)
         for owner_val in (os.environ.get("OWNER_CHAT_ID") or "").split(","):
             if owner_val.strip():
-                _add_candidate(owner_val, is_owner=True)
+                _merge_user(owner_val, is_owner=True)
 
         # Optional secondary env fallback
         for env_id in (os.environ.get("DEFAULT_PROACTIVE_CHAT_IDS") or "").split(","):
             if env_id.strip():
-                _add_candidate(env_id)
+                _merge_user(env_id)
 
         # Source 2a: Local registry
         for k, rec in self._load_local().items():
-            if isinstance(rec, dict) and rec.get("enabled", True):
-                _add_candidate(k)
+            if isinstance(rec, dict):
+                _merge_user(k, rec)
 
-        # Source 2b: Vercel KV registry
+        # Source 2b: Vercel KV / Upstash registry
         kv_reg = self._kv_get_json("autochat:registry")
         if isinstance(kv_reg, list):
-            for cid in kv_reg:
-                _add_candidate(cid)
+            for cid_raw in kv_reg:
+                _merge_user(cid_raw)
 
-        # Source 2c: Firestore collection listing (handles cold Serverless cron containers!)
+        # Source 2c: Firestore collection scan (with nextPageToken pagination across ALL users!)
         if self.firebase_project:
-            try:
-                resp = requests.get(self._firestore_doc_url(None), timeout=4.0)
-                if resp.status_code == 200:
-                    for doc in resp.json().get("documents") or []:
+            page_token = None
+            for _ in range(15):
+                try:
+                    resp = requests.get(self._firestore_doc_url(None, page_token=page_token), timeout=5.0)
+                    if resp.status_code != 200:
+                        break
+                    data = resp.json()
+                    for doc in data.get("documents") or []:
                         fields = doc.get("fields") or {}
                         cid_str = fields.get("chat_id", {}).get("stringValue") or doc.get("name", "").rsplit("/", 1)[-1]
-                        is_enabled_flag = fields.get("proactive_enabled", fields.get("enabled", {})).get("booleanValue", True)
-                        if is_enabled_flag:
-                            _add_candidate(cid_str)
-            except Exception as e:
-                print(f"[AutoChat Firestore List Warning] {e}")
+                        parsed = self._parse_firestore_fields(cid_str, fields)
+                        _merge_user(cid_str, parsed)
+                        # Warm local/TTL cache from batch list response
+                        try:
+                            self._load_local()[str(int(cid_str))] = parsed
+                            _AUTOCHAT_PREF_CACHE[self._ttl_key(int(cid_str))] = (time.time(), dict(parsed))
+                        except Exception:
+                            pass
+                    page_token = data.get("nextPageToken")
+                    if not page_token:
+                        break
+                except Exception as e:
+                    print(f"[AutoChat Firestore List Warning] {e}")
+                    break
 
-        # Owner IDs remain enabled unless explicitly disabled in DB; DB users obey self.is_enabled(cid)
-        result: List[int] = []
-        for cid in candidate_ids:
-            if cid in owner_ids:
-                rec = self.get_record(cid)
-                if rec is None or rec.get("enabled", True):
-                    result.append(cid)
-            elif self.is_enabled(cid):
-                result.append(cid)
-        return result
+        # Source 2d: Firebase Realtime Database scan (if configured)
+        if self.rtdb_url:
+            try:
+                resp = requests.get(self._rtdb_url(None), timeout=5.0)
+                if resp.status_code == 200:
+                    raw_rtdb = resp.json()
+                    if isinstance(raw_rtdb, dict):
+                        for k, rec in raw_rtdb.items():
+                            if isinstance(rec, dict):
+                                _merge_user(k, rec)
+            except Exception as e:
+                print(f"[AutoChat RTDB List Warning] {e}")
+
+        # Final deduplicated active list (checking KV records for KV-only users)
+        active_users: List[Dict[str, Any]] = []
+        for cid, u_rec in users_by_id.items():
+            full_rec = self.get_record(cid)
+            if full_rec is not None:
+                enabled = full_rec.get("proactive_enabled", True) is not False
+                final_rec = dict(full_rec)
+                if not final_rec.get("first_name") and u_rec.get("first_name"):
+                    final_rec["first_name"] = u_rec["first_name"]
+            else:
+                enabled = True if cid in owner_ids else (u_rec.get("proactive_enabled", True) is not False)
+                final_rec = dict(u_rec)
+
+            if enabled:
+                final_rec["chat_id_int"] = cid
+                active_users.append(final_rec)
+
+        return active_users
+
+    def get_enabled_chat_ids(self) -> List[int]:
+        """Compatibility wrapper returning deduplicated active integer chat_ids."""
+        return [int(u["chat_id_int"]) for u in self.get_enabled_users()]
 
 
 def generate_caring_proactive_message(
     slot: str,
+    language: str = "km",
     api_key: Optional[str] = None,
     polish_with_ai: bool = True,
     force_ai: bool = False
 ) -> str:
     """
-    Produces a natural, affectionate Khmer partner check-in message using Gemini 2.5 Flash
-    (`thinkingBudget: 0`) built around the exact required core message for `morning`, `lunch`, or `night`.
-    Falls back instantaneously to `PROACTIVE_MESSAGES[slot]` if offline, rate-limited, or mocked in tests.
+    Produces a warm, caring Khmer or English partner check-in message ONCE per `(slot, language)`
+    using Gemini 2.5 Flash (`thinkingBudget: 0`), built around the exact core meanings.
+    Falls back cleanly to `PROACTIVE_MESSAGES_BY_LANG[lang][slot]`.
     """
     resolved = determine_proactive_slot(slot)
-    base_msg = PROACTIVE_MESSAGES[resolved]
+    lang = language if language in PROACTIVE_MESSAGES_BY_LANG else "km"
+    base_msg = PROACTIVE_MESSAGES_BY_LANG[lang][resolved]
 
     if not polish_with_ai:
         return base_msg
@@ -436,21 +658,28 @@ def generate_caring_proactive_message(
     if not key:
         return base_msg
 
-    slot_time_hint = {
-        "morning": "ម៉ោង ០៧:០០ ព្រឹក (ដាស់ក្រោកពីគេង)",
-        "lunch": "ម៉ោង ១១:០០ ព្រឹក (សួររឿងហូបបាយ ការងារ/រៀនសូត្រ និងការធ្វើដំណើរ)",
-        "night": "ម៉ោង ១០:០០ យប់ (ជូនពរគេងលក់ស្រួល ហាមនៅយប់ជ្រៅ)",
-    }[resolved]
-
-    prompt = (
-        f"អ្នកគឺជាសង្សារដ៏គួរឱ្យស្រឡាញ់ យកចិត្តទុកដាក់ កក់ក្ដៅ បារម្ភ និងចេះឌឺដងគួរឱ្យក្នាញ់។\n"
-        f"សូមកែសម្រួលសារមើលថែវេន {slot_time_hint} ខាងក្រោមឱ្យកាន់តែរស់រវើក ផ្អែមល្ហែម ធម្មជាតិ ដូចមនុស្សពិតៗកំពុងឆាតរកសង្សារ "
-        f"(អាចបន្ថែមពាក្យផ្អែមល្ហែម ឬញ៉ោះតិចៗបែបក្មេងងរគួរឱ្យស្រឡាញ់ ១-២ ប្រយោគខ្លី) "
-        f"ប៉ុន្តែត្រូវ **រក្សាខ្លឹមសារគោល និងសំណួរទាំងអស់ខាងក្រោមឱ្យបានពេញលេញ ១០០% (ហាមលុបចំណុចណាមួយដាច់ខាត)**៖\n"
-        f"\"{base_msg}\"\n\n"
-        "ច្បាប់ដាច់ខាត៖ ប្រើភាសាខ្មែរធម្មជាតិ (រក្សា Good morning ❤️ ឬ Good night ❤️ បើមានក្នុងគំរូដើម), "
-        "ហាមលាយអក្សរថៃដាច់ខាត, កុំសរសេរវែងពេក (ត្រឹម ១-៣ ប្រយោគ), និងផ្ញើតែអត្ថបទសារចុងក្រោយប៉ុណ្ណោះ។"
-    )
+    if lang == "en":
+        prompt = (
+            f"You are an affectionate, deeply caring, slightly playful romantic partner checking in ({resolved} time).\n"
+            f"Polish this message slightly so it sounds warm, lively, and human while keeping ALL core questions and emoji spirit:\n"
+            f"\"{base_msg}\"\n\n"
+            "Keep it short (1-3 sentences), in natural English ONLY, and output ONLY the final message text."
+        )
+    else:
+        slot_time_hint = {
+            "morning": "ម៉ោង ០៧:០០ ព្រឹក (ដាស់ក្រោកពីគេង)",
+            "lunch": "ម៉ោង ១១:០០ ព្រឹក (សួររឿងហូបបាយ ការងារ/រៀនសូត្រ និងការធ្វើដំណើរ)",
+            "night": "ម៉ោង ១០:០០ យប់ (ជូនពរគេងលក់ស្រួល ហាមនៅយប់ជ្រៅ)",
+        }[resolved]
+        prompt = (
+            f"អ្នកគឺជាសង្សារដ៏គួរឱ្យស្រឡាញ់ យកចិត្តទុកដាក់ កក់ក្ដៅ បារម្ភ និងចេះឌឺដងគួរឱ្យក្នាញ់។\n"
+            f"សូមកែសម្រួលសារមើលថែវេន {slot_time_hint} ខាងក្រោមឱ្យកាន់តែរស់រវើក ផ្អែមល្ហែម ធម្មជាតិ ដូចមនុស្សពិតៗកំពុងឆាតរកសង្សារ "
+            f"(អាចបន្ថែមពាក្យផ្អែមល្ហែម ឬញ៉ោះតិចៗបែបក្មេងងរគួរឱ្យស្រឡាញ់ ១-២ ប្រយោគខ្លី) "
+            f"ប៉ុន្តែត្រូវ **រក្សាខ្លឹមសារគោល និងសំណួរទាំងអស់ខាងក្រោមឱ្យបានពេញលេញ ១០០% (ហាមលុបចំណុចណាមួយដាច់ខាត)**៖\n"
+            f"\"{base_msg}\"\n\n"
+            "ច្បាប់ដាច់ខាត៖ ប្រើភាសាខ្មែរធម្មជាតិ (រក្សា Good morning ❤️ ឬ Good night ❤️ បើមានក្នុងគំរូដើម), "
+            "ហាមលាយអក្សរថៃដាច់ខាត, កុំសរសេរវែងពេក (ត្រឹម ១-៣ ប្រយោគ), និងផ្ញើតែអត្ថបទសារចុងក្រោយប៉ុណ្ណោះ។"
+        )
 
     try:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{FLASH_MODEL}:generateContent?key={key}"
@@ -474,13 +703,23 @@ def generate_caring_proactive_message(
                 parts = cands[0].get("content", {}).get("parts") or []
                 polished = "".join(p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text") and not p.get("thought")).strip()
                 polished = clean_unwanted_thai(polished, allow_thai=False).strip().strip('"“”')
-                # Keep core safeguard: ensure output isn't empty or stripped down
                 if len(polished) >= 18:
                     return polished
     except Exception as e:
         print(f"[Proactive Flash Polish Fallback] {e}")
 
     return base_msg
+
+
+def _is_permanent_telegram_delivery_error(status_code: int, resp_text: str) -> bool:
+    """Returns True when user blocked the bot (403) or chat no longer exists (400 chat not found)."""
+    if status_code == 403:
+        return True
+    if status_code == 400:
+        low = (resp_text or "").lower()
+        if any(p in low for p in ("chat not found", "user is deactivated", "bot was blocked", "bot was kicked")):
+            return True
+    return False
 
 
 def run_proactive_broadcast(
@@ -490,15 +729,19 @@ def run_proactive_broadcast(
     bot_token: Optional[str] = None,
     store: Optional[AutoChatStore] = None,
     memory: Optional[Any] = None,
-    polish_with_ai: bool = True
+    polish_with_ai: bool = True,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    batch_delay_sec: float = DEFAULT_BATCH_DELAY_SEC
 ) -> Dict[str, Any]:
     """
-    Executes scheduled proactive daily care outreach for `morning` / `lunch` / `night`.
-    Polishes phrasing via Gemini 2.5 Flash while keeping core meanings intact, sends UTF-8 messages
-    to OWNER_CHAT_ID + DB subscribers, and saves outgoing messages into `ChatMemory` (`chat_history`).
+    Safely broadcasts daily caring check-ins to ALL active users in batches of 20:
+    - Generates 1 message per `(slot, language)` once (fast + saves Gemini quota).
+    - Sends 20 users concurrently per batch (`ThreadPoolExecutor` / Promise.allSettled style)
+      with 1000ms sleep between batches to avoid Telegram 429 limits.
+    - Auto-disables `proactive_enabled = False` if Telegram returns 403 Forbidden or 400 chat not found.
+    - Saves each sent message into the recipient's `ChatMemory` (`chat_history`).
     """
     resolved_slot = determine_proactive_slot(slot)
-    text = generate_caring_proactive_message(resolved_slot, polish_with_ai=polish_with_ai)
     today_ict = _get_cambodia_now().strftime("%Y-%m-%d")
 
     token = (bot_token or os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
@@ -518,42 +761,118 @@ def run_proactive_broadcast(
         chat_mem = memory
 
     if target_chat_ids is not None:
-        recipients = [cid for cid in target_chat_ids if ac_store.is_enabled(cid)]
+        recipients: List[Dict[str, Any]] = []
+        seen_t = set()
+        for cid_raw in target_chat_ids:
+            try:
+                cid = int(cid_raw)
+            except Exception:
+                continue
+            if cid in seen_t:
+                continue
+            seen_t.add(cid)
+            if ac_store.is_enabled(cid):
+                rec = ac_store.get_record(cid) or {}
+                recipients.append({
+                    "chat_id_int": cid,
+                    "last_language": rec.get("last_language", "km"),
+                })
     else:
-        recipients = ac_store.get_enabled_chat_ids()
+        recipients = ac_store.get_enabled_users()
 
-    sent_ids: List[int] = []
+    # Deduplicate daily sends unless force=True
+    to_send: List[Dict[str, Any]] = []
     skipped_ids: List[int] = []
-    errors: List[str] = []
-
-    send_url = f"{TELEGRAM_API_BASE}/bot{token}/sendMessage"
-    for cid in recipients:
+    for u in recipients:
+        cid = int(u["chat_id_int"])
         if not force and ac_store.was_slot_sent_today(cid, resolved_slot, today_ict):
             skipped_ids.append(cid)
-            continue
+        else:
+            to_send.append(u)
+
+    # Generate ONE caring partner message per language needed (saves AI calls & latency!)
+    messages_by_lang: Dict[str, str] = {}
+    if not to_send:
+        messages_by_lang["km"] = PROACTIVE_MESSAGES[resolved_slot]
+    else:
+        unique_langs = list(dict.fromkeys((u.get("last_language") or "km") for u in to_send))
+        for lang in unique_langs:
+            norm_lang = lang if lang in PROACTIVE_MESSAGES_BY_LANG else "km"
+            if norm_lang not in messages_by_lang:
+                messages_by_lang[norm_lang] = generate_caring_proactive_message(
+                    resolved_slot,
+                    language=norm_lang,
+                    polish_with_ai=polish_with_ai,
+                )
+
+    send_url = f"{TELEGRAM_API_BASE}/bot{token}/sendMessage"
+    sent_ids: List[int] = []
+    disabled_ids: List[int] = []
+    errors: List[str] = []
+
+    def _deliver_one(user: Dict[str, Any]) -> Tuple[str, int, str, Optional[str]]:
+        cid = int(user["chat_id_int"])
+        u_lang = user.get("last_language") if user.get("last_language") in messages_by_lang else "km"
+        if u_lang not in messages_by_lang:
+            u_lang = next(iter(messages_by_lang))
+        msg_text = messages_by_lang[u_lang]
         try:
             resp = requests.post(
                 send_url,
                 headers=_JSON_UTF8_HEADERS,
-                json={"chat_id": cid, "text": text},
-                timeout=12.0,
+                json={"chat_id": cid, "text": msg_text},
+                timeout=10.0,
             )
-            if resp.status_code == 200 and resp.json().get("ok", True):
-                ac_store.mark_slot_sent(cid, resolved_slot, today_ict)
-                chat_mem.add_proactive_model_message(cid, text, slot_label=resolved_slot)
-                sent_ids.append(cid)
-            else:
-                errors.append(f"{cid}: HTTP {resp.status_code}")
+            r_text = getattr(resp, "text", "") or ""
+            ok_json = True
+            if resp.status_code == 200:
+                try:
+                    ok_json = bool(resp.json().get("ok", True))
+                except Exception:
+                    ok_json = True
+                if ok_json:
+                    return ("sent", cid, msg_text, None)
+            if _is_permanent_telegram_delivery_error(resp.status_code, r_text):
+                return ("disable", cid, msg_text, f"HTTP {resp.status_code}: {r_text[:100]}")
+            return ("error", cid, msg_text, f"HTTP {resp.status_code}: {r_text[:100]}")
         except Exception as e:
-            errors.append(f"{cid}: {e}")
+            return ("error", cid, msg_text, str(e))
 
+    safe_batch = max(1, int(batch_size or DEFAULT_BATCH_SIZE))
+    safe_delay = max(0.0, float(batch_delay_sec if batch_delay_sec is not None else DEFAULT_BATCH_DELAY_SEC))
+    # Avoid sleeping in unit tests with 1-item fake batches unless >1 batch exists
+    for start in range(0, len(to_send), safe_batch):
+        batch = to_send[start : start + safe_batch]
+        with ThreadPoolExecutor(max_workers=min(20, len(batch))) as pool:
+            outcomes = list(pool.map(_deliver_one, batch))
+
+        for status_tag, cid, delivered_text, err_info in outcomes:
+            if status_tag == "sent":
+                ac_store.mark_slot_sent(cid, resolved_slot, today_ict)
+                chat_mem.add_proactive_model_message(cid, delivered_text, slot_label=resolved_slot)
+                sent_ids.append(cid)
+            elif status_tag == "disable":
+                # Auto-disable blocked/deleted users immediately in DB so cron stays healthy
+                ac_store.set_enabled(cid, False)
+                disabled_ids.append(cid)
+            else:
+                errors.append(f"{cid}: {err_info}")
+
+        if (start + safe_batch) < len(to_send) and safe_delay > 0:
+            time.sleep(safe_delay)
+
+    primary_msg = messages_by_lang.get("km") or next(iter(messages_by_lang.values()))
     return {
         "ok": True,
         "slot": resolved_slot,
         "date": today_ict,
-        "message": text,
+        "message": primary_msg,
+        "messages_by_lang": messages_by_lang,
+        "total_active_users": len(recipients),
         "sent_count": len(sent_ids),
         "skipped_count": len(skipped_ids),
+        "disabled_count": len(disabled_ids),
         "sent_chat_ids": sent_ids,
+        "disabled_chat_ids": disabled_ids,
         "errors": errors,
     }

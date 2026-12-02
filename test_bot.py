@@ -2739,13 +2739,82 @@ def test_complete_upgrade_suite():
         assert sent_ac and "11001" in sent_ac[-1][1] and "លេខសម្គាល់របស់អ្នកគឺ" in sent_ac[-1][1]
 
         sent_ac.clear()
-        bot.handle_update({"message": {"chat": {"id": 11003}, "message_id": 7, "text": "/testcare"}})
+        bot.handle_update({"message": {"chat": {"id": 11003}, "message_id": 7, "text": "/testcare", "from": {"first_name": "Sokha"}}})
         assert len(sent_ac) == 3
         assert "Good morning" in sent_ac[0][1]
         assert "ហូបបាយហើយឬនៅ" in sent_ac[1][1]
         assert "Good night" in sent_ac[2][1]
+        assert "ប្រព័ន្ធបានផ្ញើសារទៅកាន់អ្នកប្រើប្រាស់សកម្មសរុប" in sent_ac[2][1]
         test_hist = mem.get_history(11003)
         assert any("Good night" in (h.get("parts") or [{}])[0].get("text", "") for h in test_hist)
+
+        # Verify ALL-user persistence, Set dedup with OWNER_CHAT_ID, 20/batch delivery, 1 AI call/lang, & 403/400 auto-disable
+        batch_store = proactive_service.AutoChatStore(storage_path=os.path.join(tmpdir, "batch_ac.json"))
+        batch_mem = ChatMemory(max_messages=20, storage_path=os.path.join(tmpdir, "batch_mem.json"))
+        for idx in range(25):
+            uid = 20000 + idx
+            lang = "en" if idx % 5 == 0 else "km"
+            rec = batch_store.register_active_chat(uid, first_name=f"User{idx}", last_language=lang)
+            assert rec["proactive_enabled"] is True and rec["last_language"] == lang
+        # Opt out 20001 and verify re-registering keeps proactive_enabled == False
+        batch_store.set_enabled(20001, False)
+        re_rec = batch_store.register_active_chat(20001, first_name="OptOutUser", last_language="km")
+        assert re_rec["proactive_enabled"] is False
+
+        ai_calls = []
+
+        def _fake_batch_gen(slot_arg, language="km", **kw):
+            ai_calls.append((slot_arg, language))
+            return f"[{language.upper()}] {proactive_service.PROACTIVE_MESSAGES_BY_LANG[language][slot_arg]}"
+
+        delivered_log = []
+
+        def _fake_batch_tg(url, **kwargs):
+            cid_sent = int(kwargs["json"]["chat_id"])
+            delivered_log.append((cid_sent, kwargs["json"]["text"], kwargs["headers"]))
+            r = MagicMock()
+            if cid_sent == 20002:
+                r.status_code = 403
+                r.text = "Forbidden: bot was blocked by the user"
+                return r
+            if cid_sent == 20003:
+                r.status_code = 400
+                r.text = "Bad Request: chat not found"
+                return r
+            r.status_code = 200
+            r.text = '{"ok":true}'
+            r.json.return_value = {"ok": True}
+            return r
+
+        # Overlap OWNER_CHAT_ID with 20000 -> must NOT send twice to 20000!
+        with patch.dict(os.environ, {"OWNER_CHAT_ID": "20000"}, clear=False), \
+             patch("proactive_service.generate_caring_proactive_message", side_effect=_fake_batch_gen), \
+             patch("requests.post", side_effect=_fake_batch_tg):
+            b_res = proactive_service.run_proactive_broadcast(
+                slot="lunch",
+                bot_token="tg_tok",
+                store=batch_store,
+                memory=batch_mem,
+                batch_size=20,
+                batch_delay_sec=0.0,
+            )
+        # 25 created - 1 opted-out (20001) = 24 recipients; 2 disabled (20002=403, 20003=400); 22 sent!
+        assert b_res["total_active_users"] == 24
+        assert b_res["sent_count"] == 22
+        assert b_res["disabled_count"] == 2
+        assert set(b_res["disabled_chat_ids"]) == {20002, 20003}
+        # Set deduplication check: 20000 appeared only ONCE in delivered_log
+        assert sum(1 for cid_x, _, _ in delivered_log if cid_x == 20000) == 1
+        # Quota check: AI generator ran ONCE per language ("km" + "en" = 2 calls max, NOT 24!)
+        assert len(ai_calls) == 2
+        # Auto-disabled users now marked False permanently in DB
+        assert batch_store.is_enabled(20002) is False
+        assert batch_store.is_enabled(20003) is False
+        # Language match + chat_history sync for English user (20005) and Khmer user (20004)
+        h_en = batch_mem.get_history(20005)
+        h_km = batch_mem.get_history(20004)
+        assert any("[EN]" in (h.get("parts") or [{}])[0].get("text", "") for h in h_en)
+        assert any("[KM]" in (h.get("parts") or [{}])[0].get("text", "") for h in h_km)
 
     # 3. Verify Khmer Essay Grades 10-12 (MoEYS outlines, /essay menu, Pro routing, ~3800 chunking)
     assert set(KHMER_ESSAY_STRUCTURES.keys()) == {"explain", "discuss", "compare"}

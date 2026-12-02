@@ -58,6 +58,7 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "AutoChatStore": ("proactive_service", "AutoChatStore"),
     "PROACTIVE_MESSAGES": ("proactive_service", "PROACTIVE_MESSAGES"),
     "generate_caring_proactive_message": ("proactive_service", "generate_caring_proactive_message"),
+    "detect_user_language": ("proactive_service", "detect_user_language"),
     "EssayPreferenceStore": ("prompts.khmer_essay", "EssayPreferenceStore"),
     "ESSAY_TYPE_LABELS": ("prompts.khmer_essay", "ESSAY_TYPE_LABELS"),
     "parse_essay_intent": ("prompts.khmer_essay", "parse_essay_intent"),
@@ -1571,13 +1572,21 @@ class TelegramBot:
             parse_mode="HTML",
         )
 
-    def _handle_testcare_command(self, chat_id: int, message_id: int) -> None:
-        """Immediately sends all 3 daily caring partner check-ins (morning, lunch, night) for live testing."""
+    def _handle_testcare_command(self, chat_id: int, message_id: int, first_name: str = "") -> None:
+        """
+        Immediately sends all 3 daily caring partner check-ins (morning, lunch, night) for live testing,
+        saves them into chat_history, and reports total active recipients count.
+        """
         self.send_chat_action(chat_id, "typing")
         try:
-            self.autochat_store.register_active_chat(chat_id)
+            self.autochat_store.register_active_chat(chat_id, first_name=first_name, last_language="km")
         except Exception:
             pass
+
+        try:
+            total_active = len(self.autochat_store.get_enabled_users())
+        except Exception:
+            total_active = 1
 
         slots = [
             ("morning", "🌅 <b>តេស្តវេនព្រឹក (០៧:០០ ព្រឹក)</b>"),
@@ -1586,8 +1595,13 @@ class TelegramBot:
         ]
         gen_fn = _lazy("generate_caring_proactive_message")
         for idx, (slot_key, label_html) in enumerate(slots):
-            msg_text = gen_fn(slot_key, polish_with_ai=True)
+            msg_text = gen_fn(slot_key, language="km", polish_with_ai=True)
             full_msg = f"{label_html}\n{html.escape(msg_text)}"
+            if idx == len(slots) - 1:
+                full_msg += (
+                    f"\n\n📊 <b>ប្រព័ន្ធបានផ្ញើសារទៅកាន់អ្នកប្រើប្រាស់សកម្មសរុប៖ {total_active} នាក់</b>"
+                    f"\n<i>(រួមបញ្ចូលទាំង OWNER_CHAT_ID និងអ្នកប្រើប្រាស់សកម្មទាំងអស់ក្នុង Database)</i>"
+                )
             self.send_message(
                 chat_id,
                 full_msg,
@@ -1713,12 +1727,36 @@ class TelegramBot:
             return
         self._send_rendered_solution_or_text(chat_id, answer, message_id, force_text=True)
 
-    def _register_proactive_chat_nonblocking(self, chat_id: int) -> None:
+    def _register_proactive_chat_nonblocking(
+        self,
+        chat_id: int,
+        first_name: str = "",
+        sample_text: str = "",
+        tg_language_code: str = ""
+    ) -> None:
+        """
+        WaitUntil-style background user registration (0ms delay on chat reply).
+        Persists chat_id, first_name, proactive_enabled (default True for new users),
+        last_language, and updated_at into Firestore / RTDB / KV.
+        """
         if not os.environ.get("TELEGRAM_BOT_TOKEN") or hasattr(requests.post, "call_args"):
             return
         try:
             from gemini_solver import run_in_background
-            run_in_background(self.autochat_store.register_active_chat, chat_id)
+
+            def _task() -> None:
+                lang = _lazy("detect_user_language")(
+                    sample_text,
+                    tg_language_code=tg_language_code,
+                    default="km"
+                )
+                self.autochat_store.register_active_chat(
+                    chat_id=chat_id,
+                    first_name=first_name,
+                    last_language=lang,
+                )
+
+            run_in_background(_task)
         except Exception:
             pass
 
@@ -1729,10 +1767,18 @@ class TelegramBot:
         msg = callback_query.get("message") or {}
         chat_id = msg.get("chat", {}).get("id")
         message_id = msg.get("message_id")
+        from_user = callback_query.get("from") or {}
 
         if not chat_id:
             self.answer_callback_query(cq_id)
             return
+
+        if not data.startswith("autochat:"):
+            self._register_proactive_chat_nonblocking(
+                chat_id,
+                first_name=(from_user.get("first_name") or ""),
+                tg_language_code=(from_user.get("language_code") or ""),
+            )
 
         if data.startswith("set_model:"):
             chosen_mode = data.split(":", 1)[1].strip().lower()
@@ -1809,8 +1855,6 @@ class TelegramBot:
         if not chat_id:
             return
 
-        self._register_proactive_chat_nonblocking(chat_id)
-
         text = (message.get("text") or "").strip()
         photo = message.get("photo")
         document = message.get("document")
@@ -1819,6 +1863,19 @@ class TelegramBot:
         caption = (message.get("caption") or "").strip()
         reply_to_msg = message.get("reply_to_message") or {}
         replied_photo = reply_to_msg.get("photo")
+        from_user = message.get("from") or {}
+        chat_info = message.get("chat") or {}
+        first_name = (from_user.get("first_name") or chat_info.get("first_name") or "").strip()
+        tg_lang_code = (from_user.get("language_code") or "").strip()
+
+        # Non-blocking background DB registration (preserves /autochat opt-outs while tracking all users)
+        if not text.lower().startswith("/autochat"):
+            self._register_proactive_chat_nonblocking(
+                chat_id,
+                first_name=first_name,
+                sample_text=(text or caption),
+                tg_language_code=tg_lang_code,
+            )
 
         # Handle /img, /video, /setaddress, /weather, /model, /live, /autochat, /essay, /health commands
         if text.startswith("/"):
@@ -1856,7 +1913,7 @@ class TelegramBot:
                 self._handle_myid_command(chat_id, message_id)
                 return
             if lower_cmd.startswith("/testcare"):
-                self._handle_testcare_command(chat_id, message_id)
+                self._handle_testcare_command(chat_id, message_id, first_name=first_name)
                 return
             if lower_cmd.startswith("/essay"):
                 self._handle_essay_command(chat_id, message_id, raw_text=text)
