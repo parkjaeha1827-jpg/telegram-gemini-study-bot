@@ -3110,34 +3110,94 @@ def test_voice_cloning_tts():
         assert sent_audios[0][2]["filename"] == "cloned.wav"
         assert sent_audios[0][2]["duration"] == 2
 
-        # 5b. Khmer Auto-Fallback: `/say` or `/clone` with Khmer text uses gender-matched Edge-TTS + exact notice
+        # 5b. Strict Khmer 2-Stage Voice Conversion (`/tmp/kh_source.mp3` -> `Plachta/Seed-VC` -> user sample; NEVER sends Piseth/Sreymom!)
         import voice_service as _vs_mod
-        vc_store.save_voice(55003, "MaleVoice", "tg_male_fid", mime_type="audio/ogg", filename="male.ogg", speaker_gender="male")
+        import gradio_client as _gc_kh_mod
+        vc_store.save_voice(55003, "MaleVoice", "tg_male_fid", mime_type="audio/ogg", filename="male.oga", speaker_gender="male")
         edge_calls = []
         def _fake_km_edge(txt, **kw):
             edge_calls.append((txt, kw.get("voice")))
-            return b"ID3\x03\x00" + (b"\x55" * 3000)
+            return b"ID3\x03\x00EDGE_KM_GUIDE_" + (b"\x55" * 3000)
+
+        vc_tried = []
+        vc_files = []
+        vc_predict_kw = []
+        wait_msgs = []
+        deleted_ids = []
+        orig_send_with_id = bot.send_message_with_id
+        orig_delete_msg = bot.delete_message
+        bot.send_message_with_id = lambda cid, txt, **kw: wait_msgs.append((cid, txt)) or 9001
+        bot.delete_message = lambda cid, mid: deleted_ids.append((cid, mid)) or True
+
+        seed_stream_wav = os.path.join(tmpdir, "seed_stream.wav")
+        seed_full_wav = os.path.join(tmpdir, "seed_full.wav")
+        with open(seed_stream_wav, "wb") as swf:
+            swf.write(_make_wav_bytes(seconds=1))
+        with open(seed_full_wav, "wb") as fwf:
+            fwf.write(valid_wav_2s)
+
+        def _fake_vc_handle(fp):
+            vc_files.append(fp)
+            assert os.path.isfile(fp)
+            return {"path": fp, "meta": {"_type": "gradio.FileData"}}
+
+        def _make_vc_factory(succeed_space):
+            def _fake_vc_client(space_src, hf_token=None, token=None, **kw):
+                vc_tried.append(space_src)
+                c = MagicMock()
+                if space_src != succeed_space:
+                    c.predict.side_effect = RuntimeError("Seed-VC Queue full")
+                else:
+                    def _pred(*args, **pkw):
+                        vc_predict_kw.append((space_src, args, pkw))
+                        if "openvoice" in space_src.lower():
+                            return ("OK", seed_full_wav, seed_stream_wav)
+                        return (seed_stream_wav, seed_full_wav)
+                    c.predict.side_effect = _pred
+                return c
+            return _fake_vc_client
 
         sent_msgs.clear()
         sent_audios.clear()
-        with patch.object(_vs_mod, "text_to_speech", side_effect=_fake_km_edge):
+        sent_voices.clear()
+        with patch.dict(os.environ, {"ELEVENLABS_API_KEY": "", "VOICE_CLONE_SPACE_URL": "", "REPLICATE_API_TOKEN": "", "HF_TOKEN": "hf_vc_tok"}, clear=False), \
+             patch.object(_vs_mod, "text_to_speech", side_effect=_fake_km_edge), \
+             patch.object(_gc_kh_mod, "Client", side_effect=_make_vc_factory("Plachta/Seed-VC")), \
+             patch.object(_gc_kh_mod, "handle_file", side_effect=_fake_vc_handle):
             bot.handle_update({
                 "message": {"chat": {"id": 55003}, "message_id": 150, "text": "/say សួស្តីអ្នកទាំងអស់គ្នា"}
             })
         assert edge_calls and edge_calls[-1][1] == "km-KH-PisethNeural", edge_calls
-        assert any("សម្រាប់ភាសាខ្មែរ" in m[1] and "១០០%" in m[1] for m in sent_msgs), sent_msgs
-        assert len(sent_audios) == 1 and sent_audios[0][2]["filename"] == "cloned.mp3"
-        assert sent_audios[0][2]["duration"] >= 1
+        assert vc_tried == ["Plachta/Seed-VC"], vc_tried
+        assert any(f.endswith("kh_source.mp3") for f in vc_files) and any(f.endswith("ref_voice.ogg") for f in vc_files)
+        assert vc_predict_kw[0][2]["api_name"] == "/predict_1"
+        assert vc_predict_kw[0][2]["auto_f0_adjust"] is True
+        assert vc_predict_kw[0][2]["diffusion_steps"] == 30
+        assert vc_predict_kw[0][2]["inference_cfg_rate"] == 0.7
+        assert vc_predict_kw[0][2]["pitch_shift"] == 0
+        # Must send Seed-VC Full Output Audio (2s WAV), NEVER Edge-TTS MP3!
+        assert len(sent_audios) == 1 and sent_audios[0][1].startswith(b"RIFF")
+        assert sent_audios[0][2]["duration"] == 2
+        assert any("កំពុងបម្លែងទៅជាសំឡេង" in w[1] and "MaleVoice" in w[1] for w in wait_msgs), wait_msgs
+        assert (55003, 9001) in deleted_ids, deleted_ids
+        assert all(not os.path.exists(f) for f in vc_files), "kh_source.mp3 and ref_voice.ogg must be cleaned up"
 
-        # Female voice sample -> uses km-KH-SreymomNeural
-        edge_calls.clear()
+        # Verify strict rule: when ALL Khmer VC servers fail/busy, NEVER send Edge-TTS Piseth/Sreymom fallback!
         sent_audios.clear()
-        with patch.object(_vs_mod, "text_to_speech", side_effect=_fake_km_edge):
+        sent_voices.clear()
+        sent_msgs.clear()
+        with patch.dict(os.environ, {"ELEVENLABS_API_KEY": "", "VOICE_CLONE_SPACE_URL": "", "REPLICATE_API_TOKEN": ""}, clear=False), \
+             patch.object(_vs_mod, "text_to_speech", side_effect=_fake_km_edge), \
+             patch.object(_gc_kh_mod, "Client", side_effect=_make_vc_factory("NONE")), \
+             patch.object(_gc_kh_mod, "handle_file", side_effect=_fake_vc_handle):
             bot.handle_update({
-                "message": {"chat": {"id": 55002}, "message_id": 151, "text": "/clone ជម្រាបសួរកម្ពុជា"}
+                "message": {"chat": {"id": 55003}, "message_id": 151, "text": "/say ជម្រាបសួរកម្ពុជា"}
             })
-        assert edge_calls and edge_calls[-1][1] == "km-KH-SreymomNeural", edge_calls
-        assert len(sent_audios) == 1
+        assert len(sent_audios) == 0 and len(sent_voices) == 0, "MUST NEVER send Piseth/Sreymom audio when VC fails!"
+        assert any("Seed-VC" in m[1] and "Queue full" in m[1] for m in sent_msgs), sent_msgs
+
+        bot.send_message_with_id = orig_send_with_id
+        bot.delete_message = orig_delete_msg
 
         # 6. Verify Queue Full / Timeout fallback message encourages retry or ELEVENLABS_API_KEY
         sent_msgs.clear()
@@ -3453,7 +3513,56 @@ def test_voice_cloning_tts():
         assert gem_posts[0][1]["json"]["generationConfig"]["thinkingConfig"]["thinkingBudget"] == 0
         assert voice_clone_service.extract_audio_duration_seconds(valid_wav_2s) == 2
 
-    print("✓ Voice Cloning TTS (/setvoice, /voices, /say, /clone, ElevenLabs, Chatterbox/F5, Khmer Edge-TTS & Duration) passed.")
+        # 11. Verify Replicate API VC fast-lane, OpenVoiceV2 VC fallback, and vercel.json 60s timeout
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "vercel.json"), "r", encoding="utf-8") as vjf:
+            vj_vc = json.load(vjf)
+        assert vj_vc["functions"]["api/index.py"]["maxDuration"] >= 60
+        assert vj_vc["functions"]["api/webhook.py"]["maxDuration"] >= 60
+
+        with open(seed_full_wav, "wb") as fwf2:
+            fwf2.write(valid_wav_2s)
+        rep_posts = []
+        def _fake_rep_post(url, **kw):
+            rep_posts.append((url, kw))
+            r = MagicMock(status_code=201)
+            r.json.return_value = {"status": "succeeded", "output": "https://replicate.delivery/mock/vc_out.wav"}
+            return r
+        def _fake_rep_get(url, **kw):
+            r = MagicMock(status_code=200)
+            r.content = valid_wav_2s
+            return r
+
+        sent_audios.clear()
+        with patch.dict(os.environ, {"REPLICATE_API_TOKEN": "r8_mock_token", "ELEVENLABS_API_KEY": ""}, clear=False), \
+             patch.object(_vs_mod, "text_to_speech", side_effect=_fake_km_edge), \
+             patch("requests.post", side_effect=_fake_rep_post), \
+             patch("requests.get", side_effect=_fake_rep_get):
+            bot.handle_update({
+                "message": {"chat": {"id": 55003}, "message_id": 152, "text": "/say តេស្ត Replicate"}
+            })
+        rep_calls = [p for p in rep_posts if "api.replicate.com" in p[0]]
+        assert rep_calls, rep_posts
+        assert "source_audio" in rep_calls[0][1]["json"]["input"] and "reference_audio" in rep_calls[0][1]["json"]["input"]
+        assert len(sent_audios) == 1 and sent_audios[0][1].startswith(b"RIFF")
+
+        # OpenVoiceV2 fallback when Seed-VC fails
+        vc_tried.clear()
+        vc_predict_kw.clear()
+        with open(seed_full_wav, "wb") as fwf3:
+            fwf3.write(valid_wav_2s)
+        sent_audios.clear()
+        with patch.dict(os.environ, {"REPLICATE_API_TOKEN": "", "ELEVENLABS_API_KEY": "", "VOICE_CLONE_SPACE_URL": ""}, clear=False), \
+             patch.object(_vs_mod, "text_to_speech", side_effect=_fake_km_edge), \
+             patch.object(_gc_kh_mod, "Client", side_effect=_make_vc_factory("myshell-ai/OpenVoiceV2")), \
+             patch.object(_gc_kh_mod, "handle_file", side_effect=_fake_vc_handle):
+            bot.handle_update({
+                "message": {"chat": {"id": 55003}, "message_id": 153, "text": "/say តេស្ត OpenVoiceV2"}
+            })
+        assert vc_tried == ["Plachta/Seed-VC", "myshell-ai/OpenVoiceV2"], vc_tried
+        assert vc_predict_kw[0][2]["fn_index"] == 1
+        assert len(sent_audios) == 1 and sent_audios[0][2]["duration"] == 2
+
+    print("✓ Voice Cloning TTS (/setvoice, /voices, /say, /clone, Strict Khmer Seed-VC/OpenVoiceV2/Replicate & Waiting Msg) passed.")
 
 
 if __name__ == "__main__":

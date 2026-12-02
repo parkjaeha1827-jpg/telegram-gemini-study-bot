@@ -41,6 +41,11 @@ DEFAULT_FREE_CLONE_SPACES = [
     "tonyassi/voice-clone",
     "mrfakename/E2-F5-TTS",
 ]
+DEFAULT_VC_SPACES = [
+    "Plachta/Seed-VC",
+    "myshell-ai/OpenVoiceV2",
+    "tonyassi/voice-clone",
+]
 KHMER_CLONE_NOTICE = (
     "🇰🇭 សម្រាប់ភាសាខ្មែរ ប្រព័ន្ធប្រើសំឡេងខ្មែរស្តង់ដារច្បាស់ ១០០% "
     "(ឯការ Clone សំឡេងដើម ដំណើរការច្បាស់សម្រាប់ភាសាអង់គ្លេស និងភាសាបរទេស)"
@@ -1158,6 +1163,15 @@ def _write_temp_ref_voice_file(
     return tmp_path
 
 
+def _write_temp_kh_source_file(kh_audio_bytes: bytes) -> str:
+    """Writes background Khmer phonetic guide audio to `/tmp/kh_source.mp3` (never sent to user directly)."""
+    tmp_dir = "/tmp" if os.path.isdir("/tmp") else tempfile.gettempdir()
+    tmp_path = os.path.join(tmp_dir, "kh_source.mp3")
+    with open(tmp_path, "wb") as tf:
+        tf.write(kh_audio_bytes)
+    return tmp_path
+
+
 def _create_gradio_client(client_cls: Any, space_src: str, hf_token: Optional[str], out_dir: str) -> Any:
     """Instantiates `gradio_client.Client` compatibly across v1.x (`hf_token`) and v2.x (`token`)."""
     kwargs: Dict[str, Any] = {}
@@ -1198,8 +1212,17 @@ def _read_gradio_result_bytes(result: Any, space_src: str = "") -> Tuple[Optiona
 
     def _walk(item: Any) -> Optional[bytes]:
         if isinstance(item, (list, tuple)):
-            for sub in item:
-                got = _walk(sub)
+            low_sp = space_src.lower()
+            # Seed-VC returns (stream_audio, full_audio) -> prefer index 1 (Full Output Audio)!
+            # OpenVoiceV2 returns (info_txt, synthesized_audio, ref_audio) -> prefer index 1 (never index 2 ref_audio)!
+            if ("seed-vc" in low_sp or "seed_vc" in low_sp) and len(item) >= 2:
+                order = [1, 0] + list(range(2, len(item)))
+            elif "openvoice" in low_sp and len(item) >= 2:
+                order = [1, 0]
+            else:
+                order = list(range(len(item)))
+            for idx in order:
+                got = _walk(item[idx])
                 if got:
                     return got
             return None
@@ -1528,6 +1551,273 @@ def _call_gradio_space_tts(
     return None, f"{space_url}: {last_err}"
 
 
+def _build_vc_client_calls(
+    space_src: str,
+    src_file: Any,
+    ref_file: Any,
+    text: str = "",
+    client: Any = None
+) -> List[Tuple[Optional[str], Optional[int], Tuple[Any, ...], Dict[str, Any]]]:
+    """
+    Builds exact `(api_name, fn_index, pos_args, kwargs)` invocations for Voice Conversion spaces:
+    - `Plachta/Seed-VC`: `/predict_1` (`auto_f0_adjust=True`, `diffusion_steps=30`, `inference_cfg_rate=0.7`) & `/predict`
+    - `myshell-ai/OpenVoiceV2`: unnamed `fn_index=1` `[text, "en_default", ref_file, True]`
+    - Dynamic `view_api()` detection for 2-audio VC endpoints (`source` + `target`)
+    """
+    calls: List[Tuple[Optional[str], Optional[int], Tuple[Any, ...], Dict[str, Any]]] = []
+    seen = set()
+    low = space_src.lower()
+
+    # 1. Verified Seed-VC primary endpoints FIRST (guarantees auto_f0_adjust=True)
+    if "seed-vc" in low or "seed_vc" in low:
+        seed_kw_1 = {
+            "source_audio_path": src_file,
+            "target_audio_path": ref_file,
+            "diffusion_steps": 30,
+            "length_adjust": 1.0,
+            "inference_cfg_rate": 0.7,
+            "f0_condition": False,
+            "auto_f0_adjust": True,
+            "pitch_shift": 0,
+        }
+        calls.append(("/predict_1", None, (), seed_kw_1))
+        seen.add(("/predict_1", None))
+
+        seed_kw_2 = {
+            "source_audio_path": src_file,
+            "target_audio_path": ref_file,
+            "diffusion_steps": 30,
+            "length_adjust": 1.0,
+            "intelligebility_cfg_rate": 0.0,
+            "similarity_cfg_rate": 0.7,
+            "top_p": 0.9,
+            "temperature": 1.0,
+            "repetition_penalty": 1.0,
+            "convert_style": False,
+            "anonymization_only": False,
+        }
+        calls.append(("/predict", None, (), seed_kw_2))
+        seen.add(("/predict", None))
+
+    # 2. Verified OpenVoiceV2 unnamed endpoint fn_index=1
+    if "openvoice" in low:
+        calls.append((None, 1, (text or "Hello.", "en_default", ref_file, True), {}))
+        seen.add((None, 1))
+
+    # 3. Dynamic schema inspection via view_api(all_endpoints=True)
+    if client is not None and hasattr(client, "view_api"):
+        try:
+            api_dict = client.view_api(all_endpoints=True, return_format="dict", print_info=False)
+            named = (api_dict.get("named_endpoints") or {}) if isinstance(api_dict, dict) else {}
+            for ep_name, meta in named.items():
+                if (ep_name, None) in seen:
+                    continue
+                params = meta.get("parameters") or []
+                audio_params = [
+                    p for p in params
+                    if p.get("component") == "Audio"
+                    or any(k in str(p.get("parameter_name") or "").lower() for k in ("audio", "source", "target", "voice"))
+                ]
+                if len(audio_params) >= 2:
+                    kw: Dict[str, Any] = {}
+                    for p in params:
+                        pn = p.get("parameter_name")
+                        if not pn:
+                            continue
+                        lpn = str(pn).lower()
+                        if p in audio_params:
+                            if any(k in lpn for k in ("target", "ref", "prompt")):
+                                kw[pn] = ref_file
+                            elif any(k in lpn for k in ("src", "source", "input")):
+                                kw[pn] = src_file
+                            else:
+                                kw[pn] = src_file if audio_params.index(p) == 0 else ref_file
+                        elif "auto_f0" in lpn:
+                            kw[pn] = True
+                        elif "diffusion" in lpn:
+                            kw[pn] = 30
+                        elif "cfg" in lpn:
+                            kw[pn] = 0.7
+                        elif "length_adjust" in lpn:
+                            kw[pn] = 1.0
+                        elif "pitch" in lpn:
+                            kw[pn] = 0
+                        elif "f0_condition" in lpn:
+                            kw[pn] = False
+                        elif p.get("parameter_has_default"):
+                            kw[pn] = p.get("parameter_default")
+                        else:
+                            kw[pn] = ""
+                    calls.append((ep_name, None, (), kw))
+                    seen.add((ep_name, None))
+        except Exception:
+            pass
+
+    # 4. Fallback for general TTS clone spaces (e.g. tonyassi/voice-clone)
+    if not calls:
+        for ep_name, kw in _build_gradio_client_calls(space_src, text, ref_file, client=client):
+            if (ep_name, None) not in seen:
+                calls.append((ep_name, None, (), kw))
+                seen.add((ep_name, None))
+
+    return calls
+
+
+def _call_voice_conversion_space(
+    space_url: str,
+    source_audio_bytes: bytes,
+    ref_audio_bytes: bytes,
+    text: str = "",
+    ref_filename: str = "voice.ogg",
+    ref_mime: str = "audio/ogg",
+    timeout_sec: float = 24.0
+) -> Tuple[Optional[bytes], str]:
+    """
+    Runs True Voice Conversion (`Plachta/Seed-VC`, `myshell-ai/OpenVoiceV2`, etc.) via `gradio_client`:
+    writes `/tmp/kh_source.mp3` + `/tmp/ref_voice.ogg`, converts timbre with `HF_TOKEN`, returns bytes > 2KB.
+    """
+    try:
+        import gradio_client as _gc  # type: ignore
+    except ImportError:
+        return None, f"{space_url}: gradio_client_missing"
+
+    ClientCls = _gc.Client
+    handle_file_fn = _gc.handle_file
+    hf_token = (os.getenv("HF_TOKEN") or "").strip() or None
+    tmp_dir = "/tmp" if os.path.isdir("/tmp") else tempfile.gettempdir()
+    gradio_out_dir = os.path.join(tmp_dir, "gradio_out")
+
+    tmp_src_path: Optional[str] = None
+    tmp_ref_path: Optional[str] = None
+    out_temp_files: List[str] = []
+    last_err = "vc_space_failed"
+    deadline = time.time() + max(5.0, float(timeout_sec))
+
+    try:
+        tmp_src_path = _write_temp_kh_source_file(source_audio_bytes)
+        tmp_ref_path = _write_temp_ref_voice_file(ref_audio_bytes, ref_filename, ref_mime)
+        client = _create_gradio_client(ClientCls, space_url, hf_token, gradio_out_dir)
+        src_file = handle_file_fn(tmp_src_path)
+        ref_file = handle_file_fn(tmp_ref_path)
+        calls = _build_vc_client_calls(space_url, src_file, ref_file, text=text, client=client)
+
+        for api_name, fn_index, pos_args, kw in calls:
+            rem = deadline - time.time()
+            if rem < 2.0:
+                last_err = "timeout"
+                break
+            try:
+                is_real_client = type(client).__module__.startswith("gradio_client")
+                call_kw = dict(kw)
+                if api_name is not None:
+                    call_kw["api_name"] = api_name
+                if fn_index is not None:
+                    call_kw["fn_index"] = fn_index
+
+                if is_real_client and hasattr(client, "submit"):
+                    job = client.submit(*pos_args, **call_kw)
+                    try:
+                        res = job.result(timeout=rem)
+                    except Exception:
+                        try:
+                            job.cancel()
+                        except Exception:
+                            pass
+                        raise
+                else:
+                    res = client.predict(*pos_args, **call_kw)
+
+                audio_bytes, out_paths = _read_gradio_result_bytes(res, space_src=space_url)
+                out_temp_files.extend(out_paths)
+                if audio_bytes:
+                    return audio_bytes, ""
+                last_err = f"empty_audio ({api_name or fn_index})"
+            except Exception as ep_exc:
+                last_err = str(ep_exc) or type(ep_exc).__name__
+                low_err = last_err.lower()
+                if any(tok in low_err for tok in ("zerogpu", "quota", "exceeded", "401", "403", "unauthorized")):
+                    break  # Avoid wasting another call against the same quota-locked Space
+                continue
+    except Exception as e:
+        last_err = str(e) or type(e).__name__
+    finally:
+        for p in ([tmp_src_path, tmp_ref_path] + out_temp_files):
+            if p and isinstance(p, str) and os.path.isfile(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+
+    return None, f"{space_url}: {last_err}"
+
+
+def _call_replicate_vc(
+    source_audio_bytes: bytes,
+    ref_audio_bytes: bytes,
+    ref_filename: str = "voice.ogg",
+    ref_mime: str = "audio/ogg"
+) -> Tuple[Optional[bytes], str]:
+    """
+    Fast-lane Voice Conversion via Replicate API (~3s) when `REPLICATE_API_TOKEN` is configured.
+    Defaults to `jagilley/free-vc` (customizable via `REPLICATE_VC_MODEL` or `REPLICATE_VC_VERSION`).
+    """
+    token = (os.getenv("REPLICATE_API_TOKEN") or "").strip()
+    if not token:
+        return None, "missing_replicate_token"
+
+    _, ref_det_mime = _detect_audio_ext_and_mime(ref_audio_bytes, fallback_name=ref_filename, fallback_mime=ref_mime)
+    src_uri = f"data:audio/mp3;base64,{base64.b64encode(source_audio_bytes).decode('ascii')}"
+    ref_uri = f"data:{ref_det_mime};base64,{base64.b64encode(ref_audio_bytes).decode('ascii')}"
+
+    model_slug = (os.getenv("REPLICATE_VC_MODEL") or "jagilley/free-vc").strip().strip("/")
+    model_ver = (os.getenv("REPLICATE_VC_VERSION") or "").strip()
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+        "Prefer": "wait=35",
+    }
+
+    payload: Dict[str, Any] = {
+        "input": {
+            "source_audio": src_uri,
+            "reference_audio": ref_uri,
+        }
+    }
+    if model_ver:
+        url = "https://api.replicate.com/v1/predictions"
+        payload["version"] = model_ver
+    else:
+        url = f"https://api.replicate.com/v1/models/{model_slug}/predictions"
+
+    try:
+        resp = requests.post(url, headers=headers, json=payload, timeout=40.0)
+        if resp.status_code not in (200, 201, 202):
+            return None, f"replicate HTTP {resp.status_code}: {resp.text[:120]}"
+        pred = resp.json() or {}
+        poll_url = (pred.get("urls") or {}).get("get")
+        deadline = time.time() + 30.0
+        while pred.get("status") in ("starting", "processing") and poll_url and time.time() < deadline:
+            time.sleep(1.0)
+            p_resp = requests.get(poll_url, headers={"Authorization": f"Bearer {token}"}, timeout=10.0)
+            if p_resp.status_code == 200:
+                pred = p_resp.json() or {}
+            else:
+                break
+
+        if pred.get("status") != "succeeded" and pred.get("output") is None:
+            return None, f"replicate: {pred.get('error') or pred.get('status') or 'failed'}"
+
+        out = pred.get("output")
+        out_url = out[0] if isinstance(out, list) and out else (out if isinstance(out, str) else "")
+        if out_url and isinstance(out_url, str) and out_url.startswith("http"):
+            dl = requests.get(out_url, timeout=20.0)
+            if dl.status_code == 200 and dl.content and len(dl.content) > MIN_VALID_AUDIO_BYTES:
+                return _repair_wav_header(dl.content), ""
+        return None, "replicate: invalid_output"
+    except Exception as e:
+        return None, f"replicate: {e}"
+
+
 def synthesize_cloned_voice(
     text: str,
     voice_entry: Dict[str, Any],
@@ -1537,8 +1827,10 @@ def synthesize_cloned_voice(
 ) -> Dict[str, Any]:
     """
     End-to-end voice clone synthesis dispatcher:
-    1. Khmer text (`[\\u1780-\\u17FF]`): Auto-Fallback to clear Khmer Edge-TTS
-       (`km-KH-PisethNeural` for male sample or `km-KH-SreymomNeural` for female sample) + notice.
+    1. Khmer text (`[\\u1780-\\u17FF]`): Strict 2-Stage True Voice Conversion ONLY (NEVER sends Edge-TTS directly!):
+       - Stage 1: Generate `/tmp/kh_source.mp3` phonetic guide via Edge-TTS (`km-KH-PisethNeural` / `km-KH-SreymomNeural`)
+       - Stage 2: Convert timbre to `/tmp/ref_voice.ogg` via Replicate (`REPLICATE_API_TOKEN`) or
+         `Plachta/Seed-VC` (`auto_f0_adjust=True`, `diffusion_steps=30`, `inference_cfg_rate=0.7`) -> `myshell-ai/OpenVoiceV2` -> `tonyassi/voice-clone`
     2. Option 1 (Foreign languages): ElevenLabs `eleven_multilingual_v2` if `ELEVENLABS_API_KEY` exists.
     3. Option 2 (Free Cloud Zero-Shot Gradio Space): Priority `ResembleAI/Chatterbox`
        -> `SWivid/F5-TTS` (with Gemini `ref_text`) -> `tonyassi/voice-clone` -> `mrfakename/E2-F5-TTS`.
@@ -1558,38 +1850,112 @@ def synthesize_cloned_voice(
     ref_bytes: Optional[bytes] = None
     is_khmer = contains_khmer_script(clean_text)
 
-    # 1. Khmer Auto-Fallback: Clear standard Khmer Edge-TTS matched to sample voice gender
+    # 1. Strict Khmer True Voice Conversion (Background Phonetic Guide -> Seed-VC / Replicate / OpenVoiceV2)
+    # CRITICAL: NEVER send Edge-TTS Piseth/Sreymom back to the user as fallback!
     if is_khmer:
-        if not speaker_gender and tg_file_id:
+        if ref_bytes is None and tg_file_id:
             ref_bytes = get_file_bytes_fn(tg_file_id)
-            if ref_bytes:
-                meta = analyze_voice_sample_with_gemini(ref_bytes, filename=ref_fname, mime_type=ref_mime)
-                speaker_gender = meta.get("speaker_gender") or ""
-                if not ref_text and meta.get("ref_text"):
-                    ref_text = meta["ref_text"]
-                if store and (speaker_gender or ref_text):
-                    store.update_voice_metadata(chat_id, v_name, speaker_gender=speaker_gender, ref_text=ref_text)
+        if not ref_bytes:
+            return {
+                "success": False,
+                "error": (
+                    "❌ មិនអាចទាញយកឯកសារសំឡេងគំរូពី Telegram បានទេ។ "
+                    "សូមផ្ញើសំឡេងគំរូថ្មីម្ដងទៀតតាម /setvoice ។"
+                ),
+            }
+
+        if not speaker_gender:
+            meta = analyze_voice_sample_with_gemini(ref_bytes, filename=ref_fname, mime_type=ref_mime)
+            speaker_gender = meta.get("speaker_gender") or ""
+            if not ref_text and meta.get("ref_text"):
+                ref_text = meta["ref_text"]
+            if store and (speaker_gender or ref_text):
+                store.update_voice_metadata(chat_id, v_name, speaker_gender=speaker_gender, ref_text=ref_text)
 
         km_voice = "km-KH-PisethNeural" if speaker_gender == "male" else "km-KH-SreymomNeural"
         try:
             import voice_service
-            km_audio = voice_service.text_to_speech(clean_text, voice=km_voice, rate="-4%")
+            kh_source_bytes = voice_service.text_to_speech(clean_text, voice=km_voice, rate="-4%")
         except Exception as e:
-            print(f"[VoiceClone Khmer Edge-TTS Warning] {e}")
-            km_audio = None
+            print(f"[VoiceClone Khmer Phonetic Guide Error] {e}")
+            kh_source_bytes = None
 
-        if km_audio and len(km_audio) > MIN_VALID_AUDIO_BYTES:
-            fname, mtype = _detect_audio_ext_and_mime(km_audio, "cloned.mp3", "audio/mpeg")
+        if not kh_source_bytes or len(kh_source_bytes) <= MIN_VALID_AUDIO_BYTES:
             return {
-                "success": True,
-                "audio_bytes": km_audio,
-                "filename": fname,
-                "mime_type": mtype,
-                "engine": f"Khmer Edge-TTS ({km_voice})",
-                "khmer_warning": True,
-                "khmer_notice": KHMER_CLONE_NOTICE,
-                "error": "",
+                "success": False,
+                "error": "❌ មិនអាចបង្កើតសំឡេងណែនាំការអានអក្សរខ្មែរបានទេ។ សូមសាកល្បងម្ដងទៀត។",
             }
+
+        vc_errors: List[str] = []
+
+        # Fast-lane: Replicate API (~3s) when REPLICATE_API_TOKEN is set
+        if (os.getenv("REPLICATE_API_TOKEN") or "").strip():
+            rep_out, rep_err = _call_replicate_vc(
+                kh_source_bytes, ref_bytes, ref_filename=ref_fname, ref_mime=ref_mime
+            )
+            if rep_out and len(rep_out) > MIN_VALID_AUDIO_BYTES:
+                fname, mtype = _detect_audio_ext_and_mime(rep_out, "cloned.wav", "audio/wav")
+                return {
+                    "success": True,
+                    "audio_bytes": rep_out,
+                    "filename": fname,
+                    "mime_type": mtype,
+                    "engine": "Replicate Voice Conversion",
+                    "khmer_warning": False,
+                    "khmer_notice": "",
+                    "error": "",
+                }
+            if rep_err:
+                vc_errors.append(rep_err)
+
+        # Free True Voice Conversion Spaces: Plachta/Seed-VC -> myshell-ai/OpenVoiceV2 -> tonyassi/voice-clone
+        custom_vc = (os.environ.get("VOICE_CLONE_SPACE_URL") or "").strip()
+        vc_spaces = ([custom_vc] if custom_vc else []) + [
+            s for s in DEFAULT_VC_SPACES if s != custom_vc
+        ]
+        vc_deadline = time.time() + 42.0  # Reserve safety margin inside Vercel 60s maxDuration
+        for vc_sp in vc_spaces:
+            rem_sec = vc_deadline - time.time()
+            if rem_sec < 4.0:
+                vc_errors.append(f"{vc_sp}: skipped_budget")
+                break
+            vc_out, vc_err = _call_voice_conversion_space(
+                space_url=vc_sp,
+                source_audio_bytes=kh_source_bytes,
+                ref_audio_bytes=ref_bytes,
+                text=clean_text,
+                ref_filename=ref_fname,
+                ref_mime=ref_mime,
+                timeout_sec=min(22.0, rem_sec),
+            )
+            if vc_out and len(vc_out) > MIN_VALID_AUDIO_BYTES:
+                fname, mtype = _detect_audio_ext_and_mime(vc_out, "cloned.wav", "audio/wav")
+                return {
+                    "success": True,
+                    "audio_bytes": vc_out,
+                    "filename": fname,
+                    "mime_type": mtype,
+                    "engine": f"Khmer Voice Conversion ({vc_sp})",
+                    "khmer_warning": False,
+                    "khmer_notice": "",
+                    "error": "",
+                }
+            if vc_err:
+                vc_errors.append(vc_err)
+
+        import html as _html
+        err_summary = " | ".join(vc_errors) if vc_errors else "queue_full"
+        return {
+            "success": False,
+            "khmer_warning": False,
+            "khmer_notice": "",
+            "error": (
+                "⏳ <b>Server បម្លែងសំឡេងខ្មែរទៅជាសំឡេងគំរូ (Seed-VC / OpenVoice) កំពុងជាប់រវល់ (Queue full / Timeout)</b>\n\n"
+                "• សូមសាកល្បងផ្ញើ <code>/say</code> ម្ដងទៀតក្នុងពេលបន្តិចទៀត ឬ\n"
+                "• ដាក់ <code>REPLICATE_API_TOKEN</code> ឬ <code>HF_TOKEN</code> ក្នុង Vercel ដើម្បីបម្លែងល្បឿនលឿន (៣ វិនាទី)។\n\n"
+                f"🔎 <i>លម្អិត៖ {_html.escape(err_summary[:200])}</i>"
+            ),
+        }
 
     # 2. Option 1: ElevenLabs Instant Voice Cloning (High quality for English & foreign languages)
     if el_key:

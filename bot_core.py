@@ -1364,6 +1364,22 @@ class TelegramBot:
             print(f"Error sending initial stream message: {e}")
         return None
 
+    def delete_message(self, chat_id: int, message_id: int) -> bool:
+        """Deletes a Telegram message cleanly (e.g. temporary waiting indicator after /say completes)."""
+        if not message_id:
+            return False
+        try:
+            resp = requests.post(
+                f"{self.base_url}/deleteMessage",
+                headers=_JSON_UTF8_HEADERS,
+                json={"chat_id": chat_id, "message_id": message_id},
+                timeout=10,
+            )
+            return resp.status_code == 200
+        except Exception as e:
+            print(f"Error deleting message: {e}")
+            return False
+
     def stream_text_with_typewriter(
         self,
         chat_id: int,
@@ -2043,7 +2059,14 @@ class TelegramBot:
             )
             return
 
+        voice_label = active_voice.get("voice_name") or "Cloned Voice"
         self.send_chat_action(chat_id, "record_voice")
+        wait_msg_id = self.send_message_with_id(
+            chat_id,
+            f"⏳ កំពុងបម្លែងទៅជាសំឡេង «{html.escape(voice_label)}»...",
+            reply_to_message_id=message_id,
+            parse_mode="HTML",
+        )
         res = _lazy("synthesize_cloned_voice")(
             text=spoken_text,
             voice_entry=active_voice,
@@ -2052,13 +2075,8 @@ class TelegramBot:
             store=self.voice_clone_store,
         )
 
-        # Short Khmer notice when user inputs Khmer script (high-clarity Khmer Edge-TTS or info)
-        khmer_notice = res.get("khmer_notice") or (
-            "🇰🇭 សម្រាប់ភាសាខ្មែរ ប្រព័ន្ធប្រើសំឡេងខ្មែរស្តង់ដារច្បាស់ ១០០% "
-            "(ឯការ Clone សំឡេងដើម ដំណើរការច្បាស់សម្រាប់ភាសាអង់គ្លេស និងភាសាបរទេស)"
-            if res.get("khmer_warning")
-            else ""
-        )
+        # Short Khmer notice only if explicitly requested by synthesis result
+        khmer_notice = res.get("khmer_notice") or ""
         if khmer_notice:
             self.send_message(
                 chat_id,
@@ -2068,6 +2086,8 @@ class TelegramBot:
             )
 
         if not res.get("success") or not res.get("audio_bytes") or len(res["audio_bytes"]) <= 2048:
+            if wait_msg_id:
+                self.delete_message(chat_id, wait_msg_id)
             self.send_message(
                 chat_id,
                 res.get("error") or "❌ មិនអាចបង្កើតសំឡេង Clone បានទេ (ឯកសារសំឡេងមិនពេញលេញ) សូមសាកល្បងម្ដងទៀត។",
@@ -2079,7 +2099,6 @@ class TelegramBot:
         audio_bytes = res["audio_bytes"]
         fname = res.get("filename") or "cloned.wav"
         mtype = res.get("mime_type") or "audio/wav"
-        voice_label = active_voice.get("voice_name") or "Cloned Voice"
         cap = f"🎙️ {voice_label} • {res.get('engine', '')}"[:200]
         dur_sec = max(1, int(_lazy("extract_audio_duration_seconds")(audio_bytes) or 1))
         track_title = f"{voice_label} - {spoken_text[:45]}".strip(" -")[:100]
@@ -2122,7 +2141,7 @@ class TelegramBot:
                 performer=voice_label,
             )
         if not sent:
-            self.send_voice(
+            sent = self.send_voice(
                 chat_id,
                 audio_bytes,
                 caption=cap,
@@ -2131,6 +2150,9 @@ class TelegramBot:
                 mime_type=mtype,
                 duration=dur_sec,
             )
+
+        if sent and wait_msg_id:
+            self.delete_message(chat_id, wait_msg_id)
 
     def _register_proactive_chat_nonblocking(
         self,
