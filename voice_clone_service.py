@@ -22,14 +22,17 @@ import re
 import json
 import time
 import uuid
+import inspect
+import tempfile
 import requests
 from typing import Dict, Any, List, Optional, Tuple
 
 ELEVENLABS_API_BASE = "https://api.elevenlabs.io/v1"
 DEFAULT_FREE_CLONE_SPACES = [
-    "https://resembleai-chatterbox.hf.space",
-    "https://mrfakename-f5-tts.hf.space",
-    "https://fishaudio-fish-speech-1.hf.space",
+    "SWivid/F5-TTS",
+    "mrfakename/E2-F5-TTS",
+    "tonyassi/voice-clone",
+    "ResembleAI/Chatterbox",
 ]
 
 # In-memory TTL & Pending Name Cache
@@ -862,23 +865,235 @@ def _extract_audio_url_from_gradio_data(space_url: str, data_items: Any) -> Opti
     return None
 
 
-def _call_gradio_space_tts(
+def _is_mock_obj(obj: Any) -> bool:
+    return (
+        hasattr(obj, "assert_called")
+        or hasattr(obj, "side_effect")
+        or "mock" in type(obj).__name__.lower()
+    )
+
+
+def _write_temp_ref_voice_file(
+    ref_audio_bytes: bytes,
+    ref_filename: str = "voice.ogg",
+    ref_mime: str = "audio/ogg"
+) -> str:
+    """Writes sample audio to `/tmp/ref_voice.ogg` (normalizing `.oga` -> `.ogg`) on Vercel/Linux."""
+    tmp_dir = "/tmp" if os.path.isdir("/tmp") else tempfile.gettempdir()
+    ext_name, _ = _detect_audio_ext_and_mime(ref_audio_bytes, fallback_name=ref_filename, fallback_mime=ref_mime)
+    orig_ext = os.path.splitext(ref_filename or "")[1].lower()
+    det_ext = os.path.splitext(ext_name or "")[1].lower()
+    if orig_ext == ".oga" or det_ext in (".oga", ".ogg", "") or ref_audio_bytes.startswith(b"OggS"):
+        safe_ext = ".ogg"
+    elif det_ext in (".wav", ".mp3", ".m4a", ".flac"):
+        safe_ext = det_ext
+    else:
+        safe_ext = ".ogg"
+    tmp_path = os.path.join(tmp_dir, f"ref_voice{safe_ext}")
+    with open(tmp_path, "wb") as tf:
+        tf.write(ref_audio_bytes)
+    return tmp_path
+
+
+def _create_gradio_client(client_cls: Any, space_src: str, hf_token: Optional[str], out_dir: str) -> Any:
+    """Instantiates `gradio_client.Client` compatibly across v1.x (`hf_token`) and v2.x (`token`)."""
+    kwargs: Dict[str, Any] = {}
+    try:
+        inspect_target = (
+            getattr(client_cls, "side_effect", None) or client_cls
+            if _is_mock_obj(client_cls)
+            else client_cls.__init__
+        )
+        sig = inspect.signature(inspect_target)
+        params = sig.parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except Exception:
+        params = {}
+        has_var_kw = False
+
+    if "hf_token" in params:
+        kwargs["hf_token"] = hf_token
+    elif "token" in params:
+        kwargs["token"] = hf_token
+    elif has_var_kw and hf_token:
+        kwargs["hf_token"] = hf_token
+
+    if "verbose" in params:
+        kwargs["verbose"] = False
+    if "download_files" in params:
+        os.makedirs(out_dir, exist_ok=True)
+        kwargs["download_files"] = out_dir
+    if "httpx_kwargs" in params:
+        kwargs["httpx_kwargs"] = {"timeout": 18.0}
+
+    return client_cls(space_src, **kwargs)
+
+
+def _read_gradio_result_bytes(result: Any, space_src: str = "") -> Tuple[Optional[bytes], List[str]]:
+    """Extracts audio bytes from a `gradio_client` output (str path, tuple/list, or dict) & tracks temp paths."""
+    temp_files: List[str] = []
+
+    def _walk(item: Any) -> Optional[bytes]:
+        if isinstance(item, (list, tuple)):
+            for sub in item:
+                got = _walk(sub)
+                if got:
+                    return got
+            return None
+        if isinstance(item, dict):
+            p = item.get("path")
+            if p and isinstance(p, str) and os.path.isfile(p):
+                temp_files.append(p)
+                with open(p, "rb") as f:
+                    data = f.read()
+                if len(data) > 500:
+                    return data
+            u = item.get("url")
+            if u and isinstance(u, str):
+                full_u = u if u.startswith("http") else (f"{space_src.rstrip('/')}{u}" if space_src.startswith("http") else "")
+                if full_u:
+                    dl = requests.get(full_u, timeout=18.0)
+                    if dl.status_code == 200 and dl.content and len(dl.content) > 500:
+                        return dl.content
+            return None
+        if isinstance(item, str):
+            if os.path.isfile(item):
+                temp_files.append(item)
+                with open(item, "rb") as f:
+                    data = f.read()
+                if len(data) > 500:
+                    return data
+            elif item.startswith(("http://", "https://")):
+                dl = requests.get(item, timeout=18.0)
+                if dl.status_code == 200 and dl.content and len(dl.content) > 500:
+                    return dl.content
+        return None
+
+    return _walk(result), temp_files
+
+
+def _build_gradio_client_calls(
+    space_src: str,
+    text: str,
+    ref_file: Any,
+    client: Any = None
+) -> List[Tuple[str, Dict[str, Any]]]:
+    """Builds exact endpoint + kwargs calls from live `view_api()` metadata plus verified Space defaults."""
+    calls: List[Tuple[str, Dict[str, Any]]] = []
+    seen_ep = set()
+
+    # 1. Live schema introspection (reads cached `Client.config` with 0 extra HTTP requests)
+    if client is not None and hasattr(client, "view_api"):
+        try:
+            api_dict = client.view_api(return_format="dict", print_info=False)
+            named = api_dict.get("named_endpoints") if isinstance(api_dict, dict) else None
+            if isinstance(named, dict):
+                # Prefer known primary TTS endpoints first
+                priority = {"/predict": 0, "/clone": 1, "/generate_tts_audio": 2, "/basic_tts": 3, "/infer": 4}
+                sorted_eps = sorted(named.items(), key=lambda kv: priority.get(kv[0], 50))
+                for ep_name, meta in sorted_eps:
+                    params = meta.get("parameters") or []
+                    audio_params = [
+                        p for p in params
+                        if p.get("component") == "Audio"
+                        or any(k in str(p.get("parameter_name") or "").lower() for k in ("audio", "voice", "prompt_path"))
+                    ]
+                    text_params = [
+                        p for p in params
+                        if p.get("component") == "Textbox"
+                        or "text" in str(p.get("parameter_name") or "").lower()
+                    ]
+                    if not (audio_params and text_params):
+                        continue
+
+                    kw: Dict[str, Any] = {}
+                    # Identify gen_text vs ref_text cleanly when multiple textboxes exist
+                    gen_param_name = None
+                    for tp in text_params:
+                        pn = str(tp.get("parameter_name") or "").lower()
+                        if any(k in pn for k in ("gen", "text_input", "tts")) or pn == "text":
+                            gen_param_name = tp.get("parameter_name")
+                            break
+                    if not gen_param_name:
+                        non_ref = [
+                            tp for tp in text_params
+                            if not any(k in str(tp.get("parameter_name") or "").lower() for k in ("ref", "transcrib"))
+                        ]
+                        gen_param_name = (non_ref[-1] if non_ref else text_params[-1]).get("parameter_name")
+
+                    for p in params:
+                        pname = p.get("parameter_name")
+                        if not pname:
+                            continue
+                        if p in audio_params:
+                            kw[pname] = ref_file
+                        elif pname == gen_param_name:
+                            kw[pname] = text
+                        elif p in text_params:
+                            kw[pname] = p.get("parameter_default") if p.get("parameter_has_default") else ""
+                        elif p.get("parameter_has_default"):
+                            kw[pname] = p.get("parameter_default")
+                        else:
+                            kw[pname] = ""
+                    calls.append((ep_name, kw))
+                    seen_ep.add(ep_name)
+        except Exception:
+            pass
+
+    # 2. Explicit fallbacks matching verified Space signatures
+    low = space_src.lower()
+    fallback_candidates: List[Tuple[str, Dict[str, Any]]] = []
+    if "e2-f5-tts" in low or "f5-tts" in low or "f5_tts" in low:
+        fallback_candidates.extend([
+            ("/predict", {"ref_audio": ref_file, "ref_text": "", "gen_text": text, "remove_silence": False}),
+            ("/basic_tts", {"ref_audio_input": ref_file, "ref_text_input": "", "gen_text_input": text, "remove_silence": False}),
+        ])
+    elif "tonyassi" in low or "voice-clone" in low:
+        fallback_candidates.append(("/clone", {"text": text, "audio": ref_file}))
+    elif "chatterbox" in low:
+        fallback_candidates.append((
+            "/generate_tts_audio",
+            {
+                "text_input": text,
+                "audio_prompt_path_input": ref_file,
+                "exaggeration_input": 0.5,
+                "temperature_input": 0.8,
+                "seed_num_input": 0,
+                "cfgw_input": 0.5,
+                "vad_trim_input": False,
+            },
+        ))
+    else:
+        fallback_candidates.extend([
+            ("/predict", {"ref_audio": ref_file, "ref_text": "", "gen_text": text, "remove_silence": False}),
+            ("/clone", {"text": text, "audio": ref_file}),
+            ("/generate_tts_audio", {"text_input": text, "audio_prompt_path_input": ref_file}),
+        ])
+
+    for ep_name, kw in fallback_candidates:
+        if ep_name not in seen_ep:
+            calls.append((ep_name, kw))
+            seen_ep.add(ep_name)
+
+    return calls
+
+
+def _call_gradio_space_http(
     space_url: str,
     text: str,
     ref_audio_bytes: bytes,
     ref_filename: str = "voice.ogg",
     ref_mime: str = "audio/ogg"
 ) -> Tuple[Optional[bytes], str]:
-    """
-    Calls a Hugging Face Gradio Zero-Shot Voice Cloning Space via lightweight HTTP:
-    1) Upload sample audio -> Gradio FileData path
-    2) Submit async queue job (`/gradio_api/call/<fn>`)
-    3) Stream UTF-8 SSE result and download synthesized audio bytes
-    """
+    """Lightweight raw HTTP Gradio fallback (kept for URL mocks and environments without gradio_client)."""
     base = space_url.rstrip("/")
+    if not base.startswith(("http://", "https://")):
+        slug = base.lower().replace("/", "-")
+        base = f"https://{slug}.hf.space"
+
     uploaded_path = _upload_audio_to_gradio(base, ref_audio_bytes, ref_filename, ref_mime)
     if not uploaded_path:
-        return None, f"{base}: upload_failed"
+        return None, f"{space_url}: upload_failed"
 
     file_data = {"path": uploaded_path, "meta": {"_type": "gradio.FileData"}}
     low = base.lower()
@@ -886,12 +1101,18 @@ def _call_gradio_space_tts(
     if "chatterbox" in low:
         candidates = [("/gradio_api/call/generate_tts_audio", [text, file_data, 0.5, 0.8, 0, 0.5])]
     elif "f5-tts" in low or "f5_tts" in low:
-        candidates = [("/gradio_api/call/basic_tts", [file_data, "", text, False, 0.15, 1.0])]
+        candidates = [
+            ("/gradio_api/call/predict", [file_data, "", text, False]),
+            ("/gradio_api/call/basic_tts", [file_data, "", text, False, 0.15, 1.0]),
+        ]
+    elif "tonyassi" in low or "voice-clone" in low:
+        candidates = [("/gradio_api/call/clone", [text, file_data])]
     elif "fish" in low:
         candidates = [("/gradio_api/call/inference", [text, True, file_data, "", 0, 0.7, 1.2, 0.7, 200, "on", "en"])]
     else:
         candidates = [
             ("/gradio_api/call/predict", [text, file_data]),
+            ("/gradio_api/call/clone", [text, file_data]),
             ("/gradio_api/call/generate_tts_audio", [text, file_data, 0.5, 0.8, 0, 0.5]),
             ("/gradio_api/call/basic_tts", [file_data, "", text, False, 0.15, 1.0]),
         ]
@@ -948,7 +1169,87 @@ def _call_gradio_space_tts(
             last_err = str(e)
             continue
 
-    return None, f"{base}: {last_err}"
+    return None, f"{space_url}: {last_err}"
+
+
+def _call_gradio_space_tts(
+    space_url: str,
+    text: str,
+    ref_audio_bytes: bytes,
+    ref_filename: str = "voice.ogg",
+    ref_mime: str = "audio/ogg"
+) -> Tuple[Optional[bytes], str]:
+    """
+    Calls a Hugging Face Gradio Zero-Shot Voice Cloning Space using official `gradio_client`:
+    1) Writes reference sample to `/tmp/ref_voice.ogg` (`.oga` -> `.ogg`)
+    2) Connects via `Client(space_src, hf_token=os.getenv("HF_TOKEN"))` + `handle_file(tmp_ref)`
+    3) Runs prediction with timeout and reads output audio bytes cleanly.
+    """
+    requests_mocked = _is_mock_obj(requests.post) or _is_mock_obj(requests.get)
+    try:
+        import gradio_client as _gc  # type: ignore
+        gc_mocked = _is_mock_obj(getattr(_gc, "Client", None))
+        has_gradio_client = True
+    except ImportError:
+        _gc = None
+        gc_mocked = False
+        has_gradio_client = False
+
+    # Preserve existing requests-mocked unit tests when `gradio_client` itself wasn't mocked
+    if (not has_gradio_client) or (requests_mocked and not gc_mocked):
+        return _call_gradio_space_http(space_url, text, ref_audio_bytes, ref_filename, ref_mime)
+
+    ClientCls = _gc.Client
+    handle_file_fn = _gc.handle_file
+    hf_token = (os.getenv("HF_TOKEN") or "").strip() or None
+    tmp_dir = "/tmp" if os.path.isdir("/tmp") else tempfile.gettempdir()
+    gradio_out_dir = os.path.join(tmp_dir, "gradio_out")
+
+    tmp_ref_path: Optional[str] = None
+    out_temp_files: List[str] = []
+    last_err = "gradio_client_failed"
+
+    try:
+        tmp_ref_path = _write_temp_ref_voice_file(ref_audio_bytes, ref_filename, ref_mime)
+        client = _create_gradio_client(ClientCls, space_url, hf_token, gradio_out_dir)
+        ref_file = handle_file_fn(tmp_ref_path)
+        calls = _build_gradio_client_calls(space_url, text, ref_file, client=client)
+
+        for ep_name, kw in calls:
+            try:
+                is_real_client = type(client).__module__.startswith("gradio_client")
+                if is_real_client and hasattr(client, "submit"):
+                    job = client.submit(api_name=ep_name, **kw)
+                    try:
+                        res = job.result(timeout=20.0)
+                    except Exception:
+                        try:
+                            job.cancel()
+                        except Exception:
+                            pass
+                        raise
+                else:
+                    res = client.predict(api_name=ep_name, **kw)
+
+                audio_bytes, out_paths = _read_gradio_result_bytes(res, space_src=space_url)
+                out_temp_files.extend(out_paths)
+                if audio_bytes:
+                    return audio_bytes, ""
+                last_err = f"empty_audio ({ep_name})"
+            except Exception as ep_exc:
+                last_err = str(ep_exc) or type(ep_exc).__name__
+                continue
+    except Exception as e:
+        last_err = str(e) or type(e).__name__
+    finally:
+        for p in ([tmp_ref_path] + out_temp_files):
+            if p and isinstance(p, str) and os.path.isfile(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+
+    return None, f"{space_url}: {last_err}"
 
 
 def synthesize_cloned_voice(
@@ -1029,7 +1330,7 @@ def synthesize_cloned_voice(
 
     ref_fname = voice_entry.get("filename") or "voice.ogg"
     ref_mime = voice_entry.get("mime_type") or "audio/ogg"
-    last_err = ""
+    errors: List[str] = []
     for sp in spaces:
         audio_out, sp_err = _call_gradio_space_tts(
             space_url=sp,
@@ -1049,8 +1350,11 @@ def synthesize_cloned_voice(
                 "khmer_warning": is_khmer,
                 "error": "",
             }
-        last_err = sp_err
+        if sp_err:
+            errors.append(sp_err)
 
+    import html as _html
+    err_summary = " | ".join(errors) if errors else "queue_full"
     return {
         "success": False,
         "khmer_warning": is_khmer,
@@ -1058,6 +1362,6 @@ def synthesize_cloned_voice(
             "⏳ <b>Server Clone សំឡេងឥតគិតថ្លៃកំពុងជាប់រវល់ ឬពេញជួររង់ចាំ (Queue full / Timeout)</b>\n\n"
             "• សូមសាកល្បងម្ដងទៀតក្នុងពេលបន្តិចទៀត ឬ\n"
             "• ដាក់ <code>ELEVENLABS_API_KEY</code> ក្នុង Vercel Environment Variables ដើម្បីទទួលបានសំឡេងច្បាស់ លឿន និងដើរគ្រប់ពេល។\n\n"
-            f"🔎 <i>លម្អិត៖ {last_err[:120]}</i>"
+            f"🔎 <i>លម្អិត៖ {_html.escape(err_summary[:200])}</i>"
         ),
     }

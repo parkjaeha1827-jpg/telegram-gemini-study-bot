@@ -2917,6 +2917,7 @@ def test_voice_cloning_tts():
         }
     for banned in ("torch", "torchaudio", "tts", "transformers", "scipy"):
         assert banned not in pkg_names, f"Banned heavy package '{banned}' found in requirements.txt"
+    assert "gradio_client" in pkg_names, "gradio_client must be in requirements.txt"
 
     # Verify cold-start does not import voice_clone_service
     cold_vc = (
@@ -3284,6 +3285,84 @@ def test_voice_cloning_tts():
         ttl_store = voice_clone_service.VoiceCloneStore(storage_path=os.path.join(tmpdir, "ttl.json"))
         ttl_store.set_pending_voice(77002, "ExpiredVoice", ttl_sec=-5)
         assert ttl_store.pop_pending_voice(77002) is None
+
+        # 9. Verify gradio_client + `/tmp/ref_voice.ogg` (.oga -> .ogg) + HF_TOKEN + Multi-Space Auto-Fallback
+        assert voice_clone_service.DEFAULT_FREE_CLONE_SPACES == [
+            "SWivid/F5-TTS",
+            "mrfakename/E2-F5-TTS",
+            "tonyassi/voice-clone",
+            "ResembleAI/Chatterbox",
+        ]
+        import gradio_client as _gc_mod
+        vc_store.save_voice(55009, "OgaSampleVoice", "tg_oga_fid", mime_type="audio/ogg", filename="voice_note.oga")
+        tried_spaces = []
+        uploaded_files = []
+        client_tokens = []
+        predict_calls = []
+
+        out_wav_path = os.path.join(tmpdir, "gradio_res_out.wav")
+        with open(out_wav_path, "wb") as wf:
+            wf.write(b"RIFF\x24\x08\x00\x00WAVEfmt " + (b"\x07" * 900))
+
+        def _fake_handle_file(fp):
+            uploaded_files.append(fp)
+            assert fp.endswith("ref_voice.ogg"), f"Expected .oga normalized to ref_voice.ogg, got {fp}"
+            assert os.path.isfile(fp)
+            return {"path": fp, "meta": {"_type": "gradio.FileData"}}
+
+        def _make_client_factory(succeed_space):
+            def _fake_client(space_src, hf_token=None, token=None, **kw):
+                tried_spaces.append(space_src)
+                client_tokens.append(hf_token or token)
+                c = MagicMock()
+                if space_src != succeed_space:
+                    c.predict.side_effect = RuntimeError("Space busy / upload failed")
+                else:
+                    def _pred(*args, **pkw):
+                        predict_calls.append((space_src, pkw))
+                        return out_wav_path
+                    c.predict.side_effect = _pred
+                return c
+            return _fake_client
+
+        sent_audios.clear()
+        sent_voices.clear()
+        sent_msgs.clear()
+        with patch.dict(os.environ, {"ELEVENLABS_API_KEY": "", "VOICE_CLONE_SPACE_URL": "", "HF_TOKEN": "hf_test_tok_999"}, clear=False), \
+             patch.object(_gc_mod, "Client", side_effect=_make_client_factory("tonyassi/voice-clone")), \
+             patch.object(_gc_mod, "handle_file", side_effect=_fake_handle_file):
+            bot.handle_update({
+                "message": {"chat": {"id": 55009}, "message_id": 30, "text": "/say I want to go to school"}
+            })
+
+        assert tried_spaces == ["SWivid/F5-TTS", "mrfakename/E2-F5-TTS", "tonyassi/voice-clone"], tried_spaces
+        assert all(tok == "hf_test_tok_999" for tok in client_tokens), client_tokens
+        assert predict_calls and predict_calls[0][1]["api_name"] == "/clone"
+        assert predict_calls[0][1]["text"] == "I want to go to school"
+        assert len(sent_audios) == 1 and sent_audios[0][1].startswith(b"RIFF")
+        assert all(not os.path.exists(p) for p in uploaded_files), "Temp ref_voice.ogg must be cleaned up"
+
+        # Also test Space #4 (`ResembleAI/Chatterbox`) fallback when first 3 fail (recreate output file since cleanup removes temp)
+        with open(out_wav_path, "wb") as wf2:
+            wf2.write(b"RIFF\x24\x08\x00\x00WAVEfmt " + (b"\x08" * 900))
+        tried_spaces.clear()
+        predict_calls.clear()
+        sent_audios.clear()
+        with patch.dict(os.environ, {"ELEVENLABS_API_KEY": "", "VOICE_CLONE_SPACE_URL": "", "HF_TOKEN": "hf_test_tok_999"}, clear=False), \
+             patch.object(_gc_mod, "Client", side_effect=_make_client_factory("ResembleAI/Chatterbox")), \
+             patch.object(_gc_mod, "handle_file", side_effect=_fake_handle_file):
+            bot.handle_update({
+                "message": {"chat": {"id": 55009}, "message_id": 31, "text": "/say Hello Chatterbox!"}
+            })
+        assert tried_spaces == [
+            "SWivid/F5-TTS",
+            "mrfakename/E2-F5-TTS",
+            "tonyassi/voice-clone",
+            "ResembleAI/Chatterbox",
+        ], tried_spaces
+        assert predict_calls and predict_calls[0][1]["api_name"] == "/generate_tts_audio"
+        assert predict_calls[0][1]["text_input"] == "Hello Chatterbox!"
+        assert len(sent_audios) == 1 and sent_audios[0][1].startswith(b"RIFF")
 
     print("✓ Voice Cloning TTS (/setvoice, /voices, /say, /clone, ElevenLabs, Free Zero-Shot Space & UTF-8) passed.")
 
