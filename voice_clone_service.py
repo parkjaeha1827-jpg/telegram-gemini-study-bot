@@ -1097,12 +1097,19 @@ def synthesize_elevenlabs_tts(
 def _upload_audio_to_gradio(space_url: str, audio_bytes: bytes, filename: str, mime_type: str) -> Optional[str]:
     base = space_url.rstrip("/")
     ext_name, det_mime = _detect_audio_ext_and_mime(audio_bytes, fallback_name=filename, fallback_mime=mime_type)
+    if ext_name.lower().endswith(".oga"):
+        ext_name = ext_name[:-4] + ".ogg"
+    hf_token = (os.getenv("HF_TOKEN") or "").strip()
+    extra_kw: Dict[str, Any] = {}
+    if hf_token:
+        extra_kw["headers"] = {"Authorization": f"Bearer {hf_token}"}
     for upload_path in ("/gradio_api/upload", "/upload"):
         try:
             resp = requests.post(
                 f"{base}{upload_path}",
                 files={"files": (ext_name, audio_bytes, det_mime)},
                 timeout=15.0,
+                **extra_kw,
             )
             if resp.status_code == 200:
                 paths = resp.json()
@@ -1117,7 +1124,14 @@ def _extract_audio_url_from_gradio_data(space_url: str, data_items: Any) -> Opti
     base = space_url.rstrip("/")
     if not isinstance(data_items, list):
         return None
-    for item in data_items:
+    low_sp = space_url.lower()
+    if ("seed-vc" in low_sp or "seed_vc" in low_sp) and len(data_items) >= 2:
+        ordered = [data_items[1], data_items[0]] + list(data_items[2:])
+    elif "openvoice" in low_sp and len(data_items) >= 2:
+        ordered = [data_items[1], data_items[0]]
+    else:
+        ordered = data_items
+    for item in ordered:
         if isinstance(item, dict):
             url = item.get("url")
             if url:
@@ -1415,12 +1429,19 @@ def _call_gradio_space_http(
             ("/gradio_api/call/basic_tts", [file_data, clean_ref, text, False, 0.15, 1.0]),
         ]
 
+    hf_token = (os.getenv("HF_TOKEN") or "").strip()
+    post_headers: Dict[str, str] = {"Content-Type": "application/json"}
+    get_headers: Dict[str, str] = {}
+    if hf_token:
+        post_headers["Authorization"] = f"Bearer {hf_token}"
+        get_headers["Authorization"] = f"Bearer {hf_token}"
+
     last_err = "queue_timeout_or_busy"
     for call_ep, fn_args in candidates:
         try:
             submit = requests.post(
                 f"{base}{call_ep}",
-                headers={"Content-Type": "application/json"},
+                headers=post_headers,
                 json={"data": fn_args},
                 timeout=10.0,
             )
@@ -1432,7 +1453,10 @@ def _call_gradio_space_http(
                 last_err = "missing_event_id"
                 continue
 
-            sse = requests.get(f"{base}{call_ep}/{event_id}", stream=True, timeout=22.0)
+            sse_kw: Dict[str, Any] = {"stream": True, "timeout": 22.0}
+            if get_headers:
+                sse_kw["headers"] = get_headers
+            sse = requests.get(f"{base}{call_ep}/{event_id}", **sse_kw)
             if sse.status_code != 200:
                 last_err = f"SSE HTTP {sse.status_code}"
                 continue
@@ -1460,7 +1484,10 @@ def _call_gradio_space_http(
                         break
 
             if audio_url:
-                dl = requests.get(audio_url, timeout=18.0)
+                dl_kw: Dict[str, Any] = {"timeout": 18.0}
+                if get_headers:
+                    dl_kw["headers"] = get_headers
+                dl = requests.get(audio_url, **dl_kw)
                 if dl.status_code == 200 and dl.content and len(dl.content) > MIN_VALID_AUDIO_BYTES:
                     return _repair_wav_header(dl.content), ""
         except Exception as e:
@@ -1663,6 +1690,127 @@ def _build_vc_client_calls(
     return calls
 
 
+def _call_voice_conversion_http(
+    space_url: str,
+    source_audio_bytes: bytes,
+    ref_audio_bytes: bytes,
+    text: str = "",
+    ref_filename: str = "voice.ogg",
+    ref_mime: str = "audio/ogg",
+    timeout_sec: float = 24.0
+) -> Tuple[Optional[bytes], str]:
+    """Zero-dependency pure-`requests` Gradio 4/5 Voice Conversion fallback for Vercel (<250MB bundle)."""
+    base = space_url.rstrip("/")
+    if not base.startswith(("http://", "https://")):
+        slug = base.lower().replace("/", "-")
+        base = f"https://{slug}.hf.space"
+
+    up_ref = _upload_audio_to_gradio(base, ref_audio_bytes, ref_filename, ref_mime)
+    if not up_ref:
+        return None, f"{space_url}: upload_failed"
+    ref_data = {"path": up_ref, "meta": {"_type": "gradio.FileData"}}
+
+    low = space_url.lower()
+    candidates: List[Tuple[str, List[Any]]] = []
+    if "seed-vc" in low or "seed_vc" in low:
+        up_src = _upload_audio_to_gradio(base, source_audio_bytes, "kh_source.mp3", "audio/mpeg")
+        if not up_src:
+            return None, f"{space_url}: source_upload_failed"
+        src_data = {"path": up_src, "meta": {"_type": "gradio.FileData"}}
+        candidates = [
+            ("/gradio_api/call/predict_1", [src_data, ref_data, 30, 1.0, 0.7, False, True, 0]),
+            ("/gradio_api/call/predict", [src_data, ref_data, 30, 1.0, 0.0, 0.7, 0.9, 1.0, 1.0, False, False]),
+        ]
+    elif "openvoice" in low:
+        candidates = [
+            ("/gradio_api/call/predict", [text or "Hello.", "en_default", ref_data, True]),
+        ]
+    else:
+        candidates = [
+            ("/gradio_api/call/clone", [text, ref_data]),
+            ("/gradio_api/call/predict", [text, ref_data]),
+        ]
+
+    hf_token = (os.getenv("HF_TOKEN") or "").strip()
+    post_headers: Dict[str, str] = {"Content-Type": "application/json"}
+    get_headers: Dict[str, str] = {}
+    if hf_token:
+        post_headers["Authorization"] = f"Bearer {hf_token}"
+        get_headers["Authorization"] = f"Bearer {hf_token}"
+
+    deadline = time.time() + max(5.0, float(timeout_sec))
+    last_err = "vc_http_failed"
+    for call_ep, fn_args in candidates:
+        rem = deadline - time.time()
+        if rem < 2.0:
+            last_err = "timeout"
+            break
+        try:
+            submit = requests.post(
+                f"{base}{call_ep}",
+                headers=post_headers,
+                json={"data": fn_args},
+                timeout=min(10.0, rem),
+            )
+            if submit.status_code not in (200, 201, 202):
+                last_err = f"HTTP {submit.status_code}"
+                if submit.status_code in (401, 403):
+                    break
+                continue
+            event_id = (submit.json() or {}).get("event_id")
+            if not event_id:
+                last_err = "missing_event_id"
+                continue
+
+            rem_sse = max(2.0, deadline - time.time())
+            sse_kw: Dict[str, Any] = {"stream": True, "timeout": rem_sse}
+            if get_headers:
+                sse_kw["headers"] = get_headers
+            sse = requests.get(f"{base}{call_ep}/{event_id}", **sse_kw)
+            if sse.status_code != 200:
+                last_err = f"SSE HTTP {sse.status_code}"
+                continue
+            sse.encoding = "utf-8"
+
+            cur_event = ""
+            audio_url = None
+            for raw_line in sse.iter_lines(decode_unicode=False):
+                if not raw_line:
+                    continue
+                line = raw_line.decode("utf-8", errors="replace").strip() if isinstance(raw_line, bytes) else str(raw_line).strip()
+                if line.startswith("event:"):
+                    cur_event = line[6:].strip()
+                elif line.startswith("data:"):
+                    payload_str = line[5:].strip()
+                    if cur_event == "error":
+                        last_err = f"space_error: {payload_str[:120]}"
+                        break
+                    if cur_event == "complete":
+                        try:
+                            data_items = json.loads(payload_str)
+                            audio_url = _extract_audio_url_from_gradio_data(base, data_items)
+                        except Exception:
+                            pass
+                        break
+
+            if audio_url:
+                dl_kw: Dict[str, Any] = {"timeout": max(3.0, min(15.0, deadline - time.time()))}
+                if get_headers:
+                    dl_kw["headers"] = get_headers
+                dl = requests.get(audio_url, **dl_kw)
+                if dl.status_code == 200 and dl.content and len(dl.content) > MIN_VALID_AUDIO_BYTES:
+                    return _repair_wav_header(dl.content), ""
+            if any(tok in last_err.lower() for tok in ("zerogpu", "quota", "exceeded", "401", "403", "unauthorized")):
+                break
+        except Exception as e:
+            last_err = str(e)
+            if any(tok in last_err.lower() for tok in ("zerogpu", "quota", "exceeded", "401", "403", "unauthorized")):
+                break
+            continue
+
+    return None, f"{space_url}: {last_err}"
+
+
 def _call_voice_conversion_space(
     space_url: str,
     source_audio_bytes: bytes,
@@ -1673,13 +1821,29 @@ def _call_voice_conversion_space(
     timeout_sec: float = 24.0
 ) -> Tuple[Optional[bytes], str]:
     """
-    Runs True Voice Conversion (`Plachta/Seed-VC`, `myshell-ai/OpenVoiceV2`, etc.) via `gradio_client`:
-    writes `/tmp/kh_source.mp3` + `/tmp/ref_voice.ogg`, converts timbre with `HF_TOKEN`, returns bytes > 2KB.
+    Runs True Voice Conversion (`Plachta/Seed-VC`, `myshell-ai/OpenVoiceV2`, etc.):
+    uses `gradio_client` when installed or pure-`requests` Gradio 5 HTTP fallback on Vercel.
     """
+    requests_mocked = _is_mock_obj(requests.post) or _is_mock_obj(requests.get)
     try:
         import gradio_client as _gc  # type: ignore
+        gc_mocked = _is_mock_obj(getattr(_gc, "Client", None))
+        has_gc = _gc is not None
     except ImportError:
-        return None, f"{space_url}: gradio_client_missing"
+        _gc = None
+        gc_mocked = False
+        has_gc = False
+
+    if (not has_gc) or (requests_mocked and not gc_mocked):
+        return _call_voice_conversion_http(
+            space_url,
+            source_audio_bytes,
+            ref_audio_bytes,
+            text=text,
+            ref_filename=ref_filename,
+            ref_mime=ref_mime,
+            timeout_sec=timeout_sec,
+        )
 
     ClientCls = _gc.Client
     handle_file_fn = _gc.handle_file

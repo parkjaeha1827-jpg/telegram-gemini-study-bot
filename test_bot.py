@@ -2915,13 +2915,14 @@ def test_voice_cloning_tts():
             for ln in rf.read().splitlines()
             if ln.strip() and not ln.strip().startswith("#")
         }
-    for banned in ("torch", "torchaudio", "tts", "transformers", "scipy"):
-        assert banned not in pkg_names, f"Banned heavy package '{banned}' found in requirements.txt"
-    assert "gradio_client" in pkg_names, "gradio_client must be in requirements.txt"
+    for banned in ("torch", "torchaudio", "tts", "transformers", "scipy", "gradio_client", "huggingface_hub"):
+        assert banned not in pkg_names, f"Banned/bloat package '{banned}' found in requirements.txt"
+    assert pkg_names == {"requests", "python-dotenv", "pillow", "edge-tts", "pytubefix"}, pkg_names
 
-    # Verify cold-start does not import voice_clone_service
+    # Verify cold-start does not import voice_clone or voice_clone_service
     cold_vc = (
         "import sys, api.index, bot_core\n"
+        "assert 'voice_clone' not in sys.modules\n"
         "assert 'voice_clone_service' not in sys.modules\n"
         "print('VC_COLD_OK')\n"
     )
@@ -3513,11 +3514,13 @@ def test_voice_cloning_tts():
         assert gem_posts[0][1]["json"]["generationConfig"]["thinkingConfig"]["thinkingBudget"] == 0
         assert voice_clone_service.extract_audio_duration_seconds(valid_wav_2s) == 2
 
-        # 11. Verify Replicate API VC fast-lane, OpenVoiceV2 VC fallback, and vercel.json 60s timeout
+        # 11. Verify Replicate API VC fast-lane, OpenVoiceV2 VC fallback, vercel.json Hobby config, and voice_clone.py fault isolation
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "vercel.json"), "r", encoding="utf-8") as vjf:
             vj_vc = json.load(vjf)
+        assert vj_vc["regions"] == ["sin1"]
+        assert "crons" not in vj_vc
+        assert list(vj_vc["functions"].keys()) == ["api/index.py"], vj_vc["functions"]
         assert vj_vc["functions"]["api/index.py"]["maxDuration"] >= 60
-        assert vj_vc["functions"]["api/webhook.py"]["maxDuration"] >= 60
 
         with open(seed_full_wav, "wb") as fwf2:
             fwf2.write(valid_wav_2s)
@@ -3562,7 +3565,63 @@ def test_voice_cloning_tts():
         assert vc_predict_kw[0][2]["fn_index"] == 1
         assert len(sent_audios) == 1 and sent_audios[0][2]["duration"] == 2
 
-    print("✓ Voice Cloning TTS (/setvoice, /voices, /say, /clone, Strict Khmer Seed-VC/OpenVoiceV2/Replicate & Waiting Msg) passed.")
+        # 12. Verify isolated `voice_clone.py` try...except fault-isolation & pure-requests Vercel fallback (no gradio_client)
+        import voice_clone as _vc_isolated
+        assert os.path.isfile(os.path.join(os.path.dirname(os.path.abspath(__file__)), "voice_clone.py"))
+
+        # Even if `voice_clone.try_handle_incoming_voice_sample` throws, normal voice chat MUST still run!
+        sent_voices.clear()
+        bot.solver.solve_voice_live = lambda **kw: (True, {
+            "reply_text": "សួស្តីបង ❤️",
+            "speaker_gender": "male",
+            "language": "km",
+            "emotion": "warm",
+            "transcript": "សួស្តី",
+        })
+        with patch.object(_vc_isolated, "try_handle_incoming_voice_sample", side_effect=RuntimeError("simulated vc crash")), \
+             patch.dict(bot_core.__dict__, {"text_to_speech": lambda *a, **kw: b"EDGE_REPLY_MP3"}):
+            bot.handle_update({
+                "message": {
+                    "chat": {"id": 88999},
+                    "message_id": 199,
+                    "voice": {"file_id": "normal_voice_fid", "duration": 3},
+                }
+            })
+        assert len(sent_voices) == 1 and sent_voices[0][1] == b"EDGE_REPLY_MP3", sent_voices
+
+        # Pure-requests VC fallback when `gradio_client` is NOT installed on Vercel
+        def _fake_pure_post(url, **kw):
+            r = MagicMock(status_code=200)
+            if "/upload" in url:
+                r.json.return_value = ["/tmp/gradio/uploaded.ogg"]
+            else:
+                r.json.return_value = {"event_id": "evt_vc_1"}
+            return r
+
+        def _fake_pure_get(url, **kw):
+            r = MagicMock(status_code=200)
+            if "/call/" in url:
+                sse_line = json.dumps([
+                    {"url": "https://plachta-seed-vc.hf.space/file=/tmp/stream.wav"},
+                    {"url": "https://plachta-seed-vc.hf.space/file=/tmp/full.wav"},
+                ]).encode("utf-8")
+                r.iter_lines.return_value = [b"event: complete", b"data: " + sse_line]
+            else:
+                r.content = valid_wav_2s
+            return r
+
+        with patch.dict(sys.modules, {"gradio_client": None}), \
+             patch("requests.post", side_effect=_fake_pure_post), \
+             patch("requests.get", side_effect=_fake_pure_get):
+            vc_bytes, vc_err = voice_clone_service._call_voice_conversion_space(
+                "Plachta/Seed-VC",
+                b"ID3\x03\x00FAKE_KH_MP3" + (b"\x55" * 3000),
+                b"OggS" + (b"\x11" * 3000),
+                text="សួស្តី",
+            )
+        assert vc_err == "" and vc_bytes == valid_wav_2s
+
+    print("✓ Voice Cloning TTS (isolated voice_clone.py, Vercel <250MB pure-requests, Seed-VC/OpenVoiceV2/Replicate & fault isolation) passed.")
 
 
 if __name__ == "__main__":
