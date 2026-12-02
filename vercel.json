@@ -51,15 +51,5 @@
       "source": "/(.*)",
       "destination": "/api/index"
     }
-  ],
-  "crons": [
-    {
-      "path": "/api/proactive?slot=morning",
-      "schedule": "0 0 * * *"
-    },
-    {
-      "path": "/api/proactive?slot=night",
-      "schedule": "0 15 * * *"
-    }
   ]
 }

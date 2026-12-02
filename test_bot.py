@@ -2607,16 +2607,25 @@ def test_complete_upgrade_suite():
         assert mock_tg.called
         assert mock_tg.call_args.kwargs.get("headers", {}).get("Content-Type") == "application/json; charset=utf-8"
 
-    # 2. Verify vercel.json crons + /api/proactive + /health-check routes
+    # 2. Verify vercel.json has NO crons (Vercel Hobby safe) & GitHub Actions workflow has all 3 daily schedules
     vercel_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vercel.json")
     with open(vercel_path, "r", encoding="utf-8") as vf:
         vcfg = json.load(vf)
-    crons = vcfg.get("crons") or []
-    assert any(c.get("path") == "/api/proactive?slot=morning" and c.get("schedule") == "0 0 * * *" for c in crons), crons
-    assert any(c.get("path") == "/api/proactive?slot=night" and c.get("schedule") == "0 15 * * *" for c in crons), crons
+    assert "crons" not in vcfg, f"vercel.json must not contain crons for Hobby plan: {vcfg}"
+    assert vcfg.get("regions") == ["sin1"]
     rewrites = vcfg.get("rewrites") or []
     assert any(r.get("source") == "/api/proactive" for r in rewrites)
     assert any(r.get("source") == "/health-check" for r in rewrites)
+
+    wf_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".github", "workflows", "daily-care.yml")
+    assert os.path.exists(wf_path), "Missing .github/workflows/daily-care.yml"
+    with open(wf_path, "r", encoding="utf-8") as wf:
+        wf_text = wf.read()
+    assert "0 0 * * *" in wf_text and "0 4 * * *" in wf_text and "0 15 * * *" in wf_text
+    assert "workflow_dispatch" in wf_text and "secrets.BOT_URL" in wf_text
+    assert "slot=morning" in wf_text or 'SLOT="morning"' in wf_text
+    assert "slot=lunch" in wf_text or 'SLOT="lunch"' in wf_text
+    assert "slot=night" in wf_text or 'SLOT="night"' in wf_text
 
     class _BytesSocket:
         def __init__(self, raw_req: bytes):
@@ -2644,12 +2653,14 @@ def test_complete_upgrade_suite():
         ac_store = proactive_service.AutoChatStore(storage_path=ac_path)
         mem = ChatMemory(max_messages=20, storage_path=mem_path)
 
-        # Register 2 users, opt out user 2
+        # Register 2 DB users, opt out user 2 + verify OWNER_CHAT_ID is combined automatically
         ac_store.set_enabled(11001, True)
         ac_store.set_enabled(11002, False)
-        assert ac_store.get_enabled_chat_ids() == [11001]
+        with patch.dict(os.environ, {"OWNER_CHAT_ID": "999888"}, clear=False):
+            combined_ids = ac_store.get_enabled_chat_ids()
+            assert 999888 in combined_ids and 11001 in combined_ids and 11002 not in combined_ids
 
-        # Test all 3 slots + daily deduplication + chat_history sync
+        # Test all 3 slots + daily deduplication + chat_history sync + Gemini 2.5 Flash caring polish
         tg_posts = []
 
         def _fake_proactive_post(url, **kwargs):
@@ -2678,13 +2689,30 @@ def test_complete_upgrade_suite():
             )
             assert dup["sent_count"] == 0 and dup["skipped_count"] == 1
 
+        # Verify Flash caring partner polish helper calls gemini-2.5-flash with thinkingBudget=0
+        mock_polish = MagicMock(status_code=200)
+        mock_polish.json.return_value = {
+            "candidates": [{"content": {"parts": [{"text": "Good morning ❤️ ក្រោកឡើង ភ្លឺហើយនៅដេកដល់ណាហ្នឹង? ប្រយ័ត្នខ្ញុំងរណា៎!"}]}}]
+        }
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "k1"}, clear=False), \
+             patch("requests.post", return_value=mock_polish) as mock_flash_pol:
+            polished = proactive_service.generate_caring_proactive_message("morning", force_ai=True)
+            assert "Good morning" in polished and "ងរ" in polished
+            assert "gemini-2.5-flash" in mock_flash_pol.call_args.args[0]
+
         assert len(tg_posts) == 3
         assert tg_posts[0][2].get("Content-Type") == "application/json; charset=utf-8"
         hist = mem.get_history(11001)
         assert any("Good morning" in (h.get("parts") or [{}])[0].get("text", "") for h in hist)
         assert any("Good night" in (h.get("parts") or [{}])[0].get("text", "") for h in hist)
 
-        # Verify HTTP /api/proactive auth rejection & acceptance
+        # Verify HTTP /api/proactive opens normally when CRON_SECRET is unset, and enforces secret ONLY when set
+        with patch.dict(os.environ, {"CRON_SECRET": ""}, clear=False), \
+             patch.object(api_index, "run_proactive_broadcast", return_value={"ok": True, "slot": "morning", "sent_count": 1}) as mock_open:
+            open_ok = _run_http(b"GET /api/proactive?slot=morning HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            assert "200 OK" in open_ok and '"sent_count": 1' in open_ok
+            mock_open.assert_called_once_with(slot="morning", force=False)
+
         with patch.dict(os.environ, {"CRON_SECRET": "top_secret_123"}, clear=False):
             unauth = _run_http(b"GET /api/proactive?slot=morning HTTP/1.1\r\nHost: localhost\r\n\r\n")
             assert "401" in unauth
@@ -2696,14 +2724,28 @@ def test_complete_upgrade_suite():
                 assert "200 OK" in auth_ok and '"sent_count": 1' in auth_ok
                 mock_rb.assert_called_once_with(slot="lunch", force=False)
 
-        # Verify /autochat command & callback toggle
+        # Verify /autochat, /myid, and /testcare commands
         bot.autochat_store = ac_store
+        bot.solver.memory = mem
         sent_ac = []
         bot.send_message = lambda cid, txt, **kw: sent_ac.append((cid, txt, kw.get("reply_markup"))) or True
         bot.handle_update({"message": {"chat": {"id": 11001}, "message_id": 5, "text": "/autochat off"}})
         assert ac_store.is_enabled(11001) is False
         bot.handle_update({"callback_query": {"id": "cq1", "data": "autochat:on", "message": {"chat": {"id": 11001}, "message_id": 5}}})
         assert ac_store.is_enabled(11001) is True
+
+        sent_ac.clear()
+        bot.handle_update({"message": {"chat": {"id": 11001}, "message_id": 6, "text": "/myid"}})
+        assert sent_ac and "11001" in sent_ac[-1][1] and "លេខសម្គាល់របស់អ្នកគឺ" in sent_ac[-1][1]
+
+        sent_ac.clear()
+        bot.handle_update({"message": {"chat": {"id": 11003}, "message_id": 7, "text": "/testcare"}})
+        assert len(sent_ac) == 3
+        assert "Good morning" in sent_ac[0][1]
+        assert "ហូបបាយហើយឬនៅ" in sent_ac[1][1]
+        assert "Good night" in sent_ac[2][1]
+        test_hist = mem.get_history(11003)
+        assert any("Good night" in (h.get("parts") or [{}])[0].get("text", "") for h in test_hist)
 
     # 3. Verify Khmer Essay Grades 10-12 (MoEYS outlines, /essay menu, Pro routing, ~3800 chunking)
     assert set(KHMER_ESSAY_STRUCTURES.keys()) == {"explain", "discuss", "compare"}

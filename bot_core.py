@@ -56,6 +56,8 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "fetch_open_meteo_weather": ("weather_service", "fetch_open_meteo_weather"),
     "format_weather_reply": ("weather_service", "format_weather_reply"),
     "AutoChatStore": ("proactive_service", "AutoChatStore"),
+    "PROACTIVE_MESSAGES": ("proactive_service", "PROACTIVE_MESSAGES"),
+    "generate_caring_proactive_message": ("proactive_service", "generate_caring_proactive_message"),
     "EssayPreferenceStore": ("prompts.khmer_essay", "EssayPreferenceStore"),
     "ESSAY_TYPE_LABELS": ("prompts.khmer_essay", "ESSAY_TYPE_LABELS"),
     "parse_essay_intent": ("prompts.khmer_essay", "parse_essay_intent"),
@@ -1556,6 +1558,47 @@ class TelegramBot:
             parse_mode="HTML",
         )
 
+    def _handle_myid_command(self, chat_id: int, message_id: int) -> None:
+        """Replies with the user's numeric Telegram chat_id for configuring OWNER_CHAT_ID."""
+        self.send_message(
+            chat_id,
+            (
+                f"🆔 លេខសម្គាល់របស់អ្នកគឺ៖ <code>{chat_id}</code>\n\n"
+                f"💡 <i>អ្នកអាចចម្លងលេខ <code>{chat_id}</code> នេះទៅដាក់ក្នុង Vercel Environment Variables "
+                f"(ឈ្មោះ <code>OWNER_CHAT_ID</code>) ដើម្បីឱ្យ Bot ចងចាំ និងផ្ញើសារមើលថែជារៀងរាល់ថ្ងៃ។</i>"
+            ),
+            reply_to_message_id=message_id,
+            parse_mode="HTML",
+        )
+
+    def _handle_testcare_command(self, chat_id: int, message_id: int) -> None:
+        """Immediately sends all 3 daily caring partner check-ins (morning, lunch, night) for live testing."""
+        self.send_chat_action(chat_id, "typing")
+        try:
+            self.autochat_store.register_active_chat(chat_id)
+        except Exception:
+            pass
+
+        slots = [
+            ("morning", "🌅 <b>តេស្តវេនព្រឹក (០៧:០០ ព្រឹក)</b>"),
+            ("lunch", "🍱 <b>តេស្តវេនថ្ងៃត្រង់ (១១:០០ ព្រឹក)</b>"),
+            ("night", "🌙 <b>តេស្តវេនយប់ (១០:០០ យប់)</b>"),
+        ]
+        gen_fn = _lazy("generate_caring_proactive_message")
+        for idx, (slot_key, label_html) in enumerate(slots):
+            msg_text = gen_fn(slot_key, polish_with_ai=True)
+            full_msg = f"{label_html}\n{html.escape(msg_text)}"
+            self.send_message(
+                chat_id,
+                full_msg,
+                reply_to_message_id=message_id if idx == 0 else None,
+                parse_mode="HTML",
+            )
+            try:
+                self.solver.memory.add_proactive_model_message(chat_id, msg_text, slot_label=slot_key)
+            except Exception:
+                pass
+
     def _build_essay_keyboard(self, grade: str, essay_type: str) -> Dict[str, Any]:
         labels = _lazy("ESSAY_TYPE_LABELS")
         grade_row = [
@@ -1808,6 +1851,12 @@ class TelegramBot:
                 return
             if lower_cmd.startswith("/autochat"):
                 self._handle_autochat_command(chat_id, message_id, raw_text=text)
+                return
+            if lower_cmd.startswith("/myid"):
+                self._handle_myid_command(chat_id, message_id)
+                return
+            if lower_cmd.startswith("/testcare"):
+                self._handle_testcare_command(chat_id, message_id)
                 return
             if lower_cmd.startswith("/essay"):
                 self._handle_essay_command(chat_id, message_id, raw_text=text)

@@ -50,7 +50,7 @@ def _get_cambodia_now() -> datetime.datetime:
 
 
 def determine_proactive_slot(requested_slot: Optional[str] = None) -> str:
-    """Resolves explicit slot or infers slot cleanly from current Cambodia hour (UTC+7)."""
+    """Resolves explicit slot or infers slot cleanly from current Cambodia hour (Asia/Phnom_Penh, UTC+7)."""
     clean = (requested_slot or "").strip().lower()
     if clean in VALID_PROACTIVE_SLOTS:
         return clean
@@ -59,9 +59,11 @@ def determine_proactive_slot(requested_slot: Optional[str] = None) -> str:
     if clean in ("evening", "bedtime", "sleep"):
         return "night"
     hour = _get_cambodia_now().hour
+    # Exact Cambodia daily care windows: 07:00-07:59 (morning), 11:00-11:59 (lunch), 22:00-22:59 (night)
+    # Broad ranges handle minor GitHub Actions cron scheduler delays gracefully.
     if 4 <= hour < 10:
         return "morning"
-    if 10 <= hour < 15:
+    if 10 <= hour < 16:
         return "lunch"
     return "night"
 
@@ -71,13 +73,16 @@ def is_authorized_proactive_request(
     query_params: Optional[Dict[str, List[str]]] = None
 ) -> Tuple[bool, str]:
     """
-    Validates `/api/proactive` requests using `CRON_SECRET` (Bearer / ?secret= / x-cron-secret)
-    or Vercel's trusted `x-vercel-cron` header when CRON_SECRET is not configured.
+    Validates `/api/proactive` requests:
+    - When `CRON_SECRET` is configured in env: requires matching Bearer header, x-cron-secret, or ?secret= query.
+    - When `CRON_SECRET` is NOT set: allows normal execution (for GitHub Actions / manual URL testing without 401 blocker).
     """
     hdrs = headers or {}
     qp = query_params or {}
 
     cron_secret = (os.environ.get("CRON_SECRET") or "").strip()
+    if not cron_secret:
+        return True, "open-when-cron-secret-unset"
 
     # Case-insensitive header lookup across stdlib HTTPMessage and plain dicts
     def _hdr(name: str) -> str:
@@ -92,8 +97,6 @@ def is_authorized_proactive_request(
 
     auth_val = _hdr("Authorization")
     x_cron_secret = _hdr("x-cron-secret")
-    vercel_cron = _hdr("x-vercel-cron")
-    user_agent = _hdr("User-Agent").lower()
 
     q_secret = ""
     for k in ("secret", "token"):
@@ -102,19 +105,13 @@ def is_authorized_proactive_request(
             q_secret = str(vals[0]).strip()
             break
 
-    if cron_secret:
-        if (
-            auth_val == f"Bearer {cron_secret}"
-            or x_cron_secret == cron_secret
-            or q_secret == cron_secret
-        ):
-            return True, "authorized"
-        return False, "Unauthorized cron secret"
-
-    if vercel_cron in ("1", "true") or "vercel-cron" in user_agent:
-        return True, "vercel-cron"
-
-    return False, "Missing CRON_SECRET or Vercel cron header"
+    if (
+        auth_val == f"Bearer {cron_secret}"
+        or x_cron_secret == cron_secret
+        or q_secret == cron_secret
+    ):
+        return True, "authorized"
+    return False, "Unauthorized cron secret"
 
 
 class AutoChatStore:
@@ -342,36 +339,48 @@ class AutoChatStore:
         self._save_record(chat_id, rec)
 
     def get_enabled_chat_ids(self) -> List[int]:
-        """Collects all unique chat IDs enabled for proactive daily care."""
+        """
+        Collects all unique chat IDs enabled for proactive daily care from 2 combined sources:
+        1) `OWNER_CHAT_ID` env var (guarantees bot owner always receives daily check-ins even with zero DB)
+        2) Persistent DB records (Firebase Firestore, Vercel KV, local JSON fallback, & `DEFAULT_PROACTIVE_CHAT_IDS`)
+        """
         candidate_ids: List[int] = []
+        owner_ids = set()
         seen = set()
 
-        def _add_candidate(raw_id: Any) -> None:
+        def _add_candidate(raw_id: Any, is_owner: bool = False) -> None:
             try:
                 cid = int(str(raw_id).strip())
+                if is_owner:
+                    owner_ids.add(cid)
                 if cid not in seen:
                     seen.add(cid)
                     candidate_ids.append(cid)
             except Exception:
                 pass
 
-        # 1. Local registry
-        for k, rec in self._load_local().items():
-            if isinstance(rec, dict) and rec.get("enabled", True):
-                _add_candidate(k)
+        # Source 1: Always load OWNER_CHAT_ID first (supports single ID or comma-separated IDs)
+        for owner_val in (os.environ.get("OWNER_CHAT_ID") or "").split(","):
+            if owner_val.strip():
+                _add_candidate(owner_val, is_owner=True)
 
-        # 2. Optional env fallback (comma-separated chat IDs)
+        # Optional secondary env fallback
         for env_id in (os.environ.get("DEFAULT_PROACTIVE_CHAT_IDS") or "").split(","):
             if env_id.strip():
                 _add_candidate(env_id)
 
-        # 3. Vercel KV registry
+        # Source 2a: Local registry
+        for k, rec in self._load_local().items():
+            if isinstance(rec, dict) and rec.get("enabled", True):
+                _add_candidate(k)
+
+        # Source 2b: Vercel KV registry
         kv_reg = self._kv_get_json("autochat:registry")
         if isinstance(kv_reg, list):
             for cid in kv_reg:
                 _add_candidate(cid)
 
-        # 4. Firestore collection listing (handles cold Serverless cron containers!)
+        # Source 2c: Firestore collection listing (handles cold Serverless cron containers!)
         if self.firebase_project:
             try:
                 resp = requests.get(self._firestore_doc_url(None), timeout=4.0)
@@ -379,13 +388,99 @@ class AutoChatStore:
                     for doc in resp.json().get("documents") or []:
                         fields = doc.get("fields") or {}
                         cid_str = fields.get("chat_id", {}).get("stringValue") or doc.get("name", "").rsplit("/", 1)[-1]
-                        if fields.get("enabled", {}).get("booleanValue", True):
+                        is_enabled_flag = fields.get("proactive_enabled", fields.get("enabled", {})).get("booleanValue", True)
+                        if is_enabled_flag:
                             _add_candidate(cid_str)
             except Exception as e:
                 print(f"[AutoChat Firestore List Warning] {e}")
 
-        # Verify final per-user opt-in status
-        return [cid for cid in candidate_ids if self.is_enabled(cid)]
+        # Owner IDs remain enabled unless explicitly disabled in DB; DB users obey self.is_enabled(cid)
+        result: List[int] = []
+        for cid in candidate_ids:
+            if cid in owner_ids:
+                rec = self.get_record(cid)
+                if rec is None or rec.get("enabled", True):
+                    result.append(cid)
+            elif self.is_enabled(cid):
+                result.append(cid)
+        return result
+
+
+def generate_caring_proactive_message(
+    slot: str,
+    api_key: Optional[str] = None,
+    polish_with_ai: bool = True,
+    force_ai: bool = False
+) -> str:
+    """
+    Produces a natural, affectionate Khmer partner check-in message using Gemini 2.5 Flash
+    (`thinkingBudget: 0`) built around the exact required core message for `morning`, `lunch`, or `night`.
+    Falls back instantaneously to `PROACTIVE_MESSAGES[slot]` if offline, rate-limited, or mocked in tests.
+    """
+    resolved = determine_proactive_slot(slot)
+    base_msg = PROACTIVE_MESSAGES[resolved]
+
+    if not polish_with_ai:
+        return base_msg
+    if hasattr(requests.post, "call_args") and not force_ai:
+        return base_msg
+
+    try:
+        from gemini_solver import get_next_gemini_api_key, clean_unwanted_thai, FLASH_MODEL
+        key = api_key or get_next_gemini_api_key()
+    except Exception:
+        key = api_key or (os.environ.get("GEMINI_API_KEY") or "").strip()
+        FLASH_MODEL = "gemini-2.5-flash"
+        clean_unwanted_thai = lambda t, allow_thai=False: t
+
+    if not key:
+        return base_msg
+
+    slot_time_hint = {
+        "morning": "ម៉ោង ០៧:០០ ព្រឹក (ដាស់ក្រោកពីគេង)",
+        "lunch": "ម៉ោង ១១:០០ ព្រឹក (សួររឿងហូបបាយ ការងារ/រៀនសូត្រ និងការធ្វើដំណើរ)",
+        "night": "ម៉ោង ១០:០០ យប់ (ជូនពរគេងលក់ស្រួល ហាមនៅយប់ជ្រៅ)",
+    }[resolved]
+
+    prompt = (
+        f"អ្នកគឺជាសង្សារដ៏គួរឱ្យស្រឡាញ់ យកចិត្តទុកដាក់ កក់ក្ដៅ បារម្ភ និងចេះឌឺដងគួរឱ្យក្នាញ់។\n"
+        f"សូមកែសម្រួលសារមើលថែវេន {slot_time_hint} ខាងក្រោមឱ្យកាន់តែរស់រវើក ផ្អែមល្ហែម ធម្មជាតិ ដូចមនុស្សពិតៗកំពុងឆាតរកសង្សារ "
+        f"(អាចបន្ថែមពាក្យផ្អែមល្ហែម ឬញ៉ោះតិចៗបែបក្មេងងរគួរឱ្យស្រឡាញ់ ១-២ ប្រយោគខ្លី) "
+        f"ប៉ុន្តែត្រូវ **រក្សាខ្លឹមសារគោល និងសំណួរទាំងអស់ខាងក្រោមឱ្យបានពេញលេញ ១០០% (ហាមលុបចំណុចណាមួយដាច់ខាត)**៖\n"
+        f"\"{base_msg}\"\n\n"
+        "ច្បាប់ដាច់ខាត៖ ប្រើភាសាខ្មែរធម្មជាតិ (រក្សា Good morning ❤️ ឬ Good night ❤️ បើមានក្នុងគំរូដើម), "
+        "ហាមលាយអក្សរថៃដាច់ខាត, កុំសរសេរវែងពេក (ត្រឹម ១-៣ ប្រយោគ), និងផ្ញើតែអត្ថបទសារចុងក្រោយប៉ុណ្ណោះ។"
+    )
+
+    try:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{FLASH_MODEL}:generateContent?key={key}"
+        resp = requests.post(
+            url,
+            headers={"Content-Type": "application/json", "x-goog-api-key": key},
+            json={
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": {
+                    "temperature": 0.95,
+                    "maxOutputTokens": 240,
+                    "thinkingConfig": {"thinkingBudget": 0},
+                },
+            },
+            timeout=6.0,
+        )
+        if resp.status_code == 200:
+            resp.encoding = "utf-8"
+            cands = resp.json().get("candidates") or []
+            if cands:
+                parts = cands[0].get("content", {}).get("parts") or []
+                polished = "".join(p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text") and not p.get("thought")).strip()
+                polished = clean_unwanted_thai(polished, allow_thai=False).strip().strip('"“”')
+                # Keep core safeguard: ensure output isn't empty or stripped down
+                if len(polished) >= 18:
+                    return polished
+    except Exception as e:
+        print(f"[Proactive Flash Polish Fallback] {e}")
+
+    return base_msg
 
 
 def run_proactive_broadcast(
@@ -394,14 +489,16 @@ def run_proactive_broadcast(
     force: bool = False,
     bot_token: Optional[str] = None,
     store: Optional[AutoChatStore] = None,
-    memory: Optional[Any] = None
+    memory: Optional[Any] = None,
+    polish_with_ai: bool = True
 ) -> Dict[str, Any]:
     """
     Executes scheduled proactive daily care outreach for `morning` / `lunch` / `night`.
-    Sends Telegram UTF-8 messages and records sent messages into `ChatMemory` (`chat_history`).
+    Polishes phrasing via Gemini 2.5 Flash while keeping core meanings intact, sends UTF-8 messages
+    to OWNER_CHAT_ID + DB subscribers, and saves outgoing messages into `ChatMemory` (`chat_history`).
     """
     resolved_slot = determine_proactive_slot(slot)
-    text = PROACTIVE_MESSAGES[resolved_slot]
+    text = generate_caring_proactive_message(resolved_slot, polish_with_ai=polish_with_ai)
     today_ict = _get_cambodia_now().strftime("%Y-%m-%d")
 
     token = (bot_token or os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()

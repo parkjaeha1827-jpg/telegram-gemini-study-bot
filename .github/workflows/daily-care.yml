@@ -1,0 +1,60 @@
+name: Proactive Caring Partner Daily Check-in
+
+on:
+  schedule:
+    # 07:00 AM Cambodia (UTC+7)
+    - cron: '0 0 * * *'
+    # 11:00 AM Cambodia (UTC+7)
+    - cron: '0 4 * * *'
+    # 10:00 PM Cambodia (UTC+7)
+    - cron: '0 15 * * *'
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: 'Select check-in time slot (morning, lunch, night, or auto)'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - morning
+          - lunch
+          - night
+
+jobs:
+  daily-care-checkin:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger Vercel /api/proactive Check-in
+        env:
+          BOT_URL: ${{ secrets.BOT_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          BASE_URL="${BOT_URL%/}"
+          if [ -z "$BASE_URL" ]; then
+            BASE_URL="https://telegram-gemini-study-bot-w6jg.vercel.app"
+          fi
+
+          SLOT="auto"
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            case "${{ github.event.schedule }}" in
+              "0 0 * * *") SLOT="morning" ;;
+              "0 4 * * *") SLOT="lunch" ;;
+              "0 15 * * *") SLOT="night" ;;
+            esac
+          elif [ -n "${{ github.event.inputs.slot }}" ]; then
+            SLOT="${{ github.event.inputs.slot }}"
+          fi
+
+          if [ "$SLOT" = "auto" ]; then
+            TARGET_ENDPOINT="${BASE_URL}/api/proactive"
+          else
+            TARGET_ENDPOINT="${BASE_URL}/api/proactive?slot=${SLOT}"
+          fi
+
+          echo "Calling: $TARGET_ENDPOINT"
+          if [ -n "$CRON_SECRET" ]; then
+            curl -sS -f -H "Authorization: Bearer ${CRON_SECRET}" "$TARGET_ENDPOINT"
+          else
+            curl -sS -f "$TARGET_ENDPOINT"
+          fi
