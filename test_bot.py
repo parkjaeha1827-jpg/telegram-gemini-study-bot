@@ -2954,7 +2954,8 @@ def test_voice_cloning_tts():
         bot.get_file_bytes = lambda fid: b"OggS\x00\x02FAKE_SAMPLE_OGG_AUDIO_BYTES_5_TO_20_SEC" + (b"x" * 600)
 
         # 2a. Flow A: Reply to a voice message with /setvoice សំឡេងខ្ញុំ (no ElevenLabs key -> Free Cloud mode)
-        with patch.dict(os.environ, {"ELEVENLABS_API_KEY": ""}, clear=False):
+        with patch.dict(os.environ, {"ELEVENLABS_API_KEY": ""}, clear=False), \
+             patch("voice_clone_service.analyze_voice_sample_with_gemini", return_value={"speaker_gender": "male", "ref_text": "Hello Dara"}):
             bot.handle_update({
                 "message": {
                     "chat": {"id": 55001},
@@ -2970,10 +2971,13 @@ def test_voice_cloning_tts():
         assert active is not None
         assert active["voice_name"] == "សំឡេងខ្ញុំ"
         assert active["telegram_file_id"] == "tg_voice_file_1"
+        assert active.get("speaker_gender") == "male"
+        assert active.get("ref_text") == "Hello Dara"
         assert "សំឡេងខ្ញុំ" in sent_msgs[-1][1]
 
         # 2b. Flow B: Send `/setvoice Dara Pro` first, then follow up with an audio file
-        with patch.dict(os.environ, {"ELEVENLABS_API_KEY": ""}, clear=False):
+        with patch.dict(os.environ, {"ELEVENLABS_API_KEY": ""}, clear=False), \
+             patch("voice_clone_service.analyze_voice_sample_with_gemini", return_value={"speaker_gender": "female", "ref_text": "Hi there"}):
             bot.handle_update({
                 "message": {"chat": {"id": 55001}, "message_id": 11, "text": "/setvoice Dara Pro"}
             })
@@ -3018,7 +3022,7 @@ def test_voice_cloning_tts():
         })
         assert len(vc_store.get_profile(55001)["voices"]) == 1
 
-        # 4. Option 1: ElevenLabs Instant Cloning + eleven_multilingual_v2 synthesis on `/say`
+        # 4. Option 1: ElevenLabs Instant Cloning + eleven_multilingual_v2 synthesis on `/say` (sent via sendAudio with duration!)
         el_requests = []
 
         def _fake_elevenlabs(url, **kwargs):
@@ -3030,28 +3034,45 @@ def test_voice_cloning_tts():
                 return r
             if "/text-to-speech/el_cloned_999" in url:
                 r.status_code = 200
-                r.content = b"ID3\x03\x00" + (b"\xaa" * 900)
+                r.content = b"ID3\x03\x00" + (b"\xaa" * 2500)
                 return r
             r.status_code = 404
             r.text = "not found"
             return r
 
         sent_voices.clear()
+        sent_audios.clear()
         with patch.dict(os.environ, {"ELEVENLABS_API_KEY": "el_secret_key"}, clear=False), \
              patch("requests.post", side_effect=_fake_elevenlabs):
             bot.handle_update({
                 "message": {"chat": {"id": 55001}, "message_id": 14, "text": "/say Hello! Welcome to Cambodia."}
             })
-        assert len(sent_voices) == 1
-        assert sent_voices[0][1].startswith(b"ID3")
+        assert len(sent_audios) == 1
+        assert sent_audios[0][1].startswith(b"ID3")
+        assert sent_audios[0][2]["filename"] == "cloned.mp3"
+        assert sent_audios[0][2]["duration"] >= 1
         active_el = vc_store.get_active_voice(55001)
         assert active_el is not None
         assert active_el["elevenlabs_voice_id"] == "el_cloned_999"
         tts_call = [c for c in el_requests if "/text-to-speech/" in c[0]][0]
         assert tts_call[1]["json"]["model_id"] == "eleven_multilingual_v2"
 
-        # 5. Option 2: Free Zero-Shot Gradio Space + Khmer Warning + `/clone` command
-        vc_store.save_voice(55002, "FreeVoice", "tg_free_fid", mime_type="audio/ogg", filename="ref.ogg")
+        # Helper to generate valid 2-second WAV > 2KB for duration & >2KB checks
+        import io as _io_mod, wave as _wave_mod
+        def _make_wav_bytes(seconds=2, rate=8000):
+            buf = _io_mod.BytesIO()
+            with _wave_mod.open(buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(rate)
+                wf.writeframes(b"\x01\x00" * (rate * seconds))
+            return buf.getvalue()
+
+        valid_wav_2s = _make_wav_bytes(seconds=2)
+        assert len(valid_wav_2s) > 2048
+
+        # 5a. Option 2: Free Zero-Shot Gradio Space HTTP fallback for English `/clone`
+        vc_store.save_voice(55002, "FreeVoice", "tg_free_fid", mime_type="audio/ogg", filename="ref.ogg", speaker_gender="female")
         gradio_post_calls = []
 
         def _fake_gradio_post(url, **kwargs):
@@ -3073,7 +3094,7 @@ def test_voice_cloning_tts():
                     b'data: [{"url": "https://resembleai-chatterbox.hf.space/gradio_api/file=/tmp/out.wav"}]',
                 ]
             else:
-                r.content = b"RIFF\x24\x08\x00\x00WAVEfmt " + (b"\x01" * 900)
+                r.content = valid_wav_2s
             return r
 
         sent_msgs.clear()
@@ -3082,17 +3103,46 @@ def test_voice_cloning_tts():
         with patch.dict(os.environ, {"ELEVENLABS_API_KEY": "", "VOICE_CLONE_SPACE_URL": "https://resembleai-chatterbox.hf.space"}, clear=False), \
              patch("requests.post", side_effect=_fake_gradio_post), \
              patch("requests.get", side_effect=_fake_gradio_get):
-            # Test Khmer text -> shows polite Khmer warning AND still produces & sends cloned WAV!
             bot.handle_update({
-                "message": {"chat": {"id": 55002}, "message_id": 15, "text": "/clone សួស្តីអ្នកទាំងអស់គ្នា"}
+                "message": {"chat": {"id": 55002}, "message_id": 15, "text": "/clone Hello everyone from Cambodia"}
             })
-        assert any("អានច្បាស់តែភាសាបរទេស" in m[1] for m in sent_msgs), sent_msgs
         assert len(sent_audios) == 1 and sent_audios[0][1].startswith(b"RIFF")
         assert sent_audios[0][2]["filename"] == "cloned.wav"
+        assert sent_audios[0][2]["duration"] == 2
+
+        # 5b. Khmer Auto-Fallback: `/say` or `/clone` with Khmer text uses gender-matched Edge-TTS + exact notice
+        import voice_service as _vs_mod
+        vc_store.save_voice(55003, "MaleVoice", "tg_male_fid", mime_type="audio/ogg", filename="male.ogg", speaker_gender="male")
+        edge_calls = []
+        def _fake_km_edge(txt, **kw):
+            edge_calls.append((txt, kw.get("voice")))
+            return b"ID3\x03\x00" + (b"\x55" * 3000)
+
+        sent_msgs.clear()
+        sent_audios.clear()
+        with patch.object(_vs_mod, "text_to_speech", side_effect=_fake_km_edge):
+            bot.handle_update({
+                "message": {"chat": {"id": 55003}, "message_id": 150, "text": "/say សួស្តីអ្នកទាំងអស់គ្នា"}
+            })
+        assert edge_calls and edge_calls[-1][1] == "km-KH-PisethNeural", edge_calls
+        assert any("សម្រាប់ភាសាខ្មែរ" in m[1] and "១០០%" in m[1] for m in sent_msgs), sent_msgs
+        assert len(sent_audios) == 1 and sent_audios[0][2]["filename"] == "cloned.mp3"
+        assert sent_audios[0][2]["duration"] >= 1
+
+        # Female voice sample -> uses km-KH-SreymomNeural
+        edge_calls.clear()
+        sent_audios.clear()
+        with patch.object(_vs_mod, "text_to_speech", side_effect=_fake_km_edge):
+            bot.handle_update({
+                "message": {"chat": {"id": 55002}, "message_id": 151, "text": "/clone ជម្រាបសួរកម្ពុជា"}
+            })
+        assert edge_calls and edge_calls[-1][1] == "km-KH-SreymomNeural", edge_calls
+        assert len(sent_audios) == 1
 
         # 6. Verify Queue Full / Timeout fallback message encourages retry or ELEVENLABS_API_KEY
         sent_msgs.clear()
         with patch.dict(os.environ, {"ELEVENLABS_API_KEY": ""}, clear=False), \
+             patch("voice_clone_service.analyze_voice_sample_with_gemini", return_value={"speaker_gender": "female", "ref_text": "Test ref"}), \
              patch("requests.post", side_effect=RuntimeError("Queue full")), \
              patch("requests.get", side_effect=RuntimeError("Queue full")):
             bot.handle_update({
@@ -3170,6 +3220,7 @@ def test_voice_cloning_tts():
         container_b_path = os.path.join(tmpdir, "container_b.json")
 
         with patch.dict(os.environ, upstash_env, clear=False), \
+             patch("voice_clone_service.analyze_voice_sample_with_gemini", return_value={"speaker_gender": "female", "ref_text": "Lina sample"}), \
              patch("requests.post", side_effect=_fake_redis_post), \
              patch("requests.get", side_effect=_fake_redis_get):
             # Request 1 hits Container A: `/setvoice សំឡេងលីណា` (no reply)
@@ -3286,12 +3337,12 @@ def test_voice_cloning_tts():
         ttl_store.set_pending_voice(77002, "ExpiredVoice", ttl_sec=-5)
         assert ttl_store.pop_pending_voice(77002) is None
 
-        # 9. Verify gradio_client + `/tmp/ref_voice.ogg` (.oga -> .ogg) + HF_TOKEN + Multi-Space Auto-Fallback
+        # 9. Verify gradio_client + `/tmp/ref_voice.ogg` (.oga -> .ogg) + HF_TOKEN + Chatterbox #1 + Gemini F5 ref_text
         assert voice_clone_service.DEFAULT_FREE_CLONE_SPACES == [
-            "SWivid/F5-TTS",
-            "mrfakename/E2-F5-TTS",
-            "tonyassi/voice-clone",
             "ResembleAI/Chatterbox",
+            "SWivid/F5-TTS",
+            "tonyassi/voice-clone",
+            "mrfakename/E2-F5-TTS",
         ]
         import gradio_client as _gc_mod
         vc_store.save_voice(55009, "OgaSampleVoice", "tg_oga_fid", mime_type="audio/ogg", filename="voice_note.oga")
@@ -3302,7 +3353,7 @@ def test_voice_cloning_tts():
 
         out_wav_path = os.path.join(tmpdir, "gradio_res_out.wav")
         with open(out_wav_path, "wb") as wf:
-            wf.write(b"RIFF\x24\x08\x00\x00WAVEfmt " + (b"\x07" * 900))
+            wf.write(valid_wav_2s)
 
         def _fake_handle_file(fp):
             uploaded_files.append(fp)
@@ -3325,46 +3376,84 @@ def test_voice_cloning_tts():
                 return c
             return _fake_client
 
+        # 9a. Priority #1: ResembleAI/Chatterbox succeeds directly with exaggeration=0.5, cfgw=0.5 & exact duration
         sent_audios.clear()
         sent_voices.clear()
         sent_msgs.clear()
         with patch.dict(os.environ, {"ELEVENLABS_API_KEY": "", "VOICE_CLONE_SPACE_URL": "", "HF_TOKEN": "hf_test_tok_999"}, clear=False), \
-             patch.object(_gc_mod, "Client", side_effect=_make_client_factory("tonyassi/voice-clone")), \
+             patch.object(_gc_mod, "Client", side_effect=_make_client_factory("ResembleAI/Chatterbox")), \
              patch.object(_gc_mod, "handle_file", side_effect=_fake_handle_file):
             bot.handle_update({
                 "message": {"chat": {"id": 55009}, "message_id": 30, "text": "/say I want to go to school"}
             })
 
-        assert tried_spaces == ["SWivid/F5-TTS", "mrfakename/E2-F5-TTS", "tonyassi/voice-clone"], tried_spaces
+        assert tried_spaces == ["ResembleAI/Chatterbox"], tried_spaces
         assert all(tok == "hf_test_tok_999" for tok in client_tokens), client_tokens
-        assert predict_calls and predict_calls[0][1]["api_name"] == "/clone"
-        assert predict_calls[0][1]["text"] == "I want to go to school"
+        assert predict_calls and predict_calls[0][1]["api_name"] == "/generate_tts_audio"
+        assert predict_calls[0][1]["exaggeration_input"] == 0.5
+        assert predict_calls[0][1]["cfgw_input"] == 0.5
+        assert predict_calls[0][1]["text_input"] == "I want to go to school"
         assert len(sent_audios) == 1 and sent_audios[0][1].startswith(b"RIFF")
+        assert sent_audios[0][2]["duration"] == 2
         assert all(not os.path.exists(p) for p in uploaded_files), "Temp ref_voice.ogg must be cleaned up"
 
-        # Also test Space #4 (`ResembleAI/Chatterbox`) fallback when first 3 fail (recreate output file since cleanup removes temp)
+        # 9b. When Chatterbox is busy, fallback to SWivid/F5-TTS MUST transcribe non-empty `ref_text` via gemini-2.5-flash!
         with open(out_wav_path, "wb") as wf2:
-            wf2.write(b"RIFF\x24\x08\x00\x00WAVEfmt " + (b"\x08" * 900))
+            wf2.write(valid_wav_2s)
         tried_spaces.clear()
         predict_calls.clear()
         sent_audios.clear()
         with patch.dict(os.environ, {"ELEVENLABS_API_KEY": "", "VOICE_CLONE_SPACE_URL": "", "HF_TOKEN": "hf_test_tok_999"}, clear=False), \
-             patch.object(_gc_mod, "Client", side_effect=_make_client_factory("ResembleAI/Chatterbox")), \
+             patch("voice_clone_service.analyze_voice_sample_with_gemini", return_value={"speaker_gender": "male", "ref_text": "My transcribed sample"}), \
+             patch.object(_gc_mod, "Client", side_effect=_make_client_factory("SWivid/F5-TTS")), \
              patch.object(_gc_mod, "handle_file", side_effect=_fake_handle_file):
             bot.handle_update({
-                "message": {"chat": {"id": 55009}, "message_id": 31, "text": "/say Hello Chatterbox!"}
+                "message": {"chat": {"id": 55009}, "message_id": 31, "text": "/say Hello F5 TTS!"}
             })
-        assert tried_spaces == [
-            "SWivid/F5-TTS",
-            "mrfakename/E2-F5-TTS",
-            "tonyassi/voice-clone",
-            "ResembleAI/Chatterbox",
-        ], tried_spaces
-        assert predict_calls and predict_calls[0][1]["api_name"] == "/generate_tts_audio"
-        assert predict_calls[0][1]["text_input"] == "Hello Chatterbox!"
-        assert len(sent_audios) == 1 and sent_audios[0][1].startswith(b"RIFF")
+        assert tried_spaces == ["ResembleAI/Chatterbox", "SWivid/F5-TTS"], tried_spaces
+        assert predict_calls and predict_calls[0][1]["ref_text"] == "My transcribed sample"
+        assert predict_calls[0][1]["gen_text"] == "Hello F5 TTS!"
+        assert len(sent_audios) == 1 and sent_audios[0][2]["duration"] == 2
 
-    print("✓ Voice Cloning TTS (/setvoice, /voices, /say, /clone, ElevenLabs, Free Zero-Shot Space & UTF-8) passed.")
+        # 9c. Fallback to Space #3 (`tonyassi/voice-clone`) & Space #4 (`mrfakename/E2-F5-TTS`) + >2KB tiny-file rejection
+        with open(out_wav_path, "wb") as wf3:
+            wf3.write(valid_wav_2s)
+        tried_spaces.clear()
+        predict_calls.clear()
+        sent_audios.clear()
+        with patch.dict(os.environ, {"ELEVENLABS_API_KEY": "", "VOICE_CLONE_SPACE_URL": "", "HF_TOKEN": "hf_test_tok_999"}, clear=False), \
+             patch.object(_gc_mod, "Client", side_effect=_make_client_factory("tonyassi/voice-clone")), \
+             patch.object(_gc_mod, "handle_file", side_effect=_fake_handle_file):
+            bot.handle_update({
+                "message": {"chat": {"id": 55009}, "message_id": 32, "text": "/say Fallback to Tonyassi"}
+            })
+        assert tried_spaces == ["ResembleAI/Chatterbox", "SWivid/F5-TTS", "tonyassi/voice-clone"], tried_spaces
+        assert predict_calls and predict_calls[0][1]["api_name"] == "/clone"
+        assert len(sent_audios) == 1
+
+        tiny_bad = os.path.join(tmpdir, "tiny.wav")
+        with open(tiny_bad, "wb") as twf:
+            twf.write(b"RIFF\x24\x00\x00\x00WAVE" + (b"\x00" * 100))
+        read_tiny, _ = voice_clone_service._read_gradio_result_bytes(tiny_bad)
+        assert read_tiny is None, "Files <= 2KB must be rejected so 00:00 silent clips trigger fallback"
+
+        # 10. Verify real Gemini 2.5 Flash audio analyzer payload & JSON parsing + WAV duration calculation
+        gem_posts = []
+        def _fake_gem_audio(url, **kw):
+            gem_posts.append((url, kw))
+            r = MagicMock(status_code=200)
+            r.json.return_value = {"candidates": [{"content": {"parts": [{"text": '{"speaker_gender":"male","ref_text":"Hello world from sample"}'}]}}]}
+            return r
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "gem_test_key"}, clear=False), \
+             patch("requests.post", side_effect=_fake_gem_audio):
+            analyzed = voice_clone_service.analyze_voice_sample_with_gemini(valid_wav_2s, filename="clip.wav", mime_type="audio/wav")
+        assert analyzed == {"speaker_gender": "male", "ref_text": "Hello world from sample"}, analyzed
+        assert "gemini-2.5-flash" in gem_posts[0][0]
+        assert gem_posts[0][1]["json"]["generationConfig"]["thinkingConfig"]["thinkingBudget"] == 0
+        assert voice_clone_service.extract_audio_duration_seconds(valid_wav_2s) == 2
+
+    print("✓ Voice Cloning TTS (/setvoice, /voices, /say, /clone, ElevenLabs, Chatterbox/F5, Khmer Edge-TTS & Duration) passed.")
 
 
 if __name__ == "__main__":

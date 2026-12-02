@@ -68,6 +68,9 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "build_health_analysis_prompt": ("health_service", "build_health_analysis_prompt"),
     "VoiceCloneStore": ("voice_clone_service", "VoiceCloneStore"),
     "has_pending_voice_fast": ("voice_clone_service", "has_pending_voice_fast"),
+    "analyze_voice_sample_with_gemini": ("voice_clone_service", "analyze_voice_sample_with_gemini"),
+    "extract_audio_duration_seconds": ("voice_clone_service", "extract_audio_duration_seconds"),
+    "maybe_transcode_to_ogg_opus": ("voice_clone_service", "maybe_transcode_to_ogg_opus"),
     "register_voice_elevenlabs": ("voice_clone_service", "register_voice_elevenlabs"),
     "synthesize_cloned_voice": ("voice_clone_service", "synthesize_cloned_voice"),
 }
@@ -330,15 +333,18 @@ class TelegramBot:
         caption: Optional[str] = None,
         reply_to_message_id: Optional[int] = None,
         filename: str = "voice.mp3",
-        mime_type: str = "audio/mpeg"
+        mime_type: str = "audio/mpeg",
+        duration: Optional[int] = None
     ) -> bool:
         """Sends an audio file as a playable voice message via sendVoice."""
         try:
-            data = {"chat_id": chat_id}
+            data: Dict[str, Any] = {"chat_id": chat_id}
             if caption:
                 data["caption"] = _clean_text(caption, respect_thai=True)[:1024]
             if reply_to_message_id:
                 data["reply_to_message_id"] = reply_to_message_id
+            if duration and int(duration) > 0:
+                data["duration"] = int(duration)
 
             files = {
                 "voice": (filename or "voice.mp3", voice_bytes, mime_type or "audio/mpeg")
@@ -366,9 +372,11 @@ class TelegramBot:
         mime_type: str = "audio/wav",
         caption: Optional[str] = None,
         reply_to_message_id: Optional[int] = None,
-        title: Optional[str] = None
+        title: Optional[str] = None,
+        duration: Optional[int] = None,
+        performer: Optional[str] = None
     ) -> bool:
-        """Sends a playable audio file (WAV/MP3/OGG) to Telegram chat via sendAudio."""
+        """Sends a playable audio file (WAV/MP3/OGG) with duration & title metadata via sendAudio."""
         try:
             data: Dict[str, Any] = {"chat_id": chat_id}
             if caption:
@@ -377,6 +385,10 @@ class TelegramBot:
                 data["reply_to_message_id"] = reply_to_message_id
             if title:
                 data["title"] = _clean_text(title, respect_thai=True)[:100]
+            if performer:
+                data["performer"] = _clean_text(performer, respect_thai=True)[:64]
+            if duration and int(duration) > 0:
+                data["duration"] = int(duration)
 
             files = {
                 "audio": (filename or "cloned.wav", audio_bytes, mime_type or "audio/wav")
@@ -1835,8 +1847,24 @@ class TelegramBot:
         el_key = (os.environ.get("ELEVENLABS_API_KEY") or "").strip()
         el_voice_id = ""
         el_note = ""
+        speaker_gender = ""
+        ref_text = ""
+
+        sample_bytes = self.get_file_bytes(file_id)
+        if sample_bytes:
+            # Analyze sample gender (for Khmer Edge-TTS matching) + verbatim ref_text (for F5-TTS)
+            try:
+                sample_meta = _lazy("analyze_voice_sample_with_gemini")(
+                    sample_bytes,
+                    filename=filename,
+                    mime_type=mime_type,
+                )
+                speaker_gender = (sample_meta.get("speaker_gender") or "").strip().lower()
+                ref_text = (sample_meta.get("ref_text") or "").strip()
+            except Exception:
+                pass
+
         if el_key:
-            sample_bytes = self.get_file_bytes(file_id)
             if sample_bytes:
                 el_vid, el_err = _lazy("register_voice_elevenlabs")(
                     voice_name=clean_name,
@@ -1851,7 +1879,13 @@ class TelegramBot:
                 elif el_err:
                     el_note = "\nℹ️ <i>បានរក្សាទុកជា Telegram Sample (ElevenLabs បណ្ដោះអាសន្នរវល់)</i>"
         else:
-            el_note = "\n🌐 <b>របៀបប្រើប្រាស់៖</b> Free Zero-Shot Cloud (ឬដាក់ <code>ELEVENLABS_API_KEY</code>)"
+            el_note = "\n🌐 <b>របៀបប្រើប្រាស់៖</b> Chatterbox / F5-TTS Free Cloud (ឬដាក់ <code>ELEVENLABS_API_KEY</code>)"
+
+        gender_note = ""
+        if speaker_gender == "male":
+            gender_note = "\n👤 <b>ភេទសំឡេងគំរូ៖</b> ប្រុស (ស្វ័យប្រវត្តិ)"
+        elif speaker_gender == "female":
+            gender_note = "\n👩 <b>ភេទសំឡេងគំរូ៖</b> ស្រី (ស្វ័យប្រវត្តិ)"
 
         dur_note = ""
         if duration and duration < 4:
@@ -1865,6 +1899,8 @@ class TelegramBot:
             filename=filename,
             duration=duration,
             elevenlabs_voice_id=el_voice_id,
+            speaker_gender=speaker_gender,
+            ref_text=ref_text,
         )
 
         self.send_message(
@@ -1872,7 +1908,7 @@ class TelegramBot:
             (
                 f"🎙️ <b>បានរក្សាទុកសំឡេងគំរូ «{html.escape(clean_name)}» និងដាក់ឱ្យប្រើភ្លាមៗ!</b>\n"
                 f"🆔 <b>File ID:</b> <code>{html.escape(file_id[:28])}...</code>"
-                f"{el_note}{dur_note}\n\n"
+                f"{gender_note}{el_note}{dur_note}\n\n"
                 f"👉 <i>សាកល្បងឥឡូវ៖</i> <code>/say Hello everyone, how are you today?</code>\n"
                 f"📋 <i>មើលបញ្ជីសំឡេងទាំងអស់៖</i> /voices"
             ),
@@ -2016,41 +2052,63 @@ class TelegramBot:
             store=self.voice_clone_store,
         )
 
-        # Polite warning when user enters Khmer text in Free Zero-Shot Space mode
-        if res.get("khmer_warning"):
+        # Short Khmer notice when user inputs Khmer script (high-clarity Khmer Edge-TTS or info)
+        khmer_notice = res.get("khmer_notice") or (
+            "🇰🇭 សម្រាប់ភាសាខ្មែរ ប្រព័ន្ធប្រើសំឡេងខ្មែរស្តង់ដារច្បាស់ ១០០% "
+            "(ឯការ Clone សំឡេងដើម ដំណើរការច្បាស់សម្រាប់ភាសាអង់គ្លេស និងភាសាបរទេស)"
+            if res.get("khmer_warning")
+            else ""
+        )
+        if khmer_notice:
             self.send_message(
                 chat_id,
-                "⚠️ <i>ប្រព័ន្ធ Clone សំឡេងឥតគិតថ្លៃបច្ចុប្បន្នអានច្បាស់តែភាសាបរទេស (អង់គ្លេស, ចិន, ជប៉ុន, កូរ៉េ...) ប៉ុណ្ណោះ "
-                "ចំពោះអក្សរខ្មែរអាចបញ្ចេញសំឡេងមិនទាន់ច្បាស់ ១០០% ទេ</i>",
+                f"<i>{html.escape(khmer_notice)}</i>",
                 reply_to_message_id=message_id,
                 parse_mode="HTML",
             )
 
-        if not res.get("success") or not res.get("audio_bytes"):
+        if not res.get("success") or not res.get("audio_bytes") or len(res["audio_bytes"]) <= 2048:
             self.send_message(
                 chat_id,
-                res.get("error") or "❌ មិនអាចបង្កើតសំឡេង Clone បានទេ សូមសាកល្បងម្ដងទៀត។",
+                res.get("error") or "❌ មិនអាចបង្កើតសំឡេង Clone បានទេ (ឯកសារសំឡេងមិនពេញលេញ) សូមសាកល្បងម្ដងទៀត។",
                 reply_to_message_id=message_id,
                 parse_mode="HTML",
             )
             return
 
         audio_bytes = res["audio_bytes"]
-        fname = res.get("filename") or "cloned.ogg"
-        mtype = res.get("mime_type") or "audio/ogg"
-        cap = f"🎙️ {active_voice.get('voice_name', 'Cloned Voice')} • {res.get('engine', '')}"[:200]
+        fname = res.get("filename") or "cloned.wav"
+        mtype = res.get("mime_type") or "audio/wav"
+        voice_label = active_voice.get("voice_name") or "Cloned Voice"
+        cap = f"🎙️ {voice_label} • {res.get('engine', '')}"[:200]
+        dur_sec = max(1, int(_lazy("extract_audio_duration_seconds")(audio_bytes) or 1))
+        track_title = f"{voice_label} - {spoken_text[:45]}".strip(" -")[:100]
 
-        # Try sendVoice (for playable Telegram voice note), fall back cleanly to sendAudio
+        # Convert to true OGG Opus if ffmpeg/imageio-ffmpeg is present, otherwise use sendAudio (.mp3/.wav) with exact duration
         sent = False
-        if fname.endswith((".ogg", ".mp3")):
+        ogg_opus = _lazy("maybe_transcode_to_ogg_opus")(audio_bytes, fname)
+        if ogg_opus:
+            ogg_dur = max(1, int(_lazy("extract_audio_duration_seconds")(ogg_opus) or dur_sec))
+            sent = self.send_voice(
+                chat_id,
+                ogg_opus,
+                caption=cap,
+                reply_to_message_id=message_id,
+                filename="cloned.ogg",
+                mime_type="audio/ogg",
+                duration=ogg_dur,
+            )
+        elif audio_bytes.startswith(b"OggS") and b"OpusHead" in audio_bytes[:96]:
             sent = self.send_voice(
                 chat_id,
                 audio_bytes,
                 caption=cap,
                 reply_to_message_id=message_id,
-                filename=fname,
-                mime_type=mtype,
+                filename="cloned.ogg",
+                mime_type="audio/ogg",
+                duration=dur_sec,
             )
+
         if not sent:
             sent = self.send_audio(
                 chat_id,
@@ -2059,7 +2117,9 @@ class TelegramBot:
                 mime_type=mtype,
                 caption=cap,
                 reply_to_message_id=message_id,
-                title=active_voice.get("voice_name") or "Cloned Voice",
+                title=track_title,
+                duration=dur_sec,
+                performer=voice_label,
             )
         if not sent:
             self.send_voice(
@@ -2069,6 +2129,7 @@ class TelegramBot:
                 reply_to_message_id=message_id,
                 filename=fname,
                 mime_type=mtype,
+                duration=dur_sec,
             )
 
     def _register_proactive_chat_nonblocking(

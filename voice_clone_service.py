@@ -19,21 +19,32 @@ Supports:
 
 import os
 import re
+import io
 import json
 import time
 import uuid
+import wave
+import shutil
+import struct
+import base64
 import inspect
 import tempfile
+import subprocess
 import requests
 from typing import Dict, Any, List, Optional, Tuple
 
 ELEVENLABS_API_BASE = "https://api.elevenlabs.io/v1"
+MIN_VALID_AUDIO_BYTES = 2048  # Must exceed 2KB to avoid empty/corrupt 00:00 clips
 DEFAULT_FREE_CLONE_SPACES = [
-    "SWivid/F5-TTS",
-    "mrfakename/E2-F5-TTS",
-    "tonyassi/voice-clone",
     "ResembleAI/Chatterbox",
+    "SWivid/F5-TTS",
+    "tonyassi/voice-clone",
+    "mrfakename/E2-F5-TTS",
 ]
+KHMER_CLONE_NOTICE = (
+    "🇰🇭 សម្រាប់ភាសាខ្មែរ ប្រព័ន្ធប្រើសំឡេងខ្មែរស្តង់ដារច្បាស់ ១០០% "
+    "(ឯការ Clone សំឡេងដើម ដំណើរការច្បាស់សម្រាប់ភាសាអង់គ្លេស និងភាសាបរទេស)"
+)
 
 # In-memory TTL & Pending Name Cache
 VOICE_CLONE_CACHE_TTL_SEC = 1800
@@ -55,11 +66,235 @@ def _detect_audio_ext_and_mime(audio_bytes: bytes, fallback_name: str = "voice.o
         return "cloned.wav", "audio/wav"
     if audio_bytes.startswith(b"OggS"):
         return "cloned.ogg", "audio/ogg"
-    if audio_bytes.startswith(b"ID3") or audio_bytes[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2"):
+    if audio_bytes.startswith(b"fLaC"):
+        return "cloned.flac", "audio/flac"
+    if audio_bytes.startswith(b"ID3") or (len(audio_bytes) >= 2 and audio_bytes[0] == 0xFF and (audio_bytes[1] & 0xE0) == 0xE0):
         return "cloned.mp3", "audio/mpeg"
     if len(audio_bytes) >= 12 and audio_bytes[4:8] == b"ftyp":
         return "cloned.m4a", "audio/mp4"
     return fallback_name, fallback_mime
+
+
+def _repair_wav_header(audio_bytes: bytes) -> bytes:
+    """Repairs streaming WAV placeholder chunk sizes (0xFFFFFFFF) so Telegram reads exact duration."""
+    if not (audio_bytes and len(audio_bytes) > 44 and audio_bytes.startswith(b"RIFF") and audio_bytes[8:12] == b"WAVE"):
+        return audio_bytes
+    try:
+        riff_sz = struct.unpack_from("<I", audio_bytes, 4)[0]
+        if riff_sz == 0xFFFFFFFF or riff_sz == 0 or riff_sz > len(audio_bytes):
+            buf = bytearray(audio_bytes)
+            struct.pack_into("<I", buf, 4, len(buf) - 8)
+            idx = buf.find(b"data", 12, 128)
+            if idx != -1 and idx + 8 <= len(buf):
+                data_sz = struct.unpack_from("<I", buf, idx + 4)[0]
+                if data_sz == 0xFFFFFFFF or data_sz == 0 or idx + 8 + data_sz > len(buf):
+                    struct.pack_into("<I", buf, idx + 4, len(buf) - (idx + 8))
+            return bytes(buf)
+    except Exception:
+        pass
+    return audio_bytes
+
+
+def extract_audio_duration_seconds(audio_bytes: bytes) -> int:
+    """Computes integer playback duration in seconds for WAV/OGG/MP3 so Telegram never displays 00:00."""
+    if not audio_bytes or len(audio_bytes) < 64:
+        return 0
+    try:
+        if audio_bytes.startswith(b"RIFF") and audio_bytes[8:12] == b"WAVE":
+            fixed = _repair_wav_header(audio_bytes)
+            with wave.open(io.BytesIO(fixed), "rb") as wf:
+                fr = wf.getframerate()
+                nf = wf.getnframes()
+                if fr > 0 and nf > 0:
+                    return max(1, int(round(nf / float(fr))))
+        if audio_bytes.startswith(b"OggS"):
+            # Scan backwards for last Ogg page absolute granule position (Opus uses 48kHz clock)
+            pos = audio_bytes.rfind(b"OggS")
+            while pos >= 0:
+                if pos + 14 <= len(audio_bytes):
+                    granule = struct.unpack_from("<q", audio_bytes, pos + 6)[0]
+                    if granule > 0 and (b"OpusHead" in audio_bytes[:96] or granule > 4800):
+                        return max(1, int(round(granule / 48000.0)))
+                if pos == 0:
+                    break
+                pos = audio_bytes.rfind(b"OggS", 0, pos)
+            return max(1, int(round(len(audio_bytes) / 6000.0)))
+        if audio_bytes.startswith(b"ID3") or (len(audio_bytes) >= 2 and audio_bytes[0] == 0xFF and (audio_bytes[1] & 0xE0) == 0xE0):
+            offset = 0
+            if audio_bytes.startswith(b"ID3") and len(audio_bytes) >= 10:
+                sz = (
+                    ((audio_bytes[6] & 0x7F) << 21)
+                    | ((audio_bytes[7] & 0x7F) << 14)
+                    | ((audio_bytes[8] & 0x7F) << 7)
+                    | (audio_bytes[9] & 0x7F)
+                )
+                offset = min(len(audio_bytes), 10 + sz)
+            frame_pos = audio_bytes.find(b"\xff", offset)
+            kbps = 64
+            if frame_pos != -1 and frame_pos + 3 < len(audio_bytes) and (audio_bytes[frame_pos + 1] & 0xE0) == 0xE0:
+                ver_bits = (audio_bytes[frame_pos + 1] >> 3) & 0x03
+                br_idx = (audio_bytes[frame_pos + 2] >> 4) & 0x0F
+                mpeg1_l3 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0]
+                mpeg2_l3 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0]
+                table = mpeg1_l3 if ver_bits == 3 else mpeg2_l3
+                if 0 < br_idx < len(table) and table[br_idx] > 0:
+                    kbps = table[br_idx]
+            payload_bytes = max(1, len(audio_bytes) - offset)
+            return max(1, int(round((payload_bytes * 8.0) / (kbps * 1000.0))))
+    except Exception:
+        pass
+    return max(1, int(round(len(audio_bytes) / 16000.0)))
+
+
+def maybe_transcode_to_ogg_opus(audio_bytes: bytes, src_filename: str = "cloned.wav") -> Optional[bytes]:
+    """
+    Optionally transcodes WAV/MP3/FLAC into Telegram-native OGG Opus using `imageio-ffmpeg` or `ffmpeg`
+    when available in the runtime environment. Returns None cleanly if no ffmpeg binary is installed.
+    """
+    if not audio_bytes or len(audio_bytes) <= MIN_VALID_AUDIO_BYTES:
+        return None
+    if audio_bytes.startswith(b"OggS") and b"OpusHead" in audio_bytes[:96]:
+        return audio_bytes
+
+    ffmpeg_exe = shutil.which("ffmpeg")
+    if not ffmpeg_exe:
+        try:
+            import imageio_ffmpeg  # type: ignore
+            ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            ffmpeg_exe = None
+    if not ffmpeg_exe:
+        return None
+
+    tmp_dir = "/tmp" if os.path.isdir("/tmp") else tempfile.gettempdir()
+    uid = uuid.uuid4().hex[:8]
+    ext = os.path.splitext(src_filename or "")[1].lower() or ".wav"
+    in_path = os.path.join(tmp_dir, f"vc_in_{uid}{ext}")
+    out_path = os.path.join(tmp_dir, f"vc_out_{uid}.ogg")
+    try:
+        with open(in_path, "wb") as f:
+            f.write(audio_bytes)
+        proc = subprocess.run(
+            [ffmpeg_exe, "-y", "-i", in_path, "-vn", "-c:a", "libopus", "-b:a", "64k", "-vbr", "on", "-f", "ogg", out_path],
+            capture_output=True,
+            timeout=15,
+        )
+        if proc.returncode == 0 and os.path.isfile(out_path):
+            with open(out_path, "rb") as out_f:
+                ogg_data = out_f.read()
+            if ogg_data.startswith(b"OggS") and len(ogg_data) > MIN_VALID_AUDIO_BYTES:
+                return ogg_data
+    except Exception as e:
+        print(f"[VoiceClone OGG Transcode Warning] {e}")
+    finally:
+        for p in (in_path, out_path):
+            if os.path.isfile(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+    return None
+
+
+def analyze_voice_sample_with_gemini(
+    audio_bytes: bytes,
+    filename: str = "voice.ogg",
+    mime_type: str = "audio/ogg"
+) -> Dict[str, str]:
+    """
+    Uses `gemini-2.5-flash` (with thinking disabled for ultra-fast latency) to detect:
+    - `speaker_gender`: "male" or "female" (for gender-matched Khmer Edge-TTS fallback)
+    - `ref_text`: verbatim transcript of the voice sample (for F5-TTS / E2-F5-TTS accuracy)
+    """
+    empty = {"speaker_gender": "", "ref_text": ""}
+    if not audio_bytes:
+        return empty
+
+    try:
+        from gemini_solver import get_gemini_api_keys
+        keys = get_gemini_api_keys()
+    except Exception:
+        keys = [k for k in (os.environ.get("GEMINI_API_KEY") or "").split(",") if k.strip()]
+
+    if not keys:
+        return empty
+
+    _, det_mime = _detect_audio_ext_and_mime(audio_bytes, fallback_name=filename, fallback_mime=mime_type)
+    if det_mime == "audio/mpeg":
+        gemini_mime = "audio/mp3"
+    elif det_mime in ("audio/ogg", "audio/wav", "audio/flac", "audio/aac", "audio/mp4", "audio/mp3"):
+        gemini_mime = det_mime
+    else:
+        gemini_mime = "audio/ogg"
+
+    prompt = (
+        "Listen carefully to this voice sample audio and return ONLY strict JSON:\n"
+        '{"speaker_gender": "male" or "female", "ref_text": "<exact verbatim spoken words>"}\n'
+        "Rules:\n"
+        "1. Detect the speaker's vocal gender accurately ('male' or 'female').\n"
+        "2. Transcribe EVERY spoken word in `ref_text` accurately verbatim in its original language "
+        "(no translation, no commentary).\n"
+        "3. Output strict JSON only."
+    )
+    audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
+    models = ["gemini-2.5-flash", "gemini-3.5-flash", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"]
+
+    for mdl in models:
+        gen_cfg: Dict[str, Any] = {
+            "temperature": 0.1,
+            "responseMimeType": "application/json",
+        }
+        if "2.5" in mdl:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        payload = {
+            "contents": [{
+                "parts": [
+                    {"inlineData": {"mimeType": gemini_mime, "data": audio_b64}},
+                    {"text": prompt},
+                ]
+            }],
+            "generationConfig": gen_cfg,
+        }
+
+        for api_key in keys[:3]:
+            try:
+                resp = requests.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent?key={api_key}",
+                    headers={"Content-Type": "application/json; charset=utf-8"},
+                    json=payload,
+                    timeout=10.0,
+                )
+                if resp.status_code == 200:
+                    cands = resp.json().get("candidates") or []
+                    parts = cands[0].get("content", {}).get("parts") or [] if cands else []
+                    raw = "\n".join(p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text") and not p.get("thought")).strip()
+                    if not raw:
+                        continue
+                    cleaned = re.sub(r'^```(?:json)?\s*|\s*```$', '', raw, flags=re.IGNORECASE).strip()
+                    parsed = None
+                    try:
+                        parsed = json.loads(cleaned)
+                    except Exception:
+                        m_obj = re.search(r'\{.*\}', cleaned, re.DOTALL)
+                        if m_obj:
+                            parsed = json.loads(m_obj.group(0))
+                    if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+                        parsed = parsed[0]
+                    if isinstance(parsed, dict):
+                        g_raw = str(parsed.get("speaker_gender") or "").strip().lower()
+                        gender = "male" if "male" in g_raw and "female" not in g_raw else ("female" if "female" in g_raw else "")
+                        r_txt = str(parsed.get("ref_text") or "").strip()[:400]
+                        if gender or r_txt:
+                            return {"speaker_gender": gender, "ref_text": r_txt}
+                elif resp.status_code in (400, 403, 404, 429, 500, 503):
+                    if resp.status_code in (400, 404):
+                        break  # Move to next model immediately
+                    continue
+            except Exception as e:
+                print(f"[VoiceClone Sample Analysis Warning ({mdl})] {e}")
+                continue
+
+    return empty
 
 
 def contains_khmer_script(text: str) -> bool:
@@ -648,7 +883,9 @@ class VoiceCloneStore:
         mime_type: str = "audio/ogg",
         filename: str = "voice.ogg",
         duration: int = 0,
-        elevenlabs_voice_id: str = ""
+        elevenlabs_voice_id: str = "",
+        speaker_gender: str = "",
+        ref_text: str = ""
     ) -> Dict[str, Any]:
         """Saves or replaces a voice profile and sets it as active_voice immediately."""
         # Clear any lingering pending_setvoice state (e.g. if user replied /setvoice to an audio)
@@ -666,9 +903,10 @@ class VoiceCloneStore:
             (i for i, v in enumerate(voices) if (v.get("voice_name") or "").strip().lower() == clean_name.lower()),
             None,
         )
+        prev = voices[existing_idx] if existing_idx is not None else {}
         short_id = (
-            voices[existing_idx].get("voice_id")
-            if existing_idx is not None and voices[existing_idx].get("voice_id")
+            prev.get("voice_id")
+            if existing_idx is not None and prev.get("voice_id")
             else uuid.uuid4().hex[:8]
         )
 
@@ -680,6 +918,8 @@ class VoiceCloneStore:
             "filename": filename or "voice.ogg",
             "duration": int(duration or 0),
             "elevenlabs_voice_id": elevenlabs_voice_id or "",
+            "speaker_gender": (speaker_gender or "").strip().lower(),
+            "ref_text": (ref_text or "").strip()[:400],
             "created_at": time.time(),
         }
         if existing_idx is not None:
@@ -692,6 +932,29 @@ class VoiceCloneStore:
         prof["pending_voice_name"] = ""
         saved_prof = self._save_profile(chat_id, prof)
         return saved_prof
+
+    def update_voice_metadata(
+        self,
+        chat_id: int,
+        voice_name: str,
+        speaker_gender: str = "",
+        ref_text: str = ""
+    ) -> None:
+        """Persists Gemini-analyzed speaker_gender and ref_text onto an existing voice profile."""
+        if not (speaker_gender or ref_text):
+            return
+        prof = self.get_profile(chat_id)
+        changed = False
+        for v in prof.get("voices") or []:
+            if (v.get("voice_name") or "").strip().lower() == voice_name.strip().lower():
+                if speaker_gender and v.get("speaker_gender") != speaker_gender:
+                    v["speaker_gender"] = speaker_gender
+                    changed = True
+                if ref_text and v.get("ref_text") != ref_text:
+                    v["ref_text"] = ref_text[:400]
+                    changed = True
+        if changed:
+            self._save_profile(chat_id, prof)
 
     def update_elevenlabs_id(self, chat_id: int, voice_name: str, elevenlabs_voice_id: str) -> None:
         if not elevenlabs_voice_id:
@@ -815,7 +1078,7 @@ def synthesize_elevenlabs_tts(
             },
             timeout=25.0,
         )
-        if resp.status_code == 200 and resp.content and len(resp.content) > 500:
+        if resp.status_code == 200 and resp.content and len(resp.content) > MIN_VALID_AUDIO_BYTES:
             return resp.content, ""
         return None, f"HTTP {resp.status_code}: {resp.text[:180]}"
     except Exception as e:
@@ -930,7 +1193,7 @@ def _create_gradio_client(client_cls: Any, space_src: str, hf_token: Optional[st
 
 
 def _read_gradio_result_bytes(result: Any, space_src: str = "") -> Tuple[Optional[bytes], List[str]]:
-    """Extracts audio bytes from a `gradio_client` output (str path, tuple/list, or dict) & tracks temp paths."""
+    """Extracts audio bytes (> 2KB) from a `gradio_client` output (str path, tuple/list, or dict) & tracks temp paths."""
     temp_files: List[str] = []
 
     def _walk(item: Any) -> Optional[bytes]:
@@ -946,27 +1209,27 @@ def _read_gradio_result_bytes(result: Any, space_src: str = "") -> Tuple[Optiona
                 temp_files.append(p)
                 with open(p, "rb") as f:
                     data = f.read()
-                if len(data) > 500:
-                    return data
+                if len(data) > MIN_VALID_AUDIO_BYTES:
+                    return _repair_wav_header(data)
             u = item.get("url")
             if u and isinstance(u, str):
                 full_u = u if u.startswith("http") else (f"{space_src.rstrip('/')}{u}" if space_src.startswith("http") else "")
                 if full_u:
                     dl = requests.get(full_u, timeout=18.0)
-                    if dl.status_code == 200 and dl.content and len(dl.content) > 500:
-                        return dl.content
+                    if dl.status_code == 200 and dl.content and len(dl.content) > MIN_VALID_AUDIO_BYTES:
+                        return _repair_wav_header(dl.content)
             return None
         if isinstance(item, str):
             if os.path.isfile(item):
                 temp_files.append(item)
                 with open(item, "rb") as f:
                     data = f.read()
-                if len(data) > 500:
-                    return data
+                if len(data) > MIN_VALID_AUDIO_BYTES:
+                    return _repair_wav_header(data)
             elif item.startswith(("http://", "https://")):
                 dl = requests.get(item, timeout=18.0)
-                if dl.status_code == 200 and dl.content and len(dl.content) > 500:
-                    return dl.content
+                if dl.status_code == 200 and dl.content and len(dl.content) > MIN_VALID_AUDIO_BYTES:
+                    return _repair_wav_header(dl.content)
         return None
 
     return _walk(result), temp_files
@@ -976,11 +1239,13 @@ def _build_gradio_client_calls(
     space_src: str,
     text: str,
     ref_file: Any,
-    client: Any = None
+    client: Any = None,
+    ref_text: str = ""
 ) -> List[Tuple[str, Dict[str, Any]]]:
     """Builds exact endpoint + kwargs calls from live `view_api()` metadata plus verified Space defaults."""
     calls: List[Tuple[str, Dict[str, Any]]] = []
     seen_ep = set()
+    clean_ref_text = (ref_text or "").strip()
 
     # 1. Live schema introspection (reads cached `Client.config` with 0 extra HTTP requests)
     if client is not None and hasattr(client, "view_api"):
@@ -989,7 +1254,7 @@ def _build_gradio_client_calls(
             named = api_dict.get("named_endpoints") if isinstance(api_dict, dict) else None
             if isinstance(named, dict):
                 # Prefer known primary TTS endpoints first
-                priority = {"/predict": 0, "/clone": 1, "/generate_tts_audio": 2, "/basic_tts": 3, "/infer": 4}
+                priority = {"/generate_tts_audio": 0, "/predict": 1, "/clone": 2, "/basic_tts": 3, "/infer": 4}
                 sorted_eps = sorted(named.items(), key=lambda kv: priority.get(kv[0], 50))
                 for ep_name, meta in sorted_eps:
                     params = meta.get("parameters") or []
@@ -1025,12 +1290,20 @@ def _build_gradio_client_calls(
                         pname = p.get("parameter_name")
                         if not pname:
                             continue
+                        low_pn = str(pname).lower()
                         if p in audio_params:
                             kw[pname] = ref_file
                         elif pname == gen_param_name:
                             kw[pname] = text
                         elif p in text_params:
-                            kw[pname] = p.get("parameter_default") if p.get("parameter_has_default") else ""
+                            if any(k in low_pn for k in ("ref", "transcrib", "prompt")):
+                                kw[pname] = clean_ref_text
+                            else:
+                                kw[pname] = p.get("parameter_default") if p.get("parameter_has_default") else ""
+                        elif "exaggeration" in low_pn:
+                            kw[pname] = 0.5
+                        elif "cfg" in low_pn:
+                            kw[pname] = 0.5
                         elif p.get("parameter_has_default"):
                             kw[pname] = p.get("parameter_default")
                         else:
@@ -1043,14 +1316,7 @@ def _build_gradio_client_calls(
     # 2. Explicit fallbacks matching verified Space signatures
     low = space_src.lower()
     fallback_candidates: List[Tuple[str, Dict[str, Any]]] = []
-    if "e2-f5-tts" in low or "f5-tts" in low or "f5_tts" in low:
-        fallback_candidates.extend([
-            ("/predict", {"ref_audio": ref_file, "ref_text": "", "gen_text": text, "remove_silence": False}),
-            ("/basic_tts", {"ref_audio_input": ref_file, "ref_text_input": "", "gen_text_input": text, "remove_silence": False}),
-        ])
-    elif "tonyassi" in low or "voice-clone" in low:
-        fallback_candidates.append(("/clone", {"text": text, "audio": ref_file}))
-    elif "chatterbox" in low:
+    if "chatterbox" in low:
         fallback_candidates.append((
             "/generate_tts_audio",
             {
@@ -1063,11 +1329,18 @@ def _build_gradio_client_calls(
                 "vad_trim_input": False,
             },
         ))
+    elif "e2-f5-tts" in low or "f5-tts" in low or "f5_tts" in low:
+        fallback_candidates.extend([
+            ("/predict", {"ref_audio": ref_file, "ref_text": clean_ref_text, "gen_text": text, "remove_silence": False}),
+            ("/basic_tts", {"ref_audio_input": ref_file, "ref_text_input": clean_ref_text, "gen_text_input": text, "remove_silence": False}),
+        ])
+    elif "tonyassi" in low or "voice-clone" in low:
+        fallback_candidates.append(("/clone", {"text": text, "audio": ref_file}))
     else:
         fallback_candidates.extend([
-            ("/predict", {"ref_audio": ref_file, "ref_text": "", "gen_text": text, "remove_silence": False}),
+            ("/generate_tts_audio", {"text_input": text, "audio_prompt_path_input": ref_file, "exaggeration_input": 0.5, "cfgw_input": 0.5}),
+            ("/predict", {"ref_audio": ref_file, "ref_text": clean_ref_text, "gen_text": text, "remove_silence": False}),
             ("/clone", {"text": text, "audio": ref_file}),
-            ("/generate_tts_audio", {"text_input": text, "audio_prompt_path_input": ref_file}),
         ])
 
     for ep_name, kw in fallback_candidates:
@@ -1083,7 +1356,8 @@ def _call_gradio_space_http(
     text: str,
     ref_audio_bytes: bytes,
     ref_filename: str = "voice.ogg",
-    ref_mime: str = "audio/ogg"
+    ref_mime: str = "audio/ogg",
+    ref_text: str = ""
 ) -> Tuple[Optional[bytes], str]:
     """Lightweight raw HTTP Gradio fallback (kept for URL mocks and environments without gradio_client)."""
     base = space_url.rstrip("/")
@@ -1097,24 +1371,25 @@ def _call_gradio_space_http(
 
     file_data = {"path": uploaded_path, "meta": {"_type": "gradio.FileData"}}
     low = base.lower()
+    clean_ref = (ref_text or "").strip()
 
     if "chatterbox" in low:
         candidates = [("/gradio_api/call/generate_tts_audio", [text, file_data, 0.5, 0.8, 0, 0.5])]
     elif "f5-tts" in low or "f5_tts" in low:
         candidates = [
-            ("/gradio_api/call/predict", [file_data, "", text, False]),
-            ("/gradio_api/call/basic_tts", [file_data, "", text, False, 0.15, 1.0]),
+            ("/gradio_api/call/predict", [file_data, clean_ref, text, False]),
+            ("/gradio_api/call/basic_tts", [file_data, clean_ref, text, False, 0.15, 1.0]),
         ]
     elif "tonyassi" in low or "voice-clone" in low:
         candidates = [("/gradio_api/call/clone", [text, file_data])]
     elif "fish" in low:
-        candidates = [("/gradio_api/call/inference", [text, True, file_data, "", 0, 0.7, 1.2, 0.7, 200, "on", "en"])]
+        candidates = [("/gradio_api/call/inference", [text, True, file_data, clean_ref, 0, 0.7, 1.2, 0.7, 200, "on", "en"])]
     else:
         candidates = [
             ("/gradio_api/call/predict", [text, file_data]),
             ("/gradio_api/call/clone", [text, file_data]),
             ("/gradio_api/call/generate_tts_audio", [text, file_data, 0.5, 0.8, 0, 0.5]),
-            ("/gradio_api/call/basic_tts", [file_data, "", text, False, 0.15, 1.0]),
+            ("/gradio_api/call/basic_tts", [file_data, clean_ref, text, False, 0.15, 1.0]),
         ]
 
     last_err = "queue_timeout_or_busy"
@@ -1163,8 +1438,8 @@ def _call_gradio_space_http(
 
             if audio_url:
                 dl = requests.get(audio_url, timeout=18.0)
-                if dl.status_code == 200 and dl.content and len(dl.content) > 500:
-                    return dl.content, ""
+                if dl.status_code == 200 and dl.content and len(dl.content) > MIN_VALID_AUDIO_BYTES:
+                    return _repair_wav_header(dl.content), ""
         except Exception as e:
             last_err = str(e)
             continue
@@ -1177,13 +1452,14 @@ def _call_gradio_space_tts(
     text: str,
     ref_audio_bytes: bytes,
     ref_filename: str = "voice.ogg",
-    ref_mime: str = "audio/ogg"
+    ref_mime: str = "audio/ogg",
+    ref_text: str = ""
 ) -> Tuple[Optional[bytes], str]:
     """
     Calls a Hugging Face Gradio Zero-Shot Voice Cloning Space using official `gradio_client`:
     1) Writes reference sample to `/tmp/ref_voice.ogg` (`.oga` -> `.ogg`)
     2) Connects via `Client(space_src, hf_token=os.getenv("HF_TOKEN"))` + `handle_file(tmp_ref)`
-    3) Runs prediction with timeout and reads output audio bytes cleanly.
+    3) Runs prediction with timeout and reads output audio bytes (> 2KB) cleanly.
     """
     requests_mocked = _is_mock_obj(requests.post) or _is_mock_obj(requests.get)
     try:
@@ -1197,7 +1473,7 @@ def _call_gradio_space_tts(
 
     # Preserve existing requests-mocked unit tests when `gradio_client` itself wasn't mocked
     if (not has_gradio_client) or (requests_mocked and not gc_mocked):
-        return _call_gradio_space_http(space_url, text, ref_audio_bytes, ref_filename, ref_mime)
+        return _call_gradio_space_http(space_url, text, ref_audio_bytes, ref_filename, ref_mime, ref_text=ref_text)
 
     ClientCls = _gc.Client
     handle_file_fn = _gc.handle_file
@@ -1213,7 +1489,7 @@ def _call_gradio_space_tts(
         tmp_ref_path = _write_temp_ref_voice_file(ref_audio_bytes, ref_filename, ref_mime)
         client = _create_gradio_client(ClientCls, space_url, hf_token, gradio_out_dir)
         ref_file = handle_file_fn(tmp_ref_path)
-        calls = _build_gradio_client_calls(space_url, text, ref_file, client=client)
+        calls = _build_gradio_client_calls(space_url, text, ref_file, client=client, ref_text=ref_text)
 
         for ep_name, kw in calls:
             try:
@@ -1261,12 +1537,11 @@ def synthesize_cloned_voice(
 ) -> Dict[str, Any]:
     """
     End-to-end voice clone synthesis dispatcher:
-    1. Option 1: ElevenLabs `eleven_multilingual_v2` if `ELEVENLABS_API_KEY` is configured.
-       (Auto-enrolls sample into ElevenLabs `/v1/voices/add` if only `telegram_file_id` existed.)
-    2. Option 2: 100% Free Cloud Zero-Shot Gradio Space fallback (`VOICE_CLONE_SPACE_URL` or public spaces).
-    Returns rich result dict:
-      {"success": bool, "audio_bytes": bytes|None, "filename": str, "mime_type": str,
-       "engine": str, "khmer_warning": bool, "error": str}
+    1. Khmer text (`[\\u1780-\\u17FF]`): Auto-Fallback to clear Khmer Edge-TTS
+       (`km-KH-PisethNeural` for male sample or `km-KH-SreymomNeural` for female sample) + notice.
+    2. Option 1 (Foreign languages): ElevenLabs `eleven_multilingual_v2` if `ELEVENLABS_API_KEY` exists.
+    3. Option 2 (Free Cloud Zero-Shot Gradio Space): Priority `ResembleAI/Chatterbox`
+       -> `SWivid/F5-TTS` (with Gemini `ref_text`) -> `tonyassi/voice-clone` -> `mrfakename/E2-F5-TTS`.
     """
     clean_text = (text or "").strip()
     if not clean_text:
@@ -1276,18 +1551,57 @@ def synthesize_cloned_voice(
     el_voice_id = (voice_entry.get("elevenlabs_voice_id") or "").strip()
     tg_file_id = (voice_entry.get("telegram_file_id") or "").strip()
     v_name = voice_entry.get("voice_name") or "Cloned Voice"
+    ref_fname = voice_entry.get("filename") or "voice.ogg"
+    ref_mime = voice_entry.get("mime_type") or "audio/ogg"
+    speaker_gender = (voice_entry.get("speaker_gender") or "").strip().lower()
+    ref_text = (voice_entry.get("ref_text") or "").strip()
     ref_bytes: Optional[bytes] = None
+    is_khmer = contains_khmer_script(clean_text)
 
-    # Option 1: ElevenLabs Instant Voice Cloning (High quality multilingual including best attempt)
+    # 1. Khmer Auto-Fallback: Clear standard Khmer Edge-TTS matched to sample voice gender
+    if is_khmer:
+        if not speaker_gender and tg_file_id:
+            ref_bytes = get_file_bytes_fn(tg_file_id)
+            if ref_bytes:
+                meta = analyze_voice_sample_with_gemini(ref_bytes, filename=ref_fname, mime_type=ref_mime)
+                speaker_gender = meta.get("speaker_gender") or ""
+                if not ref_text and meta.get("ref_text"):
+                    ref_text = meta["ref_text"]
+                if store and (speaker_gender or ref_text):
+                    store.update_voice_metadata(chat_id, v_name, speaker_gender=speaker_gender, ref_text=ref_text)
+
+        km_voice = "km-KH-PisethNeural" if speaker_gender == "male" else "km-KH-SreymomNeural"
+        try:
+            import voice_service
+            km_audio = voice_service.text_to_speech(clean_text, voice=km_voice, rate="-4%")
+        except Exception as e:
+            print(f"[VoiceClone Khmer Edge-TTS Warning] {e}")
+            km_audio = None
+
+        if km_audio and len(km_audio) > MIN_VALID_AUDIO_BYTES:
+            fname, mtype = _detect_audio_ext_and_mime(km_audio, "cloned.mp3", "audio/mpeg")
+            return {
+                "success": True,
+                "audio_bytes": km_audio,
+                "filename": fname,
+                "mime_type": mtype,
+                "engine": f"Khmer Edge-TTS ({km_voice})",
+                "khmer_warning": True,
+                "khmer_notice": KHMER_CLONE_NOTICE,
+                "error": "",
+            }
+
+    # 2. Option 1: ElevenLabs Instant Voice Cloning (High quality for English & foreign languages)
     if el_key:
         if not el_voice_id and tg_file_id:
-            ref_bytes = get_file_bytes_fn(tg_file_id)
+            if ref_bytes is None:
+                ref_bytes = get_file_bytes_fn(tg_file_id)
             if ref_bytes:
                 new_vid, _ = register_voice_elevenlabs(
                     voice_name=v_name,
                     audio_bytes=ref_bytes,
-                    filename=voice_entry.get("filename") or "voice.ogg",
-                    mime_type=voice_entry.get("mime_type") or "audio/ogg",
+                    filename=ref_fname,
+                    mime_type=ref_mime,
                     api_key=el_key,
                 )
                 if new_vid:
@@ -1297,7 +1611,7 @@ def synthesize_cloned_voice(
 
         if el_voice_id:
             el_audio, el_err = synthesize_elevenlabs_tts(clean_text, el_voice_id, api_key=el_key)
-            if el_audio:
+            if el_audio and len(el_audio) > MIN_VALID_AUDIO_BYTES:
                 fname, mtype = _detect_audio_ext_and_mime(el_audio, "cloned.mp3", "audio/mpeg")
                 return {
                     "success": True,
@@ -1306,10 +1620,11 @@ def synthesize_cloned_voice(
                     "mime_type": mtype,
                     "engine": "ElevenLabs Multilingual v2",
                     "khmer_warning": False,
+                    "khmer_notice": "",
                     "error": "",
                 }
 
-    # Option 2: 100% Free Public Zero-Shot Space (requires reference audio via getFile)
+    # 3. Option 2: 100% Free Public Zero-Shot Space (Priority: ResembleAI/Chatterbox -> F5-TTS -> voice-clone)
     if ref_bytes is None and tg_file_id:
         ref_bytes = get_file_bytes_fn(tg_file_id)
 
@@ -1322,24 +1637,34 @@ def synthesize_cloned_voice(
             ),
         }
 
-    is_khmer = contains_khmer_script(clean_text)
     custom_space = (os.environ.get("VOICE_CLONE_SPACE_URL") or "").strip()
     spaces = ([custom_space] if custom_space else []) + [
         s for s in DEFAULT_FREE_CLONE_SPACES if s != custom_space
     ]
 
-    ref_fname = voice_entry.get("filename") or "voice.ogg"
-    ref_mime = voice_entry.get("mime_type") or "audio/ogg"
+    gemini_analyzed = False
     errors: List[str] = []
     for sp in spaces:
+        low_sp = sp.lower()
+        # Ensure `ref_text` is accurately transcribed via gemini-2.5-flash before F5-TTS / E2-F5-TTS!
+        if ("f5-tts" in low_sp or "f5_tts" in low_sp or "fish" in low_sp) and not ref_text and not gemini_analyzed:
+            gemini_analyzed = True
+            meta = analyze_voice_sample_with_gemini(ref_bytes, filename=ref_fname, mime_type=ref_mime)
+            ref_text = (meta.get("ref_text") or "").strip()
+            if not speaker_gender and meta.get("speaker_gender"):
+                speaker_gender = meta["speaker_gender"]
+            if store and (speaker_gender or ref_text):
+                store.update_voice_metadata(chat_id, v_name, speaker_gender=speaker_gender, ref_text=ref_text)
+
         audio_out, sp_err = _call_gradio_space_tts(
             space_url=sp,
             text=clean_text,
             ref_audio_bytes=ref_bytes,
             ref_filename=ref_fname,
             ref_mime=ref_mime,
+            ref_text=ref_text,
         )
-        if audio_out:
+        if audio_out and len(audio_out) > MIN_VALID_AUDIO_BYTES:
             fname, mtype = _detect_audio_ext_and_mime(audio_out, "cloned.wav", "audio/wav")
             return {
                 "success": True,
@@ -1348,6 +1673,7 @@ def synthesize_cloned_voice(
                 "mime_type": mtype,
                 "engine": f"Free Zero-Shot Space ({sp})",
                 "khmer_warning": is_khmer,
+                "khmer_notice": KHMER_CLONE_NOTICE if is_khmer else "",
                 "error": "",
             }
         if sp_err:
@@ -1358,6 +1684,7 @@ def synthesize_cloned_voice(
     return {
         "success": False,
         "khmer_warning": is_khmer,
+        "khmer_notice": KHMER_CLONE_NOTICE if is_khmer else "",
         "error": (
             "⏳ <b>Server Clone សំឡេងឥតគិតថ្លៃកំពុងជាប់រវល់ ឬពេញជួររង់ចាំ (Queue full / Timeout)</b>\n\n"
             "• សូមសាកល្បងម្ដងទៀតក្នុងពេលបន្តិចទៀត ឬ\n"
