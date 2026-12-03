@@ -1,11 +1,6 @@
 {
   "version": 2,
   "regions": ["sin1"],
-  "functions": {
-    "api/index.py": {
-      "maxDuration": 60
-    }
-  },
   "rewrites": [
     {
       "source": "/live",

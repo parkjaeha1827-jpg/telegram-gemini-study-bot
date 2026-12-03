@@ -2497,7 +2497,7 @@ class TelegramBot:
         """Handles bot commands."""
         cmd = command_text.split()[0].lower()
 
-        if cmd in ["/start", "/start@yourbot"]:
+        if cmd == "/start" or cmd.startswith("/start@"):
             welcome_msg = (
                 "👋 *សួស្តីប្អូនៗ និងសិស្សានុសិស្សទាំងអស់គ្នា!*\n\n"
                 "ខ្ញុំជា *Telegram Study Bot* ជំនួយការដោះស្រាយលំហាត់គ្រប់មុខវិជ្ជា បំពាក់ដោយបច្ចេកវិទ្យា *Google Gemini Flash* 🧠✨\n\n"
@@ -2516,7 +2516,7 @@ class TelegramBot:
             )
             self.send_message(chat_id, welcome_msg, reply_to_message_id=message_id)
 
-        elif cmd in ["/help", "/help@yourbot"]:
+        elif cmd == "/help" or cmd.startswith("/help@"):
             help_msg = (
                 "📖 *របៀបប្រើប្រាស់ Bot ឲ្យទទួលបានលទ្ធផលល្អបំផុត៖*\n\n"
                 "1️⃣ *ទាញយកវីដេអូគ្មាន Logo (HD):*\n"

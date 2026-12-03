@@ -20,6 +20,7 @@ load_dotenv()
 def main():
     parser = argparse.ArgumentParser(description="Configure Telegram Webhook for Vercel")
     parser.add_argument("--set", type=str, help="Vercel Webhook URL (e.g. https://your-app.vercel.app/api/webhook)")
+    parser.add_argument("--drop-pending", action="store_true", help="Drop stuck pending updates when setting webhook")
     parser.add_argument("--info", action="store_true", help="Get current webhook info")
     parser.add_argument("--delete", action="store_true", help="Delete current webhook")
     parser.add_argument("--secret", type=str, default=None, help="Optional secret token for webhook verification")
@@ -38,6 +39,8 @@ def main():
         url = args.set.strip()
         secret = args.secret or os.environ.get("WEBHOOK_SECRET")
         payload = {"url": url}
+        if args.drop_pending:
+            payload["drop_pending_updates"] = True
         if secret:
             payload["secret_token"] = secret
 

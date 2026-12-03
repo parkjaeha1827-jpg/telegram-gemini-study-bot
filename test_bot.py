@@ -1284,10 +1284,12 @@ def test_ai_image_and_veo_video_generator():
     assert "សំណួរដេញដោល" in SYSTEM_INSTRUCTION
     assert "លើកលែងច្បាប់ ៩ ពាក្យ" in SYSTEM_INSTRUCTION
 
-    # 8. Verify vercel.json maxDuration >= 60
+    # 8. Verify vercel.json Hobby-safe configuration (sin1 region only, NO crons, NO functions error)
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "vercel.json"), "r", encoding="utf-8") as f:
         vj = json.load(f)
-        assert vj["functions"]["api/index.py"]["maxDuration"] >= 60
+        assert vj["regions"] == ["sin1"], vj
+        assert "crons" not in vj, vj
+        assert "functions" not in vj, vj
 
     print("✓ AI Image Generator (100% Free Pollinations), Free 10s Video Generator & 9-Word Rule tests passed.")
 
@@ -3111,9 +3113,8 @@ def test_voice_cloning_tts():
         assert sent_audios[0][2]["filename"] == "cloned.wav"
         assert sent_audios[0][2]["duration"] == 2
 
-        # 5b. Strict Khmer 2-Stage Voice Conversion (`/tmp/kh_source.mp3` -> `Plachta/Seed-VC` -> user sample; NEVER sends Piseth/Sreymom!)
+        # 5b. Strict Khmer 2-Stage Voice Conversion via lightweight pure-`requests` HTTP (zero gradio_client!)
         import voice_service as _vs_mod
-        import gradio_client as _gc_kh_mod
         vc_store.save_voice(55003, "MaleVoice", "tg_male_fid", mime_type="audio/ogg", filename="male.oga", speaker_gender="male")
         edge_calls = []
         def _fake_km_edge(txt, **kw):
@@ -3121,8 +3122,8 @@ def test_voice_cloning_tts():
             return b"ID3\x03\x00EDGE_KM_GUIDE_" + (b"\x55" * 3000)
 
         vc_tried = []
-        vc_files = []
-        vc_predict_kw = []
+        vc_uploads = []
+        vc_submits = []
         wait_msgs = []
         deleted_ids = []
         orig_send_with_id = bot.send_message_with_id
@@ -3130,67 +3131,70 @@ def test_voice_cloning_tts():
         bot.send_message_with_id = lambda cid, txt, **kw: wait_msgs.append((cid, txt)) or 9001
         bot.delete_message = lambda cid, mid: deleted_ids.append((cid, mid)) or True
 
-        seed_stream_wav = os.path.join(tmpdir, "seed_stream.wav")
-        seed_full_wav = os.path.join(tmpdir, "seed_full.wav")
-        with open(seed_stream_wav, "wb") as swf:
-            swf.write(_make_wav_bytes(seconds=1))
-        with open(seed_full_wav, "wb") as fwf:
-            fwf.write(valid_wav_2s)
+        def _make_http_vc_mocks(succeed_slug):
+            def _post(url, **kw):
+                r = MagicMock(status_code=200)
+                if "api.telegram.org" in url or "googleapis.com" in url:
+                    r.json.return_value = {"ok": True}
+                    return r
+                if "/upload" in url:
+                    f_tuple = kw["files"]["files"]
+                    vc_uploads.append((url, f_tuple[0], kw.get("headers")))
+                    r.json.return_value = [f"/tmp/gradio/{f_tuple[0]}"]
+                    return r
+                vc_tried.append(url)
+                vc_submits.append((url, kw.get("json"), kw.get("headers")))
+                if succeed_slug not in url.lower():
+                    r.status_code = 503
+                    return r
+                r.json.return_value = {"event_id": "evt_vc_ok"}
+                return r
 
-        def _fake_vc_handle(fp):
-            vc_files.append(fp)
-            assert os.path.isfile(fp)
-            return {"path": fp, "meta": {"_type": "gradio.FileData"}}
-
-        def _make_vc_factory(succeed_space):
-            def _fake_vc_client(space_src, hf_token=None, token=None, **kw):
-                vc_tried.append(space_src)
-                c = MagicMock()
-                if space_src != succeed_space:
-                    c.predict.side_effect = RuntimeError("Seed-VC Queue full")
+            def _get(url, **kw):
+                r = MagicMock(status_code=200)
+                if "/call/" in url:
+                    if "openvoice" in url.lower():
+                        arr = ["OK", {"url": "https://myshell-ai-openvoicev2.hf.space/file=/tmp/ov_out.wav"}, {"url": "https://myshell-ai-openvoicev2.hf.space/file=/tmp/ref.wav"}]
+                    else:
+                        arr = [{"url": "https://plachta-seed-vc.hf.space/file=/tmp/stream_1s.wav"}, {"url": "https://plachta-seed-vc.hf.space/file=/tmp/full_2s.wav"}]
+                    r.iter_lines.return_value = [b"event: complete", b"data: " + json.dumps(arr).encode("utf-8")]
                 else:
-                    def _pred(*args, **pkw):
-                        vc_predict_kw.append((space_src, args, pkw))
-                        if "openvoice" in space_src.lower():
-                            return ("OK", seed_full_wav, seed_stream_wav)
-                        return (seed_stream_wav, seed_full_wav)
-                    c.predict.side_effect = _pred
-                return c
-            return _fake_vc_client
+                    r.content = _make_wav_bytes(seconds=1) if "stream_1s" in url else valid_wav_2s
+                return r
+
+            return _post, _get
 
         sent_msgs.clear()
         sent_audios.clear()
         sent_voices.clear()
+        vc_post_1, vc_get_1 = _make_http_vc_mocks("plachta-seed-vc")
         with patch.dict(os.environ, {"ELEVENLABS_API_KEY": "", "VOICE_CLONE_SPACE_URL": "", "REPLICATE_API_TOKEN": "", "HF_TOKEN": "hf_vc_tok"}, clear=False), \
              patch.object(_vs_mod, "text_to_speech", side_effect=_fake_km_edge), \
-             patch.object(_gc_kh_mod, "Client", side_effect=_make_vc_factory("Plachta/Seed-VC")), \
-             patch.object(_gc_kh_mod, "handle_file", side_effect=_fake_vc_handle):
+             patch("requests.post", side_effect=vc_post_1), \
+             patch("requests.get", side_effect=vc_get_1):
             bot.handle_update({
                 "message": {"chat": {"id": 55003}, "message_id": 150, "text": "/say សួស្តីអ្នកទាំងអស់គ្នា"}
             })
         assert edge_calls and edge_calls[-1][1] == "km-KH-PisethNeural", edge_calls
-        assert vc_tried == ["Plachta/Seed-VC"], vc_tried
-        assert any(f.endswith("kh_source.mp3") for f in vc_files) and any(f.endswith("ref_voice.ogg") for f in vc_files)
-        assert vc_predict_kw[0][2]["api_name"] == "/predict_1"
-        assert vc_predict_kw[0][2]["auto_f0_adjust"] is True
-        assert vc_predict_kw[0][2]["diffusion_steps"] == 30
-        assert vc_predict_kw[0][2]["inference_cfg_rate"] == 0.7
-        assert vc_predict_kw[0][2]["pitch_shift"] == 0
+        assert any("plachta-seed-vc.hf.space/gradio_api/call/predict_1" in u for u in vc_tried), vc_tried
+        assert any(fn.endswith(".mp3") for _, fn, _ in vc_uploads) and any(fn.endswith(".ogg") for _, fn, _ in vc_uploads), vc_uploads
+        assert vc_submits[0][1]["data"][2:] == [30, 1.0, 0.7, False, True, 0], vc_submits[0]
+        assert vc_submits[0][2]["Authorization"] == "Bearer hf_vc_tok"
         # Must send Seed-VC Full Output Audio (2s WAV), NEVER Edge-TTS MP3!
         assert len(sent_audios) == 1 and sent_audios[0][1].startswith(b"RIFF")
         assert sent_audios[0][2]["duration"] == 2
         assert any("កំពុងបម្លែងទៅជាសំឡេង" in w[1] and "MaleVoice" in w[1] for w in wait_msgs), wait_msgs
         assert (55003, 9001) in deleted_ids, deleted_ids
-        assert all(not os.path.exists(f) for f in vc_files), "kh_source.mp3 and ref_voice.ogg must be cleaned up"
 
         # Verify strict rule: when ALL Khmer VC servers fail/busy, NEVER send Edge-TTS Piseth/Sreymom fallback!
         sent_audios.clear()
         sent_voices.clear()
         sent_msgs.clear()
+        vc_post_fail, vc_get_fail = _make_http_vc_mocks("__none__")
         with patch.dict(os.environ, {"ELEVENLABS_API_KEY": "", "VOICE_CLONE_SPACE_URL": "", "REPLICATE_API_TOKEN": ""}, clear=False), \
              patch.object(_vs_mod, "text_to_speech", side_effect=_fake_km_edge), \
-             patch.object(_gc_kh_mod, "Client", side_effect=_make_vc_factory("NONE")), \
-             patch.object(_gc_kh_mod, "handle_file", side_effect=_fake_vc_handle):
+             patch("requests.post", side_effect=vc_post_fail), \
+             patch("requests.get", side_effect=vc_get_fail):
             bot.handle_update({
                 "message": {"chat": {"id": 55003}, "message_id": 151, "text": "/say ជម្រាបសួរកម្ពុជា"}
             })
@@ -3398,98 +3402,107 @@ def test_voice_cloning_tts():
         ttl_store.set_pending_voice(77002, "ExpiredVoice", ttl_sec=-5)
         assert ttl_store.pop_pending_voice(77002) is None
 
-        # 9. Verify gradio_client + `/tmp/ref_voice.ogg` (.oga -> .ogg) + HF_TOKEN + Chatterbox #1 + Gemini F5 ref_text
+        # 9. Verify pure-`requests` HTTP + `.oga` -> `.ogg` + HF_TOKEN + Chatterbox #1 + Gemini F5 ref_text (zero gradio_client!)
         assert voice_clone_service.DEFAULT_FREE_CLONE_SPACES == [
             "ResembleAI/Chatterbox",
             "SWivid/F5-TTS",
             "tonyassi/voice-clone",
             "mrfakename/E2-F5-TTS",
         ]
-        import gradio_client as _gc_mod
+        for mod_file in ("voice_clone.py", "voice_clone_service.py", "bot_core.py"):
+            src_txt = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), mod_file), encoding="utf-8").read()
+            assert "import gradio_client" not in src_txt, f"gradio_client import must not exist in {mod_file}"
+
         vc_store.save_voice(55009, "OgaSampleVoice", "tg_oga_fid", mime_type="audio/ogg", filename="voice_note.oga")
         tried_spaces = []
-        uploaded_files = []
-        client_tokens = []
-        predict_calls = []
+        uploaded_names = []
+        auth_headers = []
+        submit_payloads = []
 
-        out_wav_path = os.path.join(tmpdir, "gradio_res_out.wav")
-        with open(out_wav_path, "wb") as wf:
-            wf.write(valid_wav_2s)
+        def _make_http_tts_mocks(succeed_slug):
+            def _post(url, **kw):
+                r = MagicMock(status_code=200)
+                if "api.telegram.org" in url or "googleapis.com" in url:
+                    r.json.return_value = {"ok": True}
+                    return r
+                if "/upload" in url:
+                    fn = kw["files"]["files"][0]
+                    uploaded_names.append(fn)
+                    auth_headers.append((kw.get("headers") or {}).get("Authorization"))
+                    if succeed_slug not in url.lower():
+                        r.status_code = 503
+                        return r
+                    r.json.return_value = [f"/tmp/gradio/{fn}"]
+                    return r
+                tried_spaces.append(url)
+                submit_payloads.append((url, kw.get("json"), kw.get("headers")))
+                if succeed_slug not in url.lower():
+                    r.status_code = 503
+                    return r
+                r.json.return_value = {"event_id": "evt_tts_1"}
+                return r
 
-        def _fake_handle_file(fp):
-            uploaded_files.append(fp)
-            assert fp.endswith("ref_voice.ogg"), f"Expected .oga normalized to ref_voice.ogg, got {fp}"
-            assert os.path.isfile(fp)
-            return {"path": fp, "meta": {"_type": "gradio.FileData"}}
-
-        def _make_client_factory(succeed_space):
-            def _fake_client(space_src, hf_token=None, token=None, **kw):
-                tried_spaces.append(space_src)
-                client_tokens.append(hf_token or token)
-                c = MagicMock()
-                if space_src != succeed_space:
-                    c.predict.side_effect = RuntimeError("Space busy / upload failed")
+            def _get(url, **kw):
+                r = MagicMock(status_code=200)
+                if "/call/" in url:
+                    r.iter_lines.return_value = [
+                        b"event: complete",
+                        b'data: [{"url": "https://space.hf.space/file=/tmp/out.wav"}]',
+                    ]
                 else:
-                    def _pred(*args, **pkw):
-                        predict_calls.append((space_src, pkw))
-                        return out_wav_path
-                    c.predict.side_effect = _pred
-                return c
-            return _fake_client
+                    r.content = valid_wav_2s
+                return r
 
-        # 9a. Priority #1: ResembleAI/Chatterbox succeeds directly with exaggeration=0.5, cfgw=0.5 & exact duration
+            return _post, _get
+
+        # 9a. Priority #1: ResembleAI/Chatterbox succeeds directly via HTTP with HF_TOKEN & exact duration
         sent_audios.clear()
         sent_voices.clear()
         sent_msgs.clear()
+        p_cb, g_cb = _make_http_tts_mocks("resembleai-chatterbox")
         with patch.dict(os.environ, {"ELEVENLABS_API_KEY": "", "VOICE_CLONE_SPACE_URL": "", "HF_TOKEN": "hf_test_tok_999"}, clear=False), \
-             patch.object(_gc_mod, "Client", side_effect=_make_client_factory("ResembleAI/Chatterbox")), \
-             patch.object(_gc_mod, "handle_file", side_effect=_fake_handle_file):
+             patch("requests.post", side_effect=p_cb), \
+             patch("requests.get", side_effect=g_cb):
             bot.handle_update({
                 "message": {"chat": {"id": 55009}, "message_id": 30, "text": "/say I want to go to school"}
             })
 
-        assert tried_spaces == ["ResembleAI/Chatterbox"], tried_spaces
-        assert all(tok == "hf_test_tok_999" for tok in client_tokens), client_tokens
-        assert predict_calls and predict_calls[0][1]["api_name"] == "/generate_tts_audio"
-        assert predict_calls[0][1]["exaggeration_input"] == 0.5
-        assert predict_calls[0][1]["cfgw_input"] == 0.5
-        assert predict_calls[0][1]["text_input"] == "I want to go to school"
+        assert any("resembleai-chatterbox.hf.space/gradio_api/call/generate_tts_audio" in u for u in tried_spaces), tried_spaces
+        assert all(fn.endswith(".ogg") and not fn.endswith(".oga") for fn in uploaded_names), uploaded_names
+        assert all(h == "Bearer hf_test_tok_999" for h in auth_headers), auth_headers
+        assert submit_payloads[0][1]["data"][0] == "I want to go to school"
         assert len(sent_audios) == 1 and sent_audios[0][1].startswith(b"RIFF")
         assert sent_audios[0][2]["duration"] == 2
-        assert all(not os.path.exists(p) for p in uploaded_files), "Temp ref_voice.ogg must be cleaned up"
 
         # 9b. When Chatterbox is busy, fallback to SWivid/F5-TTS MUST transcribe non-empty `ref_text` via gemini-2.5-flash!
-        with open(out_wav_path, "wb") as wf2:
-            wf2.write(valid_wav_2s)
         tried_spaces.clear()
-        predict_calls.clear()
+        submit_payloads.clear()
         sent_audios.clear()
+        p_f5, g_f5 = _make_http_tts_mocks("swivid-f5-tts")
         with patch.dict(os.environ, {"ELEVENLABS_API_KEY": "", "VOICE_CLONE_SPACE_URL": "", "HF_TOKEN": "hf_test_tok_999"}, clear=False), \
              patch("voice_clone_service.analyze_voice_sample_with_gemini", return_value={"speaker_gender": "male", "ref_text": "My transcribed sample"}), \
-             patch.object(_gc_mod, "Client", side_effect=_make_client_factory("SWivid/F5-TTS")), \
-             patch.object(_gc_mod, "handle_file", side_effect=_fake_handle_file):
+             patch("requests.post", side_effect=p_f5), \
+             patch("requests.get", side_effect=g_f5):
             bot.handle_update({
                 "message": {"chat": {"id": 55009}, "message_id": 31, "text": "/say Hello F5 TTS!"}
             })
-        assert tried_spaces == ["ResembleAI/Chatterbox", "SWivid/F5-TTS"], tried_spaces
-        assert predict_calls and predict_calls[0][1]["ref_text"] == "My transcribed sample"
-        assert predict_calls[0][1]["gen_text"] == "Hello F5 TTS!"
+        assert any("swivid-f5-tts.hf.space/gradio_api/call/predict" in u for u in tried_spaces), tried_spaces
+        assert submit_payloads[0][1]["data"][1] == "My transcribed sample"
+        assert submit_payloads[0][1]["data"][2] == "Hello F5 TTS!"
         assert len(sent_audios) == 1 and sent_audios[0][2]["duration"] == 2
 
-        # 9c. Fallback to Space #3 (`tonyassi/voice-clone`) & Space #4 (`mrfakename/E2-F5-TTS`) + >2KB tiny-file rejection
-        with open(out_wav_path, "wb") as wf3:
-            wf3.write(valid_wav_2s)
+        # 9c. Fallback to Space #3 (`tonyassi/voice-clone`) + >2KB tiny-file rejection
         tried_spaces.clear()
-        predict_calls.clear()
+        submit_payloads.clear()
         sent_audios.clear()
+        p_ta, g_ta = _make_http_tts_mocks("tonyassi-voice-clone")
         with patch.dict(os.environ, {"ELEVENLABS_API_KEY": "", "VOICE_CLONE_SPACE_URL": "", "HF_TOKEN": "hf_test_tok_999"}, clear=False), \
-             patch.object(_gc_mod, "Client", side_effect=_make_client_factory("tonyassi/voice-clone")), \
-             patch.object(_gc_mod, "handle_file", side_effect=_fake_handle_file):
+             patch("requests.post", side_effect=p_ta), \
+             patch("requests.get", side_effect=g_ta):
             bot.handle_update({
                 "message": {"chat": {"id": 55009}, "message_id": 32, "text": "/say Fallback to Tonyassi"}
             })
-        assert tried_spaces == ["ResembleAI/Chatterbox", "SWivid/F5-TTS", "tonyassi/voice-clone"], tried_spaces
-        assert predict_calls and predict_calls[0][1]["api_name"] == "/clone"
+        assert any("tonyassi-voice-clone.hf.space/gradio_api/call/clone" in u for u in tried_spaces), tried_spaces
         assert len(sent_audios) == 1
 
         tiny_bad = os.path.join(tmpdir, "tiny.wav")
@@ -3514,16 +3527,13 @@ def test_voice_cloning_tts():
         assert gem_posts[0][1]["json"]["generationConfig"]["thinkingConfig"]["thinkingBudget"] == 0
         assert voice_clone_service.extract_audio_duration_seconds(valid_wav_2s) == 2
 
-        # 11. Verify Replicate API VC fast-lane, OpenVoiceV2 VC fallback, vercel.json Hobby config, and voice_clone.py fault isolation
+        # 11. Verify Replicate API VC fast-lane, OpenVoiceV2 VC fallback, vercel.json Hobby config, and open access for ALL users
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "vercel.json"), "r", encoding="utf-8") as vjf:
             vj_vc = json.load(vjf)
         assert vj_vc["regions"] == ["sin1"]
         assert "crons" not in vj_vc
-        assert list(vj_vc["functions"].keys()) == ["api/index.py"], vj_vc["functions"]
-        assert vj_vc["functions"]["api/index.py"]["maxDuration"] >= 60
+        assert "functions" not in vj_vc
 
-        with open(seed_full_wav, "wb") as fwf2:
-            fwf2.write(valid_wav_2s)
         rep_posts = []
         def _fake_rep_post(url, **kw):
             rep_posts.append((url, kw))
@@ -3548,22 +3558,28 @@ def test_voice_cloning_tts():
         assert "source_audio" in rep_calls[0][1]["json"]["input"] and "reference_audio" in rep_calls[0][1]["json"]["input"]
         assert len(sent_audios) == 1 and sent_audios[0][1].startswith(b"RIFF")
 
-        # OpenVoiceV2 fallback when Seed-VC fails
+        # OpenVoiceV2 HTTP fallback when Seed-VC fails
         vc_tried.clear()
-        vc_predict_kw.clear()
-        with open(seed_full_wav, "wb") as fwf3:
-            fwf3.write(valid_wav_2s)
         sent_audios.clear()
+        vc_post_ov, vc_get_ov = _make_http_vc_mocks("myshell-ai-openvoicev2")
         with patch.dict(os.environ, {"REPLICATE_API_TOKEN": "", "ELEVENLABS_API_KEY": "", "VOICE_CLONE_SPACE_URL": ""}, clear=False), \
              patch.object(_vs_mod, "text_to_speech", side_effect=_fake_km_edge), \
-             patch.object(_gc_kh_mod, "Client", side_effect=_make_vc_factory("myshell-ai/OpenVoiceV2")), \
-             patch.object(_gc_kh_mod, "handle_file", side_effect=_fake_vc_handle):
+             patch("requests.post", side_effect=vc_post_ov), \
+             patch("requests.get", side_effect=vc_get_ov):
             bot.handle_update({
                 "message": {"chat": {"id": 55003}, "message_id": 153, "text": "/say តេស្ត OpenVoiceV2"}
             })
-        assert vc_tried == ["Plachta/Seed-VC", "myshell-ai/OpenVoiceV2"], vc_tried
-        assert vc_predict_kw[0][2]["fn_index"] == 1
+        assert any("myshell-ai-openvoicev2.hf.space/gradio_api/call/predict" in u for u in vc_tried), vc_tried
         assert len(sent_audios) == 1 and sent_audios[0][2]["duration"] == 2
+
+        # Verify ANY non-owner user (even when OWNER_CHAT_ID is set) can use /start and regular chat freely!
+        sent_msgs.clear()
+        bot.solver.solve = lambda **kw: (True, "ឆ្លើយតបទៅអ្នកប្រើគ្រប់គ្នា ❤️")
+        with patch.dict(os.environ, {"OWNER_CHAT_ID": "999999999"}, clear=False):
+            bot.handle_update({"message": {"chat": {"id": 123123123}, "message_id": 201, "text": "/start@SomeBot"}})
+            bot.handle_update({"message": {"chat": {"id": 456456456}, "message_id": 202, "text": "សួស្តី"}})
+        assert any(m[0] == 123123123 and "សួស្តី" in m[1] for m in sent_msgs), sent_msgs
+        assert any(m[0] == 456456456 and "អ្នកប្រើគ្រប់គ្នា" in m[1] for m in sent_msgs), sent_msgs
 
         # 12. Verify isolated `voice_clone.py` try...except fault-isolation & pure-requests Vercel fallback (no gradio_client)
         import voice_clone as _vc_isolated

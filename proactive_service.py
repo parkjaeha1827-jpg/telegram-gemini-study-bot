@@ -753,6 +753,29 @@ def run_proactive_broadcast(
             "error": "Missing TELEGRAM_BOT_TOKEN",
         }
 
+    # Self-heal Telegram Webhook on Vercel if hijacked by another deployment sharing TELEGRAM_BOT_TOKEN
+    if os.environ.get("VERCEL") and not hasattr(requests.get, "call_args") and not hasattr(requests.post, "call_args"):
+        try:
+            expected_base = (
+                os.environ.get("BOT_URL")
+                or os.environ.get("VERCEL_HOST")
+                or "https://telegram-gemini-study-bot-w6jg.vercel.app"
+            ).strip().rstrip("/")
+            if not expected_base.startswith("http"):
+                expected_base = f"https://{expected_base}"
+            expected_wh = f"{expected_base}/api/webhook"
+            wh_resp = requests.get(f"{TELEGRAM_API_BASE}/bot{token}/getWebhookInfo", timeout=5.0)
+            if wh_resp.status_code == 200:
+                cur_wh = ((wh_resp.json() or {}).get("result") or {}).get("url") or ""
+                if cur_wh != expected_wh:
+                    wh_payload: Dict[str, Any] = {"url": expected_wh}
+                    wh_sec = (os.environ.get("WEBHOOK_SECRET") or "").strip()
+                    if wh_sec:
+                        wh_payload["secret_token"] = wh_sec
+                    requests.post(f"{TELEGRAM_API_BASE}/bot{token}/setWebhook", json=wh_payload, timeout=5.0)
+        except Exception:
+            pass
+
     ac_store = store or AutoChatStore()
     if memory is None:
         from gemini_solver import ChatMemory

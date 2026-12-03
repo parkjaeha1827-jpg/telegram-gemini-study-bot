@@ -1506,76 +1506,17 @@ def _call_gradio_space_tts(
     ref_text: str = ""
 ) -> Tuple[Optional[bytes], str]:
     """
-    Calls a Hugging Face Gradio Zero-Shot Voice Cloning Space using official `gradio_client`:
-    1) Writes reference sample to `/tmp/ref_voice.ogg` (`.oga` -> `.ogg`)
-    2) Connects via `Client(space_src, hf_token=os.getenv("HF_TOKEN"))` + `handle_file(tmp_ref)`
-    3) Runs prediction with timeout and reads output audio bytes (> 2KB) cleanly.
+    Calls a Hugging Face Gradio Zero-Shot Voice Cloning Space using lightweight pure-`requests` HTTP only
+    (zero `gradio_client` or heavy ML dependencies so Vercel stays well under 250MB).
     """
-    requests_mocked = _is_mock_obj(requests.post) or _is_mock_obj(requests.get)
-    try:
-        import gradio_client as _gc  # type: ignore
-        gc_mocked = _is_mock_obj(getattr(_gc, "Client", None))
-        has_gradio_client = True
-    except ImportError:
-        _gc = None
-        gc_mocked = False
-        has_gradio_client = False
-
-    # Preserve existing requests-mocked unit tests when `gradio_client` itself wasn't mocked
-    if (not has_gradio_client) or (requests_mocked and not gc_mocked):
-        return _call_gradio_space_http(space_url, text, ref_audio_bytes, ref_filename, ref_mime, ref_text=ref_text)
-
-    ClientCls = _gc.Client
-    handle_file_fn = _gc.handle_file
-    hf_token = (os.getenv("HF_TOKEN") or "").strip() or None
-    tmp_dir = "/tmp" if os.path.isdir("/tmp") else tempfile.gettempdir()
-    gradio_out_dir = os.path.join(tmp_dir, "gradio_out")
-
-    tmp_ref_path: Optional[str] = None
-    out_temp_files: List[str] = []
-    last_err = "gradio_client_failed"
-
-    try:
-        tmp_ref_path = _write_temp_ref_voice_file(ref_audio_bytes, ref_filename, ref_mime)
-        client = _create_gradio_client(ClientCls, space_url, hf_token, gradio_out_dir)
-        ref_file = handle_file_fn(tmp_ref_path)
-        calls = _build_gradio_client_calls(space_url, text, ref_file, client=client, ref_text=ref_text)
-
-        for ep_name, kw in calls:
-            try:
-                is_real_client = type(client).__module__.startswith("gradio_client")
-                if is_real_client and hasattr(client, "submit"):
-                    job = client.submit(api_name=ep_name, **kw)
-                    try:
-                        res = job.result(timeout=20.0)
-                    except Exception:
-                        try:
-                            job.cancel()
-                        except Exception:
-                            pass
-                        raise
-                else:
-                    res = client.predict(api_name=ep_name, **kw)
-
-                audio_bytes, out_paths = _read_gradio_result_bytes(res, space_src=space_url)
-                out_temp_files.extend(out_paths)
-                if audio_bytes:
-                    return audio_bytes, ""
-                last_err = f"empty_audio ({ep_name})"
-            except Exception as ep_exc:
-                last_err = str(ep_exc) or type(ep_exc).__name__
-                continue
-    except Exception as e:
-        last_err = str(e) or type(e).__name__
-    finally:
-        for p in ([tmp_ref_path] + out_temp_files):
-            if p and isinstance(p, str) and os.path.isfile(p):
-                try:
-                    os.remove(p)
-                except Exception:
-                    pass
-
-    return None, f"{space_url}: {last_err}"
+    return _call_gradio_space_http(
+        space_url,
+        text,
+        ref_audio_bytes,
+        ref_filename,
+        ref_mime,
+        ref_text=ref_text,
+    )
 
 
 def _build_vc_client_calls(
@@ -1821,98 +1762,18 @@ def _call_voice_conversion_space(
     timeout_sec: float = 24.0
 ) -> Tuple[Optional[bytes], str]:
     """
-    Runs True Voice Conversion (`Plachta/Seed-VC`, `myshell-ai/OpenVoiceV2`, etc.):
-    uses `gradio_client` when installed or pure-`requests` Gradio 5 HTTP fallback on Vercel.
+    Runs True Voice Conversion (`Plachta/Seed-VC`, `myshell-ai/OpenVoiceV2`, etc.)
+    using lightweight pure-`requests` HTTP only (zero heavy library imports).
     """
-    requests_mocked = _is_mock_obj(requests.post) or _is_mock_obj(requests.get)
-    try:
-        import gradio_client as _gc  # type: ignore
-        gc_mocked = _is_mock_obj(getattr(_gc, "Client", None))
-        has_gc = _gc is not None
-    except ImportError:
-        _gc = None
-        gc_mocked = False
-        has_gc = False
-
-    if (not has_gc) or (requests_mocked and not gc_mocked):
-        return _call_voice_conversion_http(
-            space_url,
-            source_audio_bytes,
-            ref_audio_bytes,
-            text=text,
-            ref_filename=ref_filename,
-            ref_mime=ref_mime,
-            timeout_sec=timeout_sec,
-        )
-
-    ClientCls = _gc.Client
-    handle_file_fn = _gc.handle_file
-    hf_token = (os.getenv("HF_TOKEN") or "").strip() or None
-    tmp_dir = "/tmp" if os.path.isdir("/tmp") else tempfile.gettempdir()
-    gradio_out_dir = os.path.join(tmp_dir, "gradio_out")
-
-    tmp_src_path: Optional[str] = None
-    tmp_ref_path: Optional[str] = None
-    out_temp_files: List[str] = []
-    last_err = "vc_space_failed"
-    deadline = time.time() + max(5.0, float(timeout_sec))
-
-    try:
-        tmp_src_path = _write_temp_kh_source_file(source_audio_bytes)
-        tmp_ref_path = _write_temp_ref_voice_file(ref_audio_bytes, ref_filename, ref_mime)
-        client = _create_gradio_client(ClientCls, space_url, hf_token, gradio_out_dir)
-        src_file = handle_file_fn(tmp_src_path)
-        ref_file = handle_file_fn(tmp_ref_path)
-        calls = _build_vc_client_calls(space_url, src_file, ref_file, text=text, client=client)
-
-        for api_name, fn_index, pos_args, kw in calls:
-            rem = deadline - time.time()
-            if rem < 2.0:
-                last_err = "timeout"
-                break
-            try:
-                is_real_client = type(client).__module__.startswith("gradio_client")
-                call_kw = dict(kw)
-                if api_name is not None:
-                    call_kw["api_name"] = api_name
-                if fn_index is not None:
-                    call_kw["fn_index"] = fn_index
-
-                if is_real_client and hasattr(client, "submit"):
-                    job = client.submit(*pos_args, **call_kw)
-                    try:
-                        res = job.result(timeout=rem)
-                    except Exception:
-                        try:
-                            job.cancel()
-                        except Exception:
-                            pass
-                        raise
-                else:
-                    res = client.predict(*pos_args, **call_kw)
-
-                audio_bytes, out_paths = _read_gradio_result_bytes(res, space_src=space_url)
-                out_temp_files.extend(out_paths)
-                if audio_bytes:
-                    return audio_bytes, ""
-                last_err = f"empty_audio ({api_name or fn_index})"
-            except Exception as ep_exc:
-                last_err = str(ep_exc) or type(ep_exc).__name__
-                low_err = last_err.lower()
-                if any(tok in low_err for tok in ("zerogpu", "quota", "exceeded", "401", "403", "unauthorized")):
-                    break  # Avoid wasting another call against the same quota-locked Space
-                continue
-    except Exception as e:
-        last_err = str(e) or type(e).__name__
-    finally:
-        for p in ([tmp_src_path, tmp_ref_path] + out_temp_files):
-            if p and isinstance(p, str) and os.path.isfile(p):
-                try:
-                    os.remove(p)
-                except Exception:
-                    pass
-
-    return None, f"{space_url}: {last_err}"
+    return _call_voice_conversion_http(
+        space_url,
+        source_audio_bytes,
+        ref_audio_bytes,
+        text=text,
+        ref_filename=ref_filename,
+        ref_mime=ref_mime,
+        timeout_sec=timeout_sec,
+    )
 
 
 def _call_replicate_vc(
