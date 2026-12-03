@@ -20,18 +20,44 @@ import json
 import base64
 import datetime
 import threading
+import importlib
 from concurrent.futures import ThreadPoolExecutor
 import requests
 from typing import Optional, Tuple, List, Dict, Any, Callable
-from persona_service import (
-    EvolvingPersonaStore,
-    AutoReflectionEngine,
-    format_persona_for_system_prompt,
-    should_trigger_reflection,
+from http_client import (
+    SHARED_IO_POOL,
+    http_get,
+    http_post,
+    is_requests_mocked,
+    upstash_pipeline,
 )
 
-# Context window limit for fast conversational/Live mode (6 recent messages)
-FAST_HISTORY_LIMIT = 6
+# Lazy PEP 562 exports for persona_service so cold-start skips loading persona_service until accessed
+_PERSONA_LAZY_NAMES = {
+    "EvolvingPersonaStore",
+    "AutoReflectionEngine",
+    "format_persona_for_system_prompt",
+    "should_trigger_reflection",
+}
+
+
+def __getattr__(name: str) -> Any:
+    if name in _PERSONA_LAZY_NAMES:
+        mod = importlib.import_module("persona_service")
+        val = getattr(mod, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _persona_lazy(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    return __getattr__(name)
+
+
+# Context window limit for fast conversational/Live mode (8 recent messages = 4 turns)
+FAST_HISTORY_LIMIT = 8
 PRO_HISTORY_LIMIT = 14
 
 # In-memory TTL Caches (avoids redundant Disk/DB/Template rebuilds across warm Vercel invocations)
@@ -42,6 +68,10 @@ _MEMORY_TTL_CACHE: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
 _MODEL_PREF_TTL_CACHE: Dict[str, Tuple[float, str]] = {}
 _TEMPLATE_TTL_CACHE: Dict[str, Tuple[float, str]] = {}
 
+# 60-second in-memory API Key Cooldown registry for HTTP 429 / 503 rate-limited keys
+KEY_COOLDOWN_SECONDS = 60.0
+KEY_COOLDOWN: Dict[str, float] = {}
+
 _LONG_CREATIVE_PATTERN = re.compile(
     r'(?:កំណាព្យ|និទានរឿង|រឿងព្រេង|ហោរាសាស្ត្រ|ជើងលេខ|យល់សប្តិ|សុភាសិត|គន្លាស់|តែងសេចក្តី|តែងសេចក្ដី|poem|story|horoscope|dream)',
     re.IGNORECASE
@@ -51,6 +81,57 @@ _BG_LOCK = threading.Lock()
 _PENDING_BG_THREADS: List[threading.Thread] = []
 _KEY_ROTATION_LOCK = threading.Lock()
 _KEY_ROTATION_IDX = 0
+
+
+def mark_key_cooldown(api_key: str, seconds: float = KEY_COOLDOWN_SECONDS) -> None:
+    """Marks a Gemini API key as rate-limited (429/503) in memory for `seconds` (default 60s)."""
+    clean_k = (api_key or "").strip()
+    if not clean_k:
+        return
+    with _KEY_ROTATION_LOCK:
+        KEY_COOLDOWN[clean_k] = time.monotonic() + max(1.0, float(seconds))
+
+
+def is_key_in_cooldown(api_key: str) -> bool:
+    """Returns True if `api_key` is currently inside its 60s 429/503 cooldown window."""
+    clean_k = (api_key or "").strip()
+    if not clean_k:
+        return False
+    now_m = time.monotonic()
+    with _KEY_ROTATION_LOCK:
+        exp = KEY_COOLDOWN.get(clean_k)
+        if exp is None:
+            return False
+        if now_m >= exp:
+            KEY_COOLDOWN.pop(clean_k, None)
+            return False
+        return True
+
+
+def clear_key_cooldowns() -> None:
+    """Clears all recorded API key cooldowns (useful for unit tests)."""
+    with _KEY_ROTATION_LOCK:
+        KEY_COOLDOWN.clear()
+
+
+def filter_healthy_keys(keys: List[str]) -> List[str]:
+    """Places healthy (non-cooling) keys first; appends cooling keys ordered by earliest expiry as fallback."""
+    if len(keys) <= 1:
+        return list(keys)
+    now_m = time.monotonic()
+    healthy: List[str] = []
+    cooling: List[Tuple[float, str]] = []
+    with _KEY_ROTATION_LOCK:
+        for k in keys:
+            exp = KEY_COOLDOWN.get(k)
+            if exp is not None and now_m < exp:
+                cooling.append((exp, k))
+            else:
+                if exp is not None:
+                    KEY_COOLDOWN.pop(k, None)
+                healthy.append(k)
+    cooling.sort(key=lambda item: item[0])
+    return healthy + [k for _, k in cooling]
 
 
 def get_gemini_api_keys(explicit_key: Optional[str] = None) -> List[str]:
@@ -75,16 +156,22 @@ def get_gemini_api_keys(explicit_key: Optional[str] = None) -> List[str]:
 
 
 def get_next_gemini_api_key(explicit_key: Optional[str] = None) -> str:
-    """Thread-safe round-robin selector across configured Gemini API keys."""
+    """Thread-safe round-robin selector across configured Gemini API keys, skipping keys in 60s cooldown."""
     global _KEY_ROTATION_IDX
     keys = get_gemini_api_keys(explicit_key)
     if not keys:
         return ""
     if len(keys) == 1:
         return keys[0]
+    now_m = time.monotonic()
     with _KEY_ROTATION_LOCK:
-        chosen = keys[_KEY_ROTATION_IDX % len(keys)]
-        _KEY_ROTATION_IDX += 1
+        active_pool = [k for k in keys if KEY_COOLDOWN.get(k, 0.0) <= now_m]
+        if not active_pool:
+            # All keys cooling -> pick the one expiring soonest
+            chosen = min(keys, key=lambda k: KEY_COOLDOWN.get(k, 0.0))
+        else:
+            chosen = active_pool[_KEY_ROTATION_IDX % len(active_pool)]
+            _KEY_ROTATION_IDX += 1
         return chosen
 
 # Concise Fast-Lane System Instruction for gemini-2.5-flash & Live Voice (minimizes Time-To-First-Token < 1s)
@@ -358,7 +445,7 @@ class ChatMemory:
         key = str(chat_id)
         if self.kv_url and self.kv_token:
             try:
-                resp = requests.get(
+                resp = http_get(
                     f"{self.kv_url}/get/chat_mem_{key}",
                     headers={"Authorization": f"Bearer {self.kv_token}"},
                     timeout=3.0
@@ -379,11 +466,11 @@ class ChatMemory:
         key = str(chat_id)
         if self.kv_url and self.kv_token:
             try:
-                payload = json.dumps(turns)
-                requests.post(
+                payload = json.dumps(turns, ensure_ascii=False)
+                http_post(
                     f"{self.kv_url}/set/chat_mem_{key}",
                     headers={"Authorization": f"Bearer {self.kv_token}"},
-                    data=payload,
+                    data=payload.encode("utf-8"),
                     timeout=3.0
                 )
             except Exception as e:
@@ -900,7 +987,7 @@ class ModelPreferenceStore:
         if not (self.kv_url and self.kv_token):
             return None
         try:
-            resp = requests.get(
+            resp = http_get(
                 f"{self.kv_url}/get/model_pref:{chat_id}",
                 headers={"Authorization": f"Bearer {self.kv_token}"},
                 timeout=2.5
@@ -917,7 +1004,7 @@ class ModelPreferenceStore:
         if not (self.kv_url and self.kv_token):
             return False
         try:
-            resp = requests.post(
+            resp = http_post(
                 f"{self.kv_url}/set/model_pref:{chat_id}",
                 headers={"Authorization": f"Bearer {self.kv_token}"},
                 data=mode.encode("utf-8"),
@@ -1033,16 +1120,58 @@ class GeminiSolver:
             "gemini-flash-latest"
         ]
         self.candidate_models = list(dict.fromkeys(self.candidate_models))
-        self.memory = ChatMemory(max_messages=20)
-        self.persona_store = EvolvingPersonaStore()
-        self.model_pref_store = ModelPreferenceStore()
-        self.reflection_engine = AutoReflectionEngine(store=self.persona_store, api_key=self.api_key)
+        self._memory: Optional[ChatMemory] = None
+        self._persona_store: Optional[Any] = None
+        self._model_pref_store: Optional[ModelPreferenceStore] = None
+        self._reflection_engine: Optional[Any] = None
         self.last_model_used: str = FLASH_MODEL
 
+    @property
+    def memory(self) -> ChatMemory:
+        if self._memory is None:
+            self._memory = ChatMemory(max_messages=20)
+        return self._memory
+
+    @memory.setter
+    def memory(self, val: ChatMemory) -> None:
+        self._memory = val
+
+    @property
+    def persona_store(self) -> Any:
+        if self._persona_store is None:
+            self._persona_store = _persona_lazy("EvolvingPersonaStore")()
+        return self._persona_store
+
+    @persona_store.setter
+    def persona_store(self, val: Any) -> None:
+        self._persona_store = val
+
+    @property
+    def model_pref_store(self) -> ModelPreferenceStore:
+        if self._model_pref_store is None:
+            self._model_pref_store = ModelPreferenceStore()
+        return self._model_pref_store
+
+    @model_pref_store.setter
+    def model_pref_store(self, val: ModelPreferenceStore) -> None:
+        self._model_pref_store = val
+
+    @property
+    def reflection_engine(self) -> Any:
+        if self._reflection_engine is None:
+            self._reflection_engine = _persona_lazy("AutoReflectionEngine")(
+                store=self.persona_store, api_key=self.api_key
+            )
+        return self._reflection_engine
+
+    @reflection_engine.setter
+    def reflection_engine(self, val: Any) -> None:
+        self._reflection_engine = val
+
     def _ordered_api_keys(self) -> List[str]:
-        """Returns configured API keys starting with next round-robin key (preserving direct self.api_key overrides)."""
+        """Returns configured API keys ordered with healthy (non-429/503-cooldown) keys first."""
         if self.api_key and self.api_key not in self.api_keys:
-            return [self.api_key] + list(self.api_keys)
+            return filter_healthy_keys([self.api_key] + list(self.api_keys))
         keys = self.api_keys or get_gemini_api_keys()
         if not keys:
             return [self.api_key] if self.api_key else []
@@ -1051,8 +1180,9 @@ class GeminiSolver:
         first = get_next_gemini_api_key(",".join(keys))
         if first in keys:
             idx = keys.index(first)
-            return keys[idx:] + keys[:idx]
-        return keys
+            rotated = keys[idx:] + keys[:idx]
+            return filter_healthy_keys(rotated)
+        return filter_healthy_keys(keys)
 
     def resolve_models(
         self,
@@ -1108,7 +1238,7 @@ class GeminiSolver:
             return None
         try:
             persona = self.persona_store.get_persona(chat_id)
-            if should_trigger_reflection(persona, user_text):
+            if _persona_lazy("should_trigger_reflection")(persona, user_text):
                 recent_history = self.memory.get_history(chat_id)
                 return self.reflection_engine.reflect_and_update(
                     chat_id=chat_id,
@@ -1133,28 +1263,37 @@ class GeminiSolver:
             return
         run_in_background(self.maybe_reflect, chat_id, user_text)
 
+    def persist_turn_sync(self, chat_id: Optional[int]) -> None:
+        """Synchronously persists in-memory history & persona count (for simultaneous send-and-save)."""
+        if chat_id is None:
+            return
+        self.memory.persist(chat_id)
+        try:
+            self.persona_store.increment_message_count(chat_id)
+        except Exception as e:
+            print(f"[GeminiSolver Persona Count Warning] {e}")
+
     def _record_turn_nonblocking(
         self,
         chat_id: Optional[int],
         user_text: str,
         model_text: str,
-        force_bg: bool = False
+        force_bg: bool = False,
+        defer_persist: bool = False
     ) -> None:
         """
         Zero-Wait Post-Reply Persistence:
-        Updates in-memory history immediately (<0.01ms) and dispatches disk JSON +
-        Vercel KV + Firestore writes to run asynchronously after the reply is returned.
+        Updates in-memory history immediately (<0.01ms). When `defer_persist=True`, caller
+        executes `persist_turn_sync(chat_id)` in parallel with Telegram `sendMessage`.
         """
         if chat_id is None:
             return
         self.memory.append_in_memory(chat_id, user_text, model_text)
+        if defer_persist:
+            return
 
         def _persist_job():
-            self.memory.persist(chat_id)
-            try:
-                self.persona_store.increment_message_count(chat_id)
-            except Exception as e:
-                print(f"[GeminiSolver Persona Count Warning] {e}")
+            self.persist_turn_sync(chat_id)
 
         is_mocked_http = hasattr(requests.post, "call_args") or hasattr(requests.patch, "call_args")
         if is_mocked_http and not force_bg:
@@ -1162,16 +1301,96 @@ class GeminiSolver:
         else:
             run_in_background(_persist_job)
 
+    def prefetch_user_context(
+        self,
+        chat_id: Optional[int]
+    ) -> Tuple[str, List[Dict[str, Any]], str]:
+        """Pre-warms user context (`chat_history`, `model_pref`, `evolving_persona`) via 1 Upstash `/pipeline` call."""
+        return self._load_all_context_parallel(chat_id)
+
     def _load_all_context_parallel(
         self,
         chat_id: Optional[int]
     ) -> Tuple[str, List[Dict[str, Any]], str]:
         """
-        Fetches (model_mode, raw_history, persona_block) ALL IN PARALLEL via ThreadPoolExecutor
-        (Promise.all equivalent) so cold-start DB reads complete in a single parallel RTT.
+        Fetches `(model_mode, raw_history, persona_block)` with:
+        1) Instant 0ms RAM/TTL cache lookup on warm containers.
+        2) Single-request Upstash Redis `/pipeline` batch read (`chat_mem`, `model_pref`, `evolving_persona`)
+           in **1 HTTP request** instead of 3 sequential GETs.
+        3) Fallback parallel `SHARED_IO_POOL` read if Firebase Firestore or custom store mocks are used.
         """
         if chat_id is None:
             return "auto", [], ""
+
+        key_str = str(chat_id)
+        kv_url = (
+            self.memory.kv_url
+            or os.environ.get("KV_REST_API_URL")
+            or os.environ.get("UPSTASH_REDIS_REST_URL")
+            or ""
+        ).rstrip("/")
+        kv_token = (
+            self.memory.kv_token
+            or os.environ.get("KV_REST_API_TOKEN")
+            or os.environ.get("UPSTASH_REDIS_REST_TOKEN")
+            or ""
+        )
+
+        # Single-RTT Upstash Redis `/pipeline` batch read when cold cache misses exist
+        mem_cached = (key_str in self.memory._cache and bool(self.memory._cache[key_str])) or (
+            self.memory._ttl_key(chat_id) in _MEMORY_TTL_CACHE
+        )
+        pref_cached = (key_str in self.model_pref_store._cache) or (
+            self.model_pref_store._ttl_key(chat_id) in _MODEL_PREF_TTL_CACHE
+            if hasattr(self.model_pref_store, "_ttl_key")
+            else False
+        )
+        pers_cached = key_str in self.persona_store._cache
+
+        if kv_url and kv_token and not (mem_cached and pref_cached and pers_cached):
+            pipe_res = upstash_pipeline(
+                kv_url,
+                kv_token,
+                [
+                    ["GET", f"chat_mem_{key_str}"],
+                    ["GET", f"model_pref:{key_str}"],
+                    ["GET", f"evolving_persona:{key_str}"],
+                ],
+                timeout=2.5,
+            )
+            if isinstance(pipe_res, list) and len(pipe_res) == 3:
+                raw_mem, raw_pref, raw_pers = pipe_res
+                now_ts = time.time()
+                if raw_mem and not mem_cached:
+                    try:
+                        parsed_mem = json.loads(raw_mem) if isinstance(raw_mem, str) else raw_mem
+                        if isinstance(parsed_mem, list):
+                            self.memory._cache[key_str] = parsed_mem
+                            _MEMORY_TTL_CACHE[self.memory._ttl_key(chat_id)] = (now_ts, list(parsed_mem))
+                    except Exception:
+                        pass
+                if raw_pref and not pref_cached:
+                    clean_m = str(raw_pref).strip().strip('"').lower()
+                    if clean_m in VALID_MODEL_MODES:
+                        self.model_pref_store._cache[key_str] = clean_m
+                if raw_pers and not pers_cached:
+                    try:
+                        parsed_p = json.loads(raw_pers) if isinstance(raw_pers, str) else raw_pers
+                        if isinstance(parsed_p, dict):
+                            norm_p = (
+                                self.persona_store._normalize_persona(chat_id, parsed_p)
+                                if hasattr(self.persona_store, "_normalize_persona")
+                                else parsed_p
+                            )
+                            self.persona_store._cache[key_str] = norm_p
+                    except Exception:
+                        pass
+                fmt_fn = _persona_lazy("format_persona_for_system_prompt")
+                mode_val = self.model_pref_store._cache.get(key_str, "auto")
+                hist_val = [dict(x) for x in self.memory._cache.get(key_str, [])]
+                pers_obj = self.persona_store._cache.get(key_str)
+                pers_str = fmt_fn(pers_obj) if pers_obj else ""
+                return mode_val, hist_val, pers_str
 
         def _fetch_mode() -> str:
             try:
@@ -1188,28 +1407,27 @@ class GeminiSolver:
         def _fetch_persona() -> str:
             try:
                 p = self.persona_store.get_persona(chat_id)
-                return format_persona_for_system_prompt(p)
+                return _persona_lazy("format_persona_for_system_prompt")(p)
             except Exception as e:
                 print(f"[GeminiSolver Persona Load Warning] {e}")
                 return ""
 
         needs_remote = bool(
-            (self.memory.kv_url and self.memory.kv_token and str(chat_id) not in self.memory._cache)
+            (self.memory.kv_url and self.memory.kv_token and key_str not in self.memory._cache)
             or (
                 (self.persona_store.kv_url or self.persona_store.firebase_project)
-                and str(chat_id) not in self.persona_store._cache
+                and key_str not in self.persona_store._cache
             )
             or (
                 (self.model_pref_store.kv_url or self.model_pref_store.firebase_project)
-                and str(chat_id) not in self.model_pref_store._cache
+                and key_str not in self.model_pref_store._cache
             )
         )
         if needs_remote:
-            with ThreadPoolExecutor(max_workers=3) as pool:
-                fut_m = pool.submit(_fetch_mode)
-                fut_h = pool.submit(_fetch_hist)
-                fut_p = pool.submit(_fetch_persona)
-                return fut_m.result(), fut_h.result(), fut_p.result()
+            fut_m = SHARED_IO_POOL.submit(_fetch_mode)
+            fut_h = SHARED_IO_POOL.submit(_fetch_hist)
+            fut_p = SHARED_IO_POOL.submit(_fetch_persona)
+            return fut_m.result(), fut_h.result(), fut_p.result()
 
         return _fetch_mode(), _fetch_hist(), _fetch_persona()
 
@@ -1279,7 +1497,8 @@ class GeminiSolver:
         mime_type: str = "image/jpeg",
         chat_id: Optional[int] = None,
         is_voice: bool = False,
-        is_code_request: bool = False
+        is_code_request: bool = False,
+        defer_persist: bool = False
     ) -> Tuple[bool, str]:
         """
         Sends question/exercise/chat/voice to Gemini API with Google Search Grounding
@@ -1394,7 +1613,7 @@ class GeminiSolver:
                 model_payload = dict(base_model_payload)
 
                 try:
-                    resp = requests.post(url, headers=headers, json=model_payload, timeout=req_timeout)
+                    resp = http_post(url, headers=headers, json=model_payload, timeout=req_timeout)
 
                     # If thinkingConfig caused HTTP 400 on an alternate model variant, strip it and retry
                     if resp.status_code == 400 and "thinkingConfig" in model_payload.get("generationConfig", {}):
@@ -1403,11 +1622,12 @@ class GeminiSolver:
                         nt_cfg.pop("thinkingConfig", None)
                         no_think_payload["generationConfig"] = nt_cfg
                         model_payload = no_think_payload
-                        resp = requests.post(url, headers=headers, json=model_payload, timeout=req_timeout)
+                        resp = http_post(url, headers=headers, json=model_payload, timeout=req_timeout)
 
                     # If tools causes 400 Bad Request or 429 Rate Limit, retry without tools / rotate key
                     if resp.status_code in [400, 429] and "tools" in model_payload:
                         if resp.status_code == 429:
+                            mark_key_cooldown(active_key)
                             last_error = f"{model_name}: 429"
                             if active_key != ordered_keys[-1]:
                                 continue
@@ -1416,7 +1636,7 @@ class GeminiSolver:
                                 break
                         no_tools_payload = dict(model_payload)
                         del no_tools_payload["tools"]
-                        resp = requests.post(url, headers=headers, json=no_tools_payload, timeout=req_timeout)
+                        resp = http_post(url, headers=headers, json=no_tools_payload, timeout=req_timeout)
 
                     # If multi-turn fails with 400 Bad Request, retry with single turn fallback
                     if resp.status_code == 400 and len(contents) > 1:
@@ -1428,7 +1648,7 @@ class GeminiSolver:
                             "role": "user",
                             "parts": current_user_parts
                         }]
-                        resp = requests.post(url, headers=headers, json=single_payload, timeout=req_timeout)
+                        resp = http_post(url, headers=headers, json=single_payload, timeout=req_timeout)
 
                     if resp.status_code == 200:
                         resp.encoding = "utf-8"
@@ -1437,7 +1657,7 @@ class GeminiSolver:
                             retry_single = dict(model_payload)
                             retry_single.pop("tools", None)
                             retry_single["contents"] = [{"role": "user", "parts": current_user_parts}]
-                            resp_retry = requests.post(url, headers=headers, json=retry_single, timeout=req_timeout)
+                            resp_retry = http_post(url, headers=headers, json=retry_single, timeout=req_timeout)
                             if resp_retry.status_code == 200:
                                 resp_retry.encoding = "utf-8"
                                 ok, raw_text = self._extract_text(resp_retry.json())
@@ -1452,10 +1672,12 @@ class GeminiSolver:
                                 except Exception:
                                     pass
 
-                            # Non-blocking background persistence (Zero-Wait I/O before Telegram reply)
+                            # Update RAM immediately; optionally defer remote DB save for simultaneous send+save
                             if chat_id is not None:
                                 user_label = "[សារសំឡេង]" if is_voice else (prompt.strip() or "[ផ្ញើរូបភាពលំហាត់]")
-                                self._record_turn_nonblocking(chat_id, user_label, final_reply)
+                                self._record_turn_nonblocking(
+                                    chat_id, user_label, final_reply, defer_persist=defer_persist
+                                )
                             return True, final_reply
                         return False, raw_text
 
@@ -1465,9 +1687,12 @@ class GeminiSolver:
                             continue
                         return False, "⚠️ Google Gemini API Key មិនត្រឹមត្រូវឡើយ។ សូមពិនិត្យមើល API Key ឡើងវិញ។"
 
-                    # Rotate key on 429/403 before model failover (Pro -> Flash -> Flash-Lite) on 429/503/404
-                    if resp.status_code in [429, 403] and active_key != ordered_keys[-1]:
-                        print(f"[Key Rotation] {model_name} hit HTTP {resp.status_code} -> trying next API key")
+                    if resp.status_code in (429, 503):
+                        mark_key_cooldown(active_key)
+
+                    # Rotate key on 429/403/503 before model failover (Pro -> Flash -> Flash-Lite) on 429/503/404
+                    if resp.status_code in [429, 403, 503] and active_key != ordered_keys[-1]:
+                        print(f"[Key Rotation] {model_name} hit HTTP {resp.status_code} -> cooling key 60s & trying next API key")
                         last_error = f"{model_name}: {resp.status_code}"
                         continue
 
@@ -1504,18 +1729,18 @@ class GeminiSolver:
         chat_id: Optional[int] = None,
         is_voice: bool = False,
         is_code_request: bool = False,
-        on_chunk: Optional[Any] = None
+        on_chunk: Optional[Any] = None,
+        defer_persist: bool = False
     ) -> Tuple[bool, str]:
         """
         Streams response chunks in real time from Gemini's `:streamGenerateContent?alt=sse`
         endpoint and invokes `on_chunk(partial_clean_text)` as chunks arrive so TelegramBot
-        can render a live Typewriter Effect (`editMessageText` every 700ms with "▌").
-        Includes full Smart Auto-Model Routing (`selectBestModel`) and 25s Auto-Failover.
+        can render live Real-Time Streaming (~60-80 initial chars, `editMessageText` every ~0.9s).
+        Includes Smart Auto-Model Routing, 60s `KEY_COOLDOWN` rotation, and 25s Auto-Failover.
         """
         ordered_keys = self._ordered_api_keys()
         if not ordered_keys:
             return False, "❌ Error: GEMINI_API_KEY / GEMINI_API_KEYS is not set. Please configure your API key in .env or Vercel Environment Variables."
-        active_key = ordered_keys[0]
 
         current_user_parts: List[Dict[str, Any]] = []
         if image_bytes:
@@ -1562,118 +1787,134 @@ class GeminiSolver:
         if not is_code_request:
             payload["tools"] = [{"googleSearch": {}}]
 
-        headers = {
-            "Content-Type": "application/json",
-            "x-goog-api-key": active_key,
-        }
-
         last_error = ""
         for model_name in models_to_try:
-            url = (
-                f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}"
-                f":streamGenerateContent?alt=sse&key={active_key}"
-            )
-            model_payload = dict(payload)
+            base_model_payload = dict(payload)
             gen_cfg = dict(payload["generationConfig"])
             if model_name == FLASH_MODEL:
                 gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
-            model_payload["generationConfig"] = gen_cfg
+            base_model_payload["generationConfig"] = gen_cfg
             req_timeout = 25.0 if model_name == PRO_MODEL else 20.0
 
-            try:
-                resp = requests.post(
-                    url,
-                    headers=headers,
-                    json=model_payload,
-                    stream=True,
-                    timeout=req_timeout
+            for active_key in ordered_keys:
+                url = (
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}"
+                    f":streamGenerateContent?alt=sse&key={active_key}"
                 )
+                headers = {
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": active_key,
+                }
+                model_payload = dict(base_model_payload)
 
-                if resp.status_code == 400 and "thinkingConfig" in model_payload.get("generationConfig", {}):
-                    nt_cfg = dict(model_payload["generationConfig"])
-                    nt_cfg.pop("thinkingConfig", None)
-                    model_payload = dict(model_payload, generationConfig=nt_cfg)
-                    resp = requests.post(url, headers=headers, json=model_payload, stream=True, timeout=req_timeout)
+                try:
+                    resp = http_post(
+                        url,
+                        headers=headers,
+                        json=model_payload,
+                        stream=True,
+                        timeout=req_timeout
+                    )
 
-                if resp.status_code in (400, 429) and "tools" in model_payload:
-                    if resp.status_code == 429 and model_name == PRO_MODEL:
-                        print(f"[Auto-Router] Stream Failover: {model_name} hit HTTP 429 -> switching to {FLASH_MODEL}")
-                        last_error = f"{model_name}: 429"
-                        continue
-                    no_tools = dict(model_payload)
-                    no_tools.pop("tools", None)
-                    resp = requests.post(url, headers=headers, json=no_tools, stream=True, timeout=req_timeout)
+                    if resp.status_code == 400 and "thinkingConfig" in model_payload.get("generationConfig", {}):
+                        nt_cfg = dict(model_payload["generationConfig"])
+                        nt_cfg.pop("thinkingConfig", None)
+                        model_payload = dict(model_payload, generationConfig=nt_cfg)
+                        resp = http_post(url, headers=headers, json=model_payload, stream=True, timeout=req_timeout)
 
-                if resp.status_code == 200:
-                    # Force UTF-8 encoding: text/event-stream without charset defaults to ISO-8859-1 in requests!
-                    resp.encoding = "utf-8"
-                    accumulated_chunks: List[str] = []
-                    got_sse = False
-                    if hasattr(resp, "iter_lines"):
-                        for raw_line in resp.iter_lines(decode_unicode=False):
-                            if not raw_line:
+                    if resp.status_code in (400, 429) and "tools" in model_payload:
+                        if resp.status_code == 429:
+                            mark_key_cooldown(active_key)
+                            last_error = f"{model_name}: 429"
+                            if active_key != ordered_keys[-1]:
                                 continue
-                            if isinstance(raw_line, bytes):
-                                line = raw_line.decode("utf-8", errors="replace").strip()
-                            else:
-                                line = _repair_utf8_mojibake(str(raw_line)).strip()
-                            if not line.startswith("data:"):
-                                continue
-                            data_str = line[5:].strip()
-                            if not data_str or data_str == "[DONE]":
-                                continue
-                            try:
-                                chunk_obj = json.loads(data_str)
-                                cands = chunk_obj.get("candidates") or []
-                                if cands:
-                                    parts = cands[0].get("content", {}).get("parts") or []
-                                    piece = "".join(
-                                        _repair_utf8_mojibake(p.get("text", ""))
-                                        for p in parts
-                                        if isinstance(p, dict) and p.get("text") and not p.get("thought", False)
-                                    )
-                                    if piece:
-                                        got_sse = True
-                                        accumulated_chunks.append(piece)
-                                        if callable(on_chunk):
-                                            partial = clean_unwanted_thai("".join(accumulated_chunks).strip())
-                                            if partial:
-                                                on_chunk(partial)
-                            except Exception:
-                                continue
+                            if model_name == PRO_MODEL:
+                                print(f"[Auto-Router] Stream Failover: {model_name} hit HTTP 429 -> switching to {FLASH_MODEL}")
+                                break
+                        no_tools = dict(model_payload)
+                        no_tools.pop("tools", None)
+                        resp = http_post(url, headers=headers, json=no_tools, stream=True, timeout=req_timeout)
 
-                    if got_sse and accumulated_chunks:
-                        self.last_model_used = model_name
-                        final_reply = clean_unwanted_thai("".join(accumulated_chunks).strip(), allow_thai=is_intentionally_thai(text_content))
-                        self._record_turn_nonblocking(chat_id, text_content, final_reply)
-                        return True, final_reply
+                    if resp.status_code == 200:
+                        # Force UTF-8 encoding: text/event-stream without charset defaults to ISO-8859-1 in requests!
+                        resp.encoding = "utf-8"
+                        accumulated_chunks: List[str] = []
+                        got_sse = False
+                        if hasattr(resp, "iter_lines"):
+                            for raw_line in resp.iter_lines(decode_unicode=False):
+                                if not raw_line:
+                                    continue
+                                if isinstance(raw_line, bytes):
+                                    line = raw_line.decode("utf-8", errors="replace").strip()
+                                else:
+                                    line = _repair_utf8_mojibake(str(raw_line)).strip()
+                                if not line.startswith("data:"):
+                                    continue
+                                data_str = line[5:].strip()
+                                if not data_str or data_str == "[DONE]":
+                                    continue
+                                try:
+                                    chunk_obj = json.loads(data_str)
+                                    cands = chunk_obj.get("candidates") or []
+                                    if cands:
+                                        parts = cands[0].get("content", {}).get("parts") or []
+                                        piece = "".join(
+                                            _repair_utf8_mojibake(p.get("text", ""))
+                                            for p in parts
+                                            if isinstance(p, dict) and p.get("text") and not p.get("thought", False)
+                                        )
+                                        if piece:
+                                            got_sse = True
+                                            accumulated_chunks.append(piece)
+                                            if callable(on_chunk):
+                                                partial = clean_unwanted_thai("".join(accumulated_chunks).strip())
+                                                if partial:
+                                                    on_chunk(partial)
+                                except Exception:
+                                    continue
 
-                    # Fallback if endpoint returned a standard single JSON object instead of SSE lines
-                    try:
-                        ok, raw_text = self._extract_text(resp.json())
-                        if ok:
+                        if got_sse and accumulated_chunks:
                             self.last_model_used = model_name
-                            final_reply = clean_unwanted_thai(raw_text.strip(), allow_thai=is_intentionally_thai(text_content))
-                            if callable(on_chunk) and final_reply:
-                                on_chunk(final_reply)
-                            self._record_turn_nonblocking(chat_id, text_content, final_reply)
+                            final_reply = clean_unwanted_thai("".join(accumulated_chunks).strip(), allow_thai=is_intentionally_thai(text_content))
+                            self._record_turn_nonblocking(
+                                chat_id, text_content, final_reply, defer_persist=defer_persist
+                            )
                             return True, final_reply
-                    except Exception:
-                        pass
 
-                if resp.status_code in (429, 503, 404):
-                    print(f"[Auto-Router] Stream Failover: {model_name} hit HTTP {resp.status_code} -> switching to next model")
-                    last_error = f"{model_name}: {resp.status_code}"
-                    continue
+                        # Fallback if endpoint returned a standard single JSON object instead of SSE lines
+                        try:
+                            ok, raw_text = self._extract_text(resp.json())
+                            if ok:
+                                self.last_model_used = model_name
+                                final_reply = clean_unwanted_thai(raw_text.strip(), allow_thai=is_intentionally_thai(text_content))
+                                if callable(on_chunk) and final_reply:
+                                    on_chunk(final_reply)
+                                self._record_turn_nonblocking(
+                                    chat_id, text_content, final_reply, defer_persist=defer_persist
+                                )
+                                return True, final_reply
+                        except Exception:
+                            pass
 
-                last_error = f"{model_name} ({resp.status_code})"
-            except requests.exceptions.Timeout:
-                print(f"[Auto-Router] Stream Failover: {model_name} timed out ({req_timeout}s) -> switching to next model")
-                last_error = f"{model_name} timed out"
-                continue
-            except Exception as e:
-                last_error = str(e)
-                continue
+                    if resp.status_code in (429, 503):
+                        mark_key_cooldown(active_key)
+                        if active_key != ordered_keys[-1]:
+                            continue
+
+                    if resp.status_code in (429, 503, 404):
+                        print(f"[Auto-Router] Stream Failover: {model_name} hit HTTP {resp.status_code} -> switching to next model")
+                        last_error = f"{model_name}: {resp.status_code}"
+                        break
+
+                    last_error = f"{model_name} ({resp.status_code})"
+                    break
+                except requests.exceptions.Timeout:
+                    print(f"[Auto-Router] Stream Failover: {model_name} timed out ({req_timeout}s) -> switching to next model")
+                    last_error = f"{model_name} timed out"
+                    break
+                except Exception as e:
+                    last_error = str(e)
+                    break
 
         # Ultimate fallback to non-streaming solve() if stream failed
         return self.solve(
@@ -1682,7 +1923,8 @@ class GeminiSolver:
             mime_type=mime_type,
             chat_id=chat_id,
             is_voice=is_voice,
-            is_code_request=is_code_request
+            is_code_request=is_code_request,
+            defer_persist=defer_persist,
         )
 
     solve_stream = generateContentStream
@@ -1778,19 +2020,19 @@ class GeminiSolver:
             model_payload["generationConfig"] = gen_cfg
 
             try:
-                resp = requests.post(url, headers=headers, json=model_payload, timeout=22.0)
+                resp = http_post(url, headers=headers, json=model_payload, timeout=22.0)
 
                 if resp.status_code == 400 and "thinkingConfig" in model_payload.get("generationConfig", {}):
                     nt_cfg = dict(model_payload["generationConfig"])
                     nt_cfg.pop("thinkingConfig", None)
                     model_payload = dict(model_payload, generationConfig=nt_cfg)
-                    resp = requests.post(url, headers=headers, json=model_payload, timeout=22.0)
+                    resp = http_post(url, headers=headers, json=model_payload, timeout=22.0)
 
                 # Retry single-turn if multi-turn caused 400
                 if resp.status_code == 400 and len(contents) > 1:
                     single_payload = dict(model_payload)
                     single_payload["contents"] = [{"role": "user", "parts": current_user_parts}]
-                    resp = requests.post(url, headers=headers, json=single_payload, timeout=22.0)
+                    resp = http_post(url, headers=headers, json=single_payload, timeout=22.0)
 
                 if resp.status_code == 200:
                     resp.encoding = "utf-8"
@@ -1813,6 +2055,9 @@ class GeminiSolver:
                         user_label = f"[សារសំឡេង ({parsed['speaker_gender']}/{parsed['language']})]"
                         self._record_turn_nonblocking(chat_id, user_label, reply_text)
                     return True, parsed
+
+                if resp.status_code in (429, 503):
+                    mark_key_cooldown(active_key)
 
                 if resp.status_code in (404, 429, 503):
                     last_error = f"{model_name}: {resp.status_code}"

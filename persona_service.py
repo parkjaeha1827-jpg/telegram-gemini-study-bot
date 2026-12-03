@@ -24,6 +24,7 @@ import datetime
 import urllib.parse
 from typing import Optional, List, Dict, Any, Tuple
 import requests
+from http_client import http_get, http_post, http_patch
 
 # 10-minute in-memory TTL cache per (storage_path, chat_id) to skip redundant DB/disk reads on warm Vercel instances
 PERSONA_CACHE_TTL_SEC = 10 * 60
@@ -200,7 +201,7 @@ class EvolvingPersonaStore:
         if not (self.kv_url and self.kv_token):
             return None
         try:
-            resp = requests.get(
+            resp = http_get(
                 f"{self.kv_url}/get/evolving_persona:{chat_id}",
                 headers={"Authorization": f"Bearer {self.kv_token}"},
                 timeout=3.0
@@ -219,7 +220,7 @@ class EvolvingPersonaStore:
         if not (self.kv_url and self.kv_token):
             return False
         try:
-            resp = requests.post(
+            resp = http_post(
                 f"{self.kv_url}/set/evolving_persona:{chat_id}",
                 headers={"Authorization": f"Bearer {self.kv_token}"},
                 data=json.dumps(persona, ensure_ascii=False).encode("utf-8"),

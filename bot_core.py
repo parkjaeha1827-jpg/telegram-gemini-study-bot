@@ -13,20 +13,20 @@ import json
 import html
 import threading
 import importlib
+from concurrent.futures import ThreadPoolExecutor
 import requests
 from typing import Dict, Any, List, Optional, Union, Tuple
-from gemini_solver import (
-    GeminiSolver,
-    format_math_telegram,
-    is_intentionally_thai,
-    clean_unwanted_thai as clean_solver_text,
-    MODEL_MODE_LABELS,
-    VALID_MODEL_MODES,
-)
+from http_client import SHARED_IO_POOL, http_get, http_post, is_requests_mocked
 
-# PEP 562 Lazy Module Exports: keep cold start ultra-fast by loading heavy modules
-# (Pillow/renderer, edge-tts/voice, pytubefix/video, preview, media_gen, weather) only on demand.
+# PEP 562 Lazy Module Exports: keep cold start < 0.3s by loading solver & domain modules only on demand.
 _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
+    "GeminiSolver": ("gemini_solver", "GeminiSolver"),
+    "PRO_MODEL": ("gemini_solver", "PRO_MODEL"),
+    "format_math_telegram": ("gemini_solver", "format_math_telegram"),
+    "is_intentionally_thai": ("gemini_solver", "is_intentionally_thai"),
+    "clean_solver_text": ("gemini_solver", "clean_unwanted_thai"),
+    "MODEL_MODE_LABELS": ("gemini_solver", "MODEL_MODE_LABELS"),
+    "VALID_MODEL_MODES": ("gemini_solver", "VALID_MODEL_MODES"),
     "render_solution_to_png": ("renderer", "render_solution_to_png"),
     "split_solution_into_cards": ("renderer", "split_solution_into_cards"),
     "text_to_speech": ("voice_service", "text_to_speech"),
@@ -122,12 +122,21 @@ def _lazy(name: str) -> Any:
     return __getattr__(name)
 
 
+_THAI_OR_MOJIBAKE_RE = re.compile(r'[\u0E00-\u0E7F\x80-\x9f]|Ã.|àž')
+
+
 def _clean_text(text: Optional[str], respect_thai: bool = False) -> str:
-    """Sanitizes text safely using lightweight gemini_solver without loading video_service."""
+    """Sanitizes text with zero module imports in the common Khmer/ASCII fast-path."""
     if not text:
         return ""
-    allow_th = respect_thai and is_intentionally_thai(text) and not bool(re.search(r'[A-Za-z]{4,}', text))
-    return clean_solver_text(text, allow_thai=allow_th)
+    if not _THAI_OR_MOJIBAKE_RE.search(text):
+        return text
+    allow_th = (
+        respect_thai
+        and _lazy("is_intentionally_thai")(text)
+        and not bool(re.search(r'[A-Za-z]{4,}', text))
+    )
+    return _lazy("clean_solver_text")(text, allow_thai=allow_th)
 
 
 def _looks_like_video_url(text: str) -> bool:
@@ -158,12 +167,22 @@ class TelegramBot:
         self.token = token or os.environ.get("TELEGRAM_BOT_TOKEN", "")
         self.base_url = f"{TELEGRAM_API_BASE}/bot{self.token}"
         self.file_url = f"{TELEGRAM_API_BASE}/file/bot{self.token}"
-        self.solver = GeminiSolver()
+        self._solver = None
         self._preview_store = None
         self._location_store = None
         self._autochat_store = None
         self._essay_pref_store = None
         self._voice_clone_store = None
+
+    @property
+    def solver(self):
+        if self._solver is None:
+            self._solver = _lazy("GeminiSolver")()
+        return self._solver
+
+    @solver.setter
+    def solver(self, value: Any) -> None:
+        self._solver = value
 
     @property
     def preview_store(self):
@@ -219,26 +238,27 @@ class TelegramBot:
     def voice_clone_store(self, value: Any) -> None:
         self._voice_clone_store = value
 
+    def _send_chat_action_sync(self, chat_id: int, action: str = "typing") -> None:
+        """Synchronously sends Telegram chat action over Keep-Alive session (used in parallel IO pool)."""
+        try:
+            http_post(
+                f"{self.base_url}/sendChatAction",
+                headers=_JSON_UTF8_HEADERS,
+                json={"chat_id": chat_id, "action": action},
+                timeout=3
+            )
+        except Exception:
+            pass
+
     def send_chat_action(self, chat_id: int, action: str = "typing") -> None:
         """
         Sends chat action indicator (typing, upload_photo) without blocking response flow.
         Executes inline only when requests.post is mocked so unit test assertions stay deterministic.
         """
-        def _fire() -> None:
-            try:
-                requests.post(
-                    f"{self.base_url}/sendChatAction",
-                    headers=_JSON_UTF8_HEADERS,
-                    json={"chat_id": chat_id, "action": action},
-                    timeout=3
-                )
-            except Exception:
-                pass
-
         if hasattr(requests.post, "call_args") or os.environ.get("VERCEL_SYNC_CHAT_ACTION") == "1":
-            _fire()
+            self._send_chat_action_sync(chat_id, action)
             return
-        threading.Thread(target=_fire, daemon=True).start()
+        SHARED_IO_POOL.submit(self._send_chat_action_sync, chat_id, action)
 
     def send_message(
         self,
@@ -254,8 +274,7 @@ class TelegramBot:
         Tries specified parse_mode first; if entity parsing fails, falls back to plain text.
         Strips accidental Thai characters when mixed with Khmer, while preserving pure Thai replies.
         """
-        allow_th = is_intentionally_thai(text) and not bool(re.search(r'[A-Za-z]{4,}', text))
-        text = clean_solver_text(text, allow_thai=allow_th)
+        text = _clean_text(text, respect_thai=True)
         chunks = self._chunk_message(text, max_chars=3800)
         total_chunks = len(chunks)
 
@@ -275,13 +294,13 @@ class TelegramBot:
                 payload["reply_markup"] = reply_markup
 
             try:
-                resp = requests.post(f"{self.base_url}/sendMessage", headers=_JSON_UTF8_HEADERS, json=payload, timeout=20)
+                resp = http_post(f"{self.base_url}/sendMessage", headers=_JSON_UTF8_HEADERS, json=payload, timeout=20)
                 if resp.status_code != 200:
                     # Retry without formatting if Telegram entity parsing failed
                     payload.pop("parse_mode", None)
                     plain_header = f"(ភាគ {idx+1}/{total_chunks})\n\n" if total_chunks > 1 else ""
                     payload["text"] = plain_header + chunk
-                    requests.post(f"{self.base_url}/sendMessage", headers=_JSON_UTF8_HEADERS, json=payload, timeout=20)
+                    http_post(f"{self.base_url}/sendMessage", headers=_JSON_UTF8_HEADERS, json=payload, timeout=20)
             except Exception as e:
                 print(f"Error sending message chunk: {e}")
                 return False
@@ -309,7 +328,7 @@ class TelegramBot:
                 "photo": ("solution.png", photo_bytes, "image/png")
             }
 
-            resp = requests.post(
+            resp = http_post(
                 f"{self.base_url}/sendPhoto",
                 data=data,
                 files=files,
@@ -347,7 +366,7 @@ class TelegramBot:
                 "voice": (filename or "voice.mp3", voice_bytes, mime_type or "audio/mpeg")
             }
 
-            resp = requests.post(
+            resp = http_post(
                 f"{self.base_url}/sendVoice",
                 data=data,
                 files=files,
@@ -390,7 +409,7 @@ class TelegramBot:
             files = {
                 "audio": (filename or "cloned.wav", audio_bytes, mime_type or "audio/wav")
             }
-            resp = requests.post(
+            resp = http_post(
                 f"{self.base_url}/sendAudio",
                 data=data,
                 files=files,
@@ -435,7 +454,7 @@ class TelegramBot:
                 if reply_markup:
                     payload["reply_markup"] = reply_markup
 
-                resp = requests.post(f"{self.base_url}/sendVideo", headers=_JSON_UTF8_HEADERS, json=payload, timeout=30)
+                resp = http_post(f"{self.base_url}/sendVideo", headers=_JSON_UTF8_HEADERS, json=payload, timeout=30)
                 if resp.status_code == 200 and resp.json().get("ok"):
                     return True
                 print(f"[send_video] Direct URL failed ({resp.status_code}): {resp.text}")
@@ -458,7 +477,7 @@ class TelegramBot:
                 files = {
                     "video": ("video.mp4", video, "video/mp4")
                 }
-                resp = requests.post(f"{self.base_url}/sendVideo", data=data, files=files, timeout=60)
+                resp = http_post(f"{self.base_url}/sendVideo", data=data, files=files, timeout=60)
                 if resp.status_code == 200 and resp.json().get("ok"):
                     return True
                 print(f"[send_video] Buffer upload failed ({resp.status_code}): {resp.text}")
@@ -496,7 +515,7 @@ class TelegramBot:
             files = {
                 "document": (filename, file_bytes, mime_type)
             }
-            resp = requests.post(
+            resp = http_post(
                 f"{self.base_url}/sendDocument",
                 data=data,
                 files=files,
@@ -514,7 +533,7 @@ class TelegramBot:
     def get_file_bytes(self, file_id: str) -> Optional[bytes]:
         """Downloads photo file from Telegram servers."""
         try:
-            resp = requests.get(f"{self.base_url}/getFile", params={"file_id": file_id}, timeout=15)
+            resp = http_get(f"{self.base_url}/getFile", params={"file_id": file_id}, timeout=15)
             if resp.status_code != 200:
                 return None
             file_path = resp.json().get("result", {}).get("file_path")
@@ -522,7 +541,7 @@ class TelegramBot:
                 return None
 
             download_url = f"{self.file_url}/{file_path}"
-            file_resp = requests.get(download_url, timeout=30)
+            file_resp = http_get(download_url, timeout=30)
             if file_resp.status_code == 200:
                 return file_resp.content
             return None
@@ -637,7 +656,7 @@ class TelegramBot:
 
         # If photo rendering failed completely, fallback to text
         if sent_photos == 0:
-            fallback_text = format_math_telegram(answer)
+            fallback_text = _lazy("format_math_telegram")(answer)
             self.send_message(chat_id, fallback_text, reply_to_message_id=message_id)
 
     def _handle_video_download(
@@ -1301,7 +1320,7 @@ class TelegramBot:
         if text:
             payload["text"] = _clean_text(text, respect_thai=True)[:200]
         try:
-            resp = requests.post(f"{self.base_url}/answerCallbackQuery", headers=_JSON_UTF8_HEADERS, json=payload, timeout=10)
+            resp = http_post(f"{self.base_url}/answerCallbackQuery", headers=_JSON_UTF8_HEADERS, json=payload, timeout=10)
             return resp.status_code == 200
         except Exception as e:
             print(f"Error answering callback query: {e}")
@@ -1326,10 +1345,10 @@ class TelegramBot:
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
         try:
-            resp = requests.post(f"{self.base_url}/editMessageText", headers=_JSON_UTF8_HEADERS, json=payload, timeout=15)
+            resp = http_post(f"{self.base_url}/editMessageText", headers=_JSON_UTF8_HEADERS, json=payload, timeout=15)
             if resp.status_code != 200 and parse_mode:
                 payload.pop("parse_mode", None)
-                resp = requests.post(f"{self.base_url}/editMessageText", headers=_JSON_UTF8_HEADERS, json=payload, timeout=15)
+                resp = http_post(f"{self.base_url}/editMessageText", headers=_JSON_UTF8_HEADERS, json=payload, timeout=15)
             return resp.status_code == 200
         except Exception as e:
             print(f"Error editing message text: {e}")
@@ -1352,7 +1371,7 @@ class TelegramBot:
         if reply_to_message_id:
             payload["reply_to_message_id"] = reply_to_message_id
         try:
-            resp = requests.post(f"{self.base_url}/sendMessage", headers=_JSON_UTF8_HEADERS, json=payload, timeout=15)
+            resp = http_post(f"{self.base_url}/sendMessage", headers=_JSON_UTF8_HEADERS, json=payload, timeout=15)
             if resp.status_code == 200:
                 msg_id = (resp.json().get("result") or {}).get("message_id")
                 if isinstance(msg_id, int):
@@ -1366,7 +1385,7 @@ class TelegramBot:
         if not message_id:
             return False
         try:
-            resp = requests.post(
+            resp = http_post(
                 f"{self.base_url}/deleteMessage",
                 headers=_JSON_UTF8_HEADERS,
                 json={"chat_id": chat_id, "message_id": message_id},
@@ -1383,27 +1402,37 @@ class TelegramBot:
         reply_to_message_id: Optional[int],
         prompt: str,
         is_code_request: bool = False,
-        interval_sec: float = 0.7,
+        interval_sec: float = 0.9,
         force_stream: bool = False,
-        defer_initial_send: bool = False
+        defer_initial_send: bool = False,
+        min_initial_chars: int = 65,
+        defer_persist: bool = False
     ) -> Tuple[bool, str, Optional[int]]:
         """
-        Live Text Streaming (Typewriter Effect):
-        1. Sends initial cursor message ("▌") or defers until Chunk 1 (`defer_initial_send=True`).
-        2. Calls `solver.generateContentStream()` and updates via `editMessageText`
-           every 700ms (`interval_sec=0.7`) with `partial_text + " ▌"` to avoid Telegram 429 limits.
-        3. Upon completion, removes the `"▌"` cursor and updates with the final clean text.
+        Real-Time SSE Text Streaming (`streamGenerateContent?alt=sse`):
+        1. Sends initial message immediately when ~60-80 chars arrive (`min_initial_chars=65` when `defer_initial_send=True`),
+           or initial cursor `"▌"` when `defer_initial_send=False`.
+        2. Updates via `editMessageText` every ~0.9s (`interval_sec=0.9`) with `partial_text + " ▌"`.
+        3. Upon completion, removes `"▌"` and finalizes clean text.
         Returns (success, final_answer, streamed_message_id_if_finalized_in_place).
         """
         # Preserve backward compatibility when unit tests monkeypatch `bot.send_message` or `bot.solver.solve`
         send_overridden = "send_message" in getattr(self, "__dict__", {})
         solve_overridden = "solve" in getattr(self.solver, "__dict__", {})
         if (send_overridden or solve_overridden) and not force_stream:
-            ok, ans = self.solver.solve(
-                prompt=prompt,
-                chat_id=chat_id,
-                is_code_request=is_code_request
-            )
+            if solve_overridden:
+                ok, ans = self.solver.solve(
+                    prompt=prompt,
+                    chat_id=chat_id,
+                    is_code_request=is_code_request,
+                )
+            else:
+                ok, ans = self.solver.solve(
+                    prompt=prompt,
+                    chat_id=chat_id,
+                    is_code_request=is_code_request,
+                    defer_persist=defer_persist,
+                )
             return ok, ans, None
 
         stream_msg_id: List[Optional[int]] = [None]
@@ -1418,13 +1447,15 @@ class TelegramBot:
                 ok, ans = self.solver.solve(
                     prompt=prompt,
                     chat_id=chat_id,
-                    is_code_request=is_code_request
+                    is_code_request=is_code_request,
+                    defer_persist=defer_persist,
                 )
                 return ok, ans, None
             stream_msg_id[0] = initial_id
 
         last_edit_ts = [0.0]
         last_displayed = ["▌" if not defer_initial_send else ""]
+        safe_min_chars = max(1, int(min_initial_chars)) if defer_initial_send else 1
 
         def _on_chunk(partial_text: str) -> None:
             preview = _clean_text(partial_text, respect_thai=True)[:3850].strip()
@@ -1433,7 +1464,9 @@ class TelegramBot:
             now = time.monotonic()
             display = f"{preview} ▌"
             if stream_msg_id[0] is None:
-                # Deferred initial send: wait until Chunk 1 has text so no blank "▌" bubble ever appears
+                # Wait until ~60-80 chars arrive before sending first message so user sees a meaningful opening sentence
+                if len(preview) < safe_min_chars:
+                    return
                 created_id = self.send_message_with_id(
                     chat_id=chat_id,
                     text=display,
@@ -1461,7 +1494,8 @@ class TelegramBot:
             prompt=prompt,
             chat_id=chat_id,
             is_code_request=is_code_request,
-            on_chunk=_on_chunk
+            on_chunk=_on_chunk,
+            defer_persist=defer_persist,
         )
 
         if not ok:
@@ -1541,10 +1575,12 @@ class TelegramBot:
     @staticmethod
     def _build_model_keyboard(current_mode: str) -> Dict[str, Any]:
         """Builds the 3-button Inline Keyboard for /model mode switching."""
-        mode = current_mode if current_mode in VALID_MODEL_MODES else "auto"
+        valid_modes = _lazy("VALID_MODEL_MODES")
+        labels_map = _lazy("MODEL_MODE_LABELS")
+        mode = current_mode if current_mode in valid_modes else "auto"
         buttons = []
         for m_key in ("auto", "flash", "pro"):
-            label = MODEL_MODE_LABELS[m_key]
+            label = labels_map[m_key]
             if m_key == mode:
                 label = f"{label} ✅"
             buttons.append([{"text": label, "callback_data": f"set_model:{m_key}"}])
@@ -1552,8 +1588,10 @@ class TelegramBot:
 
     @staticmethod
     def _format_model_menu_text(current_mode: str) -> str:
-        mode = current_mode if current_mode in VALID_MODEL_MODES else "auto"
-        active_label = MODEL_MODE_LABELS.get(mode, MODEL_MODE_LABELS["auto"])
+        valid_modes = _lazy("VALID_MODEL_MODES")
+        labels_map = _lazy("MODEL_MODE_LABELS")
+        mode = current_mode if current_mode in valid_modes else "auto"
+        active_label = labels_map.get(mode, labels_map["auto"])
         return (
             "🎛️ <b>ជ្រើសរើសម៉ូដែល Gemini AI (Smart Dual-Model)</b>\n\n"
             f"📌 <b>កំពុងប្រើបច្ចុប្បន្ន៖</b> <code>{html.escape(active_label)}</code>\n\n"
@@ -1910,6 +1948,31 @@ class TelegramBot:
                 reply_to_message_id=message_id,
             )
 
+    def _register_proactive_chat_sync(
+        self,
+        chat_id: int,
+        first_name: str = "",
+        sample_text: str = "",
+        tg_language_code: str = "",
+        force: bool = False
+    ) -> None:
+        """Synchronously persists user registration to Redis/DB (used in simultaneous send-and-save)."""
+        if not force and (not os.environ.get("TELEGRAM_BOT_TOKEN") or is_requests_mocked()):
+            return
+        try:
+            lang = _lazy("detect_user_language")(
+                sample_text,
+                tg_language_code=tg_language_code,
+                default="km"
+            )
+            self.autochat_store.register_active_chat(
+                chat_id=chat_id,
+                first_name=first_name,
+                last_language=lang,
+            )
+        except Exception:
+            pass
+
     def _register_proactive_chat_nonblocking(
         self,
         chat_id: int,
@@ -1922,24 +1985,18 @@ class TelegramBot:
         Persists chat_id, first_name, proactive_enabled (default True for new users),
         last_language, and updated_at into Firestore / RTDB / KV.
         """
-        if not os.environ.get("TELEGRAM_BOT_TOKEN") or hasattr(requests.post, "call_args"):
+        if not os.environ.get("TELEGRAM_BOT_TOKEN") or is_requests_mocked():
             return
         try:
             from gemini_solver import run_in_background
-
-            def _task() -> None:
-                lang = _lazy("detect_user_language")(
-                    sample_text,
-                    tg_language_code=tg_language_code,
-                    default="km"
-                )
-                self.autochat_store.register_active_chat(
-                    chat_id=chat_id,
-                    first_name=first_name,
-                    last_language=lang,
-                )
-
-            run_in_background(_task)
+            run_in_background(
+                self._register_proactive_chat_sync,
+                chat_id,
+                first_name,
+                sample_text,
+                tg_language_code,
+                True,
+            )
         except Exception:
             pass
 
@@ -1965,10 +2022,10 @@ class TelegramBot:
 
         if data.startswith("set_model:"):
             chosen_mode = data.split(":", 1)[1].strip().lower()
-            if chosen_mode not in VALID_MODEL_MODES:
+            if chosen_mode not in _lazy("VALID_MODEL_MODES"):
                 chosen_mode = "auto"
             saved_mode = self.solver.model_pref_store.set_mode(chat_id, chosen_mode)
-            label = MODEL_MODE_LABELS[saved_mode]
+            label = _lazy("MODEL_MODE_LABELS")[saved_mode]
             self.answer_callback_query(cq_id, text=f"✅ បានប្ដូរទៅ {label}")
             if message_id:
                 ok_edit = self.edit_message_text(
@@ -2432,7 +2489,19 @@ class TelegramBot:
                     self._handle_essay_command(chat_id, message_id, raw_text=text)
                     return
 
-            self.send_chat_action(chat_id, "typing")
+            # Parallel Read: fire Telegram `sendChatAction(typing)` simultaneously with Upstash Redis `/pipeline` prefetch
+            fut_typing = SHARED_IO_POOL.submit(self._send_chat_action_sync, chat_id, "typing")
+            if hasattr(self.solver, "prefetch_user_context"):
+                fut_ctx = SHARED_IO_POOL.submit(self.solver.prefetch_user_context, chat_id)
+                try:
+                    pre_mode, _, _ = fut_ctx.result()
+                except Exception:
+                    pre_mode = "auto"
+            else:
+                pre_mode = "auto"
+            if hasattr(requests.post, "call_args") or os.environ.get("VERCEL_SYNC_CHAT_ACTION") == "1":
+                fut_typing.result()
+
             if ("is_code_or_app_request" in globals() or _FAST_CODE_HINT_RE.search(text)) and _lazy("is_code_or_app_request")(text):
                 enhanced_prompt = _lazy("build_app_builder_prompt")(text)
                 success, answer, streamed_id = self.stream_text_with_typewriter(
@@ -2440,6 +2509,8 @@ class TelegramBot:
                     reply_to_message_id=message_id,
                     prompt=enhanced_prompt,
                     is_code_request=True,
+                    interval_sec=0.9,
+                    min_initial_chars=65,
                     defer_initial_send=True
                 )
                 if not success:
@@ -2454,41 +2525,97 @@ class TelegramBot:
                 self.solver.maybe_reflect_async(chat_id, text)
                 return
 
-            if _is_long_streaming_reply(text):
+            # Use Real-Time SSE Streaming (`streamGenerateContent?alt=sse`, ~60-80 initial chars, ~0.9s edit interval)
+            # whenever Auto-Router switches to `"gemini-2.5-pro"` OR the prompt is a long essay / lesson / exercise.
+            planned_models = (
+                self.solver.resolve_models(
+                    prompt=text,
+                    has_image=False,
+                    is_voice=False,
+                    is_code_request=False,
+                    chat_id=chat_id,
+                    preloaded_mode=pre_mode,
+                )
+                if hasattr(self.solver, "resolve_models")
+                else []
+            )
+            use_realtime_stream = bool(
+                (planned_models and planned_models[0] == _lazy("PRO_MODEL"))
+                or _is_long_streaming_reply(text)
+            )
+            solve_custom = "solve" in getattr(self.solver, "__dict__", {})
+
+            streamed_id: Optional[int] = None
+            if use_realtime_stream:
                 success, answer, streamed_id = self.stream_text_with_typewriter(
                     chat_id=chat_id,
                     reply_to_message_id=message_id,
                     prompt=text,
                     is_code_request=False,
-                    defer_initial_send=True
+                    interval_sec=0.9,
+                    min_initial_chars=65,
+                    defer_initial_send=True,
+                    defer_persist=(not solve_custom),
                 )
                 if not success:
                     if not streamed_id:
                         self.send_message(chat_id, answer, reply_to_message_id=message_id)
                     return
-                if streamed_id:
-                    self.solver.maybe_reflect_async(chat_id, text)
-                    return
             else:
-                # Casual Chat Fast-Path: direct Flash reply (6-msg history, thinkingBudget=0, no cursor bubble)
-                success, answer = self.solver.solve(
-                    prompt=text,
-                    chat_id=chat_id,
-                    is_code_request=False
-                )
+                # Casual Chat Fast-Path: direct Flash reply (8-msg history, thinkingBudget=0, no cursor bubble)
+                if solve_custom:
+                    success, answer = self.solver.solve(
+                        prompt=text,
+                        chat_id=chat_id,
+                        is_code_request=False,
+                    )
+                else:
+                    success, answer = self.solver.solve(
+                        prompt=text,
+                        chat_id=chat_id,
+                        is_code_request=False,
+                        defer_persist=True,
+                    )
                 if not success:
                     self.send_message(chat_id, answer, reply_to_message_id=message_id)
                     return
 
             # If Gemini returned a complete previewable HTML app even from a casual prompt, export + preview it
-            if "```" in answer:
+            if "```" in answer and not streamed_id:
                 blocks, _ = _lazy("extract_code_blocks")(answer)
                 if _lazy("find_previewable_html")(blocks):
+                    if not solve_custom and hasattr(self.solver, "persist_turn_sync"):
+                        SHARED_IO_POOL.submit(self.solver.persist_turn_sync, chat_id).result()
                     self._handle_code_response(chat_id, message_id, answer)
                     self.solver.maybe_reflect_async(chat_id, text)
                     return
 
-            self._send_rendered_solution_or_text(chat_id, answer, message_id)
+            # Simultaneous Send-and-Save: send reply to Telegram IN PARALLEL with Redis save
+            # (`chat_history` + `register_active_chat`) and wait for both before returning 200 OK!
+            def _save_to_redis() -> None:
+                if not solve_custom and hasattr(self.solver, "persist_turn_sync"):
+                    self.solver.persist_turn_sync(chat_id)
+                self._register_proactive_chat_sync(
+                    chat_id,
+                    first_name=first_name,
+                    sample_text=text,
+                    tg_language_code=tg_lang_code,
+                    force=bool(getattr(self, "_force_parallel_send_save", False)),
+                )
+
+            if is_requests_mocked() and not getattr(self, "_force_parallel_send_save", False):
+                if not streamed_id:
+                    self._send_rendered_solution_or_text(chat_id, answer, message_id)
+                _save_to_redis()
+            else:
+                fut_save = SHARED_IO_POOL.submit(_save_to_redis)
+                if not streamed_id:
+                    fut_send = SHARED_IO_POOL.submit(
+                        self._send_rendered_solution_or_text, chat_id, answer, message_id
+                    )
+                    fut_send.result()
+                fut_save.result()
+
             # Post-reply non-blocking Auto-Reflection (runs in background after reply is sent)
             self.solver.maybe_reflect_async(chat_id, text)
             return

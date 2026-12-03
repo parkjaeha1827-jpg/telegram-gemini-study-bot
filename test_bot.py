@@ -2465,19 +2465,19 @@ def test_fullstack_ultra_fast_optimization():
     assert "សួស្តី បង!" in resp_sse
     assert "data: [DONE]" in resp_sse
 
-    # 5. Verify FAST_HISTORY_LIMIT == 6, compact maxOutputTokens=512, parallel context, & non-blocking persistence
-    assert FAST_HISTORY_LIMIT == 6
+    # 5. Verify FAST_HISTORY_LIMIT == 8 (4 turns), compact maxOutputTokens=512, parallel context, & non-blocking persistence
+    assert FAST_HISTORY_LIMIT == 8
     _MEMORY_TTL_CACHE.clear()
     _MODEL_PREF_TTL_CACHE.clear()
     solver = GeminiSolver(api_key="fake_key")
     chat_id = 9902
     solver.memory.clear(chat_id)
-    for idx in range(5):
-        solver.memory.append_in_memory(chat_id, f"Q{idx}", f"A{idx}")  # 10 messages total
+    for idx in range(6):
+        solver.memory.append_in_memory(chat_id, f"Q{idx}", f"A{idx}")  # 12 messages total
 
     mode, hist, persona_block = solver._load_all_context_parallel(chat_id)
     assert mode in ("auto", "flash", "pro")
-    assert len(hist) == 10
+    assert len(hist) == 12
 
     mock_fast_ok = MagicMock()
     mock_fast_ok.status_code = 200
@@ -2489,8 +2489,8 @@ def test_fullstack_ultra_fast_optimization():
         assert ok_f is True
         assert "លឿន" in ans_f
         posted = mock_fast_post.call_args.kwargs["json"]
-        # 6 recent history messages + 1 new user prompt = 7 contents max
-        assert len(posted["contents"]) == 7, len(posted["contents"])
+        # 8 recent history messages (4 turns) + 1 new user prompt = 9 contents max
+        assert len(posted["contents"]) == 9, len(posted["contents"])
         assert posted["generationConfig"]["maxOutputTokens"] == 512
         assert posted["generationConfig"]["thinkingConfig"]["thinkingBudget"] == 0
 
@@ -2512,7 +2512,7 @@ def test_fullstack_ultra_fast_optimization():
         cached_loc = loc_store2.get_home_location(9903)
         assert cached_loc and cached_loc["formatted_address"] == "ភ្នំពេញ"
 
-    # 7. Verify defer_initial_send=True on long essays (no empty "▌" message before chunk 1)
+    # 7. Verify defer_initial_send=True (~60-80 initial chars, ~0.9s interval) on long essays & Pro streaming
     bot = bot_core.TelegramBot(token="test_tok")
     sent_payloads = []
     edited_payloads = []
@@ -2523,7 +2523,7 @@ def test_fullstack_ultra_fast_optimization():
             r = MagicMock()
             r.status_code = 200
             r.iter_lines.return_value = [
-                'data: {"candidates":[{"content":{"parts":[{"text":"សេចក្ដីផ្ដើម៖ គុណមាតាបិតាធំធេងណាស់"}]}}]}',
+                'data: {"candidates":[{"content":{"parts":[{"text":"សេចក្ដីផ្ដើម៖ គុណមាតាបិតាគឺជាប្រភពនៃក្ដីស្រឡាញ់ដ៏ធំធេងបំផុតក្នុងលោកនេះ"}]}}]}',
                 'data: {"candidates":[{"content":{"parts":[{"text":" មិនអាចកាត់ថ្លៃបានឡើយ។"}]}}]}',
             ]
             return r
@@ -2550,12 +2550,106 @@ def test_fullstack_ultra_fast_optimization():
                 "text": "សូមជួយសរសេរតែងសេចក្ដីអំពីគុណមាតាបិតា"
             }
         })
-    assert sent_payloads, "Expected Chunk 1 message to be sent"
+    assert sent_payloads, "Expected ~60-80 char initial message to be sent"
     assert sent_payloads[0] != "▌", f"Lonely cursor bubble detected: {sent_payloads}"
-    assert "សេចក្ដីផ្ដើម" in sent_payloads[0]
+    assert len(sent_payloads[0]) >= 65 and "សេចក្ដីផ្ដើម" in sent_payloads[0]
     assert edited_payloads and not edited_payloads[-1].endswith("▌"), edited_payloads
 
-    print("✓ Full-Stack Ultra-Fast Optimization tests passed (Cold start, SIN1, Caches, Parallel IO, Deferred Stream & SSE).")
+    # 8. Verify < 0.3s Cold Start, Global Keep-Alive Session, Upstash `/pipeline` 1-req read, 60s KEY_COOLDOWN, & Simultaneous Send+Save
+    import subprocess
+    import time
+    from http_client import get_http_session
+    from gemini_solver import clear_key_cooldowns, is_key_in_cooldown, mark_key_cooldown
+
+    cold_probe = (
+        "import sys, time, http.server, requests\n"
+        "t0 = time.perf_counter()\n"
+        "import api.webhook, bot_core\n"
+        "dt = time.perf_counter() - t0\n"
+        "lazy_mods = {'gemini_solver','persona_service','proactive_service','edge_tts','PIL','pytubefix','weather_service','health_service','prompts.khmer_essay','voice_clone','voice_clone_service'}\n"
+        "loaded = lazy_mods.intersection(sys.modules.keys())\n"
+        "assert not loaded, f'Eagerly loaded on cold start: {loaded}'\n"
+        "assert dt < 0.3, f'Cold start exceeded 0.3s: {dt:.3f}s'\n"
+        "print(f'COLD_START_MS={dt*1000:.1f}')\n"
+    )
+    cp = subprocess.run([sys.executable, "-c", cold_probe], cwd=os.path.dirname(os.path.abspath(__file__)), capture_output=True, text=True)
+    assert cp.returncode == 0 and "COLD_START_MS=" in cp.stdout, f"{cp.stdout}\n{cp.stderr}"
+
+    # Global Keep-Alive Session singleton
+    s1 = get_http_session()
+    s2 = get_http_session()
+    assert s1 is s2 and s1.headers.get("Connection") == "keep-alive"
+
+    # Single-RTT Upstash Redis `/pipeline` read (1 HTTP POST fetches chat_mem + model_pref + evolving_persona)
+    _MEMORY_TTL_CACHE.clear()
+    _MODEL_PREF_TTL_CACHE.clear()
+    pipe_calls = []
+    def _fake_pipe_post(url, **kw):
+        pipe_calls.append((url, kw))
+        r = MagicMock(status_code=200)
+        r.json.return_value = [
+            {"result": json.dumps([{"role": "user", "parts": [{"text": "Hi"}]}, {"role": "model", "parts": [{"text": "Hello ❤️"}]}])},
+            {"result": "flash"},
+            {"result": json.dumps({"mood": "សប្បាយ", "relationship_level": 5})},
+        ]
+        return r
+
+    with patch.dict(os.environ, {"UPSTASH_REDIS_REST_URL": "https://fake-upstash.upstash.io", "UPSTASH_REDIS_REST_TOKEN": "tok_pipe"}, clear=False), \
+         patch("requests.post", side_effect=_fake_pipe_post):
+        pipe_solver = GeminiSolver(api_key="k1")
+        pipe_solver.memory._cache.pop("778899", None)
+        pipe_solver.model_pref_store._cache.pop("778899", None)
+        pipe_solver.persona_store._cache.pop("778899", None)
+        p_mode, p_hist, p_pers = pipe_solver.prefetch_user_context(778899)
+    assert len(pipe_calls) == 1 and pipe_calls[0][0].endswith("/pipeline"), pipe_calls
+    assert p_mode == "flash" and len(p_hist) == 2 and "សប្បាយ" in p_pers
+
+    # 60s KEY_COOLDOWN skips 429/503 keys immediately on subsequent requests
+    clear_key_cooldowns()
+    tried_keys = []
+    def _fake_cooldown_post(url, **kw):
+        k_used = kw["headers"]["x-goog-api-key"]
+        tried_keys.append(k_used)
+        r = MagicMock()
+        if k_used == "bad_key_429":
+            r.status_code = 429
+            r.text = "Resource exhausted"
+            return r
+        r.status_code = 200
+        r.json.return_value = {"candidates": [{"content": {"parts": [{"text": "ឆ្លើយភ្លាមៗ!"}]}}]}
+        return r
+
+    with patch.dict(os.environ, {"GEMINI_API_KEYS": "bad_key_429,good_key_2", "GEMINI_API_KEY": ""}, clear=False), \
+         patch("requests.post", side_effect=_fake_cooldown_post):
+        cd_solver = GeminiSolver()
+        ok_cd1, _ = cd_solver.solve("សួស្តី", chat_id=9905)
+        assert ok_cd1 and is_key_in_cooldown("bad_key_429")
+        tried_keys.clear()
+        # Next call MUST skip `bad_key_429` completely for 60s and hit `good_key_2` on the very first try!
+        ok_cd2, _ = cd_solver.solve("ម៉េចហើយ?", chat_id=9905)
+        assert ok_cd2 and tried_keys == ["good_key_2"], tried_keys
+    clear_key_cooldowns()
+
+    # Simultaneous Send-and-Save: `sendMessage` & Redis `persist_turn_sync` + `register_active_chat` run concurrently & finish before return
+    par_bot = bot_core.TelegramBot(token="par_tok")
+    par_bot._force_parallel_send_save = True
+    events_log = []
+    par_bot.solver.prefetch_user_context = lambda cid: ("flash", [], "")
+    par_bot.solver.resolve_models = lambda **kw: ["gemini-2.5-flash"]
+    par_bot.send_message = lambda cid, txt, **kw: (time.sleep(0.05) or events_log.append("sent_telegram") or True)
+    par_bot.solver.persist_turn_sync = lambda cid: (time.sleep(0.05) or events_log.append("saved_history"))
+    par_bot.autochat_store = MagicMock()
+    par_bot.autochat_store.register_active_chat = lambda **kw: events_log.append("registered_user")
+
+    with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "par_tok"}, clear=False), \
+         patch.object(type(par_bot.solver), "solve", return_value=(True, "តបលឿនដូចផ្លេកបន្ទោរ ⚡")):
+        t_par = time.perf_counter()
+        par_bot.handle_update({"message": {"chat": {"id": 9906}, "from": {"first_name": "Dara"}, "message_id": 1, "text": "ហាយ"}})
+        dt_par = time.perf_counter() - t_par
+    assert {"sent_telegram", "saved_history", "registered_user"}.issubset(set(events_log)), events_log
+    assert dt_par < 0.095, f"Expected parallel send+save (<95ms vs 100ms sequential), got {dt_par*1000:.1f}ms"
+
+    print("✓ Full-Stack Ultra-Fast Optimization tests passed (<0.3s Cold Start, Session Keep-Alive, Upstash /pipeline, Parallel Send+Save, 8-msg context, 60s KEY_COOLDOWN & 0.9s Pro SSE).")
 
 
 def test_complete_upgrade_suite():

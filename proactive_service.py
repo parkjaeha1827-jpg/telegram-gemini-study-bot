@@ -23,6 +23,7 @@ import datetime
 from concurrent.futures import ThreadPoolExecutor
 import requests
 from typing import Dict, Any, List, Optional, Tuple
+from http_client import http_get, http_post, http_patch
 
 TELEGRAM_API_BASE = "https://api.telegram.org"
 _JSON_UTF8_HEADERS = {"Content-Type": "application/json; charset=utf-8"}
@@ -249,7 +250,7 @@ class AutoChatStore:
         if not (self.kv_url and self.kv_token):
             return None
         try:
-            resp = requests.get(
+            resp = http_get(
                 f"{self.kv_url}/get/{key}",
                 headers={"Authorization": f"Bearer {self.kv_token}"},
                 timeout=3.0
@@ -271,7 +272,7 @@ class AutoChatStore:
             return False
         try:
             payload = json.dumps(value, ensure_ascii=False) if not isinstance(value, str) else value
-            resp = requests.post(
+            resp = http_post(
                 f"{self.kv_url}/set/{key}",
                 headers={"Authorization": f"Bearer {self.kv_token}"},
                 data=payload.encode("utf-8"),
