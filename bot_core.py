@@ -60,6 +60,7 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "PROACTIVE_MESSAGES": ("proactive_service", "PROACTIVE_MESSAGES"),
     "generate_caring_proactive_message": ("proactive_service", "generate_caring_proactive_message"),
     "detect_user_language": ("proactive_service", "detect_user_language"),
+    "run_proactive_broadcast": ("proactive_service", "run_proactive_broadcast"),
     "EssayPreferenceStore": ("prompts.khmer_essay", "EssayPreferenceStore"),
     "ESSAY_TYPE_LABELS": ("prompts.khmer_essay", "ESSAY_TYPE_LABELS"),
     "parse_essay_intent": ("prompts.khmer_essay", "parse_essay_intent"),
@@ -1690,6 +1691,59 @@ class TelegramBot:
             parse_mode="HTML",
         )
 
+    def _handle_sendcare_command(self, chat_id: int, message_id: int, raw_text: str = "") -> None:
+        """
+        Owner-only `/sendcare [morning|lunch|night]` command:
+        Broadcasts a real caring check-in (`force=True`) to ALL active `chat_id`s in Redis Set
+        `active_chat_ids` (+ owner `7490981151`), and replies with the list of delivered `chat_id`s.
+        """
+        owner_env = (os.getenv("OWNER_CHAT_ID") or "7490981151").strip()
+        owner_ids = {s.strip() for s in owner_env.split(",") if s.strip()}
+        owner_ids.add("7490981151")
+        if str(chat_id) not in owner_ids:
+            self.send_message(
+                chat_id,
+                "⛔ មុខងារ <code>/sendcare</code> សម្រាប់តែម្ចាស់ Bot ប៉ុណ្ណោះ។",
+                reply_to_message_id=message_id,
+                parse_mode="HTML",
+            )
+            return
+
+        self.send_chat_action(chat_id, "typing")
+        parts = (raw_text or "").strip().split()
+        req_slot = parts[1].strip().lower() if len(parts) >= 2 else None
+        if req_slot not in ("morning", "lunch", "night"):
+            req_slot = None
+
+        res = _lazy("run_proactive_broadcast")(
+            slot=req_slot,
+            force=True,
+            bot_token=self.token,
+            store=self.autochat_store,
+            memory=self.solver.memory,
+        )
+        sent_ids = res.get("sent_chat_ids") or []
+        slot_used = res.get("slot") or (req_slot or "auto")
+        if sent_ids:
+            ids_str = ", ".join(str(x) for x in sent_ids)
+            reply_txt = (
+                f"✅ បានផ្ញើទៅកាន់: <code>{html.escape(ids_str)}</code>\n"
+                f"📌 <b>វេន:</b> <code>{html.escape(str(slot_used))}</code> | "
+                f"<b>សរុបជោគជ័យ:</b> {len(sent_ids)}/{res.get('total_active_users', len(sent_ids))} នាក់"
+            )
+        else:
+            err_preview = "; ".join(str(e) for e in (res.get("errors") or [])[:3])
+            reply_txt = (
+                f"⚠️ មិនទាន់ផ្ញើបានទៅគណនីណាមួយទេ (វេន: <code>{html.escape(str(slot_used))}</code>)"
+                + (f"\n🔍 <i>{html.escape(err_preview)}</i>" if err_preview else "")
+            )
+        self.send_message(
+            chat_id,
+            reply_txt,
+            reply_to_message_id=message_id,
+            parse_mode="HTML",
+        )
+
     def _handle_testcare_command(self, chat_id: int, message_id: int, first_name: str = "") -> None:
         """
         Immediately sends all 3 daily caring partner check-ins (morning, lunch, night) for live testing,
@@ -2120,16 +2174,73 @@ class TelegramBot:
         first_name = (from_user.get("first_name") or chat_info.get("first_name") or "").strip()
         tg_lang_code = (from_user.get("language_code") or "").strip()
 
-        # Non-blocking background DB registration (preserves /autochat opt-outs while tracking all users)
+        # 0. PRIORITY FIRST: Register EVERY incoming `chat_id` into Redis Set (`SADD active_chat_ids <chat_id>`)
+        # BEFORE running any command (/start, /testcare, /sendcare, text, voice, photo, etc.).
+        reg_future = None
         if not text.lower().startswith("/autochat"):
-            self._register_proactive_chat_nonblocking(
-                chat_id,
-                first_name=first_name,
-                sample_text=(text or caption),
-                tg_language_code=tg_lang_code,
+            should_run_reg = bool(
+                (os.environ.get("TELEGRAM_BOT_TOKEN") and not is_requests_mocked())
+                or getattr(self, "_force_register_first", False)
             )
+            if should_run_reg:
+                if text.lower().startswith(("/sendcare", "/testcare")) or getattr(self, "_force_register_first", False):
+                    self._register_proactive_chat_sync(
+                        chat_id,
+                        first_name=first_name,
+                        sample_text=(text or caption),
+                        tg_language_code=tg_lang_code,
+                        force=True,
+                    )
+                else:
+                    reg_future = SHARED_IO_POOL.submit(
+                        self._register_proactive_chat_sync,
+                        chat_id,
+                        first_name,
+                        (text or caption),
+                        tg_lang_code,
+                        True,
+                    )
 
-        # Handle /img, /video, /setaddress, /weather, /model, /live, /autochat, /essay, /health commands
+        try:
+            self._dispatch_message_update(
+                message=message,
+                chat_id=chat_id,
+                message_id=message_id,
+                text=text,
+                photo=photo,
+                document=document,
+                voice=voice,
+                audio=audio,
+                caption=caption,
+                reply_to_msg=reply_to_msg,
+                replied_photo=replied_photo,
+                first_name=first_name,
+                tg_lang_code=tg_lang_code,
+            )
+        finally:
+            if reg_future is not None:
+                try:
+                    reg_future.result(timeout=2.5)
+                except Exception:
+                    pass
+
+    def _dispatch_message_update(
+        self,
+        message: Dict[str, Any],
+        chat_id: int,
+        message_id: Any,
+        text: str,
+        photo: Any,
+        document: Any,
+        voice: Any,
+        audio: Any,
+        caption: str,
+        reply_to_msg: Dict[str, Any],
+        replied_photo: Any,
+        first_name: str,
+        tg_lang_code: str,
+    ) -> None:
+        # Handle /img, /video, /setaddress, /weather, /model, /live, /autochat, /sendcare, /essay, /health commands
         if text.startswith("/"):
             lower_cmd = text.split()[0].lower()
             if lower_cmd.startswith("/img") or lower_cmd.startswith("/image"):
@@ -2166,6 +2277,9 @@ class TelegramBot:
                 return
             if lower_cmd.startswith("/testcare"):
                 self._handle_testcare_command(chat_id, message_id, first_name=first_name)
+                return
+            if lower_cmd.startswith("/sendcare"):
+                self._handle_sendcare_command(chat_id, message_id, raw_text=text)
                 return
             if lower_cmd.startswith("/essay"):
                 self._handle_essay_command(chat_id, message_id, raw_text=text)

@@ -38,6 +38,7 @@ _LAZY_EXPORTS = {
     "flush_background_tasks": "gemini_solver",
     "is_authorized_proactive_request": "proactive_service",
     "run_proactive_broadcast": "proactive_service",
+    "reset_proactive_slot": "proactive_service",
     "get_health_check_html": "health_service",
 }
 
@@ -94,6 +95,17 @@ class handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.end_headers()
             self.wfile.write(json.dumps({"ok": False, "error": reason}, ensure_ascii=False).encode("utf-8"))
+            return
+
+        reset_vals = query_params.get("reset_slot") or []
+        if reset_vals and str(reset_vals[0]).strip():
+            result = _lazy("reset_proactive_slot")(str(reset_vals[0]).strip())
+            status = 200 if result.get("ok") else 400
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.end_headers()
+            self.wfile.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
             return
 
         slot_vals = query_params.get("slot") or []

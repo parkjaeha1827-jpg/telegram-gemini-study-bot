@@ -51,6 +51,7 @@ PROACTIVE_MESSAGES_BY_LANG: Dict[str, Dict[str, str]] = {
 
 VALID_PROACTIVE_SLOTS = ("morning", "lunch", "night")
 DEFAULT_OWNER_CHAT_ID = "7490981151"
+ACTIVE_CHAT_IDS_KEY = "active_chat_ids"
 DEFAULT_BATCH_SIZE = 20
 DEFAULT_BATCH_DELAY_SEC = 1.0
 
@@ -420,15 +421,51 @@ class AutoChatStore:
             print(f"[AutoChat Firestore Write Warning] {e}")
             return False
 
+    def _kv_sadd_active_chat(self, chat_id: int) -> bool:
+        """Atomically adds `chat_id` into Upstash/Redis Set `active_chat_ids` (`SADD active_chat_ids <chat_id>`)."""
+        if not (self.kv_url and self.kv_token):
+            return False
+        try:
+            resp = http_post(
+                f"{self.kv_url}/sadd/{ACTIVE_CHAT_IDS_KEY}/{chat_id}",
+                headers={"Authorization": f"Bearer {self.kv_token}"},
+                timeout=2.5,
+            )
+            return resp.status_code == 200
+        except Exception as e:
+            print(f"[AutoChat KV SADD Warning] {e}")
+            return False
+
+    def _kv_smembers_active_chats(self) -> List[str]:
+        """Reads ALL registered `chat_id`s from Upstash/Redis Set `active_chat_ids` (`SMEMBERS active_chat_ids`)."""
+        if not (self.kv_url and self.kv_token):
+            return []
+        try:
+            resp = http_get(
+                f"{self.kv_url}/smembers/{ACTIVE_CHAT_IDS_KEY}",
+                headers={"Authorization": f"Bearer {self.kv_token}"},
+                timeout=3.0,
+            )
+            if resp.status_code == 200:
+                res = resp.json().get("result")
+                if isinstance(res, list):
+                    return [str(x).strip() for x in res if str(x).strip()]
+        except Exception as e:
+            print(f"[AutoChat KV SMEMBERS Warning] {e}")
+        return []
+
     def _add_to_registry(self, chat_id: int) -> None:
         if not (self.kv_url and self.kv_token):
             return
+        # Primary: atomic Redis Set `SADD active_chat_ids <chat_id>` (zero race conditions, 1 RTT)
+        self._kv_sadd_active_chat(chat_id)
+        # Keep legacy JSON list synced only if already present
         reg = self._kv_get_json("autochat:registry")
-        ids = reg if isinstance(reg, list) else []
-        s_id = str(chat_id)
-        if s_id not in ids:
-            ids.append(s_id)
-            self._kv_set_json("autochat:registry", ids[-5000:])
+        if isinstance(reg, list):
+            s_id = str(chat_id)
+            if s_id not in reg:
+                reg.append(s_id)
+                self._kv_set_json("autochat:registry", reg[-5000:])
 
     def get_record(self, chat_id: int) -> Optional[Dict[str, Any]]:
         t_key = self._ttl_key(chat_id)
@@ -549,6 +586,29 @@ class AutoChatStore:
         rec["last_sent"] = last_sent
         self._save_record(chat_id, rec)
 
+    def clear_slot_sent(self, slot: str, date_str: Optional[str] = None) -> List[int]:
+        """
+        Clears `last_sent[slot]` across all active users (including owner `7490981151` & Redis Set `active_chat_ids`)
+        so a manually-tested slot (e.g. `morning`) still fires at its scheduled Cambodia time.
+        """
+        clean_slot = (slot or "").strip().lower()
+        if clean_slot not in VALID_PROACTIVE_SLOTS:
+            return []
+        cleared_ids: List[int] = []
+        for user in self.get_enabled_users():
+            cid = int(user["chat_id_int"])
+            rec = self.get_record(cid) or dict(user)
+            last_sent = dict(rec.get("last_sent") or {})
+            prev_val = last_sent.get(clean_slot)
+            if prev_val is not None and (not date_str or prev_val == date_str):
+                last_sent.pop(clean_slot, None)
+                rec["last_sent"] = last_sent
+                self._save_record(cid, rec)
+                cleared_ids.append(cid)
+            # Always evict stale RAM cache entry so next check reads fresh state
+            _AUTOCHAT_PREF_CACHE.pop(self._ttl_key(cid), None)
+        return cleared_ids
+
     def get_enabled_users(self) -> List[Dict[str, Any]]:
         """
         Combines ALL active users from persistent DB (Firestore / RTDB / KV / Local)
@@ -590,7 +650,9 @@ class AutoChatStore:
             if isinstance(rec, dict):
                 _merge_user(k, rec)
 
-        # Source 2b: Vercel KV / Upstash registry
+        # Source 2b: Vercel KV / Upstash Redis Set (`SMEMBERS active_chat_ids`) + legacy `autochat:registry`
+        for cid_raw in self._kv_smembers_active_chats():
+            _merge_user(cid_raw)
         kv_reg = self._kv_get_json("autochat:registry")
         if isinstance(kv_reg, list):
             for cid_raw in kv_reg:
@@ -932,4 +994,27 @@ def run_proactive_broadcast(
         "sent_chat_ids": sent_ids,
         "disabled_chat_ids": disabled_ids,
         "errors": errors,
+    }
+
+
+def reset_proactive_slot(
+    slot: str,
+    store: Optional[AutoChatStore] = None
+) -> Dict[str, Any]:
+    """
+    Clears today's `last_sent[slot]` marker across Redis + local storage for all active users
+    so a tested slot (e.g. `morning`) still runs on schedule without being skipped.
+    """
+    clean_slot = (slot or "").strip().lower()
+    if clean_slot not in VALID_PROACTIVE_SLOTS:
+        return {"ok": False, "error": f"Invalid slot: {slot!r}. Expected morning, lunch, or night."}
+    today_ict = _get_cambodia_now().strftime("%Y-%m-%d")
+    ac_store = store or AutoChatStore()
+    cleared_ids = ac_store.clear_slot_sent(clean_slot, date_str=today_ict)
+    return {
+        "ok": True,
+        "reset_slot": clean_slot,
+        "date": today_ict,
+        "cleared_count": len(cleared_ids),
+        "cleared_chat_ids": cleared_ids,
     }

@@ -2955,6 +2955,85 @@ def test_complete_upgrade_suite():
         assert any("[EN]" in (h.get("parts") or [{}])[0].get("text", "") for h in h_en)
         assert any("[KM]" in (h.get("parts") or [{}])[0].get("text", "") for h in h_km)
 
+        # Verify Redis Set `SADD active_chat_ids`, priority-first registration on `/start`, `/sendcare`, & `reset_proactive_slot`
+        redis_set = set()
+        redis_kv = {}
+
+        def _fake_upstash_post(url, **kw):
+            r = MagicMock(status_code=200)
+            if "/sadd/active_chat_ids/" in url:
+                cid_s = url.rsplit("/", 1)[-1]
+                redis_set.add(cid_s)
+                r.json.return_value = {"result": 1}
+            elif "/set/" in url:
+                k = url.split("/set/", 1)[1]
+                raw_d = kw.get("data", b"")
+                redis_kv[k] = raw_d.decode("utf-8") if isinstance(raw_d, bytes) else str(raw_d)
+                r.json.return_value = {"result": "OK"}
+            elif "sendMessage" in url:
+                r.json.return_value = {"ok": True}
+            else:
+                r.json.return_value = {"ok": True}
+            return r
+
+        def _fake_upstash_get(url, **kw):
+            r = MagicMock(status_code=200)
+            if "/smembers/active_chat_ids" in url:
+                r.json.return_value = {"result": sorted(redis_set)}
+            elif "/get/" in url:
+                k = url.split("/get/", 1)[1]
+                r.json.return_value = {"result": redis_kv.get(k)}
+            else:
+                r.json.return_value = {"result": None}
+            return r
+
+        proactive_service.clear_autochat_cache()
+        with patch.dict(
+            os.environ,
+            {
+                "UPSTASH_REDIS_REST_URL": "https://fake-upstash.upstash.io",
+                "UPSTASH_REDIS_REST_TOKEN": "tok_set",
+                "OWNER_CHAT_ID": "",
+            },
+            clear=False,
+        ), patch("requests.post", side_effect=_fake_upstash_post), patch("requests.get", side_effect=_fake_upstash_get):
+            set_store = proactive_service.AutoChatStore(storage_path=os.path.join(tmpdir, "set_ac.json"))
+            set_mem = ChatMemory(max_messages=20, storage_path=os.path.join(tmpdir, "set_mem.json"))
+            sc_bot = bot_core.TelegramBot(token="sc_tok")
+            sc_bot._force_register_first = True
+            sc_bot.autochat_store = set_store
+            sc_bot.solver.memory = set_mem
+            sc_replies = []
+            sc_bot.send_message = lambda cid, txt, **kw: sc_replies.append((cid, txt)) or True
+
+            # 1) Regular user sends `/start` -> MUST be added via `SADD active_chat_ids` BEFORE command logic
+            sc_bot.handle_update({"message": {"chat": {"id": 888111}, "from": {"first_name": "Dara"}, "message_id": 1, "text": "/start"}})
+            assert "888111" in redis_set, redis_set
+
+            # 2) Non-owner cannot run `/sendcare`
+            sc_replies.clear()
+            sc_bot.handle_update({"message": {"chat": {"id": 888111}, "message_id": 2, "text": "/sendcare"}})
+            assert sc_replies and "សម្រាប់តែម្ចាស់" in sc_replies[-1][1], sc_replies
+
+            # 3) Owner (`7490981151`) runs `/sendcare morning` -> real broadcast (`force=True`) to BOTH `7490981151` & `888111`!
+            sc_replies.clear()
+            sc_bot.handle_update({"message": {"chat": {"id": 7490981151}, "message_id": 3, "text": "/sendcare morning"}})
+            assert sc_replies and "✅ បានផ្ញើទៅកាន់:" in sc_replies[-1][1], sc_replies
+            assert "7490981151" in sc_replies[-1][1] and "888111" in sc_replies[-1][1], sc_replies
+
+            # 4) Verify `reset_proactive_slot("morning")` clears today's morning marker so scheduled 7:00 AM fires again
+            today_str = proactive_service._get_cambodia_now().strftime("%Y-%m-%d")
+            assert set_store.was_slot_sent_today(7490981151, "morning", today_str) is True
+            rst = proactive_service.reset_proactive_slot("morning", store=set_store)
+            assert rst["ok"] is True and 7490981151 in rst["cleared_chat_ids"], rst
+            assert set_store.was_slot_sent_today(7490981151, "morning", today_str) is False
+
+        with patch.dict(os.environ, {"CRON_SECRET": ""}, clear=False), \
+             patch.object(api_index, "reset_proactive_slot", return_value={"ok": True, "reset_slot": "morning", "cleared_count": 1}) as mock_rst:
+            rst_http = _run_http(b"GET /api/proactive?reset_slot=morning HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            assert "200 OK" in rst_http and '"reset_slot": "morning"' in rst_http
+            mock_rst.assert_called_once_with("morning")
+
     # 3. Verify Khmer Essay Grades 10-12 (MoEYS outlines, /essay menu, Pro routing, ~3800 chunking)
     assert set(KHMER_ESSAY_STRUCTURES.keys()) == {"explain", "discuss", "compare"}
     assert set(GRADE_LITERATURE_CORPUS.keys()) == {"10", "11", "12"}
