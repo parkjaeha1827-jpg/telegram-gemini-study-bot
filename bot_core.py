@@ -1751,7 +1751,7 @@ class TelegramBot:
         """
         self.send_chat_action(chat_id, "typing")
         try:
-            self.autochat_store.register_active_chat(chat_id, first_name=first_name, last_language="km")
+            self.autochat_store.register_active_chat(chat_id, first_name=first_name, sample_text="/testcare")
         except Exception:
             pass
 
@@ -2014,15 +2014,21 @@ class TelegramBot:
         if not force and (not os.environ.get("TELEGRAM_BOT_TOKEN") or is_requests_mocked()):
             return
         try:
-            lang = _lazy("detect_user_language")(
-                sample_text,
-                tg_language_code=tg_language_code,
-                default="km"
-            )
+            raw_sample = (sample_text or "").strip()
+            if raw_sample.startswith("/"):
+                # Commands (/start, /sendcare, /testcare, /autochat, /myid...) must NEVER flip last_language to "en"
+                lang = None
+            else:
+                lang = _lazy("detect_user_language")(
+                    raw_sample,
+                    tg_language_code="",
+                    default=None
+                )
             self.autochat_store.register_active_chat(
                 chat_id=chat_id,
                 first_name=first_name,
                 last_language=lang,
+                sample_text=raw_sample,
             )
         except Exception:
             pass

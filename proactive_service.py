@@ -76,20 +76,30 @@ def _get_cambodia_now() -> datetime.datetime:
         return datetime.datetime.now(tz)
 
 
-def detect_user_language(text: str = "", tg_language_code: str = "", default: str = "km") -> str:
-    """Lightweight zero-dependency detector returning 'km' or 'en' (default 'km')."""
+def detect_user_language(text: str = "", tg_language_code: str = "", default: Optional[str] = "km") -> Optional[str]:
+    """
+    Lightweight zero-dependency detector returning 'km', 'en', or `default` (default 'km').
+    - Commands starting with '/' NEVER switch language to 'en' (returns `default`).
+    - Any text containing Khmer script (`[\\u1780-\\u17FF]`) ALWAYS returns 'km'.
+    - Switches to 'en' ONLY when the user sends a plain conversational message (non-command)
+      that is purely foreign text (contains foreign letters/script and NO Khmer `[\\u1780-\\u17FF]`).
+    - Does NOT switch to 'en' based on Telegram app UI `tg_language_code`, so Cambodian users
+      using English Telegram UI default to Khmer ('km').
+    """
+    fallback = default if default in ("km", "en", None) else "km"
     raw = (text or "").strip()
     if raw:
+        if raw.startswith("/"):
+            return fallback
         if re.search(r'[\u1780-\u17FF]', raw):
             return "km"
-        if re.search(r'[A-Za-z]{2,}', raw) and not re.search(r'[\u1780-\u17FF]', raw):
+        cleaned = re.sub(r'https?://\S+|www\.\S+|@\w+', ' ', raw).strip()
+        if cleaned and (
+            re.search(r'[A-Za-z]{2,}', cleaned)
+            or re.search(r'[\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF\u0E00-\u0E7F\u0400-\u04FF]', cleaned)
+        ):
             return "en"
-    tg_code = (tg_language_code or "").strip().lower()
-    if tg_code.startswith("en"):
-        return "en"
-    if tg_code.startswith("km"):
-        return "km"
-    return default if default in ("km", "en") else "km"
+    return fallback
 
 
 def get_cambodia_window_slot(now_dt: Optional[datetime.datetime] = None) -> Optional[str]:
@@ -527,23 +537,42 @@ class AutoChatStore:
         self,
         chat_id: int,
         first_name: str = "",
-        last_language: str = "km"
+        last_language: Optional[str] = None,
+        sample_text: str = ""
     ) -> Dict[str, Any]:
         """
         Automatically records every user who interacts with the bot into persistent DB.
-        - New users default to `proactive_enabled = True`.
+        - New users default to `proactive_enabled = True` and `last_language = "km"`.
+        - Command messages (starting with `/`, e.g. `/start`, `/sendcare`, `/testcare`, `/autochat`, `/myid`)
+          NEVER change `last_language` to `"en"` (preserves existing language or defaults to `"km"`).
         - Existing users keep their `proactive_enabled` setting intact (never re-enabling opt-outs!),
-          while refreshing `first_name`, `last_language`, and `updated_at` when needed.
+          while refreshing `first_name`, `last_language` (only on non-command messages), and `updated_at`.
         """
         clean_name = (first_name or "").strip()
-        clean_lang = last_language if last_language in ("km", "en") else "km"
+        raw_text = (sample_text or "").strip()
+        is_command = raw_text.startswith("/")
+
+        if is_command:
+            # Never overwrite last_language when user sends a slash command
+            effective_lang_update: Optional[str] = None
+        elif last_language in ("km", "en"):
+            effective_lang_update = last_language
+        elif raw_text:
+            effective_lang_update = detect_user_language(raw_text, default=None)
+        else:
+            effective_lang_update = None
+
         s_key = f"{os.path.abspath(self.storage_path)}:{chat_id}"
         now = time.time()
 
         prev_seen = _AUTOCHAT_SEEN_META.get(s_key)
         if prev_seen and (now - prev_seen[0]) < AUTOCHAT_CACHE_TTL_SEC:
-            if (not clean_name or clean_name == prev_seen[1]) and clean_lang == prev_seen[2]:
-                return self.get_record(chat_id) or self._normalize_record(chat_id, {"first_name": clean_name, "last_language": clean_lang})
+            lang_unchanged = (effective_lang_update is None) or (effective_lang_update == prev_seen[2])
+            if (not clean_name or clean_name == prev_seen[1]) and lang_unchanged:
+                return self.get_record(chat_id) or self._normalize_record(
+                    chat_id,
+                    {"first_name": clean_name, "last_language": prev_seen[2] or "km"},
+                )
 
         existing = self.get_record(chat_id)
         if existing is None:
@@ -551,17 +580,20 @@ class AutoChatStore:
                 "chat_id": str(chat_id),
                 "first_name": clean_name,
                 "proactive_enabled": True,
-                "last_language": clean_lang,
+                "last_language": effective_lang_update or "km",
                 "last_sent": {},
             })
         else:
             needs_update = False
             updated = dict(existing)
+            if updated.get("last_language") not in ("km", "en"):
+                updated["last_language"] = "km"
+                needs_update = True
             if clean_name and clean_name != updated.get("first_name"):
                 updated["first_name"] = clean_name
                 needs_update = True
-            if clean_lang and clean_lang != updated.get("last_language"):
-                updated["last_language"] = clean_lang
+            if effective_lang_update is not None and effective_lang_update != updated.get("last_language"):
+                updated["last_language"] = effective_lang_update
                 needs_update = True
             # Refresh updated_at occasionally (every 30m) even if name/lang unchanged
             if needs_update or not prev_seen:

@@ -3006,20 +3006,42 @@ def test_complete_upgrade_suite():
             sc_replies = []
             sc_bot.send_message = lambda cid, txt, **kw: sc_replies.append((cid, txt)) or True
 
-            # 1) Regular user sends `/start` -> MUST be added via `SADD active_chat_ids` BEFORE command logic
-            sc_bot.handle_update({"message": {"chat": {"id": 888111}, "from": {"first_name": "Dara"}, "message_id": 1, "text": "/start"}})
+            # 1) Regular user sends `/start` (even with Telegram UI language_code="en") -> MUST be added via `SADD active_chat_ids` AND keep default `last_language == "km"`!
+            sc_bot.handle_update({"message": {"chat": {"id": 888111}, "from": {"first_name": "Dara", "language_code": "en"}, "message_id": 1, "text": "/start"}})
             assert "888111" in redis_set, redis_set
+            assert (set_store.get_record(888111) or {}).get("last_language") == "km", set_store.get_record(888111)
 
-            # 2) Non-owner cannot run `/sendcare`
+            # 2) Non-owner cannot run `/sendcare` (and `/sendcare` command MUST NOT flip language to `"en"`)
             sc_replies.clear()
-            sc_bot.handle_update({"message": {"chat": {"id": 888111}, "message_id": 2, "text": "/sendcare"}})
+            sc_bot.handle_update({"message": {"chat": {"id": 888111}, "from": {"language_code": "en"}, "message_id": 2, "text": "/sendcare"}})
             assert sc_replies and "សម្រាប់តែម្ចាស់" in sc_replies[-1][1], sc_replies
+            assert (set_store.get_record(888111) or {}).get("last_language") == "km"
 
-            # 3) Owner (`7490981151`) runs `/sendcare morning` -> real broadcast (`force=True`) to BOTH `7490981151` & `888111`!
+            # 3) Owner (`7490981151`) runs `/sendcare morning` -> real broadcast (`force=True`) to BOTH `7490981151` & `888111`, AND owner stays `"km"`!
             sc_replies.clear()
-            sc_bot.handle_update({"message": {"chat": {"id": 7490981151}, "message_id": 3, "text": "/sendcare morning"}})
+            sc_bot.handle_update({"message": {"chat": {"id": 7490981151}, "from": {"language_code": "en"}, "message_id": 3, "text": "/sendcare morning"}})
             assert sc_replies and "✅ បានផ្ញើទៅកាន់:" in sc_replies[-1][1], sc_replies
             assert "7490981151" in sc_replies[-1][1] and "888111" in sc_replies[-1][1], sc_replies
+            assert (set_store.get_record(7490981151) or {}).get("last_language") == "km"
+
+            # 3b) Direct command protection + Khmer-first language detection rules
+            assert proactive_service.detect_user_language("/start", tg_language_code="en", default=None) is None
+            assert proactive_service.detect_user_language("/sendcare", default="km") == "km"
+            assert proactive_service.detect_user_language("https://youtu.be/abc123", tg_language_code="en", default=None) is None
+            assert proactive_service.detect_user_language("សួស្តី hello", default=None) == "km"
+            assert proactive_service.detect_user_language("Hello, how are you today?", default=None) == "en"
+            # Even if caller passes last_language="en" with a command, register_active_chat MUST NOT switch to "en"
+            cmd_rec = set_store.register_active_chat(888111, first_name="Dara", last_language="en", sample_text="/myid")
+            assert cmd_rec["last_language"] == "km", cmd_rec
+            # Only pure foreign non-command conversation switches to "en"
+            en_rec = set_store.register_active_chat(888111, first_name="Dara", sample_text="Good morning, how are you?")
+            assert en_rec["last_language"] == "en", en_rec
+            # Subsequent slash command preserves existing language ("en")
+            keep_rec = set_store.register_active_chat(888111, first_name="Dara", sample_text="/testcare")
+            assert keep_rec["last_language"] == "en", keep_rec
+            # Khmer message switches back to "km"
+            km_rec = set_store.register_active_chat(888111, first_name="Dara", sample_text="សួស្តី អរគុណច្រើន")
+            assert km_rec["last_language"] == "km", km_rec
 
             # 4) Verify `reset_proactive_slot("morning")` clears today's morning marker so scheduled 7:00 AM fires again
             today_str = proactive_service._get_cambodia_now().strftime("%Y-%m-%d")
