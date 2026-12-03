@@ -50,6 +50,7 @@ PROACTIVE_MESSAGES_BY_LANG: Dict[str, Dict[str, str]] = {
 }
 
 VALID_PROACTIVE_SLOTS = ("morning", "lunch", "night")
+DEFAULT_OWNER_CHAT_ID = "7490981151"
 DEFAULT_BATCH_SIZE = 20
 DEFAULT_BATCH_DELAY_SEC = 1.0
 
@@ -66,8 +67,12 @@ def clear_autochat_cache() -> None:
 
 def _get_cambodia_now() -> datetime.datetime:
     """Returns current timezone-aware datetime in Cambodia (Asia/Phnom_Penh, UTC+7)."""
-    tz = datetime.timezone(datetime.timedelta(hours=7))
-    return datetime.datetime.now(tz)
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.datetime.now(ZoneInfo("Asia/Phnom_Penh"))
+    except Exception:
+        tz = datetime.timezone(datetime.timedelta(hours=7))
+        return datetime.datetime.now(tz)
 
 
 def detect_user_language(text: str = "", tg_language_code: str = "", default: str = "km") -> str:
@@ -86,8 +91,31 @@ def detect_user_language(text: str = "", tg_language_code: str = "", default: st
     return default if default in ("km", "en") else "km"
 
 
+def get_cambodia_window_slot(now_dt: Optional[datetime.datetime] = None) -> Optional[str]:
+    """
+    Checks widened Cambodia (`Asia/Phnom_Penh`) daily check-in windows to absorb GitHub Actions delays:
+    - `morning`: 06:30–09:30
+    - `lunch`:   10:30–13:30
+    - `night`:   21:30–23:59
+    """
+    dt = now_dt or _get_cambodia_now()
+    hm = (dt.hour, dt.minute)
+    if (6, 30) <= hm <= (9, 30):
+        return "morning"
+    if (10, 30) <= hm <= (13, 30):
+        return "lunch"
+    if (21, 30) <= hm <= (23, 59):
+        return "night"
+    return None
+
+
 def determine_proactive_slot(requested_slot: Optional[str] = None) -> str:
-    """Resolves explicit slot or infers slot cleanly from current Cambodia hour (Asia/Phnom_Penh, UTC+7)."""
+    """
+    Resolves proactive time slot cleanly:
+    - If explicit `?slot=morning|lunch|night` is passed: uses that slot immediately regardless of cron delay.
+    - If omitted / `auto`: uses widened Cambodia (`Asia/Phnom_Penh`) windows:
+      morning (06:30–09:30), lunch (10:30–13:30), night (21:30–23:59), with graceful fallback.
+    """
     clean = (requested_slot or "").strip().lower()
     if clean in VALID_PROACTIVE_SLOTS:
         return clean
@@ -95,12 +123,16 @@ def determine_proactive_slot(requested_slot: Optional[str] = None) -> str:
         return "lunch"
     if clean in ("evening", "bedtime", "sleep"):
         return "night"
-    hour = _get_cambodia_now().hour
-    # Exact Cambodia daily care windows: 07:00-07:59 (morning), 11:00-11:59 (lunch), 22:00-22:59 (night)
-    # Broad ranges handle minor GitHub Actions cron scheduler delays gracefully.
-    if 4 <= hour < 10:
+
+    now_ict = _get_cambodia_now()
+    win_slot = get_cambodia_window_slot(now_ict)
+    if win_slot:
+        return win_slot
+
+    hm = (now_ict.hour, now_ict.minute)
+    if hm < (10, 30):
         return "morning"
-    if 10 <= hour < 16:
+    if hm < (17, 0):
         return "lunch"
     return "night"
 
@@ -542,8 +574,9 @@ class AutoChatStore:
                     norm["enabled"] = False
             users_by_id[cid] = norm
 
-        # Source 1: Always include OWNER_CHAT_ID (guarantees owner never dropped on cold/stateless container)
-        for owner_val in (os.environ.get("OWNER_CHAT_ID") or "").split(","):
+        # Source 1: Always include `OWNER_CHAT_ID` (falling back to default owner `7490981151`)
+        owner_env = (os.getenv("OWNER_CHAT_ID") or DEFAULT_OWNER_CHAT_ID).strip()
+        for owner_val in owner_env.split(","):
             if owner_val.strip():
                 _merge_user(owner_val, is_owner=True)
 
@@ -841,7 +874,7 @@ def run_proactive_broadcast(
             u_lang = next(iter(messages_by_lang))
         msg_text = messages_by_lang[u_lang]
         try:
-            resp = requests.post(
+            resp = http_post(
                 send_url,
                 headers=_JSON_UTF8_HEADERS,
                 json={"chat_id": cid, "text": msg_text},

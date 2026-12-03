@@ -30,7 +30,11 @@ jobs:
           BOT_URL: ${{ secrets.BOT_URL }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
         run: |
-          BASE_URL="${BOT_URL%/}"
+          CLEAN_URL="$(printf '%s' "$BOT_URL" | tr -d '[:space:]')"
+          BASE_URL="${CLEAN_URL%/}"
+          while [ "${BASE_URL%/}" != "$BASE_URL" ]; do
+            BASE_URL="${BASE_URL%/}"
+          done
           if [ -z "$BASE_URL" ]; then
             BASE_URL="https://telegram-gemini-study-bot-w6jg.vercel.app"
           fi
@@ -54,7 +58,14 @@ jobs:
 
           echo "Calling: $TARGET_ENDPOINT"
           if [ -n "$CRON_SECRET" ]; then
-            curl -sS -f -H "Authorization: Bearer ${CRON_SECRET}" "$TARGET_ENDPOINT"
+            RESPONSE="$(curl -sSL -H "Authorization: Bearer ${CRON_SECRET}" -w "\nHTTP_STATUS:%{http_code}\n" "$TARGET_ENDPOINT")"
           else
-            curl -sS -f "$TARGET_ENDPOINT"
+            RESPONSE="$(curl -sSL -w "\nHTTP_STATUS:%{http_code}\n" "$TARGET_ENDPOINT")"
+          fi
+
+          echo "$RESPONSE"
+          HTTP_CODE="$(printf '%s\n' "$RESPONSE" | awk -F: '/^HTTP_STATUS:/{print $2}' | tail -n 1 | tr -d '[:space:]')"
+          if [ "$HTTP_CODE" != "200" ]; then
+            echo "Proactive check-in failed with HTTP status: ${HTTP_CODE:-unknown}"
+            exit 1
           fi

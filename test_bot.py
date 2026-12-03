@@ -2732,9 +2732,25 @@ def test_complete_upgrade_suite():
         wf_text = wf.read()
     assert "0 0 * * *" in wf_text and "0 4 * * *" in wf_text and "0 15 * * *" in wf_text
     assert "workflow_dispatch" in wf_text and "secrets.BOT_URL" in wf_text
+    assert "curl -sSL" in wf_text and "HTTP_STATUS:%{http_code}" in wf_text
+    assert 'BASE_URL="${CLEAN_URL%/}"' in wf_text or 'BASE_URL="${BOT_URL%/}"' in wf_text
     assert "slot=morning" in wf_text or 'SLOT="morning"' in wf_text
     assert "slot=lunch" in wf_text or 'SLOT="lunch"' in wf_text
     assert "slot=night" in wf_text or 'SLOT="night"' in wf_text
+
+    # Verify widened Cambodia (Asia/Phnom_Penh) windows & explicit slot override regardless of delay
+    import datetime as _dt
+    _ict = _dt.timezone(_dt.timedelta(hours=7))
+    assert proactive_service.get_cambodia_window_slot(_dt.datetime(2026, 12, 4, 6, 30, tzinfo=_ict)) == "morning"
+    assert proactive_service.get_cambodia_window_slot(_dt.datetime(2026, 12, 4, 9, 30, tzinfo=_ict)) == "morning"
+    assert proactive_service.get_cambodia_window_slot(_dt.datetime(2026, 12, 4, 10, 30, tzinfo=_ict)) == "lunch"
+    assert proactive_service.get_cambodia_window_slot(_dt.datetime(2026, 12, 4, 13, 30, tzinfo=_ict)) == "lunch"
+    assert proactive_service.get_cambodia_window_slot(_dt.datetime(2026, 12, 4, 21, 30, tzinfo=_ict)) == "night"
+    assert proactive_service.get_cambodia_window_slot(_dt.datetime(2026, 12, 4, 23, 59, tzinfo=_ict)) == "night"
+    with patch("proactive_service._get_cambodia_now", return_value=_dt.datetime(2026, 12, 4, 15, 45, tzinfo=_ict)):
+        assert proactive_service.determine_proactive_slot("morning") == "morning"
+        assert proactive_service.determine_proactive_slot("lunch") == "lunch"
+        assert proactive_service.determine_proactive_slot("night") == "night"
 
     class _BytesSocket:
         def __init__(self, raw_req: bytes):
@@ -2779,7 +2795,9 @@ def test_complete_upgrade_suite():
             r.json.return_value = {"ok": True}
             return r
 
-        with patch("requests.post", side_effect=_fake_proactive_post):
+        with patch.dict(os.environ, {"OWNER_CHAT_ID": ""}, clear=False), \
+             patch("requests.post", side_effect=_fake_proactive_post):
+            # Default owner fallback `7490981151` + active DB user `11001` = 2 recipients!
             for slot_name in ("morning", "lunch", "night"):
                 res = proactive_service.run_proactive_broadcast(
                     slot=slot_name,
@@ -2787,16 +2805,26 @@ def test_complete_upgrade_suite():
                     store=ac_store,
                     memory=mem,
                 )
-                assert res["ok"] is True and res["sent_count"] == 1
+                assert res["ok"] is True and res["sent_count"] == 2, res
+                assert 7490981151 in res["sent_chat_ids"] and 11001 in res["sent_chat_ids"], res
                 assert res["message"] == proactive_service.PROACTIVE_MESSAGES[slot_name]
-            # Calling morning again same day -> deduplicated (sent_count == 0)
+            # Calling morning again same day -> deduplicated (sent_count == 0, skipped_count == 2)
             dup = proactive_service.run_proactive_broadcast(
                 slot="morning",
                 bot_token="tg_tok",
                 store=ac_store,
                 memory=mem,
             )
-            assert dup["sent_count"] == 0 and dup["skipped_count"] == 1
+            assert dup["sent_count"] == 0 and dup["skipped_count"] == 2, dup
+            # Calling morning with force=True bypasses same-day dedupe
+            forced = proactive_service.run_proactive_broadcast(
+                slot="morning",
+                force=True,
+                bot_token="tg_tok",
+                store=ac_store,
+                memory=mem,
+            )
+            assert forced["sent_count"] == 2, forced
 
         # Verify Flash caring partner polish helper calls gemini-2.5-flash with thinkingBudget=0
         mock_polish = MagicMock(status_code=200)
@@ -2809,11 +2837,13 @@ def test_complete_upgrade_suite():
             assert "Good morning" in polished and "ងរ" in polished
             assert "gemini-2.5-flash" in mock_flash_pol.call_args.args[0]
 
-        assert len(tg_posts) == 3
+        assert len(tg_posts) == 8  # 3 slots * 2 recipients + 1 forced morning * 2 recipients
         assert tg_posts[0][2].get("Content-Type") == "application/json; charset=utf-8"
         hist = mem.get_history(11001)
+        owner_hist = mem.get_history(7490981151)
         assert any("Good morning" in (h.get("parts") or [{}])[0].get("text", "") for h in hist)
         assert any("Good night" in (h.get("parts") or [{}])[0].get("text", "") for h in hist)
+        assert any("Good morning" in (h.get("parts") or [{}])[0].get("text", "") for h in owner_hist)
 
         # Verify HTTP /api/proactive opens normally when CRON_SECRET is unset, and enforces secret ONLY when set
         with patch.dict(os.environ, {"CRON_SECRET": ""}, clear=False), \
