@@ -61,6 +61,7 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "generate_caring_proactive_message": ("proactive_service", "generate_caring_proactive_message"),
     "detect_user_language": ("proactive_service", "detect_user_language"),
     "run_proactive_broadcast": ("proactive_service", "run_proactive_broadcast"),
+    "get_proactive_care_status": ("proactive_service", "get_proactive_care_status"),
     "EssayPreferenceStore": ("prompts.khmer_essay", "EssayPreferenceStore"),
     "ESSAY_TYPE_LABELS": ("prompts.khmer_essay", "ESSAY_TYPE_LABELS"),
     "parse_essay_intent": ("prompts.khmer_essay", "parse_essay_intent"),
@@ -1691,16 +1692,21 @@ class TelegramBot:
             parse_mode="HTML",
         )
 
+    @staticmethod
+    def _is_owner_chat(chat_id: int) -> bool:
+        """Returns True when `chat_id` belongs to the bot owner (`OWNER_CHAT_ID` or `7490981151`)."""
+        owner_env = (os.getenv("OWNER_CHAT_ID") or "7490981151").strip()
+        owner_ids = {s.strip() for s in owner_env.split(",") if s.strip()}
+        owner_ids.add("7490981151")
+        return str(chat_id) in owner_ids
+
     def _handle_sendcare_command(self, chat_id: int, message_id: int, raw_text: str = "") -> None:
         """
         Owner-only `/sendcare [morning|lunch|night]` command:
         Broadcasts a real caring check-in (`force=True`) to ALL active `chat_id`s in Redis Set
         `active_chat_ids` (+ owner `7490981151`), and replies with the list of delivered `chat_id`s.
         """
-        owner_env = (os.getenv("OWNER_CHAT_ID") or "7490981151").strip()
-        owner_ids = {s.strip() for s in owner_env.split(",") if s.strip()}
-        owner_ids.add("7490981151")
-        if str(chat_id) not in owner_ids:
+        if not self._is_owner_chat(chat_id):
             self.send_message(
                 chat_id,
                 "⛔ មុខងារ <code>/sendcare</code> សម្រាប់តែម្ចាស់ Bot ប៉ុណ្ណោះ។",
@@ -1740,6 +1746,74 @@ class TelegramBot:
         self.send_message(
             chat_id,
             reply_txt,
+            reply_to_message_id=message_id,
+            parse_mode="HTML",
+        )
+
+    def _handle_carestatus_command(self, chat_id: int, message_id: int) -> None:
+        """
+        Owner-only `/carestatus` command:
+        Reports current Cambodia (`Asia/Phnom_Penh`) time, last external `/api/proactive` call
+        (`proactive_last_ping`), today's sent slots (`morning`, `lunch`, `night`), and active user count.
+        """
+        if not self._is_owner_chat(chat_id):
+            self.send_message(
+                chat_id,
+                "⛔ មុខងារ <code>/carestatus</code> សម្រាប់តែម្ចាស់ Bot ប៉ុណ្ណោះ។",
+                reply_to_message_id=message_id,
+                parse_mode="HTML",
+            )
+            return
+
+        self.send_chat_action(chat_id, "typing")
+        st = _lazy("get_proactive_care_status")(store=self.autochat_store)
+        now_ict = st.get("now_ict") or ""
+        today_ict = st.get("date") or ""
+        total_active = int(st.get("total_active_users") or 0)
+        slot_counts = st.get("slot_counts") or {}
+        sent_slots = st.get("sent_slots") or []
+        last_ping = st.get("last_ping")
+
+        if isinstance(last_ping, dict) and (last_ping.get("time_ict") or last_ping.get("timestamp_iso")):
+            p_time = html.escape(str(last_ping.get("time_ict") or last_ping.get("timestamp_iso") or ""))
+            p_slot = html.escape(str(last_ping.get("slot") or "auto"))
+            p_status = html.escape(str(last_ping.get("status") or "unknown"))
+            p_detail = html.escape(str(last_ping.get("detail") or "").strip())
+            ping_block = (
+                f"📡 <b>ការហៅចុងក្រោយ (/api/proactive):</b>\n"
+                f"  • ពេលវេលា: <code>{p_time}</code>\n"
+                f"  • វេន (slot): <code>{p_slot}</code> | ស្ថានភាព: <code>{p_status}</code>"
+                + (f"\n  • ព័ត៌មានលម្អិត: <i>{p_detail}</i>" if p_detail else "")
+            )
+        else:
+            ping_block = "📡 <b>ការហៅចុងក្រោយ (/api/proactive):</b> មិនទាន់មាន Cron ហៅចូលនៅឡើយទេ"
+
+        slot_labels = (
+            ("morning", "🌅 morning (០៧:០០ ព្រឹក)"),
+            ("lunch", "🍱 lunch (១១:០០ ព្រឹក)"),
+            ("night", "🌙 night (១០:០០ យប់)"),
+        )
+        slot_lines = []
+        for s_key, s_label in slot_labels:
+            cnt = int(slot_counts.get(s_key, 0))
+            if cnt > 0:
+                slot_lines.append(f"  ✅ {s_label}: បានផ្ញើរួចហើយ ({cnt}/{total_active} នាក់)")
+            else:
+                slot_lines.append(f"  ⏳ {s_label}: មិនទាន់ផ្ញើ")
+
+        sent_summary = ", ".join(sent_slots) if sent_slots else "មិនទាន់មានវេនណាបានផ្ញើទេ"
+        msg = (
+            f"📊 <b>ស្ថានភាពប្រព័ន្ធមើលថែប្រចាំថ្ងៃ (/carestatus)</b>\n\n"
+            f"🕒 <b>ម៉ោងនៅកម្ពុជា (Asia/Phnom_Penh):</b> <code>{html.escape(now_ict)}</code>\n"
+            f"{ping_block}\n\n"
+            f"📅 <b>វេនប្រចាំថ្ងៃនេះ ({html.escape(today_ict)}):</b>\n"
+            + "\n".join(slot_lines)
+            + f"\n📌 <b>វេនដែលបានផ្ញើរួច:</b> <code>{html.escape(sent_summary)}</code>\n"
+            f"👥 <b>អ្នកប្រើសកម្មសរុប:</b> <code>{total_active}</code> នាក់"
+        )
+        self.send_message(
+            chat_id,
+            msg,
             reply_to_message_id=message_id,
             parse_mode="HTML",
         )
@@ -2286,6 +2360,9 @@ class TelegramBot:
                 return
             if lower_cmd.startswith("/sendcare"):
                 self._handle_sendcare_command(chat_id, message_id, raw_text=text)
+                return
+            if lower_cmd.startswith("/carestatus"):
+                self._handle_carestatus_command(chat_id, message_id)
                 return
             if lower_cmd.startswith("/essay"):
                 self._handle_essay_command(chat_id, message_id, raw_text=text)

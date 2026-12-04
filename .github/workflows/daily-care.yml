@@ -50,15 +50,12 @@ jobs:
             SLOT="${{ github.event.inputs.slot }}"
           fi
 
-          if [ "$SLOT" = "auto" ]; then
-            TARGET_ENDPOINT="${BASE_URL}/api/proactive"
-          else
-            TARGET_ENDPOINT="${BASE_URL}/api/proactive?slot=${SLOT}"
-          fi
+          TARGET_ENDPOINT="${BASE_URL}/api/proactive?slot=${SLOT}"
 
           echo "Calling: $TARGET_ENDPOINT"
           if [ -n "$CRON_SECRET" ]; then
-            RESPONSE="$(curl -sSL -H "Authorization: Bearer ${CRON_SECRET}" -w "\nHTTP_STATUS:%{http_code}\n" "$TARGET_ENDPOINT")"
+            REQUEST_URL="${TARGET_ENDPOINT}&key=${CRON_SECRET}"
+            RESPONSE="$(curl -sSL -H "Authorization: Bearer ${CRON_SECRET}" -w "\nHTTP_STATUS:%{http_code}\n" "$REQUEST_URL")"
           else
             RESPONSE="$(curl -sSL -w "\nHTTP_STATUS:%{http_code}\n" "$TARGET_ENDPOINT")"
           fi

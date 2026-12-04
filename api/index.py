@@ -39,6 +39,7 @@ _LAZY_EXPORTS = {
     "is_authorized_proactive_request": "proactive_service",
     "run_proactive_broadcast": "proactive_service",
     "reset_proactive_slot": "proactive_service",
+    "record_proactive_ping": "proactive_service",
     "get_health_check_html": "health_service",
 }
 
@@ -89,8 +90,24 @@ class handler(BaseHTTPRequestHandler):
 
     def _serve_proactive(self, query_params):
         """Cron endpoint for morning (07:00 ICT), lunch (11:00 ICT), and night (22:00 ICT) daily care."""
+        slot_vals = query_params.get("slot") or []
+        req_slot = str(slot_vals[0]).strip() if slot_vals and str(slot_vals[0]).strip() else "auto"
+        ua = str(self.headers.get("User-Agent") or "").strip()[:120]
+
+        def _log_ping(status_tag: str, detail_str: str = "", slot_name: str = None, extra_data: dict = None) -> None:
+            try:
+                _lazy("record_proactive_ping")(
+                    slot=(slot_name or req_slot),
+                    status=status_tag,
+                    detail=detail_str,
+                    extra={"user_agent": ua, **(extra_data or {})},
+                )
+            except Exception as e:
+                print(f"[Proactive Ping Log Warning] {e}")
+
         ok_auth, reason = _lazy("is_authorized_proactive_request")(self.headers, query_params)
         if not ok_auth:
+            _log_ping("error", f"HTTP 401: {reason}", extra_data={"http_status": 401})
             self.send_response(401)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.end_headers()
@@ -101,6 +118,16 @@ class handler(BaseHTTPRequestHandler):
         if reset_vals and str(reset_vals[0]).strip():
             result = _lazy("reset_proactive_slot")(str(reset_vals[0]).strip())
             status = 200 if result.get("ok") else 400
+            _log_ping(
+                "reset" if result.get("ok") else "error",
+                (
+                    f"reset_slot={reset_vals[0]} (cleared={result.get('cleared_count', 0)})"
+                    if result.get("ok")
+                    else str(result.get("error") or "reset failed")
+                ),
+                slot_name=str(result.get("reset_slot") or req_slot),
+                extra_data={"http_status": status},
+            )
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
@@ -108,13 +135,52 @@ class handler(BaseHTTPRequestHandler):
             self.wfile.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
             return
 
-        slot_vals = query_params.get("slot") or []
         slot = slot_vals[0] if slot_vals else None
         force_vals = query_params.get("force") or []
         force = bool(force_vals and str(force_vals[0]).lower() in ("1", "true", "yes"))
 
-        result = _lazy("run_proactive_broadcast")(slot=slot, force=force)
+        try:
+            result = _lazy("run_proactive_broadcast")(slot=slot, force=force)
+        except Exception as exc:
+            _log_ping("error", f"Exception: {exc}", extra_data={"http_status": 500})
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False).encode("utf-8"))
+            return
+
         status = 200 if result.get("ok") else 500
+        resolved_slot = str(result.get("slot") or req_slot)
+        sent_cnt = int(result.get("sent_count") or 0)
+        skipped_cnt = int(result.get("skipped_count") or 0)
+        errs = result.get("errors") or []
+        if not result.get("ok"):
+            ping_status = "error"
+            ping_detail = str(result.get("error") or "; ".join(str(e) for e in errs[:2]) or "broadcast failed")
+        elif errs and sent_cnt == 0:
+            ping_status = "error"
+            ping_detail = "; ".join(str(e) for e in errs[:2])
+        elif sent_cnt > 0:
+            ping_status = "success"
+            ping_detail = f"បានផ្ញើ {sent_cnt} នាក់ (រំលង {skipped_cnt})"
+        else:
+            ping_status = "skipped"
+            ping_detail = (
+                f"រំលង {skipped_cnt} នាក់ (ផ្ញើរួចហើយថ្ងៃនេះ)"
+                if skipped_cnt > 0
+                else "មិនមានអ្នកប្រើត្រូវផ្ញើ"
+            )
+
+        _log_ping(
+            ping_status,
+            ping_detail,
+            slot_name=resolved_slot,
+            extra_data={
+                "http_status": status,
+                "sent_count": sent_cnt,
+                "skipped_count": skipped_cnt,
+            },
+        )
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")

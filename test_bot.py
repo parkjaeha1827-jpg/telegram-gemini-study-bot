@@ -2846,22 +2846,34 @@ def test_complete_upgrade_suite():
         assert any("Good morning" in (h.get("parts") or [{}])[0].get("text", "") for h in owner_hist)
 
         # Verify HTTP /api/proactive opens normally when CRON_SECRET is unset, and enforces secret ONLY when set
-        with patch.dict(os.environ, {"CRON_SECRET": ""}, clear=False), \
-             patch.object(api_index, "run_proactive_broadcast", return_value={"ok": True, "slot": "morning", "sent_count": 1}) as mock_open:
-            open_ok = _run_http(b"GET /api/proactive?slot=morning HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            assert "200 OK" in open_ok and '"sent_count": 1' in open_ok
-            mock_open.assert_called_once_with(slot="morning", force=False)
+        ping_calls = []
+        with patch.object(api_index, "record_proactive_ping", side_effect=lambda **kw: ping_calls.append(kw) or kw):
+            with patch.dict(os.environ, {"CRON_SECRET": ""}, clear=False), \
+                 patch.object(api_index, "run_proactive_broadcast", return_value={"ok": True, "slot": "morning", "sent_count": 1}) as mock_open:
+                open_ok = _run_http(b"GET /api/proactive?slot=morning HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                assert "200 OK" in open_ok and '"sent_count": 1' in open_ok
+                mock_open.assert_called_once_with(slot="morning", force=False)
+                assert ping_calls and ping_calls[-1]["status"] == "success"
 
-        with patch.dict(os.environ, {"CRON_SECRET": "top_secret_123"}, clear=False):
-            unauth = _run_http(b"GET /api/proactive?slot=morning HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            assert "401" in unauth
+            with patch.dict(os.environ, {"CRON_SECRET": "top_secret_123"}, clear=False):
+                unauth = _run_http(b"GET /api/proactive?slot=morning HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                assert "401" in unauth
+                assert ping_calls[-1]["status"] == "error" and "401" in ping_calls[-1]["detail"]
 
-            with patch.object(api_index, "run_proactive_broadcast", return_value={"ok": True, "slot": "lunch", "sent_count": 1}) as mock_rb:
-                auth_ok = _run_http(
-                    b"GET /api/proactive?slot=lunch HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer top_secret_123\r\n\r\n"
-                )
-                assert "200 OK" in auth_ok and '"sent_count": 1' in auth_ok
-                mock_rb.assert_called_once_with(slot="lunch", force=False)
+                with patch.object(api_index, "run_proactive_broadcast", return_value={"ok": True, "slot": "lunch", "sent_count": 1}) as mock_rb:
+                    auth_ok = _run_http(
+                        b"GET /api/proactive?slot=lunch HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer top_secret_123\r\n\r\n"
+                    )
+                    assert "200 OK" in auth_ok and '"sent_count": 1' in auth_ok
+                    mock_rb.assert_called_once_with(slot="lunch", force=False)
+
+                with patch.object(api_index, "run_proactive_broadcast", return_value={"ok": True, "slot": "night", "sent_count": 0, "skipped_count": 2}) as mock_key_rb:
+                    key_ok = _run_http(
+                        b"GET /api/proactive?slot=night&key=top_secret_123 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                    )
+                    assert "200 OK" in key_ok and '"skipped_count": 2' in key_ok
+                    mock_key_rb.assert_called_once_with(slot="night", force=False)
+                    assert ping_calls[-1]["status"] == "skipped" and ping_calls[-1]["slot"] == "night"
 
         # Verify /autochat, /myid, and /testcare commands
         bot.autochat_store = ac_store
@@ -3050,7 +3062,34 @@ def test_complete_upgrade_suite():
             assert rst["ok"] is True and 7490981151 in rst["cleared_chat_ids"], rst
             assert set_store.was_slot_sent_today(7490981151, "morning", today_str) is False
 
+            # 5) Verify `/carestatus` before and after `proactive_last_ping` + non-owner guard
+            sc_replies.clear()
+            sc_bot.handle_update({"message": {"chat": {"id": 888111}, "message_id": 4, "text": "/carestatus"}})
+            assert sc_replies and "សម្រាប់តែម្ចាស់" in sc_replies[-1][1], sc_replies
+
+            sc_replies.clear()
+            sc_bot.handle_update({"message": {"chat": {"id": 7490981151}, "message_id": 5, "text": "/carestatus"}})
+            assert sc_replies and "មិនទាន់មាន Cron ហៅចូលនៅឡើយទេ" in sc_replies[-1][1], sc_replies
+            assert "Asia/Phnom_Penh" in sc_replies[-1][1] and "អ្នកប្រើសកម្មសរុប" in sc_replies[-1][1]
+
+            # Record proactive_last_ping into Redis and mark morning sent today
+            set_store.mark_slot_sent(7490981151, "morning", today_str)
+            set_store.record_proactive_ping(slot="morning", status="success", detail="បានផ្ញើ 2 នាក់")
+            assert "proactive_last_ping" in redis_kv
+            sc_replies.clear()
+            sc_bot.handle_update({"message": {"chat": {"id": 7490981151}, "message_id": 6, "text": "/carestatus"}})
+            status_txt = sc_replies[-1][1]
+            assert "morning" in status_txt and "success" in status_txt and "ICT" in status_txt, status_txt
+            assert "បានផ្ញើរួចហើយ" in status_txt and "មិនទាន់មាន Cron ហៅចូលនៅឡើយទេ" not in status_txt, status_txt
+
+        # Verify daily-care.yml uses `?slot=...&key=$CRON_SECRET`
+        wf_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".github", "workflows", "daily-care.yml")
+        with open(wf_path, "r", encoding="utf-8") as wf_f:
+            wf_txt = wf_f.read()
+        assert "/api/proactive?slot=" in wf_txt and "&key=${CRON_SECRET}" in wf_txt
+
         with patch.dict(os.environ, {"CRON_SECRET": ""}, clear=False), \
+             patch.object(api_index, "record_proactive_ping", return_value={"ok": True}), \
              patch.object(api_index, "reset_proactive_slot", return_value={"ok": True, "reset_slot": "morning", "cleared_count": 1}) as mock_rst:
             rst_http = _run_http(b"GET /api/proactive?reset_slot=morning HTTP/1.1\r\nHost: localhost\r\n\r\n")
             assert "200 OK" in rst_http and '"reset_slot": "morning"' in rst_http

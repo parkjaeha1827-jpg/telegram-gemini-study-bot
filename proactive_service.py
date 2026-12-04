@@ -52,6 +52,7 @@ PROACTIVE_MESSAGES_BY_LANG: Dict[str, Dict[str, str]] = {
 VALID_PROACTIVE_SLOTS = ("morning", "lunch", "night")
 DEFAULT_OWNER_CHAT_ID = "7490981151"
 ACTIVE_CHAT_IDS_KEY = "active_chat_ids"
+PROACTIVE_LAST_PING_KEY = "proactive_last_ping"
 DEFAULT_BATCH_SIZE = 20
 DEFAULT_BATCH_DELAY_SEC = 1.0
 
@@ -59,11 +60,13 @@ DEFAULT_BATCH_DELAY_SEC = 1.0
 AUTOCHAT_CACHE_TTL_SEC = 1800
 _AUTOCHAT_PREF_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _AUTOCHAT_SEEN_META: Dict[str, Tuple[float, str, str]] = {}
+_PROACTIVE_PING_CACHE: Dict[str, Dict[str, Any]] = {}
 
 
 def clear_autochat_cache() -> None:
     _AUTOCHAT_PREF_CACHE.clear()
     _AUTOCHAT_SEEN_META.clear()
+    _PROACTIVE_PING_CACHE.clear()
 
 
 def _get_cambodia_now() -> datetime.datetime:
@@ -154,7 +157,8 @@ def is_authorized_proactive_request(
 ) -> Tuple[bool, str]:
     """
     Validates `/api/proactive` requests:
-    - When `CRON_SECRET` is configured in env: requires matching Bearer header, x-cron-secret, or ?secret= query.
+    - When `CRON_SECRET` is configured in env: accepts `Authorization: Bearer <CRON_SECRET>`,
+      `x-cron-secret`, or URL query parameter `?key=<CRON_SECRET>` / `?secret=<CRON_SECRET>` / `?token=<CRON_SECRET>`.
     - When `CRON_SECRET` is NOT set: allows normal execution (for GitHub Actions / manual URL testing without 401 blocker).
     """
     hdrs = headers or {}
@@ -177,17 +181,20 @@ def is_authorized_proactive_request(
     auth_val = _hdr("Authorization")
     x_cron_secret = _hdr("x-cron-secret")
 
-    q_secret = ""
-    for k in ("secret", "token"):
+    q_match = False
+    for k in ("key", "secret", "token"):
         vals = qp.get(k) or []
-        if vals and vals[0]:
-            q_secret = str(vals[0]).strip()
+        for v in vals:
+            if str(v).strip() == cron_secret:
+                q_match = True
+                break
+        if q_match:
             break
 
     if (
         auth_val == f"Bearer {cron_secret}"
         or x_cron_secret == cron_secret
-        or q_secret == cron_secret
+        or q_match
     ):
         return True, "authorized"
     return False, "Unauthorized cron secret"
@@ -753,6 +760,57 @@ class AutoChatStore:
         """Compatibility wrapper returning deduplicated active integer chat_ids."""
         return [int(u["chat_id_int"]) for u in self.get_enabled_users()]
 
+    def record_proactive_ping(
+        self,
+        slot: str = "auto",
+        status: str = "unknown",
+        detail: str = "",
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Records the latest external `/api/proactive` invocation in Redis (`proactive_last_ping`)
+        and local cache/JSON regardless of whether it sent, skipped, or errored.
+        """
+        now_ict = _get_cambodia_now()
+        payload: Dict[str, Any] = {
+            "time_ict": now_ict.strftime("%Y-%m-%d %H:%M:%S ICT"),
+            "timestamp_iso": now_ict.isoformat(),
+            "date": now_ict.strftime("%Y-%m-%d"),
+            "slot": str(slot or "auto").strip() or "auto",
+            "status": str(status or "unknown").strip() or "unknown",
+            "detail": str(detail or "").strip()[:300],
+        }
+        if isinstance(extra, dict):
+            for k, v in extra.items():
+                if k not in payload:
+                    payload[k] = v
+
+        _PROACTIVE_PING_CACHE[os.path.abspath(self.storage_path)] = dict(payload)
+        self._kv_set_json(PROACTIVE_LAST_PING_KEY, payload)
+        try:
+            local = self._load_local()
+            local["__proactive_last_ping__"] = dict(payload)
+            self._save_local()
+        except Exception:
+            pass
+        return payload
+
+    def get_last_ping(self) -> Optional[Dict[str, Any]]:
+        """
+        Fetches `proactive_last_ping` from Redis first (ensuring cross-container visibility on Vercel),
+        falling back to local JSON or warm cache when Redis is unavailable.
+        """
+        remote = self._kv_get_json(PROACTIVE_LAST_PING_KEY)
+        if isinstance(remote, dict) and (remote.get("time_ict") or remote.get("timestamp_iso")):
+            _PROACTIVE_PING_CACHE[os.path.abspath(self.storage_path)] = dict(remote)
+            return dict(remote)
+        local = self._load_local()
+        loc_ping = local.get("__proactive_last_ping__")
+        if isinstance(loc_ping, dict) and (loc_ping.get("time_ict") or loc_ping.get("timestamp_iso")):
+            return dict(loc_ping)
+        cached = _PROACTIVE_PING_CACHE.get(os.path.abspath(self.storage_path))
+        return dict(cached) if isinstance(cached, dict) else None
+
 
 def generate_caring_proactive_message(
     slot: str,
@@ -1026,6 +1084,45 @@ def run_proactive_broadcast(
         "sent_chat_ids": sent_ids,
         "disabled_chat_ids": disabled_ids,
         "errors": errors,
+    }
+
+
+def record_proactive_ping(
+    slot: str = "auto",
+    status: str = "unknown",
+    detail: str = "",
+    extra: Optional[Dict[str, Any]] = None,
+    store: Optional[AutoChatStore] = None,
+) -> Dict[str, Any]:
+    """Convenience wrapper recording `/api/proactive` call metadata to `proactive_last_ping`."""
+    ac_store = store or AutoChatStore()
+    return ac_store.record_proactive_ping(slot=slot, status=status, detail=detail, extra=extra)
+
+
+def get_proactive_care_status(store: Optional[AutoChatStore] = None) -> Dict[str, Any]:
+    """
+    Aggregates real-time Cambodia time, last external `/api/proactive` ping (`proactive_last_ping`),
+    today's sent slot counts (`morning`, `lunch`, `night`), and active user count for `/carestatus`.
+    """
+    ac_store = store or AutoChatStore()
+    now_ict = _get_cambodia_now()
+    today_ict = now_ict.strftime("%Y-%m-%d")
+    users = ac_store.get_enabled_users()
+    total_active = len(users)
+    slot_counts: Dict[str, int] = {}
+    for s in VALID_PROACTIVE_SLOTS:
+        slot_counts[s] = sum(
+            1 for u in users if (u.get("last_sent") or {}).get(s) == today_ict
+        )
+    sent_slots = [s for s in VALID_PROACTIVE_SLOTS if slot_counts.get(s, 0) > 0]
+    last_ping = ac_store.get_last_ping()
+    return {
+        "now_ict": now_ict.strftime("%Y-%m-%d %H:%M:%S ICT"),
+        "date": today_ict,
+        "last_ping": last_ping,
+        "slot_counts": slot_counts,
+        "sent_slots": sent_slots,
+        "total_active_users": total_active,
     }
 
 
