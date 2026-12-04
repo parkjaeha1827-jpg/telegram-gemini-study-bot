@@ -1628,7 +1628,72 @@ def test_youtube_multilayer_extractor_and_error_reasons():
         assert res["direct_url"] == "https://rr6.googlevideo.com/videoplayback?itag=18"
         assert mock_post.call_args[1]["json"]["context"]["client"]["clientName"] == "ANDROID"
 
-    # 3a. Method 1 (Cobalt API Tunnel): downloadMode="auto" returns tunnel URL
+    # 3a-0. Layer 1 (Loader/SaveNow Proxy API): parallel 720p/360p poll + mp3 poll -> non-googlevideo CDN URL
+    def _fake_loader_get(url, **kw):
+        params = kw.get("params") or {}
+        fmt = params.get("format", "")
+        r = MagicMock(status_code=200)
+        if "/ajax/download.php" in url:
+            r.json.return_value = {
+                "id": f"job_{fmt}",
+                "title": "រំខានអូនយូរពេកហើយ (ប្រុស)",
+                "progress_url": f"https://p.savenow.to/ajax/progress.php?id=job_{fmt}",
+            }
+        elif "progress.php" in url:
+            if "job_720" in url:
+                r.json.return_value = {"progress": 1000, "success": 0, "text": "YouTube blocking 720p"}
+            elif "job_mp3" in url:
+                r.json.return_value = {"progress": 1000, "success": 1, "download_url": "https://leo3.savenow.to/dl/MmTwMGdr78w.mp3"}
+            else:
+                r.json.return_value = {"progress": 1000, "success": 1, "download_url": "https://leo3.savenow.to/dl/MmTwMGdr78w_360.mp4"}
+        elif "oembed" in url:
+            r.json.return_value = {"title": "រំខានអូនយូរពេកហើយ (ប្រុស)", "author_name": "Khmer Music Channel"}
+        else:
+            r.status_code = 404
+        return r
+
+    with patch("video_service.get_platform_cookie", return_value=""), \
+         patch("time.sleep", return_value=None), \
+         patch("requests.get", side_effect=_fake_loader_get):
+        res_ldr = extract_youtube_video("https://youtu.be/MmTwMGdr78w")
+        assert res_ldr is not None and res_ldr["success"] is True
+        assert res_ldr["direct_url"] == "https://leo3.savenow.to/dl/MmTwMGdr78w_360.mp4"
+        assert res_ldr["author"] == "Khmer Music Channel"
+        res_ldr_mp3 = video_service.extract_youtube_audio("https://youtu.be/MmTwMGdr78w")
+        assert res_ldr_mp3 is not None and res_ldr_mp3["direct_url"] == "https://leo3.savenow.to/dl/MmTwMGdr78w.mp3"
+
+    # 3a-1. Layer 2 (yt-dlp Mobile Client Mode): player_client=["ios", "android_vr", "mweb"], no ffmpeg
+    import sys as _sys
+    fake_ytdlp_opts = []
+    class _FakeYDL:
+        def __init__(self, opts):
+            fake_ytdlp_opts.append(opts)
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def extract_info(self, u, download=False):
+            return {
+                "title": "Eva Official MV",
+                "uploader": "Sunday Channel",
+                "formats": [
+                    {"url": "https://cdn-ydl.example/1080_noaud.mp4", "ext": "mp4", "height": 1080, "vcodec": "avc1", "acodec": "none"},
+                    {"url": "https://cdn-ydl.example/360_prog.mp4", "ext": "mp4", "height": 360, "vcodec": "avc1", "acodec": "mp4a", "filesize": 6 * 1024 * 1024, "format_note": "360p"},
+                ],
+            }
+
+    fake_ydl_mod = type(_sys)("yt_dlp")
+    fake_ydl_mod.YoutubeDL = _FakeYDL
+    with patch.dict(_sys.modules, {"yt_dlp": fake_ydl_mod}), \
+         patch("video_service._try_loader_proxy_youtube", return_value=(None, "Loader down")), \
+         patch("requests.get", return_value=MagicMock(status_code=404)):
+        res_ydl = extract_youtube_video("https://youtu.be/xduZESxxtmI")
+        assert res_ydl is not None and res_ydl["success"] is True
+        assert res_ydl["direct_url"] == "https://cdn-ydl.example/360_prog.mp4"
+        assert res_ydl["author"] == "Sunday Channel"
+        assert fake_ytdlp_opts and fake_ytdlp_opts[0]["extractor_args"]["youtube"]["player_client"] == ["ios", "android_vr", "mweb"]
+
+    # 3a. Layer 3 (Cobalt API Tunnel): downloadMode="auto" returns tunnel URL when Layer 1 & 2 fail
     mock_cobalt_ok = MagicMock()
     mock_cobalt_ok.status_code = 200
     mock_cobalt_ok.json.return_value = {
@@ -1637,13 +1702,15 @@ def test_youtube_multilayer_extractor_and_error_reasons():
         "filename": "Eva Song.mp4"
     }
     with patch("video_service.get_platform_cookie", return_value=""), \
+         patch("video_service._try_loader_proxy_youtube", return_value=(None, "Loader down")), \
+         patch("video_service._try_ytdlp_mobile_youtube", return_value=(None, "yt-dlp down")), \
          patch("requests.post", return_value=mock_cobalt_ok) as mock_cob_post:
         res_cob = extract_youtube_video("https://youtu.be/xduZESxxtmI ?si=test")
         assert res_cob is not None and res_cob["success"] is True
         assert res_cob["direct_url"] == "https://cobalt-cdn.example/tunnel/xduZESxxtmI.mp4"
         assert mock_cob_post.call_args[1]["json"]["downloadMode"] == "auto"
 
-    # 3b. Method 2 (Piped API Proxied Streams): Cobalt fails -> Piped videoOnly == False (720p/360p MP4)
+    # 3b. Layer 3b (Piped API Proxied Streams): Cobalt fails -> Piped videoOnly == False (720p/360p MP4)
     mock_piped_ok = MagicMock()
     mock_piped_ok.status_code = 200
     mock_piped_ok.json.return_value = {
@@ -1660,6 +1727,8 @@ def test_youtube_multilayer_extractor_and_error_reasons():
     }
     mock_fail = MagicMock(status_code=503)
     with patch("video_service.get_platform_cookie", return_value=""), \
+         patch("video_service._try_loader_proxy_youtube", return_value=(None, "Loader down")), \
+         patch("video_service._try_ytdlp_mobile_youtube", return_value=(None, "yt-dlp down")), \
          patch("requests.post", return_value=mock_fail), \
          patch("requests.get", return_value=mock_piped_ok):
         res_piped = extract_youtube_video("https://youtu.be/xduZESxxtmI")
@@ -1669,7 +1738,7 @@ def test_youtube_multilayer_extractor_and_error_reasons():
         assert res_piped["author"] == "Sunday Production Official"
         assert "ค่า" not in res_piped["title"]
 
-    # 3c. Method 3 (Invidious Local Proxy): Piped fails -> Invidious /latest_version?id=<id>&itag=22|18&local=true
+    # 3c. Layer 4 (Invidious Local Proxy): Piped fails -> Invidious /latest_version?id=<id>&itag=22|18&local=true
     mock_inv_ok = MagicMock()
     mock_inv_ok.status_code = 200
     mock_inv_ok.json.return_value = {
@@ -1682,6 +1751,8 @@ def test_youtube_multilayer_extractor_and_error_reasons():
     }
     with patch("video_service.get_platform_cookie", return_value=""), \
          patch.dict(os.environ, {"INVIDIOUS_API_URL": "https://inv-proxy.example"}, clear=False), \
+         patch("video_service._try_loader_proxy_youtube", return_value=(None, "Loader down")), \
+         patch("video_service._try_ytdlp_mobile_youtube", return_value=(None, "yt-dlp down")), \
          patch("video_service._try_cobalt_youtube", return_value=(None, "Cobalt down")), \
          patch("video_service._try_piped_youtube", return_value=(None, "Piped down")), \
          patch("requests.get", return_value=mock_inv_ok):
@@ -1844,6 +1915,7 @@ def test_youtube_multilayer_extractor_and_error_reasons():
             bot_yt.handle_update({"message": {"chat": {"id": 902}, "message_id": 31, "text": "https://youtu.be/xduZESxxtmI"}})
             assert len(msgs) == 1
             assert "> 50 MB" not in msgs[0][1] and "File size > 50MB" not in msgs[0][1]
+            assert "Reason:" in msgs[0][1]
             assert "googlevideo.com" not in msgs[0][2]["reply_markup"]["inline_keyboard"][0][0]["url"]
 
         # 6c. Test clicking `🎵 ទាញយកជា MP3` callback (`yt_mp3:xduZESxxtmI`) AND `/mp3 <youtube_url>` command
@@ -3336,9 +3408,9 @@ def test_voice_cloning_tts():
             for ln in rf.read().splitlines()
             if ln.strip() and not ln.strip().startswith("#")
         }
-    for banned in ("torch", "torchaudio", "tts", "transformers", "scipy", "gradio_client", "huggingface_hub"):
+    for banned in ("torch", "torchaudio", "tts", "transformers", "scipy", "gradio_client", "huggingface_hub", "imageio-ffmpeg"):
         assert banned not in pkg_names, f"Banned/bloat package '{banned}' found in requirements.txt"
-    assert pkg_names == {"requests", "python-dotenv", "pillow", "edge-tts", "pytubefix"}, pkg_names
+    assert pkg_names == {"requests", "python-dotenv", "pillow", "edge-tts", "pytubefix", "yt-dlp"}, pkg_names
 
     # Verify cold-start does not import voice_clone or voice_clone_service
     cold_vc = (

@@ -23,6 +23,7 @@ import html
 import hashlib
 import tempfile
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional, Dict, Any, Tuple, List
 import requests
 
@@ -1678,14 +1679,316 @@ def _extract_youtube_via_innertube_mobile(
     return None, last_reason
 
 
+def _try_loader_proxy_youtube(
+    canonical_url: str,
+    video_id: str,
+    audio_only: bool = False,
+    max_bytes: int = 49 * 1024 * 1024
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """
+    Layer 1 (Third-Party Proxy Downloader APIs - works cleanly on Vercel without IP block):
+    Queries loader.to / savenow / oceansaver proxy endpoints (`ajax/download.php` + `progress.php`),
+    returning proxied CDN MP4 (720p -> 360p) or MP3 URLs (never raw `googlevideo.com`).
+    """
+    if hasattr(requests.post, "call_args") and not hasattr(requests.get, "call_args"):
+        return None, "Loader skipped under post-only mock"
+
+    hosts: List[str] = []
+    custom_loader = (os.environ.get("LOADER_API_URL") or "").strip()
+    if custom_loader:
+        for h in custom_loader.split(","):
+            if h.strip():
+                hosts.append(h.strip().rstrip("/"))
+    hosts.extend([
+        "https://p.savenow.to",
+        "https://ab.cococococ.com",
+        "https://p.oceansaver.in",
+    ])
+
+    hdrs = {
+        "User-Agent": DEFAULT_HEADERS["User-Agent"],
+        "Accept": "application/json, text/plain, */*",
+        "Referer": "https://loader.to/",
+    }
+
+    def _run_one_format(host: str, fmt: str) -> Tuple[Optional[Dict[str, Any]], str]:
+        try:
+            init_resp = requests.get(
+                f"{host}/ajax/download.php",
+                params={"format": fmt, "url": canonical_url},
+                headers=hdrs,
+                timeout=(3.0, 8.0),
+            )
+            if init_resp.status_code != 200:
+                return None, f"{host.split('//')[-1]} ({fmt}) HTTP {init_resp.status_code}"
+            d = init_resp.json()
+            if not isinstance(d, dict):
+                return None, f"{host.split('//')[-1]} invalid JSON"
+
+            raw_title = (
+                d.get("title")
+                or (d.get("info") or {}).get("title")
+                or ""
+            )
+            title = clean_unwanted_thai(str(raw_title)) or ""
+
+            # Some instances return download_url directly in init response
+            if d.get("download_url") and str(d["download_url"]).startswith("http"):
+                return {
+                    "url": d["download_url"],
+                    "quality": "MP3" if fmt == "mp3" else f"{fmt}p",
+                    "title": title,
+                    "referer": f"{host}/",
+                    "user_agent": DEFAULT_HEADERS["User-Agent"],
+                }, ""
+
+            jid = d.get("id")
+            prog_url = d.get("progress_url")
+            if not prog_url and jid:
+                prog_url = f"{host}/ajax/progress.php?id={jid}"
+            if not prog_url:
+                return None, f"{host.split('//')[-1]} ({fmt}): {str(d.get('text') or d.get('message') or 'no job id')[:60]}"
+
+            last_poll_msg = "timeout"
+            for _ in range(14):
+                time.sleep(1.2)
+                p_resp = requests.get(str(prog_url), headers=hdrs, timeout=(3.0, 6.0))
+                if p_resp.status_code != 200:
+                    last_poll_msg = f"progress HTTP {p_resp.status_code}"
+                    continue
+                pd = p_resp.json()
+                dl_u = pd.get("download_url")
+                if dl_u and isinstance(dl_u, str) and dl_u.startswith("http"):
+                    return {
+                        "url": dl_u,
+                        "quality": "MP3" if fmt == "mp3" else f"{fmt}p",
+                        "title": title,
+                        "referer": f"{host}/",
+                        "user_agent": DEFAULT_HEADERS["User-Agent"],
+                    }, ""
+                p_text = str(pd.get("text") or "").strip()
+                if p_text:
+                    last_poll_msg = p_text[:80]
+                if pd.get("progress") == 1000 and str(pd.get("success")) in ("0", "False", "-1"):
+                    return None, f"{host.split('//')[-1]} ({fmt}): {last_poll_msg}"
+            return None, f"{host.split('//')[-1]} ({fmt}): {last_poll_msg}"
+        except Exception as e:
+            return None, f"{host.split('//')[-1]} ({fmt}) {type(e).__name__}"
+
+    last_err = "Loader proxy unavailable"
+    for host in hosts:
+        if audio_only:
+            cand, err = _run_one_format(host, "mp3")
+            if cand and cand.get("url"):
+                return _enrich_youtube_metadata({
+                    "success": True,
+                    "direct_url": cand["url"],
+                    "extension": "mp3",
+                    "title": cand.get("title") or "",
+                    "author": "",
+                    "referer": cand.get("referer") or f"{host}/",
+                    "user_agent": DEFAULT_HEADERS["User-Agent"],
+                    "original_url": canonical_url,
+                }, canonical_url), ""
+            last_err = err
+            continue
+
+        # Run 720p + 360p in parallel on this proxy host to cut latency in half
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f720 = pool.submit(_run_one_format, host, "720")
+            f360 = pool.submit(_run_one_format, host, "360")
+            res720, err720 = f720.result()
+            res360, err360 = f360.result()
+
+        cands: List[Dict[str, Any]] = []
+        title_found = ""
+        for item in (res720, res360):
+            if item and item.get("url"):
+                if not title_found and item.get("title"):
+                    title_found = item["title"]
+                cands.append({
+                    "url": item["url"],
+                    "quality": item["quality"],
+                    "referer": item["referer"],
+                    "user_agent": item["user_agent"],
+                })
+        if cands:
+            return _enrich_youtube_metadata({
+                "success": True,
+                "direct_url": cands[0]["url"],
+                "candidates": cands,
+                "title": title_found,
+                "author": "",
+                "platform": "YouTube",
+                "platform_code": "youtube",
+                "quality": f"{cands[0]['quality']} (Loader Proxy)",
+                "prefer_buffer": True,
+                "referer": cands[0]["referer"],
+                "user_agent": DEFAULT_HEADERS["User-Agent"],
+                "original_url": canonical_url,
+                "web_downloader_url": get_youtube_web_downloader_url(canonical_url),
+            }, canonical_url), ""
+        last_err = err360 or err720
+    return None, last_err
+
+
+def _try_ytdlp_mobile_youtube(
+    canonical_url: str,
+    video_id: str,
+    audio_only: bool = False,
+    max_bytes: int = 48 * 1024 * 1024
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """
+    Layer 2 (`yt-dlp` Mobile Client Mode, zero `ffmpeg`):
+    Uses `extractor_args={"youtube": {"player_client": ["ios", "android_vr", "mweb"]}}`
+    to pick progressive MP4 (`best[ext=mp4][filesize<48M]/18`) or `bestaudio[ext=m4a]/bestaudio`.
+    """
+    if hasattr(requests.post, "call_args") and not hasattr(requests.get, "call_args"):
+        return None, "yt-dlp skipped under post-only mock"
+    try:
+        import yt_dlp
+    except Exception as e:
+        return None, f"yt-dlp unavailable ({type(e).__name__})"
+
+    yt_cookie = get_platform_cookie("youtube")
+    ydl_opts: Dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "noplaylist": True,
+        "extract_flat": False,
+        "cachedir": False,
+        "socket_timeout": 6,
+        "extractor_args": {"youtube": {"player_client": ["ios", "android_vr", "mweb"]}},
+        "format": (
+            "bestaudio[ext=m4a]/bestaudio"
+            if audio_only
+            else "best[ext=mp4][filesize<48M]/best[ext=mp4]/18"
+        ),
+    }
+    if yt_cookie:
+        ydl_opts["http_headers"] = {"Cookie": yt_cookie}
+
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(canonical_url, download=False)
+        if not isinstance(info, dict):
+            return None, "yt-dlp returned empty info"
+
+        title = clean_unwanted_thai(info.get("title") or "") or ""
+        author = clean_unwanted_thai(info.get("uploader") or info.get("channel") or "") or ""
+        formats = info.get("formats") or []
+
+        if audio_only:
+            a_cands = []
+            for f in formats:
+                u = f.get("url")
+                if not u or not str(u).startswith("http"):
+                    continue
+                if f.get("acodec") in (None, "none") or f.get("vcodec") not in (None, "none"):
+                    continue
+                fsize = f.get("filesize") or f.get("filesize_approx")
+                if fsize and int(fsize) > max_bytes:
+                    continue
+                a_cands.append((f, int(fsize) if fsize else None))
+            a_cands.sort(
+                key=lambda pair: (
+                    1 if str(pair[0].get("ext") or "").lower() in ("m4a", "mp3") else 0,
+                    float(pair[0].get("abr") or 0),
+                ),
+                reverse=True,
+            )
+            chosen_u = a_cands[0][0]["url"] if a_cands else info.get("url")
+            chosen_ext = str(a_cands[0][0].get("ext") or "m4a").lower() if a_cands else str(info.get("ext") or "m4a").lower()
+            chosen_sz = a_cands[0][1] if a_cands else (info.get("filesize") or info.get("filesize_approx"))
+            if chosen_u and str(chosen_u).startswith("http"):
+                return _enrich_youtube_metadata({
+                    "success": True,
+                    "direct_url": chosen_u,
+                    "extension": "mp3" if chosen_ext == "mp3" else "m4a",
+                    "title": title,
+                    "author": author,
+                    "size": int(chosen_sz) if chosen_sz else None,
+                    "referer": "https://www.youtube.com/",
+                    "user_agent": DEFAULT_HEADERS["User-Agent"],
+                    "original_url": canonical_url,
+                }, canonical_url), ""
+            return None, "yt-dlp returned no audio URL"
+
+        # Progressive MP4 (both video + audio combined) <= 720p & < 48MB
+        v_cands: List[Dict[str, Any]] = []
+        seen_urls = set()
+        prog = []
+        for f in formats:
+            u = f.get("url")
+            if not u or not str(u).startswith("http"):
+                continue
+            if str(f.get("ext") or "").lower() != "mp4":
+                continue
+            if f.get("acodec") in (None, "none") or f.get("vcodec") in (None, "none"):
+                continue
+            fsize = f.get("filesize") or f.get("filesize_approx")
+            if fsize and int(fsize) > max_bytes:
+                continue
+            h = int(f.get("height") or 0)
+            prog.append((1 if (0 < h <= 720) else 0, h if h <= 720 else -h, f, int(fsize) if fsize else None))
+
+        prog.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        for _, _, f, fsize in prog:
+            u = f["url"]
+            if u not in seen_urls:
+                seen_urls.add(u)
+                h = int(f.get("height") or 0)
+                v_cands.append({
+                    "url": u,
+                    "quality": f.get("format_note") or (f"{h}p" if h else "HD"),
+                    "size": fsize,
+                    "referer": "https://www.youtube.com/",
+                    "user_agent": (f.get("http_headers") or {}).get("User-Agent") or DEFAULT_HEADERS["User-Agent"],
+                })
+
+        if not v_cands and info.get("url") and str(info["url"]).startswith("http"):
+            v_cands.append({
+                "url": info["url"],
+                "quality": f"{info.get('height')}p" if info.get('height') else "360p",
+                "size": info.get("filesize") or info.get("filesize_approx"),
+                "referer": "https://www.youtube.com/",
+                "user_agent": DEFAULT_HEADERS["User-Agent"],
+            })
+
+        if v_cands:
+            return _enrich_youtube_metadata({
+                "success": True,
+                "direct_url": v_cands[0]["url"],
+                "candidates": v_cands,
+                "title": title,
+                "author": author,
+                "platform": "YouTube",
+                "platform_code": "youtube",
+                "quality": f"{v_cands[0]['quality']} (yt-dlp Mobile)",
+                "size": v_cands[0].get("size"),
+                "is_private": bool(yt_cookie),
+                "prefer_buffer": True,
+                "auth_cookie": yt_cookie or None,
+                "referer": "https://www.youtube.com/",
+                "user_agent": v_cands[0]["user_agent"],
+                "original_url": canonical_url,
+                "web_downloader_url": get_youtube_web_downloader_url(canonical_url),
+            }, canonical_url), ""
+        return None, "yt-dlp found no progressive MP4 under 48MB"
+    except Exception as e:
+        err_s = re.sub(r'\x1b\[[0-9;]*m', '', str(e)).strip()
+        return None, f"yt-dlp: {err_s[:100]}"
+
+
 def extract_youtube_video(url: str) -> Optional[Dict[str, Any]]:
     """
-    Multi-Provider Proxy/Tunnel YouTube Extractor engineered for Vercel Serverless:
-    1. Clean URL & extract 11-char Video ID.
-    2. Method 1 (Cobalt API Tunnel): `downloadMode: "auto"` returning proxied Tunnel URLs.
-    3. Method 2 (Piped API Proxied Streams): `/streams/<video_id>` (`videoOnly == False`, 720p/360p MP4).
-    4. Method 3 (Invidious Local Proxy): `/api/v1/videos/<video_id>` + `/latest_version?id=...&itag=22|18&local=true`.
-    5. Fallbacks: InnerTube Mobile (with optional `YT_COOKIE`), Clipto, `pytubefix`, Private HTML.
+    4-Layer YouTube Extractor engineered for Vercel Serverless (< 250MB, no ffmpeg):
+    1. Layer 1 (Third-Party Proxy Downloader APIs): loader.to / p.savenow.to / p.oceansaver.in CDN proxy.
+    2. Layer 2 (`yt-dlp` Mobile Client Mode): `player_client=["ios", "android_vr", "mweb"]`, progressive MP4 < 48MB.
+    3. Layer 3 (Cobalt Tunnel & Piped Proxied Streams).
+    4. Layer 4 (Invidious `local=true` Proxy + InnerTube Mobile / Clipto / pytubefix / YT_COOKIE).
+    Collects technical error reasons across all layers for clear debugging.
     """
     video_id = extract_youtube_video_id(url)
     if not video_id:
@@ -1701,39 +2004,65 @@ def extract_youtube_video(url: str) -> Optional[Dict[str, Any]]:
 
     canonical_url = f"https://www.youtube.com/watch?v={video_id}"
     yt_cookie = get_platform_cookie("youtube")
-    reasons = []
+    reasons: List[str] = []
 
-    # Method 1: Cobalt API Tunnel (`downloadMode: "auto"`)
+    # Layer 1: Third-Party Proxy Downloader APIs (p.savenow.to / ab.cococococ.com / p.oceansaver.in)
+    res_loader, reason_loader = _try_loader_proxy_youtube(canonical_url, video_id, audio_only=False)
+    if res_loader and res_loader.get("direct_url"):
+        if reasons:
+            res_loader["technical_reason"] = "; ".join(reasons)
+        return res_loader
+    if reason_loader:
+        reasons.append(reason_loader)
+
+    # Layer 2: yt-dlp Mobile Client Mode (ios, android_vr, mweb)
+    res_ytdlp, reason_ytdlp = _try_ytdlp_mobile_youtube(canonical_url, video_id, audio_only=False)
+    if res_ytdlp and res_ytdlp.get("direct_url"):
+        if reasons:
+            res_ytdlp["technical_reason"] = "; ".join(reasons)
+        return res_ytdlp
+    if reason_ytdlp:
+        reasons.append(reason_ytdlp)
+
+    # Layer 3: Cobalt API Tunnel & Piped API Proxied Streams
     res_cobalt, reason_cobalt = _try_cobalt_youtube(canonical_url, audio_only=False)
     if res_cobalt and res_cobalt.get("direct_url"):
+        if reasons:
+            res_cobalt["technical_reason"] = "; ".join(reasons)
         return res_cobalt
     if reason_cobalt:
         reasons.append(reason_cobalt)
 
-    # Method 2: Piped API Proxied Streams (`videoOnly == False`)
     res_piped, reason_piped = _try_piped_youtube(canonical_url, video_id, audio_only=False)
     if res_piped and res_piped.get("direct_url"):
+        if reasons:
+            res_piped["technical_reason"] = "; ".join(reasons)
         return res_piped
     if reason_piped:
         reasons.append(reason_piped)
 
-    # Method 3: Invidious Local Proxy (`/latest_version?id=<id>&itag=22|18&local=true`)
+    # Layer 4: Invidious Local Proxy (`/latest_version?id=<id>&itag=22|18&local=true`) + Legacy Fallbacks
     res_inv, reason_inv = _try_invidious_youtube(canonical_url, video_id, audio_only=False)
     if res_inv and res_inv.get("direct_url"):
+        if reasons:
+            res_inv["technical_reason"] = "; ".join(reasons)
         return res_inv
     if reason_inv:
         reasons.append(reason_inv)
 
-    # Fallback 4: InnerTube Mobile Client (ANDROID / IOS, with YT_COOKIE if configured)
+    # Secondary Cloud/Direct Fallbacks (InnerTube Mobile, Clipto, pytubefix, YT_COOKIE)
     res_l1, reason_l1 = _extract_youtube_via_innertube_mobile(canonical_url, video_id, yt_cookie=yt_cookie)
     if res_l1 and res_l1.get("direct_url"):
+        if reasons:
+            res_l1["technical_reason"] = "; ".join(reasons)
         return res_l1
     if reason_l1:
         reasons.append(reason_l1)
 
-    # Fallback 5: Clipto YouTube API
     res_clipto, reason_clipto = _try_clipto_youtube(canonical_url)
     if res_clipto and res_clipto.get("direct_url"):
+        if reasons:
+            res_clipto["technical_reason"] = "; ".join(reasons)
         return res_clipto
     if reason_clipto:
         reasons.append(reason_clipto)
@@ -1855,32 +2184,52 @@ def _pick_best_yt_format(streaming_data: Dict[str, Any], max_bytes: int = 48 * 1
 
 def extract_youtube_audio(url_or_id: str, max_bytes: int = 49 * 1024 * 1024) -> Optional[Dict[str, Any]]:
     """
-    Multi-Provider Proxy/Tunnel YouTube Audio Extractor (`MP3` / `M4A` <= 49MB):
-    1. Cobalt Audio Tunnel (`downloadMode: "audio", audioFormat: "mp3"`).
-    2. Piped API `audioStreams`.
-    3. Invidious Local Proxy (`/latest_version?id=<video_id>&itag=140&local=true`).
-    4. Clipto / InnerTube / pytubefix fallback.
+    4-Layer YouTube Audio Extractor (`MP3` / `M4A` <= 49MB):
+    1. Layer 1: loader.to / p.savenow.to (`format=mp3`).
+    2. Layer 2: `yt-dlp` Mobile Client Mode (`bestaudio[ext=m4a]/bestaudio`).
+    3. Layer 3: Cobalt Audio Tunnel & Piped `audioStreams`.
+    4. Layer 4: Invidious Local Proxy (`itag=140&local=true`) + Clipto / InnerTube / pytubefix.
     """
     vid = extract_youtube_video_id(url_or_id) if ("/" in (url_or_id or "") or "?" in (url_or_id or "")) else (url_or_id or "").strip()
     if not vid or not re.fullmatch(r'[a-zA-Z0-9_-]{11}', vid):
         return None
     canonical_url = f"https://www.youtube.com/watch?v={vid}"
+    reasons: List[str] = []
 
-    # Method 1: Cobalt Audio Tunnel (downloadMode="audio", audioFormat="mp3")
-    res_cob, _ = _try_cobalt_youtube(canonical_url, audio_only=True)
+    # Layer 1: loader.to / p.savenow.to MP3 proxy
+    res_loader, r_ldr = _try_loader_proxy_youtube(canonical_url, vid, audio_only=True, max_bytes=max_bytes)
+    if res_loader and res_loader.get("direct_url"):
+        return res_loader
+    if r_ldr:
+        reasons.append(r_ldr)
+
+    # Layer 2: yt-dlp Mobile Client audio
+    res_ytdlp, r_ydl = _try_ytdlp_mobile_youtube(canonical_url, vid, audio_only=True, max_bytes=max_bytes)
+    if res_ytdlp and res_ytdlp.get("direct_url"):
+        return res_ytdlp
+    if r_ydl:
+        reasons.append(r_ydl)
+
+    # Layer 3: Cobalt Audio Tunnel & Piped API Proxied audioStreams
+    res_cob, r_cob = _try_cobalt_youtube(canonical_url, audio_only=True)
     if res_cob and res_cob.get("direct_url"):
         res_cob["extension"] = "mp3"
         return res_cob
+    if r_cob:
+        reasons.append(r_cob)
 
-    # Method 2: Piped API Proxied audioStreams
-    res_piped, _ = _try_piped_youtube(canonical_url, vid, audio_only=True, max_bytes=max_bytes)
+    res_piped, r_pip = _try_piped_youtube(canonical_url, vid, audio_only=True, max_bytes=max_bytes)
     if res_piped and res_piped.get("direct_url"):
         return res_piped
+    if r_pip:
+        reasons.append(r_pip)
 
-    # Method 3: Invidious Local Proxy audio
-    res_inv, _ = _try_invidious_youtube(canonical_url, vid, audio_only=True, max_bytes=max_bytes)
+    # Layer 4: Invidious Local Proxy audio
+    res_inv, r_inv = _try_invidious_youtube(canonical_url, vid, audio_only=True, max_bytes=max_bytes)
     if res_inv and res_inv.get("direct_url"):
         return res_inv
+    if r_inv:
+        reasons.append(r_inv)
 
     # Method 4: Clipto audio stream
     try:

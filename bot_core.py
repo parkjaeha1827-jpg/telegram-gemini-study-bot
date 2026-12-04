@@ -810,11 +810,18 @@ class TelegramBot:
                 )
             return (direct_url, "⬇️ ទាញយកវីដេអូផ្ទាល់ (HD)")
 
-        def _send_fallback_card(reason_bytes: Optional[int], is_true_oversize: bool) -> None:
+        def _send_fallback_card(reason_bytes: Optional[int], is_true_oversize: bool, err_reason: str = "") -> None:
             btn_url, btn_label = _safe_fallback_button_url()
             kb_rows = [[{"text": btn_label, "url": btn_url}]]
             if yt_mp3_markup:
                 kb_rows.append(yt_mp3_markup["inline_keyboard"][0])
+
+            tech_detail = (err_reason or info.get("technical_reason") or "").strip()
+            reason_suffix = (
+                f"\n🔎 <b>Reason:</b> <code>{html.escape(_clean_text(tech_detail)[:180])}</code>"
+                if tech_detail
+                else ""
+            )
 
             if is_true_oversize:
                 size_str = f"{reason_bytes / (1024 * 1024):.1f} MB" if reason_bytes else "> 50 MB"
@@ -835,6 +842,7 @@ class TelegramBot:
                     f"✨ <b>កម្រិត:</b> {html.escape(_clean_text(quality_text))}\n\n"
                     f"⚠️ <i>មិនអាចផ្ញើ File វីដេអូចូល Telegram ដោយផ្ទាល់បានទេ (Server ប្រភពរអាក់រអួល ឬ Stream ត្រូវបានរារាំង)។ "
                     f"សូមចុចប៊ូតុងខាងក្រោមដើម្បីទាញយកវីដេអូ ឬ MP3៖</i>"
+                    f"{reason_suffix}"
                 )
             self.send_message(
                 chat_id,
@@ -985,17 +993,24 @@ class TelegramBot:
             if self.send_video(chat_id, direct_url, **send_url_kw):
                 return
 
-        # Step 2: Quality-cascade download to `/tmp/yt_video.mp4` (< 48MB) & upload via multipart sendVideo!
-        # Automatically steps down 720p -> 480p -> 360p -> 240p if any stream > 48MB or fails.
+        # Step 2: Quality-cascade download to `/tmp/yt_<video_id>.mp4` (< 49MB) & upload via multipart sendVideo!
+        # Automatically steps down 720p -> 480p -> 360p -> 240p if any stream > 49MB or fails.
         self.send_chat_action(chat_id, "upload_video")
+        dl_fail_notes: List[str] = []
         for cand in candidates:
             ok_up, measured = _try_download_and_upload_candidate(cand)
             if ok_up:
                 return
+            q_lbl = cand.get("quality") or "stream"
             if measured:
                 total_size = measured
                 if measured > MAX_UPLOAD_BYTES:
                     oversized_seen = max(oversized_seen or 0, measured)
+                    dl_fail_notes.append(f"{q_lbl}: {measured / (1024 * 1024):.1f}MB > 49MB")
+                else:
+                    dl_fail_notes.append(f"{q_lbl}: upload failed")
+            else:
+                dl_fail_notes.append(f"{q_lbl}: blocked/corrupted (<100KB or 403)")
 
         # Last-resort URL try ONLY for non-googlevideo URLs when not oversized
         if prefer_buffer and "googlevideo.com" not in (direct_url or "").lower() and not oversized_seen:
@@ -1009,8 +1024,11 @@ class TelegramBot:
             if self.send_video(chat_id, direct_url, **send_url_kw):
                 return
 
-        # Step 3: Clean Fallback Card (ONLY report > 50MB when size genuinely > 48MB; never expose raw googlevideo.com!)
-        _send_fallback_card(oversized_seen or total_size, is_true_oversize=bool(oversized_seen))
+        # Step 3: Clean Fallback Card (ONLY report > 50MB when size genuinely > 49MB; never expose raw googlevideo.com!)
+        combined_err = "; ".join(dl_fail_notes[:2])
+        if info.get("technical_reason"):
+            combined_err = f"{combined_err} | {info['technical_reason']}" if combined_err else str(info["technical_reason"])
+        _send_fallback_card(oversized_seen or total_size, is_true_oversize=bool(oversized_seen), err_reason=combined_err)
 
     def _handle_mp3_command(self, chat_id: int, message_id: Any, raw_text: str = "") -> None:
         """Handles `/mp3 <youtube_url>` command to extract and upload real MP3 audio via sendAudio."""
@@ -1051,10 +1069,12 @@ class TelegramBot:
         audio_info = _lazy("extract_youtube_audio")(clean_id, max_bytes=49 * 1024 * 1024)
         if not audio_info or not audio_info.get("direct_url"):
             web_url = _lazy("get_youtube_web_downloader_url")(clean_id)
+            a_reason = (audio_info.get("technical_reason") if isinstance(audio_info, dict) else None) or "All 4 MP3 layers unavailable"
             self.send_message(
                 chat_id,
                 "⚠️ <b>មិនអាចទាញយកសំឡេង MP3 ដោយផ្ទាល់បានទេ</b>\n"
-                "សូមចុចប៊ូតុងខាងក្រោមដើម្បីបំលែង និងទាញយក MP3 តាម Web Downloader៖",
+                "សូមចុចប៊ូតុងខាងក្រោមដើម្បីបំលែង និងទាញយក MP3 តាម Web Downloader៖\n"
+                f"🔎 <b>Reason:</b> <code>{html.escape(_clean_text(str(a_reason))[:180])}</code>",
                 reply_to_message_id=message_id,
                 reply_markup={"inline_keyboard": [[{"text": "🎵 ទាញយក MP3 តាម Web", "url": web_url}]]},
                 parse_mode="HTML",
@@ -1110,10 +1130,16 @@ class TelegramBot:
 
         web_url = _lazy("get_youtube_web_downloader_url")(clean_id)
         size_hint = f" ({measured / (1024 * 1024):.1f} MB)" if (measured and measured > 49 * 1024 * 1024) else ""
+        mp3_err_note = (
+            f"File size {measured / (1024 * 1024):.1f}MB > 49MB"
+            if (measured and measured > 49 * 1024 * 1024)
+            else "Audio stream blocked/corrupted (<16KB or HTTP 403)"
+        )
         self.send_message(
             chat_id,
             f"⚠️ <b>មិនអាចផ្ញើ File MP3 ចូល Telegram បានទេ{size_hint}</b>\n"
-            "សូមចុចប៊ូតុងខាងក្រោមដើម្បីទាញយក MP3 តាម Web Downloader៖",
+            "សូមចុចប៊ូតុងខាងក្រោមដើម្បីទាញយក MP3 តាម Web Downloader៖\n"
+            f"🔎 <b>Reason:</b> <code>{html.escape(mp3_err_note)}</code>",
             reply_to_message_id=message_id,
             reply_markup={"inline_keyboard": [[{"text": "🎵 ទាញយក MP3 តាម Web", "url": web_url}]]},
             parse_mode="HTML",
