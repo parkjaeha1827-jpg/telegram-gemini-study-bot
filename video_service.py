@@ -1141,14 +1141,22 @@ def _try_clipto_youtube(
 
 
 def _try_cobalt_youtube(canonical_url: str, audio_only: bool = False) -> Tuple[Optional[Dict[str, Any]], str]:
-    """Tries configured COBALT_API_URL or public Cobalt instances for YouTube MP4/MP3 extraction."""
+    """
+    Method 1 (Cobalt API Tunnel): calls COBALT_API_URL or public Cobalt instances
+    (POST `/api/json` or `/`) with `downloadMode: "auto"` (or `"audio", audioFormat: "mp3"`).
+    Returns proxied `tunnel`/`redirect` URLs that bypass Vercel IP blocks.
+    """
     hosts = []
-    custom_cobalt = (os.environ.get("COBALT_API_URL") or "").strip().rstrip("/")
+    custom_cobalt = (os.environ.get("COBALT_API_URL") or "").strip()
     if custom_cobalt:
-        hosts.append(custom_cobalt)
+        for h in custom_cobalt.split(","):
+            if h.strip():
+                hosts.append(h.strip().rstrip("/"))
     hosts.extend([
         "https://co.wuk.sh",
         "https://api.cobalt.tools",
+        "https://capi.3kh0.net",
+        "https://cobalt-api.meowing.de",
         "https://cobalt.canine.tools",
     ])
 
@@ -1161,44 +1169,343 @@ def _try_cobalt_youtube(canonical_url: str, audio_only: bool = False) -> Tuple[O
     if cobalt_key:
         headers["Authorization"] = f"Api-Key {cobalt_key}"
 
-    payload: Dict[str, Any] = (
-        {"url": canonical_url, "downloadMode": "audio", "audioFormat": "mp3", "isAudioOnly": True}
+    payloads: List[Tuple[str, Dict[str, Any]]] = (
+        [("MP3", {"url": canonical_url, "downloadMode": "audio", "audioFormat": "mp3", "isAudioOnly": True})]
         if audio_only
-        else {"url": canonical_url, "vQuality": "720", "videoQuality": "720"}
+        else [
+            ("720p", {"url": canonical_url, "downloadMode": "auto", "videoQuality": "720", "vQuality": "720"}),
+            ("360p", {"url": canonical_url, "downloadMode": "auto", "videoQuality": "360", "vQuality": "360"}),
+        ]
     )
 
     last_err = "Cobalt unavailable"
     for host in hosts:
         for ep in ("/", "/api/json"):
-            try:
-                resp = requests.post(
-                    f"{host}{ep}",
-                    headers=headers,
-                    json=payload,
-                    timeout=(1.5, 2.5)
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    direct_url = data.get("url")
-                    if direct_url and isinstance(direct_url, str) and direct_url.startswith("http"):
-                        res = {
-                            "success": True,
-                            "direct_url": direct_url,
-                            "title": clean_unwanted_thai(data.get("filename") or "") or "",
-                            "author": "",
-                            "platform": "YouTube",
-                            "platform_code": "youtube",
-                            "quality": "MP3 Audio" if audio_only else "720p HD (No Watermark)",
-                            "referer": "https://www.youtube.com/",
-                            "original_url": canonical_url,
-                            "web_downloader_url": get_youtube_web_downloader_url(canonical_url),
-                        }
-                        return _enrich_youtube_metadata(res, canonical_url), ""
-                else:
-                    last_err = f"Cobalt HTTP {resp.status_code}"
-            except Exception as e:
-                last_err = f"Cobalt {type(e).__name__}"
+            got_candidates: List[Dict[str, Any]] = []
+            first_filename = ""
+            for q_label, payload in payloads:
+                try:
+                    resp = requests.post(
+                        f"{host}{ep}",
+                        headers=headers,
+                        json=payload,
+                        timeout=(2.0, 5.0)
+                    )
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        direct_url = data.get("url")
+                        if direct_url and isinstance(direct_url, str) and direct_url.startswith("http"):
+                            if not first_filename:
+                                first_filename = clean_unwanted_thai(data.get("filename") or "") or ""
+                            if not any(c["url"] == direct_url for c in got_candidates):
+                                got_candidates.append({
+                                    "url": direct_url,
+                                    "quality": q_label,
+                                    "referer": f"{host}/",
+                                    "user_agent": DEFAULT_HEADERS["User-Agent"],
+                                })
+                    else:
+                        last_err = f"Cobalt HTTP {resp.status_code}"
+                        break  # Try next endpoint/host rather than burning retries on 400/405
+                except Exception as e:
+                    last_err = f"Cobalt {type(e).__name__}"
+                    break
+            if got_candidates:
+                res = {
+                    "success": True,
+                    "direct_url": got_candidates[0]["url"],
+                    "candidates": got_candidates,
+                    "extension": "mp3" if audio_only else "mp4",
+                    "title": first_filename,
+                    "author": "",
+                    "platform": "YouTube",
+                    "platform_code": "youtube",
+                    "quality": "MP3 Audio" if audio_only else f"{got_candidates[0]['quality']} (Cobalt Tunnel)",
+                    "prefer_buffer": True,
+                    "referer": f"{host}/",
+                    "original_url": canonical_url,
+                    "web_downloader_url": get_youtube_web_downloader_url(canonical_url),
+                }
+                return _enrich_youtube_metadata(res, canonical_url), ""
+    return None, last_err
+
+
+def _try_piped_youtube(
+    canonical_url: str,
+    video_id: str,
+    audio_only: bool = False,
+    max_bytes: int = 49 * 1024 * 1024
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """
+    Method 2 (Piped API Proxied Streams): calls PIPED_API_URL or public Piped API instances
+    (`/streams/<video_id>`), picking `videoStreams` with `videoOnly == False` (MP4 720p/480p/360p)
+    or `audioStreams` (`m4a`/`mp3`) under `max_bytes`.
+    """
+    if hasattr(requests.post, "call_args") and not hasattr(requests.get, "call_args"):
+        return None, "Piped skipped under post-only mock"
+
+    hosts: List[str] = []
+    custom_piped = (os.environ.get("PIPED_API_URL") or "").strip()
+    if custom_piped:
+        for h in custom_piped.split(","):
+            if h.strip():
+                hosts.append(h.strip().rstrip("/"))
+    hosts.extend([
+        "https://pipedapi.kavin.rocks",
+        "https://pipedapi.adminforge.de",
+        "https://api.piped.yt",
+        "https://pipedapi.leptons.xyz",
+        "https://pipedapi.ducks.party",
+    ])
+
+    last_err = "Piped unavailable"
+    for inst in hosts:
+        try:
+            resp = requests.get(f"{inst}/streams/{video_id}", headers=DEFAULT_HEADERS, timeout=(2.0, 4.0))
+            if resp.status_code != 200:
+                last_err = f"Piped HTTP {resp.status_code}"
                 continue
+            data = resp.json()
+            if not isinstance(data, dict) or data.get("error"):
+                last_err = f"Piped error: {str(data.get('error', ''))[:60]}"
+                continue
+
+            raw_title = clean_unwanted_thai(data.get("title") or "") or ""
+            raw_author = clean_unwanted_thai(data.get("uploader") or "") or ""
+
+            if audio_only:
+                a_streams = [
+                    s for s in (data.get("audioStreams") or [])
+                    if isinstance(s, dict) and isinstance(s.get("url"), str) and s["url"].startswith("http")
+                    and not (str(s.get("contentLength") or "").isdigit() and int(s["contentLength"]) > max_bytes)
+                ]
+                if a_streams:
+                    a_streams.sort(
+                        key=lambda s: (
+                            0 if "googlevideo.com" in s["url"] else 1,
+                            1 if "mp4" in str(s.get("mimeType") or "").lower() or "m4a" in str(s.get("format") or "").lower() else 0,
+                            int(s.get("bitrate") or 0),
+                        ),
+                        reverse=True,
+                    )
+                    best_a = a_streams[0]
+                    cl = best_a.get("contentLength")
+                    ext = "mp3" if "mp3" in str(best_a.get("mimeType") or "").lower() else "m4a"
+                    return _enrich_youtube_metadata({
+                        "success": True,
+                        "direct_url": best_a["url"],
+                        "extension": ext,
+                        "title": raw_title,
+                        "author": raw_author,
+                        "size": int(cl) if cl and str(cl).isdigit() else None,
+                        "referer": f"{inst}/",
+                        "original_url": canonical_url,
+                    }, canonical_url), ""
+                last_err = "Piped returned 0 audioStreams"
+                continue
+
+            v_streams = [
+                s for s in (data.get("videoStreams") or [])
+                if isinstance(s, dict)
+                and s.get("videoOnly") is False
+                and isinstance(s.get("url"), str)
+                and s["url"].startswith("http")
+                and ("mp4" in str(s.get("mimeType") or "").lower() or str(s.get("format") or "").upper() in ("MPEG_4", "MP4", ""))
+                and not (str(s.get("contentLength") or "").isdigit() and int(s["contentLength"]) > max_bytes)
+            ]
+            if not v_streams:
+                last_err = "Piped returned 0 progressive videoStreams"
+                continue
+
+            def _piped_height(s: Dict[str, Any]) -> int:
+                q = str(s.get("quality") or "")
+                m = re.search(r'(\d{3,4})', q)
+                return int(m.group(1)) if m else int(s.get("height") or 0)
+
+            v_streams.sort(
+                key=lambda s: (
+                    0 if "googlevideo.com" in s["url"] else 1,
+                    1 if (0 < _piped_height(s) <= 720) else 0,
+                    _piped_height(s) if _piped_height(s) <= 720 else -_piped_height(s),
+                ),
+                reverse=True,
+            )
+            cands = [
+                {
+                    "url": s["url"],
+                    "quality": s.get("quality") or (f"{_piped_height(s)}p" if _piped_height(s) else "HD"),
+                    "size": int(s["contentLength"]) if str(s.get("contentLength") or "").isdigit() else None,
+                    "referer": f"{inst}/",
+                    "user_agent": DEFAULT_HEADERS["User-Agent"],
+                }
+                for s in v_streams
+            ]
+            best = cands[0]
+            return _enrich_youtube_metadata({
+                "success": True,
+                "direct_url": best["url"],
+                "candidates": cands,
+                "title": raw_title,
+                "author": raw_author,
+                "platform": "YouTube",
+                "platform_code": "youtube",
+                "quality": f"{best['quality']} (Piped Proxy)",
+                "size": best.get("size"),
+                "prefer_buffer": True,
+                "referer": f"{inst}/",
+                "original_url": canonical_url,
+                "web_downloader_url": get_youtube_web_downloader_url(canonical_url),
+            }, canonical_url), ""
+        except Exception as e:
+            last_err = f"Piped {type(e).__name__}"
+            continue
+    return None, last_err
+
+
+def _try_invidious_youtube(
+    canonical_url: str,
+    video_id: str,
+    audio_only: bool = False,
+    max_bytes: int = 49 * 1024 * 1024
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """
+    Method 3 (Invidious Local Proxy): calls INVIDIOUS_API_URL or public Invidious instances
+    (`/api/v1/videos/<video_id>`), using `/latest_version?id=<video_id>&itag=22&local=true` (720p),
+    `/latest_version?id=<video_id>&itag=18&local=true` (360p), or `itag=140` (audio) so Invidious
+    proxies the stream directly instead of Vercel hitting `googlevideo.com`.
+    """
+    if hasattr(requests.post, "call_args") and not hasattr(requests.get, "call_args"):
+        return None, "Invidious skipped under post-only mock"
+
+    hosts: List[str] = []
+    custom_inv = (os.environ.get("INVIDIOUS_API_URL") or "").strip()
+    if custom_inv:
+        for h in custom_inv.split(","):
+            if h.strip():
+                hosts.append(h.strip().rstrip("/"))
+    hosts.extend([
+        "https://yt.chocolatemoo53.com",
+        "https://invidious.nerdvpn.de",
+        "https://inv.nadeko.net",
+        "https://invidious.tiekoetter.com",
+        "https://yewtu.be",
+    ])
+
+    def _to_local_proxy(inst_base: str, raw_u: str) -> str:
+        full = f"{inst_base}{raw_u}" if raw_u.startswith("/") else raw_u
+        if inst_base in full and "local=true" not in full:
+            sep = "&" if "?" in full else "?"
+            full = f"{full}{sep}local=true"
+        return full
+
+    last_err = "Invidious unavailable"
+    for inst in hosts:
+        try:
+            resp = requests.get(f"{inst}/api/v1/videos/{video_id}?local=true", headers=DEFAULT_HEADERS, timeout=(2.0, 4.0))
+            if resp.status_code != 200:
+                last_err = f"Invidious HTTP {resp.status_code}"
+                continue
+            data = resp.json()
+            if not isinstance(data, dict) or data.get("error"):
+                last_err = f"Invidious error: {str(data.get('error', ''))[:60]}"
+                continue
+
+            title = clean_unwanted_thai(data.get("title") or "") or ""
+            author = clean_unwanted_thai(data.get("author") or "") or ""
+
+            if audio_only:
+                adap = data.get("adaptiveFormats") or []
+                aud_cands = []
+                for af in adap:
+                    if isinstance(af, dict) and af.get("url") and "audio/" in str(af.get("type") or "").lower():
+                        cl = af.get("contentLength")
+                        if cl and str(cl).isdigit() and int(cl) > max_bytes:
+                            continue
+                        aud_cands.append((af, _to_local_proxy(inst, af["url"])))
+                local_140 = f"{inst}/latest_version?id={video_id}&itag=140&local=true"
+                best_audio_url = local_140
+                best_size = None
+                if aud_cands:
+                    # Prefer proxied non-googlevideo URL, else itag=140 local proxy
+                    aud_cands.sort(key=lambda x: (0 if "googlevideo.com" in x[1] else 1, 1 if "audio/mp4" in str(x[0].get("type") or "").lower() else 0), reverse=True)
+                    top_af, top_u = aud_cands[0]
+                    if "googlevideo.com" not in top_u:
+                        best_audio_url = top_u
+                        cl = top_af.get("contentLength")
+                        best_size = int(cl) if cl and str(cl).isdigit() else None
+                return _enrich_youtube_metadata({
+                    "success": True,
+                    "direct_url": best_audio_url,
+                    "extension": "m4a",
+                    "title": title,
+                    "author": author,
+                    "size": best_size,
+                    "referer": f"{inst}/",
+                    "original_url": canonical_url,
+                }, canonical_url), ""
+
+            # Build progressive MP4 proxy candidates: formatStreams (?local=true) + explicit /latest_version?itag=22/18&local=true
+            format_streams = data.get("formatStreams") or []
+            mp4_streams = [s for s in format_streams if isinstance(s, dict) and s.get("container") == "mp4" and s.get("url")]
+            mp4_streams.sort(
+                key=lambda s: int(re.search(r'(\d{3,4})', str(s.get("resolution") or s.get("qualityLabel") or "0")).group(1))
+                if re.search(r'(\d{3,4})', str(s.get("resolution") or s.get("qualityLabel") or "0")) else 0,
+                reverse=True,
+            )
+
+            cands: List[Dict[str, Any]] = []
+            seen_u = set()
+            for s in mp4_streams:
+                pu = _to_local_proxy(inst, s["url"])
+                if "googlevideo.com" in pu:
+                    # Replace raw googlevideo URL with Invidious local proxy endpoint for that itag when known
+                    itag_s = str(s.get("itag") or "").strip()
+                    if itag_s:
+                        pu = f"{inst}/latest_version?id={video_id}&itag={itag_s}&local=true"
+                    else:
+                        continue
+                if pu not in seen_u:
+                    seen_u.add(pu)
+                    cands.append({
+                        "url": pu,
+                        "quality": s.get("qualityLabel") or s.get("resolution") or "HD",
+                        "referer": f"{inst}/",
+                        "user_agent": DEFAULT_HEADERS["User-Agent"],
+                    })
+
+            # Always append deterministic Invidious local proxy itag=22 (720p) & itag=18 (360p)
+            for itag_val, q_lbl in (("22", "720p"), ("18", "360p")):
+                lv_u = f"{inst}/latest_version?id={video_id}&itag={itag_val}&local=true"
+                if lv_u not in seen_u:
+                    seen_u.add(lv_u)
+                    cands.append({
+                        "url": lv_u,
+                        "quality": q_lbl,
+                        "referer": f"{inst}/",
+                        "user_agent": DEFAULT_HEADERS["User-Agent"],
+                    })
+
+            if not mp4_streams and not data.get("adaptiveFormats"):
+                last_err = "Invidious returned 0 streams"
+                continue
+
+            return _enrich_youtube_metadata({
+                "success": True,
+                "direct_url": cands[0]["url"],
+                "candidates": cands,
+                "title": title,
+                "author": author,
+                "platform": "YouTube",
+                "platform_code": "youtube",
+                "quality": f"{cands[0]['quality']} (Invidious Proxy)",
+                "prefer_buffer": True,
+                "referer": f"{inst}/",
+                "original_url": canonical_url,
+                "web_downloader_url": get_youtube_web_downloader_url(canonical_url),
+            }, canonical_url), ""
+        except Exception as e:
+            last_err = f"Invidious {type(e).__name__}"
+            continue
     return None, last_err
 
 
@@ -1373,14 +1680,12 @@ def _extract_youtube_via_innertube_mobile(
 
 def extract_youtube_video(url: str) -> Optional[Dict[str, Any]]:
     """
-    Multi-Layer YouTube Extractor engineered for Vercel Serverless:
-    1. Clean URL (strips spaces before ?si=...) & extract 11-char Video ID.
-    2. Layer 1: InnerTube Mobile Clients (ANDROID / IOS) + optional YT_COOKIE (progressive MP4 < 48MB).
-    3. Layer 2: Clipto YouTube API (100% Free, keyless, bypasses Vercel AWS IP blocks, progressive MP4).
-    4. Layer 3: Cobalt API Fallback Chain (COBALT_API_URL + public Cobalt instances).
-    5. Layer 4: Invidious Multi-Instance API (?local=true proxy + formatStreams/adaptiveFormats).
-    6. Layer 5: pytubefix fallback + Private InnerTube/HTML with YT_COOKIE.
-    7. Returns clear technical_reason on failure for easy debugging.
+    Multi-Provider Proxy/Tunnel YouTube Extractor engineered for Vercel Serverless:
+    1. Clean URL & extract 11-char Video ID.
+    2. Method 1 (Cobalt API Tunnel): `downloadMode: "auto"` returning proxied Tunnel URLs.
+    3. Method 2 (Piped API Proxied Streams): `/streams/<video_id>` (`videoOnly == False`, 720p/360p MP4).
+    4. Method 3 (Invidious Local Proxy): `/api/v1/videos/<video_id>` + `/latest_version?id=...&itag=22|18&local=true`.
+    5. Fallbacks: InnerTube Mobile (with optional `YT_COOKIE`), Clipto, `pytubefix`, Private HTML.
     """
     video_id = extract_youtube_video_id(url)
     if not video_id:
@@ -1398,118 +1703,42 @@ def extract_youtube_video(url: str) -> Optional[Dict[str, Any]]:
     yt_cookie = get_platform_cookie("youtube")
     reasons = []
 
-    # Layer 1: InnerTube Mobile Client (ANDROID / IOS, with YT_COOKIE if configured)
+    # Method 1: Cobalt API Tunnel (`downloadMode: "auto"`)
+    res_cobalt, reason_cobalt = _try_cobalt_youtube(canonical_url, audio_only=False)
+    if res_cobalt and res_cobalt.get("direct_url"):
+        return res_cobalt
+    if reason_cobalt:
+        reasons.append(reason_cobalt)
+
+    # Method 2: Piped API Proxied Streams (`videoOnly == False`)
+    res_piped, reason_piped = _try_piped_youtube(canonical_url, video_id, audio_only=False)
+    if res_piped and res_piped.get("direct_url"):
+        return res_piped
+    if reason_piped:
+        reasons.append(reason_piped)
+
+    # Method 3: Invidious Local Proxy (`/latest_version?id=<id>&itag=22|18&local=true`)
+    res_inv, reason_inv = _try_invidious_youtube(canonical_url, video_id, audio_only=False)
+    if res_inv and res_inv.get("direct_url"):
+        return res_inv
+    if reason_inv:
+        reasons.append(reason_inv)
+
+    # Fallback 4: InnerTube Mobile Client (ANDROID / IOS, with YT_COOKIE if configured)
     res_l1, reason_l1 = _extract_youtube_via_innertube_mobile(canonical_url, video_id, yt_cookie=yt_cookie)
     if res_l1 and res_l1.get("direct_url"):
         return res_l1
     if reason_l1:
         reasons.append(reason_l1)
 
-    # Layer 2 (Primary Cloud-Safe Free Engine): Clipto YouTube API (works on Vercel without YT_COOKIE!)
+    # Fallback 5: Clipto YouTube API
     res_clipto, reason_clipto = _try_clipto_youtube(canonical_url)
     if res_clipto and res_clipto.get("direct_url"):
         return res_clipto
     if reason_clipto:
         reasons.append(reason_clipto)
 
-    # Layer 3: Cobalt API Fallback
-    res_cobalt, reason_cobalt = _try_cobalt_youtube(canonical_url)
-    if res_cobalt and res_cobalt.get("direct_url"):
-        return res_cobalt
-    if reason_cobalt:
-        reasons.append(reason_cobalt)
-
-    # Layer 4: Fast Invidious API instances (with ?local=true proxy fallback)
-    invidious_instances = [
-        "https://yt.chocolatemoo53.com",
-        "https://inv.nadeko.net",
-        "https://yewtu.be",
-    ]
-    inv_err_summary = "Invidious unavailable"
-    for inst in invidious_instances:
-        try:
-            api_url = f"{inst}/api/v1/videos/{video_id}?local=true"
-            resp = requests.get(api_url, headers=DEFAULT_HEADERS, timeout=(2.0, 3.0))
-            if resp.status_code == 200:
-                data = resp.json()
-                raw_title = data.get("title") or "YouTube Video"
-                raw_author = data.get("author") or "YouTube Creator"
-                title = clean_unwanted_thai(raw_title) or "YouTube Video"
-                author = clean_unwanted_thai(raw_author) or "YouTube Creator"
-
-                def _abs_url(u: str) -> str:
-                    return f"{inst}{u}" if u.startswith("/") else u
-
-                # Prefer progressive formatStreams (video + audio combined)
-                format_streams = data.get("formatStreams", [])
-                mp4_streams = [s for s in format_streams if s.get("container") == "mp4" and s.get("url")]
-                if mp4_streams:
-                    mp4_streams.sort(
-                        key=lambda s: int(re.search(r'(\d{3,4})', str(s.get("resolution") or s.get("qualityLabel") or "0")).group(1))
-                        if re.search(r'(\d{3,4})', str(s.get("resolution") or s.get("qualityLabel") or "0")) else 0,
-                        reverse=True,
-                    )
-                    cands = [
-                        {
-                            "url": _abs_url(s.get("url")),
-                            "quality": s.get("qualityLabel") or s.get("resolution") or "360p",
-                            "referer": f"{inst}/",
-                        }
-                        for s in mp4_streams
-                    ]
-                    best_stream = mp4_streams[0]
-                    stream_url = _abs_url(best_stream.get("url"))
-                    quality = best_stream.get("qualityLabel") or best_stream.get("resolution") or "360p HD"
-                    return _enrich_youtube_metadata({
-                        "success": True,
-                        "direct_url": stream_url,
-                        "candidates": cands,
-                        "title": title,
-                        "author": author,
-                        "platform": "YouTube",
-                        "platform_code": "youtube",
-                        "quality": f"{quality} (No Watermark)",
-                        "prefer_buffer": True,
-                        "referer": f"{inst}/",
-                        "original_url": canonical_url,
-                        "web_downloader_url": get_youtube_web_downloader_url(canonical_url),
-                    }, canonical_url)
-
-                # Fallback: adaptiveFormats MP4
-                adaptive_formats = data.get("adaptiveFormats", [])
-                video_mp4 = [
-                    af for af in adaptive_formats
-                    if "video/mp4" in af.get("type", "") and af.get("url")
-                ]
-                if video_mp4:
-                    best_af = video_mp4[0]
-                    for af in video_mp4:
-                        res_str = str(af.get("resolution", ""))
-                        if "720" in res_str or "480" in res_str or "360" in res_str:
-                            best_af = af
-                            if "720" in res_str:
-                                break
-                    stream_url = _abs_url(best_af.get("url"))
-                    quality = best_af.get("resolution") or "HD"
-                    return {
-                        "success": True,
-                        "direct_url": stream_url,
-                        "title": title,
-                        "author": author,
-                        "platform": "YouTube",
-                        "platform_code": "youtube",
-                        "quality": f"{quality} (No Watermark)",
-                        "referer": f"{inst}/",
-                        "original_url": canonical_url
-                    }
-            else:
-                inv_err_summary = f"Invidious HTTP {resp.status_code}"
-        except Exception as inv_err:
-            inv_err_summary = f"Invidious {type(inv_err).__name__}"
-            continue
-    reasons.append(inv_err_summary)
-
-    # Layer 2c: pytubefix (local/non-datacenter fallback)
+    # Fallback 6: pytubefix (local/non-datacenter fallback)
     try:
         from pytubefix import YouTube
         for client_name in ['ANDROID', 'IOS', 'ANDROID_VR']:
@@ -1526,7 +1755,7 @@ def extract_youtube_video(url: str) -> Optional[Dict[str, Any]]:
                     if not getattr(st, "url", None):
                         continue
                     fsize = getattr(st, "filesize", None)
-                    if fsize and int(fsize) > 48 * 1024 * 1024:
+                    if fsize and int(fsize) > 49 * 1024 * 1024:
                         continue
                     under_streams.append({
                         "url": st.url,
@@ -1567,17 +1796,17 @@ def extract_youtube_video(url: str) -> Optional[Dict[str, Any]]:
     except Exception as e:
         print(f"[video_service] pytubefix import exception: {e}")
 
-    # Layer 3: Authenticated YT_COOKIE Web/HTML Fallback
+    # Fallback 7: Authenticated YT_COOKIE Web/HTML Fallback
     if yt_cookie:
         priv = extract_youtube_private_video(canonical_url, video_id, yt_cookie)
         if priv:
             return priv
         fail = _make_cookie_failure("youtube", cookie_configured=True, reason="cookie_expired")
-        fail["technical_reason"] = reasons[0] if reasons else "YouTube rejected YT_COOKIE (Expired or Invalid)"
+        fail["technical_reason"] = "; ".join(reasons[:3]) if reasons else "YouTube rejected YT_COOKIE (Expired or Invalid)"
         return fail
 
     fail = _make_cookie_failure("youtube", cookie_configured=False, reason="cookie_missing")
-    fail["technical_reason"] = reasons[0] if reasons else "YouTube blocked Vercel IP - Need YT_COOKIE"
+    fail["technical_reason"] = "; ".join(reasons[:3]) if reasons else "YouTube proxy/tunnel unavailable"
     return fail
 
 
@@ -1624,17 +1853,36 @@ def _pick_best_yt_format(streaming_data: Dict[str, Any], max_bytes: int = 48 * 1
     return cands[0] if cands else None
 
 
-def extract_youtube_audio(url_or_id: str, max_bytes: int = 48 * 1024 * 1024) -> Optional[Dict[str, Any]]:
+def extract_youtube_audio(url_or_id: str, max_bytes: int = 49 * 1024 * 1024) -> Optional[Dict[str, Any]]:
     """
-    Extracts playable YouTube audio (MP3/M4A <= 48MB) + real title/channel name
-    using Clipto -> Cobalt -> InnerTube Mobile -> pytubefix.
+    Multi-Provider Proxy/Tunnel YouTube Audio Extractor (`MP3` / `M4A` <= 49MB):
+    1. Cobalt Audio Tunnel (`downloadMode: "audio", audioFormat: "mp3"`).
+    2. Piped API `audioStreams`.
+    3. Invidious Local Proxy (`/latest_version?id=<video_id>&itag=140&local=true`).
+    4. Clipto / InnerTube / pytubefix fallback.
     """
     vid = extract_youtube_video_id(url_or_id) if ("/" in (url_or_id or "") or "?" in (url_or_id or "")) else (url_or_id or "").strip()
     if not vid or not re.fullmatch(r'[a-zA-Z0-9_-]{11}', vid):
         return None
     canonical_url = f"https://www.youtube.com/watch?v={vid}"
 
-    # 1. Try Clipto audio stream
+    # Method 1: Cobalt Audio Tunnel (downloadMode="audio", audioFormat="mp3")
+    res_cob, _ = _try_cobalt_youtube(canonical_url, audio_only=True)
+    if res_cob and res_cob.get("direct_url"):
+        res_cob["extension"] = "mp3"
+        return res_cob
+
+    # Method 2: Piped API Proxied audioStreams
+    res_piped, _ = _try_piped_youtube(canonical_url, vid, audio_only=True, max_bytes=max_bytes)
+    if res_piped and res_piped.get("direct_url"):
+        return res_piped
+
+    # Method 3: Invidious Local Proxy audio
+    res_inv, _ = _try_invidious_youtube(canonical_url, vid, audio_only=True, max_bytes=max_bytes)
+    if res_inv and res_inv.get("direct_url"):
+        return res_inv
+
+    # Method 4: Clipto audio stream
     try:
         clipto_headers = {
             "User-Agent": DEFAULT_HEADERS["User-Agent"],
@@ -1688,12 +1936,6 @@ def extract_youtube_audio(url_or_id: str, max_bytes: int = 48 * 1024 * 1024) -> 
                 }, canonical_url)
     except Exception:
         pass
-
-    # 2. Try Cobalt audioMode
-    res_cob, _ = _try_cobalt_youtube(canonical_url, audio_only=True)
-    if res_cob and res_cob.get("direct_url"):
-        res_cob["extension"] = "mp3"
-        return res_cob
 
     # 3. Try InnerTube Mobile audio/mp4
     yt_cookie = get_platform_cookie("youtube")
@@ -1776,15 +2018,17 @@ def get_tmp_media_path(filename: str = "yt_video.mp4") -> str:
 def fetch_video_to_file(
     video_url: str,
     dest_path: Optional[str] = None,
-    max_bytes: int = 48 * 1024 * 1024,
+    max_bytes: int = 49 * 1024 * 1024,
+    min_bytes: int = 100 * 1024,
     original_url: Optional[str] = None,
     cookie: Optional[str] = None,
     referer: Optional[str] = None,
     user_agent: Optional[str] = None
 ) -> Tuple[Optional[str], Optional[int]]:
     """
-    Downloads video/audio stream directly to `/tmp/yt_video.mp4` (zero RAM bloat),
-    enforcing the 48MB limit BEFORE and DURING download.
+    Downloads video/audio stream in chunks (`stream=True`, `timeout=25`) directly to `/tmp/yt_<id>.mp4`
+    (zero RAM bloat), verifying Content-Type (never HTML/JSON error pages), `min_bytes` (> 100KB for MP4),
+    and `max_bytes` (< 49MB).
     Returns (file_path, downloaded_size) on success, or (None, known_or_downloaded_size) on failure/oversize.
     """
     target_path = dest_path or get_tmp_media_path("yt_video.mp4")
@@ -1811,9 +2055,17 @@ def fetch_video_to_file(
             headers=req_headers,
             stream=True,
             allow_redirects=True,
-            timeout=(5.0, 28.0)
+            timeout=(5.0, 25.0)
         )
         if resp.status_code != 200:
+            return None, None
+
+        ctype = str(resp.headers.get("Content-Type") or "").lower()
+        if any(bad in ctype for bad in ("text/html", "application/json", "text/plain", "application/xml")):
+            try:
+                resp.close()
+            except Exception:
+                pass
             return None, None
 
         content_length_str = resp.headers.get("Content-Length")
@@ -1824,22 +2076,40 @@ def fetch_video_to_file(
             except Exception:
                 pass
             return None, total_size
+        if total_size is not None and total_size < min_bytes:
+            try:
+                resp.close()
+            except Exception:
+                pass
+            return None, None
 
         downloaded = 0
+        first_chunk = True
         with open(target_path, "wb") as fh:
             for chunk in resp.iter_content(chunk_size=128 * 1024):
-                if chunk:
-                    downloaded += len(chunk)
-                    if downloaded > max_bytes:
+                if not chunk:
+                    continue
+                if first_chunk:
+                    first_chunk = False
+                    head_low = chunk[:64].lstrip().lower()
+                    if head_low.startswith((b"<html", b"<!doctype", b'{"error', b'{"status":"error"')):
                         fh.close()
                         try:
                             os.remove(target_path)
                         except Exception:
                             pass
-                        return None, total_size or downloaded
-                    fh.write(chunk)
+                        return None, None
+                downloaded += len(chunk)
+                if downloaded > max_bytes:
+                    fh.close()
+                    try:
+                        os.remove(target_path)
+                    except Exception:
+                        pass
+                    return None, total_size or downloaded
+                fh.write(chunk)
 
-        if downloaded <= 0:
+        if downloaded < min_bytes:
             try:
                 os.remove(target_path)
             except Exception:

@@ -767,7 +767,7 @@ class TelegramBot:
         yt_mp3_markup = (
             {
                 "inline_keyboard": [
-                    [{"text": "🎵 ទាញយកជាចម្រៀង MP3", "callback_data": f"ytmp3:{yt_video_id}"}]
+                    [{"text": "🎵 ទាញយកជា MP3", "callback_data": f"yt_mp3:{yt_video_id}"}]
                 ]
             }
             if yt_video_id
@@ -849,7 +849,9 @@ class TelegramBot:
             _send_fallback_card(known_size, is_true_oversize=True)
             return
 
-        MAX_UPLOAD_BYTES = 48 * 1024 * 1024
+        MAX_UPLOAD_BYTES = 49 * 1024 * 1024
+        MIN_VIDEO_BYTES = 100 * 1024
+        tmp_video_filename = f"yt_{yt_video_id}.mp4" if yt_video_id else "yt_video.mp4"
 
         def _try_download_and_upload_candidate(cand: Dict[str, Any]) -> Tuple[bool, Optional[int]]:
             c_url = cand.get("url") or direct_url
@@ -872,7 +874,7 @@ class TelegramBot:
             if yt_mp3_markup:
                 send_kw["reply_markup"] = yt_mp3_markup
 
-            # Honor monkeypatched fetch_video_buffer in unit tests, otherwise stream directly to /tmp/yt_video.mp4
+            # Honor monkeypatched fetch_video_buffer in unit tests, otherwise stream directly to /tmp/yt_<video_id>.mp4
             vb_fn = _lazy("fetch_video_buffer")
             is_buf_mocked = (
                 getattr(vb_fn, "__module__", "") != "video_service"
@@ -892,11 +894,12 @@ class TelegramBot:
                         return True, measured or len(v_bytes)
                 return False, measured
 
-            tmp_video_path = _lazy("get_tmp_media_path")("yt_video.mp4")
+            tmp_video_path = _lazy("get_tmp_media_path")(tmp_video_filename)
             dl_path, measured = _lazy("fetch_video_to_file")(
                 c_url,
                 dest_path=tmp_video_path,
                 max_bytes=MAX_UPLOAD_BYTES,
+                min_bytes=MIN_VIDEO_BYTES,
                 original_url=video_url,
                 cookie=auth_cookie if is_private else None,
                 referer=c_ref,
@@ -905,7 +908,7 @@ class TelegramBot:
             if dl_path and os.path.exists(dl_path):
                 try:
                     with open(dl_path, "rb") as vf:
-                        if self.send_video(chat_id, vf, **send_kw):
+                        if self.send_video(chat_id, vf, filename=tmp_video_filename, **send_kw):
                             return True, measured
                 finally:
                     try:
@@ -1009,17 +1012,43 @@ class TelegramBot:
         # Step 3: Clean Fallback Card (ONLY report > 50MB when size genuinely > 48MB; never expose raw googlevideo.com!)
         _send_fallback_card(oversized_seen or total_size, is_true_oversize=bool(oversized_seen))
 
+    def _handle_mp3_command(self, chat_id: int, message_id: Any, raw_text: str = "") -> None:
+        """Handles `/mp3 <youtube_url>` command to extract and upload real MP3 audio via sendAudio."""
+        vid = _lazy("extract_youtube_video_id")(raw_text)
+        if not vid:
+            self.send_message(
+                chat_id,
+                "🎵 <b>របៀបប្រើ Command /mp3៖</b>\n"
+                "សូមផ្ញើពាក្យបញ្ជា <code>/mp3</code> ភ្ជាប់ជាមួយ Link YouTube របស់អ្នក។\n"
+                "ឧទាហរណ៍៖ <code>/mp3 https://youtu.be/xduZESxxtmI</code>",
+                reply_to_message_id=message_id,
+                parse_mode="HTML",
+            )
+            return
+        self._handle_yt_mp3_callback(cq_id="", chat_id=chat_id, message_id=message_id, video_id=vid)
+
     def _handle_yt_mp3_callback(self, cq_id: str, chat_id: int, message_id: Any, video_id: str) -> None:
-        """Handles `🎵 ទាញយកជាចម្រៀង MP3` button press by downloading YouTube audio to /tmp & uploading via sendAudio."""
+        """
+        Handles `🎵 ទាញយកជា MP3` button press (`yt_mp3:<id>` / `ytmp3:<id>`) or `/mp3 <url>`:
+        Notifies `⏳ កំពុងទាញយក និងបំប្លែងជា MP3...`, downloads audio to `/tmp/yt_<video_id>.mp3`,
+        uploads via `sendAudio` (with `title` & `performer`), and removes temp file cleanly.
+        """
         clean_id = (video_id or "").strip()
         if not re.fullmatch(r'[a-zA-Z0-9_-]{11}', clean_id):
-            self.answer_callback_query(cq_id, text="⚠️ លេខសម្គាល់វីដេអូមិនត្រឹមត្រូវ")
+            if cq_id:
+                self.answer_callback_query(cq_id, text="⚠️ លេខសម្គាល់វីដេអូមិនត្រឹមត្រូវ")
             return
 
-        self.answer_callback_query(cq_id, text="🎵 កំពុងទាញយកសំឡេង MP3...")
+        if cq_id:
+            self.answer_callback_query(cq_id, text="⏳ កំពុងទាញយក និងបំប្លែងជា MP3...")
+        self.send_message(
+            chat_id,
+            "⏳ កំពុងទាញយក និងបំប្លែងជា MP3...",
+            reply_to_message_id=message_id,
+        )
         self.send_chat_action(chat_id, "upload_voice")
 
-        audio_info = _lazy("extract_youtube_audio")(clean_id, max_bytes=48 * 1024 * 1024)
+        audio_info = _lazy("extract_youtube_audio")(clean_id, max_bytes=49 * 1024 * 1024)
         if not audio_info or not audio_info.get("direct_url"):
             web_url = _lazy("get_youtube_web_downloader_url")(clean_id)
             self.send_message(
@@ -1042,11 +1071,12 @@ class TelegramBot:
             ext = "m4a"
         mime_type = "audio/mpeg" if ext == "mp3" else "audio/mp4"
 
-        tmp_audio_path = _lazy("get_tmp_media_path")(f"yt_audio_{clean_id}.{ext}")
+        tmp_audio_path = _lazy("get_tmp_media_path")(f"yt_{clean_id}.mp3")
         dl_path, measured = _lazy("fetch_video_to_file")(
             audio_info["direct_url"],
             dest_path=tmp_audio_path,
-            max_bytes=48 * 1024 * 1024,
+            max_bytes=49 * 1024 * 1024,
+            min_bytes=16 * 1024,
             original_url=audio_info.get("original_url"),
             referer=audio_info.get("referer"),
             user_agent=audio_info.get("user_agent"),
@@ -1079,7 +1109,7 @@ class TelegramBot:
                     pass
 
         web_url = _lazy("get_youtube_web_downloader_url")(clean_id)
-        size_hint = f" ({measured / (1024 * 1024):.1f} MB)" if (measured and measured > 48 * 1024 * 1024) else ""
+        size_hint = f" ({measured / (1024 * 1024):.1f} MB)" if (measured and measured > 49 * 1024 * 1024) else ""
         self.send_message(
             chat_id,
             f"⚠️ <b>មិនអាចផ្ញើ File MP3 ចូល Telegram បានទេ{size_hint}</b>\n"
@@ -2404,12 +2434,13 @@ class TelegramBot:
                     )
                 return
 
-        if data.startswith("ytmp3:"):
+        if data.startswith("yt_mp3:") or data.startswith("ytmp3:"):
+            vid_part = data.split(":", 1)[1] if ":" in data else ""
             self._handle_yt_mp3_callback(
                 cq_id=cq_id,
                 chat_id=chat_id,
                 message_id=message_id,
-                video_id=data[6:],
+                video_id=vid_part,
             )
             return
 
@@ -2571,6 +2602,9 @@ class TelegramBot:
                 return
             if lower_cmd.startswith("/health"):
                 self._handle_health_command(chat_id, message_id, raw_text=text)
+                return
+            if lower_cmd.startswith("/mp3"):
+                self._handle_mp3_command(chat_id, message_id, raw_text=text)
                 return
             if lower_cmd.startswith(("/setvoice", "/voices", "/say", "/clone")):
                 try:

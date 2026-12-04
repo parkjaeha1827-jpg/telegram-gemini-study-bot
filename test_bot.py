@@ -1628,59 +1628,114 @@ def test_youtube_multilayer_extractor_and_error_reasons():
         assert res["direct_url"] == "https://rr6.googlevideo.com/videoplayback?itag=18"
         assert mock_post.call_args[1]["json"]["context"]["client"]["clientName"] == "ANDROID"
 
-    # 3a. Verify Vercel IP Block (LOGIN_REQUIRED) falls back to Clipto API (progressive MP4 + no-Thai)
-    mock_blocked = MagicMock()
-    mock_blocked.status_code = 200
-    mock_blocked.json.return_value = {
-        "playabilityStatus": {"status": "LOGIN_REQUIRED", "reason": "Sign in to confirm you're not a bot"}
-    }
-    mock_clipto_ok = MagicMock()
-    mock_clipto_ok.status_code = 200
-    mock_clipto_ok.json.return_value = {
-        "success": True,
-        "title": "អុីវា ស្រឡាញ់រាប់ឆ្នាំ ! Eva ค่า",
-        "author": "Khmer24",
-        "medias": [
-            {
-                "type": "video",
-                "extension": "mp4",
-                "is_audio": False,
-                "quality": "1080p",
-                "url": "https://rr3.googlevideo.com/videoplayback?video_only=1"
-            },
-            {
-                "type": "video",
-                "extension": "mp4",
-                "is_audio": True,
-                "quality": "360p",
-                "contentLength": 4212472,
-                "url": "https://rr3.googlevideo.com/videoplayback?progressive_audio=1"
-            }
-        ]
-    }
-    with patch("video_service.get_platform_cookie", return_value=""), \
-         patch("requests.post", side_effect=[mock_blocked, mock_blocked, mock_clipto_ok]):
-        res_clipto = extract_youtube_video("https://youtu.be/xduZESxxtmI ?si=oa3lrt_vA26d8nQ0")
-        assert res_clipto is not None and res_clipto["success"] is True
-        assert res_clipto["direct_url"] == "https://rr3.googlevideo.com/videoplayback?progressive_audio=1"
-        assert "ค่า" not in res_clipto["title"]
-        assert "360p" in res_clipto["quality"]
-
-    # 3b. Verify Clipto failure falls back cleanly to Cobalt API
-    mock_clipto_fail = MagicMock()
-    mock_clipto_fail.status_code = 503
+    # 3a. Method 1 (Cobalt API Tunnel): downloadMode="auto" returns tunnel URL
     mock_cobalt_ok = MagicMock()
     mock_cobalt_ok.status_code = 200
     mock_cobalt_ok.json.return_value = {
         "status": "tunnel",
-        "url": "https://cobalt-cdn.example/xduZESxxtmI.mp4",
+        "url": "https://cobalt-cdn.example/tunnel/xduZESxxtmI.mp4",
         "filename": "Eva Song.mp4"
     }
     with patch("video_service.get_platform_cookie", return_value=""), \
-         patch("requests.post", side_effect=[mock_blocked, mock_blocked, mock_clipto_fail, mock_cobalt_ok]):
-        res_fb = extract_youtube_video("https://youtu.be/xduZESxxtmI ?si=test")
-        assert res_fb is not None and res_fb["success"] is True
-        assert res_fb["direct_url"] == "https://cobalt-cdn.example/xduZESxxtmI.mp4"
+         patch("requests.post", return_value=mock_cobalt_ok) as mock_cob_post:
+        res_cob = extract_youtube_video("https://youtu.be/xduZESxxtmI ?si=test")
+        assert res_cob is not None and res_cob["success"] is True
+        assert res_cob["direct_url"] == "https://cobalt-cdn.example/tunnel/xduZESxxtmI.mp4"
+        assert mock_cob_post.call_args[1]["json"]["downloadMode"] == "auto"
+
+    # 3b. Method 2 (Piped API Proxied Streams): Cobalt fails -> Piped videoOnly == False (720p/360p MP4)
+    mock_piped_ok = MagicMock()
+    mock_piped_ok.status_code = 200
+    mock_piped_ok.json.return_value = {
+        "title": "Eva Official MV ค่า",
+        "uploader": "Sunday Production Official",
+        "videoStreams": [
+            {"url": "https://pipedproxy.example/video_only_1080.mp4", "mimeType": "video/mp4", "quality": "1080p", "videoOnly": True},
+            {"url": "https://pipedproxy.example/prog_720.mp4", "mimeType": "video/mp4", "quality": "720p", "videoOnly": False, "contentLength": 18 * 1024 * 1024},
+            {"url": "https://pipedproxy.example/prog_360.mp4", "mimeType": "video/mp4", "quality": "360p", "videoOnly": False, "contentLength": 5 * 1024 * 1024},
+        ],
+        "audioStreams": [
+            {"url": "https://pipedproxy.example/audio_128.m4a", "mimeType": "audio/mp4", "bitrate": 128000}
+        ],
+    }
+    mock_fail = MagicMock(status_code=503)
+    with patch("video_service.get_platform_cookie", return_value=""), \
+         patch("requests.post", return_value=mock_fail), \
+         patch("requests.get", return_value=mock_piped_ok):
+        res_piped = extract_youtube_video("https://youtu.be/xduZESxxtmI")
+        assert res_piped is not None and res_piped["success"] is True
+        assert res_piped["direct_url"] == "https://pipedproxy.example/prog_720.mp4"
+        assert res_piped["candidates"][1]["url"] == "https://pipedproxy.example/prog_360.mp4"
+        assert res_piped["author"] == "Sunday Production Official"
+        assert "ค่า" not in res_piped["title"]
+
+    # 3c. Method 3 (Invidious Local Proxy): Piped fails -> Invidious /latest_version?id=<id>&itag=22|18&local=true
+    mock_inv_ok = MagicMock()
+    mock_inv_ok.status_code = 200
+    mock_inv_ok.json.return_value = {
+        "title": "Eva Song",
+        "author": "Sunday Channel",
+        "formatStreams": [
+            {"itag": "18", "container": "mp4", "qualityLabel": "360p", "url": "/latest_version?id=xduZESxxtmI&itag=18"}
+        ],
+        "adaptiveFormats": [],
+    }
+    with patch("video_service.get_platform_cookie", return_value=""), \
+         patch.dict(os.environ, {"INVIDIOUS_API_URL": "https://inv-proxy.example"}, clear=False), \
+         patch("video_service._try_cobalt_youtube", return_value=(None, "Cobalt down")), \
+         patch("video_service._try_piped_youtube", return_value=(None, "Piped down")), \
+         patch("requests.get", return_value=mock_inv_ok):
+        res_inv = extract_youtube_video("https://youtu.be/xduZESxxtmI")
+        assert res_inv is not None and res_inv["success"] is True
+        assert "local=true" in res_inv["direct_url"] and "inv-proxy.example/latest_version" in res_inv["direct_url"]
+        assert any("itag=18&local=true" in c["url"] for c in res_inv["candidates"])
+
+    # 3d. Verify Clipto `extension='m4a', is_audio=True` (itag=18 progressive MP4) + oEmbed real channel name
+    mock_clipto_m4a = MagicMock()
+    mock_clipto_m4a.status_code = 200
+    mock_clipto_m4a.json.return_value = {
+        "success": True,
+        "title": "អុីវា ស្រឡាញ់រាប់ឆ្នាំ ! Eva ค่า",
+        "author": "",
+        "medias": [
+            {"type": "video", "extension": "mp4", "quality": "360p", "contentLength": "473871", "url": "https://rr3.googlevideo.com/videoplayback?itag=134"},
+            {"type": "video", "extension": "m4a", "quality": "360p", "is_audio": True, "contentLength": "4212472", "url": "https://rr3.googlevideo.com/videoplayback?itag=18&mime=video%2Fmp4"},
+            {"type": "audio", "extension": "m4a", "quality": "130kbps", "contentLength": "4094108", "url": "https://rr3.googlevideo.com/videoplayback?itag=140"},
+        ],
+    }
+    mock_oembed = MagicMock()
+    mock_oembed.status_code = 200
+    mock_oembed.json.return_value = {"title": "អុីវា ស្រឡាញ់រាប់ឆ្នាំ ! Eva", "author_name": "Sunday Production Official"}
+    with patch("requests.post", return_value=mock_clipto_m4a), patch("requests.get", return_value=mock_oembed):
+        res_m4a, _ = video_service._try_clipto_youtube("https://www.youtube.com/watch?v=xduZESxxtmI")
+        assert res_m4a is not None
+        assert "itag=18" in res_m4a["direct_url"], res_m4a
+        assert res_m4a["author"] == "Sunday Production Official", res_m4a
+        assert "ค่า" not in res_m4a["title"]
+        assert res_m4a["prefer_buffer"] is True
+        assert "itag=140" in (res_m4a.get("audio_url") or "")
+
+    # 3e. Verify fetch_video_to_file rejects HTML pages & corrupted <100KB files, accepts real >100KB MP4
+    import tempfile as _tf_dl
+    with _tf_dl.TemporaryDirectory() as dl_dir:
+        dest_dl = os.path.join(dl_dir, "yt_test.mp4")
+        mock_html_resp = MagicMock(status_code=200, headers={"Content-Type": "text/html; charset=utf-8"})
+        with patch("requests.get", return_value=mock_html_resp):
+            p_html, _ = video_service.fetch_video_to_file("https://proxy.example/bad", dest_path=dest_dl, min_bytes=100 * 1024)
+            assert p_html is None and not os.path.exists(dest_dl)
+
+        mock_tiny_resp = MagicMock(status_code=200, headers={"Content-Type": "video/mp4", "Content-Length": "1024"})
+        mock_tiny_resp.iter_content.return_value = [b"x" * 1024]
+        with patch("requests.get", return_value=mock_tiny_resp):
+            p_tiny, _ = video_service.fetch_video_to_file("https://proxy.example/tiny", dest_path=dest_dl, min_bytes=100 * 1024)
+            assert p_tiny is None and not os.path.exists(dest_dl)
+
+        valid_bytes = b"\x00\x00\x00\x18ftypmp42" + (b"A" * (120 * 1024))
+        mock_good_resp = MagicMock(status_code=200, headers={"Content-Type": "video/mp4", "Content-Length": str(len(valid_bytes))})
+        mock_good_resp.iter_content.return_value = [valid_bytes]
+        with patch("requests.get", return_value=mock_good_resp):
+            p_ok, sz_ok = video_service.fetch_video_to_file("https://proxy.example/good", dest_path=dest_dl, min_bytes=100 * 1024, max_bytes=49 * 1024 * 1024)
+            assert p_ok == dest_dl and sz_ok == len(valid_bytes) and os.path.exists(dest_dl)
 
     # 4. Verify TelegramBot displays clear technical Reason on failure AND on >50MB oversized video
     bot = TelegramBot(token="fake_token")
@@ -1721,46 +1776,20 @@ def test_youtube_multilayer_extractor_and_error_reasons():
         # NEVER expose IP-locked raw googlevideo.com URL to user -> must use working Web Downloader URL + MP3 button
         assert "googlevideo.com" not in kb[0][0]["url"]
         assert "clipto.com" in kb[0][0]["url"] and "xduZESxxtmI" in kb[0][0]["url"]
-        assert kb[1][0]["callback_data"] == "ytmp3:xduZESxxtmI"
+        assert kb[1][0]["callback_data"] == "yt_mp3:xduZESxxtmI"
 
-    # 5. Verify Clipto `extension='m4a', is_audio=True` (itag=18 progressive MP4) + oEmbed real channel name
-    mock_clipto_m4a = MagicMock()
-    mock_clipto_m4a.status_code = 200
-    mock_clipto_m4a.json.return_value = {
-        "success": True,
-        "title": "អុីវា ស្រឡាញ់រាប់ឆ្នាំ ! Eva",
-        "author": "",
-        "medias": [
-            {"type": "video", "extension": "mp4", "quality": "360p", "contentLength": "473871", "url": "https://rr3.googlevideo.com/videoplayback?itag=134"},
-            {"type": "video", "extension": "m4a", "quality": "360p", "is_audio": True, "contentLength": "4212472", "url": "https://rr3.googlevideo.com/videoplayback?itag=18&mime=video%2Fmp4"},
-            {"type": "audio", "extension": "m4a", "quality": "130kbps", "contentLength": "4094108", "url": "https://rr3.googlevideo.com/videoplayback?itag=140"},
-        ],
-    }
-    mock_oembed = MagicMock()
-    mock_oembed.status_code = 200
-    mock_oembed.json.return_value = {"title": "អុីវា ស្រឡាញ់រាប់ឆ្នាំ ! Eva", "author_name": "Sunday Production Official"}
-    with patch("requests.post", return_value=mock_clipto_m4a), patch("requests.get", return_value=mock_oembed):
-        res_m4a, _ = video_service._try_clipto_youtube("https://www.youtube.com/watch?v=xduZESxxtmI")
-        assert res_m4a is not None
-        assert "itag=18" in res_m4a["direct_url"], res_m4a
-        assert res_m4a["author"] == "Sunday Production Official", res_m4a
-        assert res_m4a["prefer_buffer"] is True
-        assert "itag=140" in (res_m4a.get("audio_url") or "")
-
-    # 6. Verify <48MB quality cascade (720p skipped/too large -> 360p downloaded to /tmp -> sendVideo file upload -> deleted) + MP3 callback
+    # 6. Verify <49MB quality cascade (720p skipped/too large -> 360p downloaded to /tmp/yt_<id>.mp4 -> sendVideo file upload -> deleted) + yt_mp3 & /mp3
     import tempfile as _tf
     with _tf.TemporaryDirectory() as yt_tmp:
-        tmp_vid_target = os.path.join(yt_tmp, "yt_video.mp4")
-        tmp_aud_target = os.path.join(yt_tmp, "yt_audio_xduZESxxtmI.mp3")
-        with open(tmp_vid_target, "wb") as _f:
-            _f.write(b"FAKE_360P_MP4_DATA")
+        tmp_vid_target = os.path.join(yt_tmp, "yt_xduZESxxtmI.mp4")
+        tmp_aud_target = os.path.join(yt_tmp, "yt_xduZESxxtmI.mp3")
 
         dl_attempts = []
 
         def _fake_to_file(dl_url, dest_path=None, **kw):
-            dl_attempts.append(dl_url)
+            dl_attempts.append((dl_url, os.path.basename(dest_path or "")))
             if "720p" in dl_url:
-                return None, 60 * 1024 * 1024  # 720p > 48MB -> step down!
+                return None, 60 * 1024 * 1024  # 720p > 49MB -> step down to 360p!
             with open(dest_path, "wb") as out_f:
                 out_f.write(b"REAL_MP4_OR_MP3_BYTES")
             return dest_path, 21
@@ -1776,10 +1805,10 @@ def test_youtube_multilayer_extractor_and_error_reasons():
 
         with patch.object(bot_core, "extract_video_info", return_value={
             "success": True,
-            "direct_url": "https://rr1.googlevideo.com/720p.mp4",
+            "direct_url": "https://cobalt-cdn.example/720p.mp4",
             "candidates": [
-                {"url": "https://rr1.googlevideo.com/720p.mp4", "quality": "720p"},
-                {"url": "https://rr1.googlevideo.com/360p.mp4", "quality": "360p"},
+                {"url": "https://cobalt-cdn.example/720p.mp4", "quality": "720p"},
+                {"url": "https://inv-proxy.example/latest_version?id=xduZESxxtmI&itag=18&local=true", "quality": "360p"},
             ],
             "title": "Eva Official MV",
             "author": "Sunday Production Official",
@@ -1790,13 +1819,14 @@ def test_youtube_multilayer_extractor_and_error_reasons():
         }), patch.object(bot_core, "get_tmp_media_path", side_effect=lambda fn: os.path.join(yt_tmp, fn)), \
              patch.object(bot_core, "fetch_video_to_file", side_effect=_fake_to_file):
             bot_yt.handle_update({"message": {"chat": {"id": 902}, "message_id": 30, "text": "https://youtu.be/xduZESxxtmI"}})
-            assert len(dl_attempts) == 2 and "720p" in dl_attempts[0] and "360p" in dl_attempts[1]
+            assert len(dl_attempts) == 2 and "720p" in dl_attempts[0][0] and "itag=18" in dl_attempts[1][0]
+            assert dl_attempts[1][1] == "yt_xduZESxxtmI.mp4"
             assert len(uploaded_files) == 1
             assert uploaded_files[0][1] is True and uploaded_files[0][2] == b"REAL_MP4_OR_MP3_BYTES"
             assert uploaded_files[0][3]["supports_streaming"] is True
             assert "Sunday Production Official" in uploaded_files[0][3]["caption"]
-            assert uploaded_files[0][3]["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "ytmp3:xduZESxxtmI"
-            assert not os.path.exists(os.path.join(yt_tmp, "yt_video.mp4")), "Temp video must be cleaned up!"
+            assert uploaded_files[0][3]["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "yt_mp3:xduZESxxtmI"
+            assert not os.path.exists(tmp_vid_target), "Temp video must be cleaned up!"
 
         # 6b. When download fails WITHOUT oversize (403/timeout, total_size=None) -> NO fake `> 50 MB`!
         msgs.clear()
@@ -1816,21 +1846,32 @@ def test_youtube_multilayer_extractor_and_error_reasons():
             assert "> 50 MB" not in msgs[0][1] and "File size > 50MB" not in msgs[0][1]
             assert "googlevideo.com" not in msgs[0][2]["reply_markup"]["inline_keyboard"][0][0]["url"]
 
-        # 6c. Test clicking `🎵 ទាញយកជាចម្រៀង MP3` callback (`ytmp3:xduZESxxtmI`)
+        # 6c. Test clicking `🎵 ទាញយកជា MP3` callback (`yt_mp3:xduZESxxtmI`) AND `/mp3 <youtube_url>` command
+        msgs.clear()
         with patch.object(bot_core, "extract_youtube_audio", return_value={
             "success": True,
-            "direct_url": "https://rr1.googlevideo.com/audio.mp3",
+            "direct_url": "https://cobalt-cdn.example/audio.mp3",
             "extension": "mp3",
             "title": "Eva Official MV",
             "author": "Sunday Production Official",
             "original_url": "https://www.youtube.com/watch?v=xduZESxxtmI",
         }), patch.object(bot_core, "get_tmp_media_path", side_effect=lambda fn: os.path.join(yt_tmp, fn)), \
              patch.object(bot_core, "fetch_video_to_file", side_effect=_fake_to_file):
-            bot_yt.handle_update({"callback_query": {"id": "cq_mp3", "data": "ytmp3:xduZESxxtmI", "message": {"chat": {"id": 902}, "message_id": 30}}})
+            bot_yt.handle_update({"callback_query": {"id": "cq_mp3", "data": "yt_mp3:xduZESxxtmI", "message": {"chat": {"id": 902}, "message_id": 30}}})
+            assert any("កំពុងទាញយក និងបំប្លែងជា MP3" in m[1] for m in msgs), msgs
             assert len(uploaded_audios) == 1
             assert uploaded_audios[0][1] is True and uploaded_audios[0][2] == b"REAL_MP4_OR_MP3_BYTES"
+            assert uploaded_audios[0][3]["title"] == "Eva Official MV"
             assert uploaded_audios[0][3]["performer"] == "Sunday Production Official"
             assert not os.path.exists(tmp_aud_target), "Temp audio must be cleaned up!"
+
+            # Also test `/mp3 https://youtu.be/xduZESxxtmI`
+            uploaded_audios.clear()
+            msgs.clear()
+            bot_yt.handle_update({"message": {"chat": {"id": 902}, "message_id": 32, "text": "/mp3 https://youtu.be/xduZESxxtmI"}})
+            assert any("កំពុងទាញយក និងបំប្លែងជា MP3" in m[1] for m in msgs), msgs
+            assert len(uploaded_audios) == 1
+            assert not os.path.exists(tmp_aud_target), "Temp audio must be cleaned up after /mp3!"
 
     print("✓ YouTube Multi-Layer Extractor & Error Reason Debugging passed.")
 
