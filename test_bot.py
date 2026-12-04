@@ -1417,6 +1417,7 @@ def test_gemini_live_opposite_gender_voice_and_prosody():
 def test_hybrid_public_and_private_video_downloader():
     print("Testing Hybrid Public & Private Video Downloader (FB_COOKIE, YT_COOKIE, TT_COOKIE & Private Buffer Upload)...")
     from unittest.mock import patch, MagicMock
+    import video_service
     from video_service import (
         detect_video_url,
         extract_facebook_private_video,
@@ -1588,6 +1589,7 @@ def test_hybrid_public_and_private_video_downloader():
 def test_youtube_multilayer_extractor_and_error_reasons():
     print("Testing YouTube Clean ID Extractor, Multi-Layer Mobile InnerTube/Cobalt/Invidious & Error Reason Debugging...")
     from unittest.mock import patch, MagicMock
+    import video_service
     from video_service import (
         extract_youtube_video_id,
         extract_youtube_video,
@@ -1716,7 +1718,119 @@ def test_youtube_multilayer_extractor_and_error_reasons():
         assert len(msgs) == 1
         assert "File size" in msgs[0][1]
         kb = msgs[0][2]["reply_markup"]["inline_keyboard"]
-        assert kb[0][0]["url"] == "https://rr6.googlevideo.com/big_video.mp4"
+        # NEVER expose IP-locked raw googlevideo.com URL to user -> must use working Web Downloader URL + MP3 button
+        assert "googlevideo.com" not in kb[0][0]["url"]
+        assert "clipto.com" in kb[0][0]["url"] and "xduZESxxtmI" in kb[0][0]["url"]
+        assert kb[1][0]["callback_data"] == "ytmp3:xduZESxxtmI"
+
+    # 5. Verify Clipto `extension='m4a', is_audio=True` (itag=18 progressive MP4) + oEmbed real channel name
+    mock_clipto_m4a = MagicMock()
+    mock_clipto_m4a.status_code = 200
+    mock_clipto_m4a.json.return_value = {
+        "success": True,
+        "title": "អុីវា ស្រឡាញ់រាប់ឆ្នាំ ! Eva",
+        "author": "",
+        "medias": [
+            {"type": "video", "extension": "mp4", "quality": "360p", "contentLength": "473871", "url": "https://rr3.googlevideo.com/videoplayback?itag=134"},
+            {"type": "video", "extension": "m4a", "quality": "360p", "is_audio": True, "contentLength": "4212472", "url": "https://rr3.googlevideo.com/videoplayback?itag=18&mime=video%2Fmp4"},
+            {"type": "audio", "extension": "m4a", "quality": "130kbps", "contentLength": "4094108", "url": "https://rr3.googlevideo.com/videoplayback?itag=140"},
+        ],
+    }
+    mock_oembed = MagicMock()
+    mock_oembed.status_code = 200
+    mock_oembed.json.return_value = {"title": "អុីវា ស្រឡាញ់រាប់ឆ្នាំ ! Eva", "author_name": "Sunday Production Official"}
+    with patch("requests.post", return_value=mock_clipto_m4a), patch("requests.get", return_value=mock_oembed):
+        res_m4a, _ = video_service._try_clipto_youtube("https://www.youtube.com/watch?v=xduZESxxtmI")
+        assert res_m4a is not None
+        assert "itag=18" in res_m4a["direct_url"], res_m4a
+        assert res_m4a["author"] == "Sunday Production Official", res_m4a
+        assert res_m4a["prefer_buffer"] is True
+        assert "itag=140" in (res_m4a.get("audio_url") or "")
+
+    # 6. Verify <48MB quality cascade (720p skipped/too large -> 360p downloaded to /tmp -> sendVideo file upload -> deleted) + MP3 callback
+    import tempfile as _tf
+    with _tf.TemporaryDirectory() as yt_tmp:
+        tmp_vid_target = os.path.join(yt_tmp, "yt_video.mp4")
+        tmp_aud_target = os.path.join(yt_tmp, "yt_audio_xduZESxxtmI.mp3")
+        with open(tmp_vid_target, "wb") as _f:
+            _f.write(b"FAKE_360P_MP4_DATA")
+
+        dl_attempts = []
+
+        def _fake_to_file(dl_url, dest_path=None, **kw):
+            dl_attempts.append(dl_url)
+            if "720p" in dl_url:
+                return None, 60 * 1024 * 1024  # 720p > 48MB -> step down!
+            with open(dest_path, "wb") as out_f:
+                out_f.write(b"REAL_MP4_OR_MP3_BYTES")
+            return dest_path, 21
+
+        uploaded_files = []
+        uploaded_audios = []
+        bot_yt = TelegramBot(token="fake_token")
+        bot_yt.send_chat_action = lambda cid, act: None
+        bot_yt.answer_callback_query = lambda cq, **kw: None
+        bot_yt.send_message = lambda cid, txt, **kw: (msgs.append((cid, txt, kw)) or True)
+        bot_yt.send_video = lambda cid, vid, **kw: (uploaded_files.append((cid, hasattr(vid, "read"), vid.read() if hasattr(vid, "read") else vid, kw)) or True)
+        bot_yt.send_audio = lambda cid, aud, **kw: (uploaded_audios.append((cid, hasattr(aud, "read"), aud.read() if hasattr(aud, "read") else aud, kw)) or True)
+
+        with patch.object(bot_core, "extract_video_info", return_value={
+            "success": True,
+            "direct_url": "https://rr1.googlevideo.com/720p.mp4",
+            "candidates": [
+                {"url": "https://rr1.googlevideo.com/720p.mp4", "quality": "720p"},
+                {"url": "https://rr1.googlevideo.com/360p.mp4", "quality": "360p"},
+            ],
+            "title": "Eva Official MV",
+            "author": "Sunday Production Official",
+            "platform": "YouTube",
+            "platform_code": "youtube",
+            "prefer_buffer": True,
+            "original_url": "https://www.youtube.com/watch?v=xduZESxxtmI",
+        }), patch.object(bot_core, "get_tmp_media_path", side_effect=lambda fn: os.path.join(yt_tmp, fn)), \
+             patch.object(bot_core, "fetch_video_to_file", side_effect=_fake_to_file):
+            bot_yt.handle_update({"message": {"chat": {"id": 902}, "message_id": 30, "text": "https://youtu.be/xduZESxxtmI"}})
+            assert len(dl_attempts) == 2 and "720p" in dl_attempts[0] and "360p" in dl_attempts[1]
+            assert len(uploaded_files) == 1
+            assert uploaded_files[0][1] is True and uploaded_files[0][2] == b"REAL_MP4_OR_MP3_BYTES"
+            assert uploaded_files[0][3]["supports_streaming"] is True
+            assert "Sunday Production Official" in uploaded_files[0][3]["caption"]
+            assert uploaded_files[0][3]["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "ytmp3:xduZESxxtmI"
+            assert not os.path.exists(os.path.join(yt_tmp, "yt_video.mp4")), "Temp video must be cleaned up!"
+
+        # 6b. When download fails WITHOUT oversize (403/timeout, total_size=None) -> NO fake `> 50 MB`!
+        msgs.clear()
+        with patch.object(bot_core, "extract_video_info", return_value={
+            "success": True,
+            "direct_url": "https://rr1.googlevideo.com/blocked.mp4",
+            "title": "Blocked Stream",
+            "author": "Real Channel",
+            "platform": "YouTube",
+            "platform_code": "youtube",
+            "prefer_buffer": True,
+            "original_url": "https://www.youtube.com/watch?v=xduZESxxtmI",
+        }), patch.object(bot_core, "get_tmp_media_path", side_effect=lambda fn: os.path.join(yt_tmp, fn)), \
+             patch.object(bot_core, "fetch_video_to_file", return_value=(None, None)):
+            bot_yt.handle_update({"message": {"chat": {"id": 902}, "message_id": 31, "text": "https://youtu.be/xduZESxxtmI"}})
+            assert len(msgs) == 1
+            assert "> 50 MB" not in msgs[0][1] and "File size > 50MB" not in msgs[0][1]
+            assert "googlevideo.com" not in msgs[0][2]["reply_markup"]["inline_keyboard"][0][0]["url"]
+
+        # 6c. Test clicking `🎵 ទាញយកជាចម្រៀង MP3` callback (`ytmp3:xduZESxxtmI`)
+        with patch.object(bot_core, "extract_youtube_audio", return_value={
+            "success": True,
+            "direct_url": "https://rr1.googlevideo.com/audio.mp3",
+            "extension": "mp3",
+            "title": "Eva Official MV",
+            "author": "Sunday Production Official",
+            "original_url": "https://www.youtube.com/watch?v=xduZESxxtmI",
+        }), patch.object(bot_core, "get_tmp_media_path", side_effect=lambda fn: os.path.join(yt_tmp, fn)), \
+             patch.object(bot_core, "fetch_video_to_file", side_effect=_fake_to_file):
+            bot_yt.handle_update({"callback_query": {"id": "cq_mp3", "data": "ytmp3:xduZESxxtmI", "message": {"chat": {"id": 902}, "message_id": 30}}})
+            assert len(uploaded_audios) == 1
+            assert uploaded_audios[0][1] is True and uploaded_audios[0][2] == b"REAL_MP4_OR_MP3_BYTES"
+            assert uploaded_audios[0][3]["performer"] == "Sunday Production Official"
+            assert not os.path.exists(tmp_aud_target), "Temp audio must be cleaned up!"
 
     print("✓ YouTube Multi-Layer Extractor & Error Reason Debugging passed.")
 

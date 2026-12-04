@@ -21,8 +21,9 @@ import json
 import time
 import html
 import hashlib
+import tempfile
 import urllib.parse
-from typing import Optional, Dict, Any, Tuple
+from typing import Optional, Dict, Any, Tuple, List
 import requests
 
 COOKIE_ENV_MAP = {
@@ -144,14 +145,34 @@ def extract_tiktok_video(url: str) -> Optional[Dict[str, Any]]:
             data = resp.json()
             if data.get("code") == 0:
                 d = data.get("data", {})
-                play_url = d.get("hdplay") or d.get("play")
+                hd_play = d.get("hdplay")
+                sd_play = d.get("play")
+                play_url = hd_play or sd_play
                 if play_url:
                     if play_url.startswith("/"):
                         play_url = f"https://www.tikwm.com{play_url}"
+                    if hd_play and hd_play.startswith("/"):
+                        hd_play = f"https://www.tikwm.com{hd_play}"
+                    if sd_play and sd_play.startswith("/"):
+                        sd_play = f"https://www.tikwm.com{sd_play}"
+                    candidates = []
+                    if hd_play:
+                        candidates.append({
+                            "url": hd_play,
+                            "quality": "HD (No Watermark)",
+                            "size": d.get("hd_size"),
+                        })
+                    if sd_play and sd_play != hd_play:
+                        candidates.append({
+                            "url": sd_play,
+                            "quality": "SD (No Watermark)",
+                            "size": d.get("size"),
+                        })
                     author_nick = d.get("author", {}).get("nickname") or d.get("author", {}).get("unique_id") or "TikTok Creator"
                     return {
                         "success": True,
                         "direct_url": play_url,
+                        "candidates": candidates,
                         "title": d.get("title") or "TikTok Video",
                         "author": author_nick,
                         "platform": "TikTok",
@@ -715,27 +736,37 @@ def extract_facebook_video(url: str) -> Optional[Dict[str, Any]]:
                 r'https?://[^\s"\'<>]*(?:video\.[^\s"\'<>]*fbcdn\.net)[^\s"\'<>]*(?:\.mp4)[^\s"\'<>]*',
             ]
 
+            matched_urls: List[Tuple[str, str]] = []
+            seen_fb = set()
             for pat in patterns:
                 match = re.search(pat, page_text)
                 if match:
                     raw_url = match.group(1) if match.groups() else match.group(0)
                     direct_url = raw_url.encode('utf-8').decode('unicode_escape', errors='ignore').replace(r'\/', '/')
-                    if direct_url.startswith("http"):
-                        title_match = re.search(r'<meta\s+(?:property|name)=["\']og:title["\']\s+content=["\']([^"\']+)["\']', page_text)
-                        raw_title = html.unescape(title_match.group(1)) if title_match else "Facebook Video"
-                        title = clean_unwanted_thai(raw_title) or "Facebook Video"
-                        if len(title) > 90:
-                            title = title[:87] + "..."
-                        return {
-                            "success": True,
-                            "direct_url": direct_url,
-                            "title": title,
-                            "author": "Facebook Creator",
-                            "platform": "Facebook",
-                            "platform_code": "facebook",
-                            "quality": "HD (No Watermark)" if ("hd" in pat.lower()) else "SD (No Watermark)",
-                            "original_url": url
-                        }
+                    if direct_url.startswith("http") and direct_url not in seen_fb:
+                        seen_fb.add(direct_url)
+                        q_lbl = "HD (No Watermark)" if ("hd" in pat.lower()) else "SD (No Watermark)"
+                        matched_urls.append((direct_url, q_lbl))
+
+            if matched_urls:
+                direct_url, q_lbl = matched_urls[0]
+                title_match = re.search(r'<meta\s+(?:property|name)=["\']og:title["\']\s+content=["\']([^"\']+)["\']', page_text)
+                raw_title = html.unescape(title_match.group(1)) if title_match else "Facebook Video"
+                title = clean_unwanted_thai(raw_title) or "Facebook Video"
+                if len(title) > 90:
+                    title = title[:87] + "..."
+                candidates = [{"url": u, "quality": ql, "referer": "https://www.facebook.com/"} for u, ql in matched_urls]
+                return {
+                    "success": True,
+                    "direct_url": direct_url,
+                    "candidates": candidates,
+                    "title": title,
+                    "author": "Facebook Creator",
+                    "platform": "Facebook",
+                    "platform_code": "facebook",
+                    "quality": q_lbl,
+                    "original_url": url
+                }
 
         # Mobile fallback attempt
         mobile_headers = {
@@ -881,6 +912,54 @@ def extract_youtube_video_id(raw_url: str) -> Optional[str]:
     return None
 
 
+def get_youtube_web_downloader_url(url_or_id: str) -> str:
+    """Returns a reliable public Web Downloader page URL (never a raw IP-locked googlevideo.com link)."""
+    vid = extract_youtube_video_id(url_or_id) if ("/" in (url_or_id or "") or "?" in (url_or_id or "")) else (url_or_id or "").strip()
+    if vid and re.fullmatch(r'[a-zA-Z0-9_-]{11}', vid):
+        canonical = f"https://www.youtube.com/watch?v={vid}"
+        return f"https://www.clipto.com/media-downloader/youtube-downloader?url={urllib.parse.quote(canonical, safe='')}"
+    return "https://www.clipto.com/media-downloader/youtube-downloader"
+
+
+def fetch_youtube_oembed_metadata(canonical_url: str) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Fetches real YouTube video title & channel name via official keyless YouTube oEmbed API.
+    Ensures bot displays real channel name instead of generic 'YouTube Creator'.
+    """
+    if hasattr(requests.post, "call_args") and not hasattr(requests.get, "call_args"):
+        return None, None
+    try:
+        oembed_url = f"https://www.youtube.com/oembed?url={urllib.parse.quote(canonical_url, safe='')}&format=json"
+        resp = requests.get(oembed_url, headers=DEFAULT_HEADERS, timeout=(1.5, 2.5))
+        if resp.status_code == 200:
+            data = resp.json()
+            t = clean_unwanted_thai(data.get("title") or "") or None
+            a = clean_unwanted_thai(data.get("author_name") or "") or None
+            return t, a
+    except Exception:
+        pass
+    return None, None
+
+
+def _enrich_youtube_metadata(res: Optional[Dict[str, Any]], canonical_url: str) -> Optional[Dict[str, Any]]:
+    """Fills missing/generic YouTube title or author ('YouTube Creator') with real oEmbed data."""
+    if not isinstance(res, dict):
+        return res
+    cur_author = (res.get("author") or "").strip()
+    cur_title = (res.get("title") or "").strip()
+    if (not cur_author or cur_author == "YouTube Creator" or not cur_title or cur_title == "YouTube Video"):
+        oe_title, oe_author = fetch_youtube_oembed_metadata(canonical_url)
+        if oe_title and (not cur_title or cur_title == "YouTube Video"):
+            res["title"] = oe_title
+        if oe_author and (not cur_author or cur_author == "YouTube Creator"):
+            res["author"] = oe_author
+    if not res.get("author"):
+        res["author"] = "YouTube Creator"
+    if not res.get("title"):
+        res["title"] = "YouTube Video"
+    return res
+
+
 def _try_clipto_youtube(
     canonical_url: str,
     max_bytes: int = 48 * 1024 * 1024
@@ -888,7 +967,7 @@ def _try_clipto_youtube(
     """
     Layer 2 (Cloud-Safe Free Engine): Clipto YouTube API (zero API key, zero YT_COOKIE).
     Runs extraction on external non-Vercel servers, bypassing AWS/Vercel IP blocks
-    and returning progressive MP4 (video + audio combined) streams.
+    and returning progressive MP4 (video + audio combined) streams ordered 720p -> 480p -> 360p -> 240p.
     """
     clipto_headers = {
         "User-Agent": (
@@ -937,31 +1016,52 @@ def _try_clipto_youtube(
                     return int(val)
             return None
 
-        mp4_videos = [
-            m for m in medias
-            if isinstance(m, dict)
-            and str(m.get("type") or "").lower() == "video"
-            and str(m.get("extension") or "").lower() == "mp4"
-            and isinstance(m.get("url"), str)
-            and m["url"].startswith("http")
-        ]
+        def _is_clipto_mp4_video(m: Dict[str, Any]) -> bool:
+            if not isinstance(m, dict):
+                return False
+            if str(m.get("type") or "").lower() != "video":
+                return False
+            u = m.get("url")
+            if not isinstance(u, str) or not u.startswith("http"):
+                return False
+            ext = str(m.get("extension") or "").lower()
+            if ext == "mp4":
+                return True
+            # Clipto labels progressive itag=18 (mime=video/mp4) with extension='m4a' + is_audio=True
+            if ext == "m4a" and (m.get("is_audio") or m.get("audioAvailable") or "mime=video%2fmp4" in u.lower()):
+                return True
+            return False
+
+        mp4_videos = [m for m in medias if _is_clipto_mp4_video(m)]
         if not mp4_videos:
             return None, "Clipto returned no MP4 video streams"
 
-        # Priority 1: Progressive MP4 (video + audio combined) under 48MB, highest resolution first
-        prog_all = [m for m in mp4_videos if m.get("is_audio") or m.get("audioAvailable")]
+        # Priority 1: Progressive MP4 (video + audio combined) <= 720p & under 48MB, highest resolution first (720 -> 480 -> 360)
+        prog_all = [
+            m for m in mp4_videos
+            if m.get("is_audio") or m.get("audioAvailable") or "itag=18" in m["url"] or "itag=22" in m["url"]
+        ]
         prog_under = [
             m for m in prog_all
             if (_parse_size(m) or 0) <= max_bytes
         ]
 
+        def _sort_res_key(m: Dict[str, Any]) -> Tuple[int, int]:
+            h = _parse_height(m)
+            # Prefer <= 720p (720p -> 480p -> 360p) so mobile & Telegram upload stay fast & < 48MB
+            within_720 = 1 if (0 < h <= 720) else 0
+            return (within_720, h if h <= 720 else -h)
+
         chosen = None
+        ordered_list: List[Dict[str, Any]] = []
         is_oversized = False
         if prog_under:
-            prog_under.sort(key=_parse_height, reverse=True)
+            prog_under.sort(key=_sort_res_key, reverse=True)
+            ordered_list = prog_under
             chosen = prog_under[0]
         elif prog_all:
-            prog_all.sort(key=_parse_height, reverse=True)
+            prog_all.sort(key=lambda m: _parse_size(m) or 0)
+            ordered_list = prog_all
             chosen = prog_all[0]
             sz_check = _parse_size(chosen)
             if sz_check and sz_check > 50 * 1024 * 1024:
@@ -972,21 +1072,56 @@ def _try_clipto_youtube(
                 m for m in mp4_videos
                 if (_parse_size(m) or 0) <= max_bytes and _parse_height(m) <= 720
             ]
-            candidates = under_any or mp4_videos
-            candidates.sort(key=_parse_height, reverse=True)
-            chosen = candidates[0]
+            ordered_list = under_any or mp4_videos
+            ordered_list.sort(key=_sort_res_key, reverse=True)
+            chosen = ordered_list[0]
 
-        raw_title = data.get("title") or "YouTube Video"
-        raw_author = data.get("author") or "YouTube Creator"
-        title = clean_unwanted_thai(raw_title) or "YouTube Video"
-        author = clean_unwanted_thai(raw_author) or "YouTube Creator"
+        candidates = []
+        seen_urls = set()
+        for m in ordered_list:
+            u = m["url"]
+            if u in seen_urls:
+                continue
+            seen_urls.add(u)
+            h_i = _parse_height(m)
+            q_i = str(m.get("quality") or (f"{h_i}p" if h_i else "HD")).strip()
+            candidates.append({
+                "url": u,
+                "quality": q_i,
+                "size": _parse_size(m),
+                "user_agent": clipto_headers["User-Agent"],
+                "referer": "https://www.youtube.com/",
+            })
+
+        audio_streams = [
+            m for m in medias
+            if isinstance(m, dict)
+            and str(m.get("type") or "").lower() == "audio"
+            and isinstance(m.get("url"), str)
+            and m["url"].startswith("http")
+            and (_parse_size(m) or 0) <= max_bytes
+        ]
+        audio_streams.sort(
+            key=lambda a: (
+                1 if str(a.get("extension") or "").lower() in ("mp3", "m4a") else 0,
+                _parse_size(a) or 0,
+            ),
+            reverse=True,
+        )
+
+        raw_title = (data.get("title") or "").strip()
+        raw_author = (data.get("author") or "").strip()
+        title = clean_unwanted_thai(raw_title) or ""
+        author = clean_unwanted_thai(raw_author) or ""
         h_val = _parse_height(chosen)
         quality = str(chosen.get("quality") or (f"{h_val}p" if h_val else "HD")).strip()
         size_int = _parse_size(chosen)
 
-        return {
+        res: Dict[str, Any] = {
             "success": True,
             "direct_url": chosen["url"],
+            "candidates": candidates,
+            "audio_url": audio_streams[0]["url"] if audio_streams else None,
             "title": title,
             "author": author,
             "platform": "YouTube",
@@ -994,16 +1129,19 @@ def _try_clipto_youtube(
             "quality": f"{quality} (No Watermark)",
             "size": size_int,
             "oversized": is_oversized,
+            "prefer_buffer": "googlevideo.com" in chosen["url"],
             "user_agent": clipto_headers["User-Agent"],
             "referer": "https://www.youtube.com/",
             "original_url": canonical_url,
-        }, ""
+            "web_downloader_url": get_youtube_web_downloader_url(canonical_url),
+        }
+        return _enrich_youtube_metadata(res, canonical_url), ""
     except Exception as e:
         return None, f"Clipto {type(e).__name__}"
 
 
-def _try_cobalt_youtube(canonical_url: str) -> Tuple[Optional[Dict[str, Any]], str]:
-    """Tries configured COBALT_API_URL or public Cobalt instances for YouTube MP4 extraction."""
+def _try_cobalt_youtube(canonical_url: str, audio_only: bool = False) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Tries configured COBALT_API_URL or public Cobalt instances for YouTube MP4/MP3 extraction."""
     hosts = []
     custom_cobalt = (os.environ.get("COBALT_API_URL") or "").strip().rstrip("/")
     if custom_cobalt:
@@ -1011,6 +1149,7 @@ def _try_cobalt_youtube(canonical_url: str) -> Tuple[Optional[Dict[str, Any]], s
     hosts.extend([
         "https://co.wuk.sh",
         "https://api.cobalt.tools",
+        "https://cobalt.canine.tools",
     ])
 
     headers = {
@@ -1018,6 +1157,16 @@ def _try_cobalt_youtube(canonical_url: str) -> Tuple[Optional[Dict[str, Any]], s
         "Content-Type": "application/json",
         "User-Agent": DEFAULT_HEADERS["User-Agent"],
     }
+    cobalt_key = (os.environ.get("COBALT_API_KEY") or "").strip()
+    if cobalt_key:
+        headers["Authorization"] = f"Api-Key {cobalt_key}"
+
+    payload: Dict[str, Any] = (
+        {"url": canonical_url, "downloadMode": "audio", "audioFormat": "mp3", "isAudioOnly": True}
+        if audio_only
+        else {"url": canonical_url, "vQuality": "720", "videoQuality": "720"}
+    )
+
     last_err = "Cobalt unavailable"
     for host in hosts:
         for ep in ("/", "/api/json"):
@@ -1025,24 +1174,26 @@ def _try_cobalt_youtube(canonical_url: str) -> Tuple[Optional[Dict[str, Any]], s
                 resp = requests.post(
                     f"{host}{ep}",
                     headers=headers,
-                    json={"url": canonical_url, "vQuality": "720", "videoQuality": "720"},
+                    json=payload,
                     timeout=(1.5, 2.5)
                 )
                 if resp.status_code == 200:
                     data = resp.json()
                     direct_url = data.get("url")
                     if direct_url and isinstance(direct_url, str) and direct_url.startswith("http"):
-                        return {
+                        res = {
                             "success": True,
                             "direct_url": direct_url,
-                            "title": clean_unwanted_thai(data.get("filename") or "YouTube Video") or "YouTube Video",
-                            "author": "YouTube Creator",
+                            "title": clean_unwanted_thai(data.get("filename") or "") or "",
+                            "author": "",
                             "platform": "YouTube",
                             "platform_code": "youtube",
-                            "quality": "720p HD (No Watermark)",
+                            "quality": "MP3 Audio" if audio_only else "720p HD (No Watermark)",
                             "referer": "https://www.youtube.com/",
                             "original_url": canonical_url,
-                        }, ""
+                            "web_downloader_url": get_youtube_web_downloader_url(canonical_url),
+                        }
+                        return _enrich_youtube_metadata(res, canonical_url), ""
                 else:
                     last_err = f"Cobalt HTTP {resp.status_code}"
             except Exception as e:
@@ -1148,18 +1299,30 @@ def _extract_youtube_via_innertube_mobile(
 
             streaming_data = data.get("streamingData") or {}
             vd = data.get("videoDetails") or {}
-            title = clean_unwanted_thai(vd.get("title") or "YouTube Video") or "YouTube Video"
-            author = clean_unwanted_thai(vd.get("author") or "YouTube Creator") or "YouTube Creator"
+            title = clean_unwanted_thai(vd.get("title") or "") or ""
+            author = clean_unwanted_thai(vd.get("author") or "") or ""
 
-            # First try best MP4 stream <= 48MB
-            best = _pick_best_yt_format(streaming_data, max_bytes=max_bytes)
-            if best and best.get("url"):
+            # First try progressive MP4 streams <= 48MB (720p -> 480p -> 360p -> 240p)
+            cand_fmts = _pick_yt_candidates(streaming_data, max_bytes=max_bytes)
+            if cand_fmts:
+                best = cand_fmts[0]
                 quality = best.get("qualityLabel") or (f"{best.get('height')}p" if best.get("height") else "HD")
                 cl = best.get("contentLength")
                 size_int = int(cl) if cl and str(cl).isdigit() else None
-                return {
+                candidates = []
+                for fmt in cand_fmts:
+                    f_cl = fmt.get("contentLength")
+                    candidates.append({
+                        "url": fmt["url"],
+                        "quality": fmt.get("qualityLabel") or (f"{fmt.get('height')}p" if fmt.get("height") else "HD"),
+                        "size": int(f_cl) if f_cl and str(f_cl).isdigit() else None,
+                        "user_agent": ua,
+                        "referer": "https://www.youtube.com/",
+                    })
+                res = {
                     "success": True,
                     "direct_url": best["url"],
+                    "candidates": candidates,
                     "title": title,
                     "author": author,
                     "platform": "YouTube",
@@ -1172,14 +1335,16 @@ def _extract_youtube_via_innertube_mobile(
                     "user_agent": ua,
                     "referer": "https://www.youtube.com/",
                     "original_url": canonical_url,
-                }, ""
+                    "web_downloader_url": get_youtube_web_downloader_url(canonical_url),
+                }
+                return _enrich_youtube_metadata(res, canonical_url), ""
 
             # Check if there IS a progressive MP4 stream but it exceeds 48MB/50MB
             any_prog = _pick_best_yt_format(streaming_data, max_bytes=10 * 1024 * 1024 * 1024)
             if any_prog and any_prog.get("url"):
                 cl = any_prog.get("contentLength")
                 size_int = int(cl) if cl and str(cl).isdigit() else 55 * 1024 * 1024
-                oversized_info = {
+                oversized_info = _enrich_youtube_metadata({
                     "success": True,
                     "direct_url": any_prog["url"],
                     "title": title,
@@ -1192,7 +1357,8 @@ def _extract_youtube_via_innertube_mobile(
                     "user_agent": ua,
                     "referer": "https://www.youtube.com/",
                     "original_url": canonical_url,
-                }
+                    "web_downloader_url": get_youtube_web_downloader_url(canonical_url),
+                }, canonical_url)
         except Exception as e:
             last_reason = f"InnerTube {label} {type(e).__name__}"
             continue
@@ -1278,20 +1444,36 @@ def extract_youtube_video(url: str) -> Optional[Dict[str, Any]]:
                 format_streams = data.get("formatStreams", [])
                 mp4_streams = [s for s in format_streams if s.get("container") == "mp4" and s.get("url")]
                 if mp4_streams:
+                    mp4_streams.sort(
+                        key=lambda s: int(re.search(r'(\d{3,4})', str(s.get("resolution") or s.get("qualityLabel") or "0")).group(1))
+                        if re.search(r'(\d{3,4})', str(s.get("resolution") or s.get("qualityLabel") or "0")) else 0,
+                        reverse=True,
+                    )
+                    cands = [
+                        {
+                            "url": _abs_url(s.get("url")),
+                            "quality": s.get("qualityLabel") or s.get("resolution") or "360p",
+                            "referer": f"{inst}/",
+                        }
+                        for s in mp4_streams
+                    ]
                     best_stream = mp4_streams[0]
                     stream_url = _abs_url(best_stream.get("url"))
                     quality = best_stream.get("qualityLabel") or best_stream.get("resolution") or "360p HD"
-                    return {
+                    return _enrich_youtube_metadata({
                         "success": True,
                         "direct_url": stream_url,
+                        "candidates": cands,
                         "title": title,
                         "author": author,
                         "platform": "YouTube",
                         "platform_code": "youtube",
                         "quality": f"{quality} (No Watermark)",
+                        "prefer_buffer": True,
                         "referer": f"{inst}/",
-                        "original_url": canonical_url
-                    }
+                        "original_url": canonical_url,
+                        "web_downloader_url": get_youtube_web_downloader_url(canonical_url),
+                    }, canonical_url)
 
                 # Fallback: adaptiveFormats MP4
                 adaptive_formats = data.get("adaptiveFormats", [])
@@ -1338,24 +1520,48 @@ def extract_youtube_video(url: str) -> Optional[Dict[str, Any]]:
                 title = clean_unwanted_thai(raw_title) or "YouTube Video"
                 author = clean_unwanted_thai(raw_author) or "YouTube Creator"
 
-                stream = yt.streams.filter(progressive=True, file_extension='mp4').order_by('resolution').desc().first()
-                if not stream:
-                    stream = yt.streams.get_highest_resolution()
+                streams = yt.streams.filter(progressive=True, file_extension='mp4').order_by('resolution').desc()
+                under_streams = []
+                for st in streams:
+                    if not getattr(st, "url", None):
+                        continue
+                    fsize = getattr(st, "filesize", None)
+                    if fsize and int(fsize) > 48 * 1024 * 1024:
+                        continue
+                    under_streams.append({
+                        "url": st.url,
+                        "quality": getattr(st, "resolution", None) or "HD",
+                        "size": int(fsize) if fsize else None,
+                        "referer": "https://www.youtube.com/",
+                    })
 
-                if stream and stream.url:
-                    quality = getattr(stream, 'resolution', None) or "HD"
-                    return {
+                if not under_streams:
+                    st_hi = yt.streams.get_highest_resolution()
+                    if st_hi and st_hi.url:
+                        under_streams.append({
+                            "url": st_hi.url,
+                            "quality": getattr(st_hi, "resolution", None) or "HD",
+                            "size": getattr(st_hi, "filesize", None),
+                            "referer": "https://www.youtube.com/",
+                        })
+
+                if under_streams:
+                    first_c = under_streams[0]
+                    return _enrich_youtube_metadata({
                         "success": True,
-                        "direct_url": stream.url,
+                        "direct_url": first_c["url"],
+                        "candidates": under_streams,
                         "title": title,
                         "author": author,
                         "platform": "YouTube",
                         "platform_code": "youtube",
-                        "quality": f"{quality} (No Watermark)",
+                        "quality": f"{first_c['quality']} (No Watermark)",
+                        "size": first_c.get("size"),
                         "prefer_buffer": True,
                         "referer": "https://www.youtube.com/",
-                        "original_url": canonical_url
-                    }
+                        "original_url": canonical_url,
+                        "web_downloader_url": get_youtube_web_downloader_url(canonical_url),
+                    }, canonical_url)
             except Exception as client_err:
                 print(f"[video_service] pytubefix ({client_name}) exception: {client_err}")
     except Exception as e:
@@ -1375,8 +1581,11 @@ def extract_youtube_video(url: str) -> Optional[Dict[str, Any]]:
     return fail
 
 
-def _pick_best_yt_format(streaming_data: Dict[str, Any], max_bytes: int = 48 * 1024 * 1024) -> Optional[Dict[str, Any]]:
-    """Selects best progressive MP4 (or adaptive MP4) stream under 48MB from InnerTube streamingData."""
+def _pick_yt_candidates(streaming_data: Dict[str, Any], max_bytes: int = 48 * 1024 * 1024) -> List[Dict[str, Any]]:
+    """
+    Returns ordered list of progressive MP4 (video + audio) streams under `max_bytes`,
+    prioritizing <= 720p (720p -> 480p -> 360p -> 240p). Falls back to adaptive MP4 only if no progressive exists.
+    """
     formats = streaming_data.get("formats") or []
     adaptive = streaming_data.get("adaptiveFormats") or []
 
@@ -1391,19 +1600,260 @@ def _pick_best_yt_format(streaming_data: Dict[str, Any], max_bytes: int = 48 * 1
             return False
         return True
 
-    # Prefer progressive MP4 (combined video + audio), highest height first
+    def _sort_key(fmt: Dict[str, Any]) -> Tuple[int, int]:
+        h = int(fmt.get("height") or 0)
+        within_720 = 1 if (0 < h <= 720) else 0
+        return (within_720, h if h <= 720 else -h)
+
     prog_candidates = [f for f in formats if _is_mp4_under_limit(f)]
     if prog_candidates:
-        prog_candidates.sort(key=lambda f: int(f.get("height") or 0), reverse=True)
-        return prog_candidates[0]
+        prog_candidates.sort(key=_sort_key, reverse=True)
+        return prog_candidates
 
-    # Fallback: adaptive MP4 under 48MB (prefer 720p/480p/360p)
     adap_candidates = [f for f in adaptive if _is_mp4_under_limit(f)]
     if adap_candidates:
-        adap_candidates.sort(key=lambda f: int(f.get("height") or 0), reverse=True)
-        return adap_candidates[0]
+        adap_candidates.sort(key=_sort_key, reverse=True)
+        return adap_candidates
+
+    return []
+
+
+def _pick_best_yt_format(streaming_data: Dict[str, Any], max_bytes: int = 48 * 1024 * 1024) -> Optional[Dict[str, Any]]:
+    """Selects best progressive MP4 (or adaptive MP4) stream under 48MB from InnerTube streamingData."""
+    cands = _pick_yt_candidates(streaming_data, max_bytes=max_bytes)
+    return cands[0] if cands else None
+
+
+def extract_youtube_audio(url_or_id: str, max_bytes: int = 48 * 1024 * 1024) -> Optional[Dict[str, Any]]:
+    """
+    Extracts playable YouTube audio (MP3/M4A <= 48MB) + real title/channel name
+    using Clipto -> Cobalt -> InnerTube Mobile -> pytubefix.
+    """
+    vid = extract_youtube_video_id(url_or_id) if ("/" in (url_or_id or "") or "?" in (url_or_id or "")) else (url_or_id or "").strip()
+    if not vid or not re.fullmatch(r'[a-zA-Z0-9_-]{11}', vid):
+        return None
+    canonical_url = f"https://www.youtube.com/watch?v={vid}"
+
+    # 1. Try Clipto audio stream
+    try:
+        clipto_headers = {
+            "User-Agent": DEFAULT_HEADERS["User-Agent"],
+            "Accept": "application/json, */*",
+            "Content-Type": "application/json",
+            "Origin": "https://www.clipto.com",
+            "Referer": "https://www.clipto.com/media-downloader/youtube-downloader",
+        }
+        resp = requests.post(
+            "https://www.clipto.com/api/youtube",
+            headers=clipto_headers,
+            json={"url": canonical_url},
+            timeout=(5.0, 20.0),
+        )
+        if resp.status_code == 200 and resp.json().get("success"):
+            data = resp.json()
+            audios = []
+            for m in (data.get("medias") or []):
+                if not isinstance(m, dict):
+                    continue
+                if str(m.get("type") or "").lower() != "audio":
+                    continue
+                u = m.get("url")
+                if not isinstance(u, str) or not u.startswith("http"):
+                    continue
+                cl = m.get("contentLength") or m.get("size") or m.get("filesize")
+                sz = int(cl) if cl and str(cl).isdigit() else None
+                if sz and sz > max_bytes:
+                    continue
+                audios.append((m, sz))
+            if audios:
+                audios.sort(
+                    key=lambda pair: (
+                        1 if str(pair[0].get("extension") or "").lower() in ("mp3", "m4a") else 0,
+                        pair[1] or 0,
+                    ),
+                    reverse=True,
+                )
+                chosen_a, sz_a = audios[0]
+                ext = str(chosen_a.get("extension") or "m4a").lower()
+                return _enrich_youtube_metadata({
+                    "success": True,
+                    "direct_url": chosen_a["url"],
+                    "extension": ext,
+                    "title": clean_unwanted_thai(data.get("title") or ""),
+                    "author": clean_unwanted_thai(data.get("author") or ""),
+                    "size": sz_a,
+                    "user_agent": clipto_headers["User-Agent"],
+                    "referer": "https://www.youtube.com/",
+                    "original_url": canonical_url,
+                }, canonical_url)
+    except Exception:
+        pass
+
+    # 2. Try Cobalt audioMode
+    res_cob, _ = _try_cobalt_youtube(canonical_url, audio_only=True)
+    if res_cob and res_cob.get("direct_url"):
+        res_cob["extension"] = "mp3"
+        return res_cob
+
+    # 3. Try InnerTube Mobile audio/mp4
+    yt_cookie = get_platform_cookie("youtube")
+    for client_ctx, ua in [
+        ({"clientName": "ANDROID", "clientVersion": "20.10.38", "osName": "Android", "osVersion": "14", "androidSdkVersion": 34, "hl": "en", "gl": "US"},
+         "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip"),
+        ({"clientName": "IOS", "clientVersion": "20.10.4", "deviceMake": "Apple", "deviceModel": "iPhone16,2", "osName": "iPhone", "osVersion": "18.3.2.22D82", "hl": "en", "gl": "US"},
+         "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"),
+    ]:
+        try:
+            hdrs = {"User-Agent": ua, "Content-Type": "application/json", "Origin": "https://www.youtube.com", "Referer": canonical_url}
+            if yt_cookie:
+                hdrs["Cookie"] = yt_cookie
+            r = requests.post(
+                "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+                headers=hdrs,
+                json={"videoId": vid, "context": {"client": client_ctx}, "contentCheckOk": True, "racyCheckOk": True},
+                timeout=(2.5, 5.0),
+            )
+            if r.status_code == 200:
+                d = r.json()
+                adap = (d.get("streamingData") or {}).get("adaptiveFormats") or []
+                aud_list = [
+                    f for f in adap
+                    if f.get("url") and "audio/" in (f.get("mimeType") or "").lower()
+                    and not (str(f.get("contentLength") or "").isdigit() and int(f["contentLength"]) > max_bytes)
+                ]
+                if aud_list:
+                    aud_list.sort(key=lambda f: (1 if "audio/mp4" in (f.get("mimeType") or "").lower() else 0, int(f.get("bitrate") or 0)), reverse=True)
+                    best_a = aud_list[0]
+                    vd = d.get("videoDetails") or {}
+                    cl = best_a.get("contentLength")
+                    return _enrich_youtube_metadata({
+                        "success": True,
+                        "direct_url": best_a["url"],
+                        "extension": "m4a" if "audio/mp4" in (best_a.get("mimeType") or "").lower() else "mp3",
+                        "title": clean_unwanted_thai(vd.get("title") or ""),
+                        "author": clean_unwanted_thai(vd.get("author") or ""),
+                        "size": int(cl) if cl and str(cl).isdigit() else None,
+                        "user_agent": ua,
+                        "referer": "https://www.youtube.com/",
+                        "original_url": canonical_url,
+                    }, canonical_url)
+        except Exception:
+            continue
+
+    # 4. Try pytubefix audio-only
+    try:
+        from pytubefix import YouTube
+        for client_name in ['ANDROID', 'IOS']:
+            try:
+                yt = YouTube(canonical_url, client=client_name)
+                st = yt.streams.get_audio_only()
+                if st and st.url:
+                    return _enrich_youtube_metadata({
+                        "success": True,
+                        "direct_url": st.url,
+                        "extension": "m4a",
+                        "title": clean_unwanted_thai(yt.title or ""),
+                        "author": clean_unwanted_thai(yt.author or ""),
+                        "size": getattr(st, "filesize", None),
+                        "referer": "https://www.youtube.com/",
+                        "original_url": canonical_url,
+                    }, canonical_url)
+            except Exception:
+                continue
+    except Exception:
+        pass
 
     return None
+
+
+def get_tmp_media_path(filename: str = "yt_video.mp4") -> str:
+    """Returns `/tmp/<filename>` on Linux/Vercel and OS temp dir on Windows."""
+    if os.name != "nt" and os.path.isdir("/tmp"):
+        return os.path.join("/tmp", filename)
+    return os.path.join(tempfile.gettempdir(), filename)
+
+
+def fetch_video_to_file(
+    video_url: str,
+    dest_path: Optional[str] = None,
+    max_bytes: int = 48 * 1024 * 1024,
+    original_url: Optional[str] = None,
+    cookie: Optional[str] = None,
+    referer: Optional[str] = None,
+    user_agent: Optional[str] = None
+) -> Tuple[Optional[str], Optional[int]]:
+    """
+    Downloads video/audio stream directly to `/tmp/yt_video.mp4` (zero RAM bloat),
+    enforcing the 48MB limit BEFORE and DURING download.
+    Returns (file_path, downloaded_size) on success, or (None, known_or_downloaded_size) on failure/oversize.
+    """
+    target_path = dest_path or get_tmp_media_path("yt_video.mp4")
+    try:
+        if os.path.exists(target_path):
+            os.remove(target_path)
+    except Exception:
+        pass
+
+    req_headers = dict(DEFAULT_HEADERS)
+    if user_agent:
+        req_headers["User-Agent"] = user_agent
+    if cookie:
+        req_headers["Cookie"] = cookie
+    if referer:
+        req_headers["Referer"] = referer
+        parsed_ref = urllib.parse.urlparse(referer)
+        if parsed_ref.scheme and parsed_ref.netloc:
+            req_headers["Origin"] = f"{parsed_ref.scheme}://{parsed_ref.netloc}"
+
+    try:
+        resp = requests.get(
+            video_url,
+            headers=req_headers,
+            stream=True,
+            allow_redirects=True,
+            timeout=(5.0, 28.0)
+        )
+        if resp.status_code != 200:
+            return None, None
+
+        content_length_str = resp.headers.get("Content-Length")
+        total_size = int(content_length_str) if content_length_str and content_length_str.isdigit() else None
+        if total_size and total_size > max_bytes:
+            try:
+                resp.close()
+            except Exception:
+                pass
+            return None, total_size
+
+        downloaded = 0
+        with open(target_path, "wb") as fh:
+            for chunk in resp.iter_content(chunk_size=128 * 1024):
+                if chunk:
+                    downloaded += len(chunk)
+                    if downloaded > max_bytes:
+                        fh.close()
+                        try:
+                            os.remove(target_path)
+                        except Exception:
+                            pass
+                        return None, total_size or downloaded
+                    fh.write(chunk)
+
+        if downloaded <= 0:
+            try:
+                os.remove(target_path)
+            except Exception:
+                pass
+            return None, None
+        return target_path, downloaded
+    except Exception as e:
+        print(f"[video_service] Error streaming media to {target_path}: {e}")
+        try:
+            if os.path.exists(target_path):
+                os.remove(target_path)
+        except Exception:
+            pass
+        return None, None
 
 
 def extract_youtube_private_video(

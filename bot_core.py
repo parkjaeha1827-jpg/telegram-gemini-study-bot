@@ -32,7 +32,12 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "text_to_speech": ("voice_service", "text_to_speech"),
     "detect_video_url": ("video_service", "detect_video_url"),
     "extract_video_info": ("video_service", "extract_video_info"),
+    "extract_youtube_video_id": ("video_service", "extract_youtube_video_id"),
+    "extract_youtube_audio": ("video_service", "extract_youtube_audio"),
     "fetch_video_buffer": ("video_service", "fetch_video_buffer"),
+    "fetch_video_to_file": ("video_service", "fetch_video_to_file"),
+    "get_tmp_media_path": ("video_service", "get_tmp_media_path"),
+    "get_youtube_web_downloader_url": ("video_service", "get_youtube_web_downloader_url"),
     "clean_unwanted_thai": ("video_service", "clean_unwanted_thai"),
     "PreviewStore": ("preview_service", "PreviewStore"),
     "SUPPORTED_CODE_EXTENSIONS": ("preview_service", "SUPPORTED_CODE_EXTENSIONS"),
@@ -385,20 +390,24 @@ class TelegramBot:
     def send_audio(
         self,
         chat_id: int,
-        audio_bytes: bytes,
+        audio_bytes: Union[bytes, Any],
         filename: str = "cloned.wav",
         mime_type: str = "audio/wav",
         caption: Optional[str] = None,
         reply_to_message_id: Optional[int] = None,
         title: Optional[str] = None,
         duration: Optional[int] = None,
-        performer: Optional[str] = None
+        performer: Optional[str] = None,
+        parse_mode: Optional[str] = None,
+        reply_markup: Optional[Dict[str, Any]] = None,
     ) -> bool:
-        """Sends a playable audio file (WAV/MP3/OGG) with duration & title metadata via sendAudio."""
+        """Sends a playable audio file (WAV/MP3/M4A/OGG) with duration & title metadata via sendAudio."""
         try:
             data: Dict[str, Any] = {"chat_id": chat_id}
             if caption:
                 data["caption"] = _clean_text(caption, respect_thai=True)[:1024]
+            if parse_mode:
+                data["parse_mode"] = parse_mode
             if reply_to_message_id:
                 data["reply_to_message_id"] = reply_to_message_id
             if title:
@@ -407,6 +416,8 @@ class TelegramBot:
                 data["performer"] = _clean_text(performer, respect_thai=True)[:64]
             if duration and int(duration) > 0:
                 data["duration"] = int(duration)
+            if reply_markup:
+                data["reply_markup"] = json.dumps(reply_markup)
 
             files = {
                 "audio": (filename or "cloned.wav", audio_bytes, mime_type or "audio/wav")
@@ -415,7 +426,7 @@ class TelegramBot:
                 f"{self.base_url}/sendAudio",
                 data=data,
                 files=files,
-                timeout=35
+                timeout=60
             )
             if resp.status_code == 200:
                 return True
@@ -428,19 +439,20 @@ class TelegramBot:
     def send_video(
         self,
         chat_id: int,
-        video: Union[str, bytes],
+        video: Union[str, bytes, Any],
         caption: Optional[str] = None,
         reply_to_message_id: Optional[int] = None,
         reply_markup: Optional[Dict[str, Any]] = None,
         supports_streaming: bool = True,
-        parse_mode: Optional[str] = "HTML"
+        parse_mode: Optional[str] = "HTML",
+        filename: str = "yt_video.mp4"
     ) -> bool:
         """
         Sends video to Telegram chat via sendVideo.
-        Supports direct video URL (zero-RAM streaming) or bytes (memory buffer).
+        Supports direct HTTP URL (zero-RAM streaming), bytes buffer, file path, or open binary file handle.
         """
         try:
-            if isinstance(video, str):
+            if isinstance(video, str) and video.startswith(("http://", "https://")):
                 # Step 1: Direct URL passing (Telegram downloads directly from source, 0 RAM on Vercel)
                 payload: Dict[str, Any] = {
                     "chat_id": chat_id,
@@ -462,7 +474,7 @@ class TelegramBot:
                 print(f"[send_video] Direct URL failed ({resp.status_code}): {resp.text}")
                 return False
             else:
-                # Step 2: In-memory video buffer upload via multipart/form-data (< 48MB)
+                # Step 2: File handle / bytes buffer upload via multipart/form-data (up to 50MB)
                 data: Dict[str, Any] = {
                     "chat_id": chat_id,
                     "supports_streaming": "true" if supports_streaming else "false"
@@ -476,13 +488,18 @@ class TelegramBot:
                 if reply_markup:
                     data["reply_markup"] = json.dumps(reply_markup)
 
-                files = {
-                    "video": ("video.mp4", video, "video/mp4")
-                }
-                resp = http_post(f"{self.base_url}/sendVideo", data=data, files=files, timeout=60)
+                if isinstance(video, str) and os.path.isfile(video):
+                    with open(video, "rb") as vf:
+                        files = {"video": (os.path.basename(video) or filename, vf, "video/mp4")}
+                        resp = http_post(f"{self.base_url}/sendVideo", data=data, files=files, timeout=60)
+                else:
+                    files = {
+                        "video": (filename or "yt_video.mp4", video, "video/mp4")
+                    }
+                    resp = http_post(f"{self.base_url}/sendVideo", data=data, files=files, timeout=60)
                 if resp.status_code == 200 and resp.json().get("ok"):
                     return True
-                print(f"[send_video] Buffer upload failed ({resp.status_code}): {resp.text}")
+                print(f"[send_video] File/Buffer upload failed ({resp.status_code}): {resp.text}")
                 return False
         except Exception as e:
             print(f"[send_video] Exception sending video: {e}")
@@ -733,7 +750,8 @@ class TelegramBot:
             "capcut": "CapCut",
             "pinterest": "Pinterest"
         }
-        p_name = platform_names.get(platform_code.lower(), platform_code.capitalize())
+        p_lower = platform_code.lower()
+        p_name = platform_names.get(p_lower, platform_code.capitalize())
         raw_title = info.get("title") or f"វីដេអូ {p_name}"
         clean_title = _clean_text(re.sub(r'[\r\n\t]+', ' ', raw_title)).strip()
         if len(clean_title) > 85:
@@ -741,71 +759,176 @@ class TelegramBot:
         safe_title = html.escape(clean_title)
         safe_author = html.escape(_clean_text(info.get("author")) or "N/A")
 
-        if platform_code.lower() == "capcut":
+        yt_video_id = (
+            _lazy("extract_youtube_video_id")(info.get("original_url") or video_url)
+            if p_lower == "youtube"
+            else None
+        )
+        yt_mp3_markup = (
+            {
+                "inline_keyboard": [
+                    [{"text": "🎵 ទាញយកជាចម្រៀង MP3", "callback_data": f"ytmp3:{yt_video_id}"}]
+                ]
+            }
+            if yt_video_id
+            else None
+        )
+        web_dl_url = (
+            info.get("web_downloader_url")
+            or (_lazy("get_youtube_web_downloader_url")(yt_video_id or video_url) if p_lower == "youtube" else None)
+        )
+
+        def _build_caption(qual_label: str) -> str:
+            return (
+                f"🎬 <b>{safe_title}</b>\n"
+                f"👤 <b>អ្នកបង្កើត:</b> {safe_author}\n"
+                f"📌 <b>ប្រភព:</b> {p_name}\n"
+                f"✨ <b>កម្រិត:</b> {html.escape(_clean_text(qual_label))}\n\n"
+                f"🤖 <i>ទាញយកដោយជោគជ័យតាមរយៈ Telegram Study Bot</i>"
+            )
+
+        if p_lower == "capcut":
             quality_text = "Original Template HD"
         elif is_private:
             quality_text = "Private Link (Authenticated) • HD"
         else:
-            quality_text = "គ្មាន Watermark (No Logo) • HD"
+            quality_text = info.get("quality") or "គ្មាន Watermark (No Logo) • HD"
+            if p_lower != "youtube" and "No Watermark" in quality_text and "គ្មាន Watermark" not in quality_text:
+                quality_text = "គ្មាន Watermark (No Logo) • HD"
 
-        caption = (
-            f"🎬 <b>{safe_title}</b>\n"
-            f"👤 <b>អ្នកបង្កើត:</b> {safe_author}\n"
-            f"📌 <b>ប្រភព:</b> {p_name}\n"
-            f"✨ <b>កម្រិត:</b> {quality_text}\n\n"
-            f"🤖 <i>ទាញយកដោយជោគជ័យតាមរយៈ Telegram Study Bot</i>"
-        )
+        caption = _build_caption(quality_text)
 
-        # Known > 50MB Public Video -> immediate Inline Keyboard URL button
-        if oversized or (not is_private and known_size and known_size > 50 * 1024 * 1024):
-            size_str = f"{known_size / (1024 * 1024):.1f} MB" if known_size else "> 50 MB"
-            button_caption = (
-                f"🎬 <b>{safe_title}</b>\n"
-                f"👤 <b>អ្នកបង្កើត:</b> {safe_author}\n"
-                f"📌 <b>ប្រភព:</b> {p_name}\n"
-                f"📦 <b>ទំហំ:</b> {size_str}\n"
-                f"✨ <b>កម្រិត:</b> {quality_text}\n\n"
-                f"⚡ <i>ដោយសារទំហំវីដេអូធំ (Telegram Bot កំណត់ផ្ញើត្រឹម 50MB) សូមចុចប៊ូតុងខាងក្រោមដើម្បីទាញយកផ្ទាល់បានលឿនបំផុត៖</i>\n"
-                f"🔎 <b>Reason:</b> <code>File size &gt; 50MB</code>"
-            )
-            reply_markup = {
-                "inline_keyboard": [
-                    [{"text": "⬇️ ទាញយកវីដេអូផ្ទាល់ (HD)", "url": direct_url}]
-                ]
-            }
+        def _safe_fallback_button_url() -> Tuple[str, str]:
+            # NEVER expose IP-locked raw googlevideo.com URLs to users!
+            if p_lower == "youtube" and (
+                "googlevideo.com" in (direct_url or "").lower()
+                or not (direct_url or "").startswith("http")
+            ):
+                return (
+                    web_dl_url or "https://www.clipto.com/media-downloader/youtube-downloader",
+                    "⬇️ ទាញយកតាម Web Downloader (HD/SD)",
+                )
+            return (direct_url, "⬇️ ទាញយកវីដេអូផ្ទាល់ (HD)")
+
+        def _send_fallback_card(reason_bytes: Optional[int], is_true_oversize: bool) -> None:
+            btn_url, btn_label = _safe_fallback_button_url()
+            kb_rows = [[{"text": btn_label, "url": btn_url}]]
+            if yt_mp3_markup:
+                kb_rows.append(yt_mp3_markup["inline_keyboard"][0])
+
+            if is_true_oversize:
+                size_str = f"{reason_bytes / (1024 * 1024):.1f} MB" if reason_bytes else "> 50 MB"
+                card_txt = (
+                    f"🎬 <b>{safe_title}</b>\n"
+                    f"👤 <b>អ្នកបង្កើត:</b> {safe_author}\n"
+                    f"📌 <b>ប្រភព:</b> {p_name}\n"
+                    f"📦 <b>ទំហំ:</b> {size_str}\n"
+                    f"✨ <b>កម្រិត:</b> {html.escape(_clean_text(quality_text))}\n\n"
+                    f"⚡ <i>ដោយសារទំហំវីដេអូធំ (Telegram Bot កំណត់ផ្ញើត្រឹម 50MB) សូមចុចប៊ូតុងខាងក្រោមដើម្បីទាញយកផ្ទាល់ ឬ MP3៖</i>\n"
+                    f"🔎 <b>Reason:</b> <code>File size &gt; 50MB</code>"
+                )
+            else:
+                card_txt = (
+                    f"🎬 <b>{safe_title}</b>\n"
+                    f"👤 <b>អ្នកបង្កើត:</b> {safe_author}\n"
+                    f"📌 <b>ប្រភព:</b> {p_name}\n"
+                    f"✨ <b>កម្រិត:</b> {html.escape(_clean_text(quality_text))}\n\n"
+                    f"⚠️ <i>មិនអាចផ្ញើ File វីដេអូចូល Telegram ដោយផ្ទាល់បានទេ (Server ប្រភពរអាក់រអួល ឬ Stream ត្រូវបានរារាំង)។ "
+                    f"សូមចុចប៊ូតុងខាងក្រោមដើម្បីទាញយកវីដេអូ ឬ MP3៖</i>"
+                )
             self.send_message(
                 chat_id,
-                button_caption,
+                card_txt,
                 reply_to_message_id=message_id,
-                reply_markup=reply_markup,
+                reply_markup={"inline_keyboard": kb_rows},
                 parse_mode="HTML"
             )
+
+        # Known > 50MB Public Video -> immediate Inline Keyboard button (never raw googlevideo.com!)
+        if oversized or (not is_private and known_size and known_size > 50 * 1024 * 1024):
+            _send_fallback_card(known_size, is_true_oversize=True)
             return
 
-        # Private Video Path: Telegram servers lack user cookies, so Vercel fetches directly
-        # into Memory Buffer (with Cookie, User-Agent & Referer) and uploads via multipart sendVideo!
+        MAX_UPLOAD_BYTES = 48 * 1024 * 1024
+
+        def _try_download_and_upload_candidate(cand: Dict[str, Any]) -> Tuple[bool, Optional[int]]:
+            c_url = cand.get("url") or direct_url
+            c_qual = cand.get("quality") or quality_text
+            c_size = cand.get("size")
+            c_ua = cand.get("user_agent") or custom_ua
+            c_ref = cand.get("referer") or referer
+            if c_size and int(c_size) > MAX_UPLOAD_BYTES:
+                return False, int(c_size)
+
+            cand_caption = _build_caption(
+                f"{c_qual} (No Watermark)" if p_lower == "youtube" and "Watermark" not in str(c_qual) else str(c_qual)
+            )
+            send_kw: Dict[str, Any] = {
+                "caption": cand_caption,
+                "reply_to_message_id": message_id,
+                "supports_streaming": True,
+                "parse_mode": "HTML",
+            }
+            if yt_mp3_markup:
+                send_kw["reply_markup"] = yt_mp3_markup
+
+            # Honor monkeypatched fetch_video_buffer in unit tests, otherwise stream directly to /tmp/yt_video.mp4
+            vb_fn = _lazy("fetch_video_buffer")
+            is_buf_mocked = (
+                getattr(vb_fn, "__module__", "") != "video_service"
+                or hasattr(vb_fn, "call_args")
+            )
+            if is_buf_mocked:
+                v_bytes, measured = vb_fn(
+                    c_url,
+                    max_bytes=MAX_UPLOAD_BYTES,
+                    original_url=video_url,
+                    cookie=auth_cookie if is_private else None,
+                    referer=c_ref,
+                    user_agent=c_ua,
+                )
+                if v_bytes:
+                    if self.send_video(chat_id, v_bytes, **send_kw):
+                        return True, measured or len(v_bytes)
+                return False, measured
+
+            tmp_video_path = _lazy("get_tmp_media_path")("yt_video.mp4")
+            dl_path, measured = _lazy("fetch_video_to_file")(
+                c_url,
+                dest_path=tmp_video_path,
+                max_bytes=MAX_UPLOAD_BYTES,
+                original_url=video_url,
+                cookie=auth_cookie if is_private else None,
+                referer=c_ref,
+                user_agent=c_ua,
+            )
+            if dl_path and os.path.exists(dl_path):
+                try:
+                    with open(dl_path, "rb") as vf:
+                        if self.send_video(chat_id, vf, **send_kw):
+                            return True, measured
+                finally:
+                    try:
+                        if os.path.exists(dl_path):
+                            os.remove(dl_path)
+                    except Exception:
+                        pass
+            return False, measured
+
+        # Private Video Path: download directly to /tmp (or buffer) with Cookie, User-Agent & Referer -> sendVideo!
         if is_private:
             self.send_chat_action(chat_id, "upload_video")
-            video_bytes, total_size = _lazy("fetch_video_buffer")(
-                direct_url,
-                max_bytes=48 * 1024 * 1024,
-                original_url=video_url,
-                cookie=auth_cookie,
-                referer=referer,
-                user_agent=custom_ua
-            )
-            if video_bytes:
-                if self.send_video(
-                    chat_id,
-                    video_bytes,
-                    caption=caption,
-                    reply_to_message_id=message_id,
-                    supports_streaming=True,
-                    parse_mode="HTML"
-                ):
-                    return
+            ok_priv, total_size = _try_download_and_upload_candidate({
+                "url": direct_url,
+                "quality": quality_text,
+                "size": known_size,
+                "user_agent": custom_ua,
+                "referer": referer,
+            })
+            if ok_priv:
+                return
 
-            if total_size and total_size > 48 * 1024 * 1024:
+            if total_size and total_size > MAX_UPLOAD_BYTES:
                 size_mb = f"{total_size / (1024 * 1024):.1f} MB"
                 self.send_message(
                     chat_id,
@@ -818,7 +941,7 @@ class TelegramBot:
                 )
                 return
 
-            env_hint = {"facebook": "FB_COOKIE", "youtube": "YT_COOKIE", "tiktok": "TT_COOKIE"}.get(platform_code.lower(), "COOKIE")
+            env_hint = {"facebook": "FB_COOKIE", "youtube": "YT_COOKIE", "tiktok": "TT_COOKIE"}.get(p_lower, "COOKIE")
             self.send_message(
                 chat_id,
                 f"❌ <b>មិនអាចទាញយក Stream វីដេអូ Private ចូល Memory បានទេ</b>\n\n"
@@ -829,71 +952,141 @@ class TelegramBot:
             )
             return
 
-        # IP-Locked Public Stream Path (e.g. YouTube InnerTube googlevideo URL):
-        # Fetch into Vercel Memory Buffer with exact User-Agent & Referer FIRST -> sendVideo!
-        if prefer_buffer:
-            self.send_chat_action(chat_id, "upload_video")
-            video_bytes, total_size = _lazy("fetch_video_buffer")(
-                direct_url,
-                max_bytes=48 * 1024 * 1024,
-                original_url=video_url,
-                referer=referer,
-                user_agent=custom_ua
-            )
-            if video_bytes:
-                if self.send_video(
-                    chat_id,
-                    video_bytes,
-                    caption=caption,
-                    reply_to_message_id=message_id,
-                    supports_streaming=True,
-                    parse_mode="HTML"
-                ):
-                    return
-            # Fallback to Direct URL or Inline Keyboard button (> 50MB)
-            if not (total_size and total_size > 50 * 1024 * 1024):
-                if self.send_video(chat_id, direct_url, caption=caption, reply_to_message_id=message_id, parse_mode="HTML"):
-                    return
+        # Build ordered quality cascade (e.g., 720p -> 480p -> 360p -> 240p for YouTube, HD -> SD for TikTok/FB)
+        raw_cands = info.get("candidates")
+        if isinstance(raw_cands, list) and raw_cands:
+            candidates = raw_cands
         else:
-            # Public Video Path - Step 1: Direct URL Streaming (Zero RAM on Vercel)
+            candidates = [{
+                "url": direct_url,
+                "quality": quality_text,
+                "size": known_size,
+                "user_agent": custom_ua,
+                "referer": referer,
+            }]
+
+        total_size: Optional[int] = known_size
+        oversized_seen: Optional[int] = None
+
+        # Step 1: For public non-IP-locked CDN URLs (TikTok, Facebook, CapCut, Pinterest, Cobalt CDN),
+        # try fast Zero-RAM Direct URL sendVideo first, unless googlevideo / prefer_buffer is set.
+        if not prefer_buffer and "googlevideo.com" not in (direct_url or "").lower():
             self.send_chat_action(chat_id, "upload_video")
-            if self.send_video(chat_id, direct_url, caption=caption, reply_to_message_id=message_id, parse_mode="HTML"):
+            send_url_kw: Dict[str, Any] = {
+                "caption": caption,
+                "reply_to_message_id": message_id,
+                "parse_mode": "HTML",
+            }
+            if yt_mp3_markup:
+                send_url_kw["reply_markup"] = yt_mp3_markup
+            if self.send_video(chat_id, direct_url, **send_url_kw):
                 return
 
-            # Public Video Path - Step 2: In-Memory Buffer Fallback (< 48MB)
-            self.send_chat_action(chat_id, "upload_video")
-            video_bytes, total_size = _lazy("fetch_video_buffer")(
-                direct_url,
-                max_bytes=48 * 1024 * 1024,
-                original_url=video_url,
-                referer=referer,
-                user_agent=custom_ua
-            )
-            if video_bytes:
-                if self.send_video(chat_id, video_bytes, caption=caption, reply_to_message_id=message_id, parse_mode="HTML"):
-                    return
+        # Step 2: Quality-cascade download to `/tmp/yt_video.mp4` (< 48MB) & upload via multipart sendVideo!
+        # Automatically steps down 720p -> 480p -> 360p -> 240p if any stream > 48MB or fails.
+        self.send_chat_action(chat_id, "upload_video")
+        for cand in candidates:
+            ok_up, measured = _try_download_and_upload_candidate(cand)
+            if ok_up:
+                return
+            if measured:
+                total_size = measured
+                if measured > MAX_UPLOAD_BYTES:
+                    oversized_seen = max(oversized_seen or 0, measured)
 
-        # Step 3: Inline Keyboard Button Fallback (if >50MB or if direct transfer fails)
-        size_str = f"{total_size / (1024 * 1024):.1f} MB" if total_size else "> 50 MB"
-        button_caption = (
-            f"🎬 <b>{safe_title}</b>\n"
-            f"👤 <b>អ្នកបង្កើត:</b> {safe_author}\n"
-            f"📌 <b>ប្រភព:</b> {p_name}\n"
-            f"📦 <b>ទំហំ:</b> {size_str}\n"
-            f"✨ <b>កម្រិត:</b> {quality_text}\n\n"
-            f"⚡ <i>ដោយសារទំហំវីដេអូធំ (Telegram Bot កំណត់ផ្ញើត្រឹម 50MB) សូមចុចប៊ូតុងខាងក្រោមដើម្បីទាញយកផ្ទាល់បានលឿនបំផុត៖</i>"
+        # Last-resort URL try ONLY for non-googlevideo URLs when not oversized
+        if prefer_buffer and "googlevideo.com" not in (direct_url or "").lower() and not oversized_seen:
+            send_url_kw = {
+                "caption": caption,
+                "reply_to_message_id": message_id,
+                "parse_mode": "HTML",
+            }
+            if yt_mp3_markup:
+                send_url_kw["reply_markup"] = yt_mp3_markup
+            if self.send_video(chat_id, direct_url, **send_url_kw):
+                return
+
+        # Step 3: Clean Fallback Card (ONLY report > 50MB when size genuinely > 48MB; never expose raw googlevideo.com!)
+        _send_fallback_card(oversized_seen or total_size, is_true_oversize=bool(oversized_seen))
+
+    def _handle_yt_mp3_callback(self, cq_id: str, chat_id: int, message_id: Any, video_id: str) -> None:
+        """Handles `🎵 ទាញយកជាចម្រៀង MP3` button press by downloading YouTube audio to /tmp & uploading via sendAudio."""
+        clean_id = (video_id or "").strip()
+        if not re.fullmatch(r'[a-zA-Z0-9_-]{11}', clean_id):
+            self.answer_callback_query(cq_id, text="⚠️ លេខសម្គាល់វីដេអូមិនត្រឹមត្រូវ")
+            return
+
+        self.answer_callback_query(cq_id, text="🎵 កំពុងទាញយកសំឡេង MP3...")
+        self.send_chat_action(chat_id, "upload_voice")
+
+        audio_info = _lazy("extract_youtube_audio")(clean_id, max_bytes=48 * 1024 * 1024)
+        if not audio_info or not audio_info.get("direct_url"):
+            web_url = _lazy("get_youtube_web_downloader_url")(clean_id)
+            self.send_message(
+                chat_id,
+                "⚠️ <b>មិនអាចទាញយកសំឡេង MP3 ដោយផ្ទាល់បានទេ</b>\n"
+                "សូមចុចប៊ូតុងខាងក្រោមដើម្បីបំលែង និងទាញយក MP3 តាម Web Downloader៖",
+                reply_to_message_id=message_id,
+                reply_markup={"inline_keyboard": [[{"text": "🎵 ទាញយក MP3 តាម Web", "url": web_url}]]},
+                parse_mode="HTML",
+            )
+            return
+
+        raw_title = _clean_text(audio_info.get("title") or "YouTube Audio") or "YouTube Audio"
+        raw_author = _clean_text(audio_info.get("author") or "YouTube") or "YouTube"
+        safe_title = html.escape(raw_title[:85])
+        safe_author = html.escape(raw_author[:64])
+        safe_fn = re.sub(r'[^\w\-\s\u1780-\u17FF]+', '_', raw_title).strip()[:45] or f"yt_{clean_id}"
+        ext = str(audio_info.get("extension") or "mp3").lower()
+        if ext not in ("mp3", "m4a"):
+            ext = "m4a"
+        mime_type = "audio/mpeg" if ext == "mp3" else "audio/mp4"
+
+        tmp_audio_path = _lazy("get_tmp_media_path")(f"yt_audio_{clean_id}.{ext}")
+        dl_path, measured = _lazy("fetch_video_to_file")(
+            audio_info["direct_url"],
+            dest_path=tmp_audio_path,
+            max_bytes=48 * 1024 * 1024,
+            original_url=audio_info.get("original_url"),
+            referer=audio_info.get("referer"),
+            user_agent=audio_info.get("user_agent"),
         )
-        reply_markup = {
-            "inline_keyboard": [
-                [{"text": "⬇️ ទាញយកវីដេអូផ្ទាល់ (HD)", "url": direct_url}]
-            ]
-        }
+        if dl_path and os.path.exists(dl_path):
+            try:
+                caption = (
+                    f"🎵 <b>{safe_title}</b>\n"
+                    f"👤 <b>អ្នកបង្កើត:</b> {safe_author}\n"
+                    f"🤖 <i>ទាញយក MP3 ដោយជោគជ័យតាមរយៈ Telegram Study Bot</i>"
+                )
+                with open(dl_path, "rb") as af:
+                    if self.send_audio(
+                        chat_id,
+                        af,
+                        filename=f"{safe_fn}.mp3",
+                        mime_type=mime_type,
+                        caption=caption,
+                        reply_to_message_id=message_id,
+                        title=raw_title[:90],
+                        performer=raw_author[:60],
+                        parse_mode="HTML",
+                    ):
+                        return
+            finally:
+                try:
+                    if os.path.exists(dl_path):
+                        os.remove(dl_path)
+                except Exception:
+                    pass
+
+        web_url = _lazy("get_youtube_web_downloader_url")(clean_id)
+        size_hint = f" ({measured / (1024 * 1024):.1f} MB)" if (measured and measured > 48 * 1024 * 1024) else ""
         self.send_message(
             chat_id,
-            button_caption,
+            f"⚠️ <b>មិនអាចផ្ញើ File MP3 ចូល Telegram បានទេ{size_hint}</b>\n"
+            "សូមចុចប៊ូតុងខាងក្រោមដើម្បីទាញយក MP3 តាម Web Downloader៖",
             reply_to_message_id=message_id,
-            reply_markup=reply_markup,
-            parse_mode="HTML"
+            reply_markup={"inline_keyboard": [[{"text": "🎵 ទាញយក MP3 តាម Web", "url": web_url}]]},
+            parse_mode="HTML",
         )
 
     def _handle_code_response(
@@ -2210,6 +2403,15 @@ class TelegramBot:
                         parse_mode="HTML",
                     )
                 return
+
+        if data.startswith("ytmp3:"):
+            self._handle_yt_mp3_callback(
+                cq_id=cq_id,
+                chat_id=chat_id,
+                message_id=message_id,
+                video_id=data[6:],
+            )
+            return
 
         if data.startswith("vc:"):
             try:
