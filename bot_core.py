@@ -2051,6 +2051,30 @@ class TelegramBot:
                 slot_lines.append(f"  ⏳ {s_label}: មិនទាន់ផ្ញើ")
 
         sent_summary = ", ".join(sent_slots) if sent_slots else "មិនទាន់មានវេនណាបានផ្ញើទេ"
+        active_users = st.get("active_users") or []
+        user_lines = []
+        for u in active_users[:50]:
+            cid = u.get("chat_id")
+            fname = (u.get("first_name") or "").strip()
+            uname = (u.get("username") or "").lstrip("@").strip()
+            if fname and uname:
+                label = f"{html.escape(fname)} (@{html.escape(uname)})"
+            elif fname:
+                label = html.escape(fname)
+            elif uname:
+                label = f"@{html.escape(uname)}"
+            else:
+                label = "អ្នកប្រើ Telegram"
+            user_lines.append(f"• <code>{cid}</code> ({label})")
+        if len(active_users) > 50:
+            user_lines.append(f"• ... <i>(+{len(active_users) - 50} នាក់ទៀត)</i>")
+        users_block = ("\n" + "\n".join(user_lines)) if user_lines else ""
+        last_redis_err = (st.get("last_redis_error") or "").strip()
+        redis_err_block = (
+            f"\n⚠️ <b>Redis Error:</b> <code>{html.escape(last_redis_err[:200])}</code>"
+            if last_redis_err
+            else ""
+        )
         msg = (
             f"📊 <b>ស្ថានភាពប្រព័ន្ធមើលថែប្រចាំថ្ងៃ (/carestatus)</b>\n\n"
             f"🕒 <b>ម៉ោងនៅកម្ពុជា (Asia/Phnom_Penh):</b> <code>{html.escape(now_ict)}</code>\n"
@@ -2059,10 +2083,85 @@ class TelegramBot:
             + "\n".join(slot_lines)
             + f"\n📌 <b>វេនដែលបានផ្ញើរួច:</b> <code>{html.escape(sent_summary)}</code>\n"
             f"👥 <b>អ្នកប្រើសកម្មសរុប:</b> <code>{total_active}</code> នាក់"
+            f"{users_block}{redis_err_block}"
         )
         self.send_message(
             chat_id,
             msg,
+            reply_to_message_id=message_id,
+            parse_mode="HTML",
+        )
+
+    def _handle_addcare_command(self, chat_id: int, message_id: int, raw_text: str = "") -> None:
+        """
+        Owner-only `/addcare <chat_id> [name]` command:
+        Manually registers an existing user's private Telegram `chat_id` into Redis Set
+        `bot_proactive_users_v2` and Hash `bot_user_profiles_v2`, and ensures `proactive_enabled=True`.
+        """
+        if not self._is_owner_chat(chat_id):
+            self.send_message(
+                chat_id,
+                "⛔ មុខងារ <code>/addcare</code> សម្រាប់តែម្ចាស់ Bot ប៉ុណ្ណោះ។",
+                reply_to_message_id=message_id,
+                parse_mode="HTML",
+            )
+            return
+
+        parts = (raw_text or "").strip().split()
+        if len(parts) < 2:
+            self.send_message(
+                chat_id,
+                (
+                    "💡 សូមវាយបញ្ចូលលេខ ID គណនី Telegram ដើម្បីបន្ថែមចូលបញ្ជីមើលថែ៖\n"
+                    "ឧទាហរណ៍៖ <code>/addcare 820806748</code>"
+                ),
+                reply_to_message_id=message_id,
+                parse_mode="HTML",
+            )
+            return
+
+        raw_target = parts[1].strip()
+        try:
+            target_id = int(raw_target)
+        except (TypeError, ValueError):
+            target_id = 0
+
+        if target_id <= 0:
+            self.send_message(
+                chat_id,
+                f"⚠️ លេខ ID <code>{html.escape(raw_target)}</code> មិនត្រឹមត្រូវទេ (ត្រូវតែជាលេខ ID គណនី Private Chat វិជ្ជមាន)។",
+                reply_to_message_id=message_id,
+                parse_mode="HTML",
+            )
+            return
+
+        opt_name = " ".join(parts[2:]).strip() if len(parts) >= 3 else ""
+        self.autochat_store.register_active_chat(
+            chat_id=target_id,
+            first_name=opt_name,
+            last_language="km",
+            sample_text="",
+            username="",
+        )
+        self.autochat_store.set_enabled(target_id, True)
+        redis_err = getattr(self.autochat_store, "last_redis_error", None)
+        total_active = len(self.autochat_store.get_enabled_users())
+
+        if redis_err:
+            reply_txt = (
+                f"⚠️ បានរក្សាទុក <code>{target_id}</code> បណ្ដោះអាសន្ន ប៉ុន្តែ Redis មានបញ្ហា៖\n"
+                f"<code>{html.escape(str(redis_err)[:250])}</code>\n"
+                f"👥 <b>អ្នកប្រើសកម្មសរុប:</b> <code>{total_active}</code> នាក់"
+            )
+        else:
+            name_note = f" ({html.escape(opt_name)})" if opt_name else ""
+            reply_txt = (
+                f"✅ បានបញ្ចូលគណនី <code>{target_id}</code>{name_note} ទៅក្នុងបញ្ជីផ្ញើសារមើលថែស្វ័យប្រវត្តិរួចរាល់!\n"
+                f"👥 <b>អ្នកប្រើសកម្មសរុប:</b> <code>{total_active}</code> នាក់"
+            )
+        self.send_message(
+            chat_id,
+            reply_txt,
             reply_to_message_id=message_id,
             parse_mode="HTML",
         )
@@ -2331,15 +2430,23 @@ class TelegramBot:
         first_name: str = "",
         sample_text: str = "",
         tg_language_code: str = "",
-        force: bool = False
+        force: bool = False,
+        username: str = "",
     ) -> None:
-        """Synchronously persists user registration to Redis/DB (used in simultaneous send-and-save)."""
+        """Synchronously persists private user registration to Redis/DB (bot_proactive_users_v2 & bot_user_profiles_v2)."""
+        try:
+            cid_int = int(chat_id)
+        except (TypeError, ValueError):
+            return
+        if cid_int <= 0:
+            # Record Private Chats only (group/supergroup IDs are negative).
+            return
         if not force and (not os.environ.get("TELEGRAM_BOT_TOKEN") or is_requests_mocked()):
             return
         try:
             raw_sample = (sample_text or "").strip()
             if raw_sample.startswith("/"):
-                # Commands (/start, /sendcare, /testcare, /autochat, /myid...) must NEVER flip last_language to "en"
+                # Commands (/start, /sendcare, /testcare, /autochat, /myid, /addcare...) must NEVER flip last_language to "en"
                 lang = None
             else:
                 lang = _lazy("detect_user_language")(
@@ -2348,25 +2455,27 @@ class TelegramBot:
                     default=None
                 )
             self.autochat_store.register_active_chat(
-                chat_id=chat_id,
+                chat_id=cid_int,
                 first_name=first_name,
                 last_language=lang,
                 sample_text=raw_sample,
+                username=username,
             )
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[Proactive Register Sync Error] chat_id={cid_int}: {e}")
 
     def _register_proactive_chat_nonblocking(
         self,
         chat_id: int,
         first_name: str = "",
         sample_text: str = "",
-        tg_language_code: str = ""
+        tg_language_code: str = "",
+        username: str = "",
     ) -> None:
         """
         WaitUntil-style background user registration (0ms delay on chat reply).
-        Persists chat_id, first_name, proactive_enabled (default True for new users),
-        last_language, and updated_at into Firestore / RTDB / KV.
+        Persists chat_id, first_name, username, proactive_enabled (default True for new users),
+        last_language, and updated_at into KV / Firestore / RTDB.
         """
         if not os.environ.get("TELEGRAM_BOT_TOKEN") or is_requests_mocked():
             return
@@ -2379,9 +2488,10 @@ class TelegramBot:
                 sample_text,
                 tg_language_code,
                 True,
+                username,
             )
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[Proactive Register Async Error] chat_id={chat_id}: {e}")
 
     def _handle_callback_query(self, callback_query: Dict[str, Any]) -> None:
         """Handles Telegram Inline Keyboard button presses (/model, /autochat, /essay)."""
@@ -2391,17 +2501,64 @@ class TelegramBot:
         chat_id = msg.get("chat", {}).get("id")
         message_id = msg.get("message_id")
         from_user = callback_query.get("from") or {}
+        chat_info = msg.get("chat") or {}
+        first_name = (from_user.get("first_name") or chat_info.get("first_name") or "").strip()
+        username = (from_user.get("username") or chat_info.get("username") or "").lstrip("@").strip()
+        tg_lang_code = (from_user.get("language_code") or "").strip()
 
         if not chat_id:
             self.answer_callback_query(cq_id)
             return
 
-        if not data.startswith("autochat:"):
-            self._register_proactive_chat_nonblocking(
-                chat_id,
-                first_name=(from_user.get("first_name") or ""),
-                tg_language_code=(from_user.get("language_code") or ""),
+        reg_future = None
+        try:
+            is_private = int(chat_id) > 0
+        except (TypeError, ValueError):
+            is_private = False
+
+        if is_private and not data.startswith("autochat:"):
+            should_run_reg = bool(
+                (os.environ.get("TELEGRAM_BOT_TOKEN") and not is_requests_mocked())
+                or getattr(self, "_force_register_first", False)
             )
+            if should_run_reg:
+                if getattr(self, "_force_register_first", False):
+                    self._register_proactive_chat_sync(
+                        chat_id,
+                        first_name=first_name,
+                        sample_text="",
+                        tg_language_code=tg_lang_code,
+                        force=True,
+                        username=username,
+                    )
+                else:
+                    reg_future = SHARED_IO_POOL.submit(
+                        self._register_proactive_chat_sync,
+                        chat_id,
+                        first_name,
+                        "",
+                        tg_lang_code,
+                        True,
+                        username,
+                    )
+
+        try:
+            self._dispatch_callback_query(cq_id, data, msg, chat_id, message_id)
+        finally:
+            if reg_future is not None:
+                try:
+                    reg_future.result(timeout=2.5)
+                except Exception as e:
+                    print(f"[Callback Register Future Error] chat_id={chat_id}: {e}")
+
+    def _dispatch_callback_query(
+        self,
+        cq_id: str,
+        data: str,
+        msg: Dict[str, Any],
+        chat_id: int,
+        message_id: Any,
+    ) -> None:
 
         if data.startswith("set_model:"):
             chosen_mode = data.split(":", 1)[1].strip().lower()
@@ -2511,24 +2668,38 @@ class TelegramBot:
         from_user = message.get("from") or {}
         chat_info = message.get("chat") or {}
         first_name = (from_user.get("first_name") or chat_info.get("first_name") or "").strip()
+        username = (from_user.get("username") or chat_info.get("username") or "").lstrip("@").strip()
         tg_lang_code = (from_user.get("language_code") or "").strip()
 
-        # 0. PRIORITY FIRST: Register EVERY incoming `chat_id` into Redis Set (`SADD active_chat_ids <chat_id>`)
-        # BEFORE running any command (/start, /testcare, /sendcare, text, voice, photo, etc.).
+        # 0. PRIORITY FIRST: Register EVERY incoming Private Chat `chat_id` (> 0) into Redis Set
+        # (`SADD bot_proactive_users_v2 <chat_id>`) + Hash (`HSET bot_user_profiles_v2 <chat_id>`)
+        # BEFORE running any command (/start, /testcare, /sendcare, /addcare, text, voice, photo, etc.).
         reg_future = None
-        if not text.lower().startswith("/autochat"):
+        try:
+            is_private_chat = int(chat_id) > 0
+        except (TypeError, ValueError):
+            is_private_chat = False
+
+        lower_parts = text.lower().split()
+        is_autochat_off = (
+            len(lower_parts) >= 2
+            and lower_parts[0].startswith("/autochat")
+            and lower_parts[1] in ("off", "disable", "false", "0", "បិទ")
+        )
+        if is_private_chat and not is_autochat_off:
             should_run_reg = bool(
                 (os.environ.get("TELEGRAM_BOT_TOKEN") and not is_requests_mocked())
                 or getattr(self, "_force_register_first", False)
             )
             if should_run_reg:
-                if text.lower().startswith(("/sendcare", "/testcare")) or getattr(self, "_force_register_first", False):
+                if text.lower().startswith(("/sendcare", "/testcare", "/addcare", "/carestatus", "/start", "/autochat")) or getattr(self, "_force_register_first", False):
                     self._register_proactive_chat_sync(
                         chat_id,
                         first_name=first_name,
                         sample_text=(text or caption),
                         tg_language_code=tg_lang_code,
                         force=True,
+                        username=username,
                     )
                 else:
                     reg_future = SHARED_IO_POOL.submit(
@@ -2538,6 +2709,7 @@ class TelegramBot:
                         (text or caption),
                         tg_lang_code,
                         True,
+                        username,
                     )
 
         try:
@@ -2555,13 +2727,14 @@ class TelegramBot:
                 replied_photo=replied_photo,
                 first_name=first_name,
                 tg_lang_code=tg_lang_code,
+                username=username,
             )
         finally:
             if reg_future is not None:
                 try:
                     reg_future.result(timeout=2.5)
-                except Exception:
-                    pass
+                except Exception as e:
+                    print(f"[Proactive Register Future Error] chat_id={chat_id}: {e}")
 
     def _dispatch_message_update(
         self,
@@ -2578,6 +2751,7 @@ class TelegramBot:
         replied_photo: Any,
         first_name: str,
         tg_lang_code: str,
+        username: str = "",
     ) -> None:
         # Handle /img, /video, /setaddress, /weather, /model, /live, /autochat, /sendcare, /essay, /health commands
         if text.startswith("/"):
@@ -2619,6 +2793,9 @@ class TelegramBot:
                 return
             if lower_cmd.startswith("/sendcare"):
                 self._handle_sendcare_command(chat_id, message_id, raw_text=text)
+                return
+            if lower_cmd.startswith("/addcare"):
+                self._handle_addcare_command(chat_id, message_id, raw_text=text)
                 return
             if lower_cmd.startswith("/carestatus"):
                 self._handle_carestatus_command(chat_id, message_id)
@@ -3060,6 +3237,7 @@ class TelegramBot:
                     sample_text=text,
                     tg_language_code=tg_lang_code,
                     force=bool(getattr(self, "_force_parallel_send_save", False)),
+                    username=username,
                 )
 
             if is_requests_mocked() and not getattr(self, "_force_parallel_send_save", False):

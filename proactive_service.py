@@ -51,7 +51,9 @@ PROACTIVE_MESSAGES_BY_LANG: Dict[str, Dict[str, str]] = {
 
 VALID_PROACTIVE_SLOTS = ("morning", "lunch", "night")
 DEFAULT_OWNER_CHAT_ID = "7490981151"
-ACTIVE_CHAT_IDS_KEY = "active_chat_ids"
+PROACTIVE_USERS_SET_KEY = "bot_proactive_users_v2"
+USER_PROFILES_HASH_KEY = "bot_user_profiles_v2"
+ACTIVE_CHAT_IDS_KEY = PROACTIVE_USERS_SET_KEY
 PROACTIVE_LAST_PING_KEY = "proactive_last_ping"
 DEFAULT_BATCH_SIZE = 20
 DEFAULT_BATCH_DELAY_SEC = 1.0
@@ -245,6 +247,7 @@ class AutoChatStore:
         ).rstrip("/")
         self.rtdb_secret = (os.environ.get("FIREBASE_DATABASE_SECRET") or "").strip()
         self._local_data: Optional[Dict[str, Dict[str, Any]]] = None
+        self.last_redis_error: Optional[str] = None
 
     def _load_local(self) -> Dict[str, Dict[str, Any]]:
         if self._local_data is not None:
@@ -289,12 +292,35 @@ class AutoChatStore:
         return {
             "chat_id": str(chat_id),
             "first_name": str(d.get("first_name") or "").strip(),
+            "username": str(d.get("username") or "").lstrip("@").strip(),
             "proactive_enabled": bool(enabled),
             "enabled": bool(enabled),
             "last_language": lang,
             "last_sent": dict(last_sent),
             "updated_at": d.get("updated_at") or _get_cambodia_now().isoformat(),
         }
+
+    def _parse_kv_response(self, op_name: str, resp: Any) -> Tuple[bool, Any]:
+        """Validates Upstash REST HTTP status & JSON error field; never swallows Redis errors silently."""
+        status = getattr(resp, "status_code", 0)
+        if status != 200:
+            err_msg = f"{op_name} HTTP {status}: {(getattr(resp, 'text', '') or '')[:200]}"
+            self.last_redis_error = err_msg
+            print(f"[AutoChat Redis Error] {err_msg}")
+            return False, None
+        try:
+            body = resp.json()
+        except Exception as e:
+            err_msg = f"{op_name} JSON decode error: {e}"
+            self.last_redis_error = err_msg
+            print(f"[AutoChat Redis Error] {err_msg}")
+            return False, None
+        if isinstance(body, dict) and body.get("error"):
+            err_msg = f"{op_name} RedisError: {body.get('error')}"
+            self.last_redis_error = err_msg
+            print(f"[AutoChat Redis Error] {err_msg}")
+            return False, None
+        return True, (body.get("result") if isinstance(body, dict) else body)
 
     def _kv_get_json(self, key: str) -> Any:
         if not (self.kv_url and self.kv_token):
@@ -305,8 +331,8 @@ class AutoChatStore:
                 headers={"Authorization": f"Bearer {self.kv_token}"},
                 timeout=3.0
             )
-            if resp.status_code == 200:
-                res = resp.json().get("result")
+            ok, res = self._parse_kv_response(f"GET {key}", resp)
+            if ok:
                 if isinstance(res, str):
                     try:
                         return json.loads(res)
@@ -314,7 +340,8 @@ class AutoChatStore:
                         return res
                 return res
         except Exception as e:
-            print(f"[AutoChat KV Read Warning] {e}")
+            self.last_redis_error = f"GET {key} Exception: {e}"
+            print(f"[AutoChat Redis Error] {self.last_redis_error}")
         return None
 
     def _kv_set_json(self, key: str, value: Any) -> bool:
@@ -328,9 +355,11 @@ class AutoChatStore:
                 data=payload.encode("utf-8"),
                 timeout=3.0
             )
-            return resp.status_code == 200
+            ok, _ = self._parse_kv_response(f"SET {key}", resp)
+            return ok
         except Exception as e:
-            print(f"[AutoChat KV Write Warning] {e}")
+            self.last_redis_error = f"SET {key} Exception: {e}"
+            print(f"[AutoChat Redis Error] {self.last_redis_error}")
             return False
 
     def _rtdb_url(self, chat_id: Optional[int] = None) -> str:
@@ -398,6 +427,7 @@ class AutoChatStore:
         return self._normalize_record(chat_id_fallback, {
             "chat_id": fields.get("chat_id", {}).get("stringValue") or str(chat_id_fallback),
             "first_name": fields.get("first_name", {}).get("stringValue") or "",
+            "username": fields.get("username", {}).get("stringValue") or "",
             "proactive_enabled": enabled,
             "last_language": fields.get("last_language", {}).get("stringValue") or "km",
             "updated_at": fields.get("updated_at", {}).get("stringValue") or "",
@@ -425,6 +455,7 @@ class AutoChatStore:
                 "fields": {
                     "chat_id": {"stringValue": str(chat_id)},
                     "first_name": {"stringValue": str(rec.get("first_name") or "")},
+                    "username": {"stringValue": str(rec.get("username") or "")},
                     "proactive_enabled": {"booleanValue": enabled},
                     "enabled": {"booleanValue": enabled},
                     "last_language": {"stringValue": str(rec.get("last_language") or "km")},
@@ -439,50 +470,110 @@ class AutoChatStore:
             return False
 
     def _kv_sadd_active_chat(self, chat_id: int) -> bool:
-        """Atomically adds `chat_id` into Upstash/Redis Set `active_chat_ids` (`SADD active_chat_ids <chat_id>`)."""
+        """Atomically adds `chat_id` into clean Redis Set `bot_proactive_users_v2` (`SADD`)."""
         if not (self.kv_url and self.kv_token):
             return False
         try:
             resp = http_post(
-                f"{self.kv_url}/sadd/{ACTIVE_CHAT_IDS_KEY}/{chat_id}",
+                f"{self.kv_url}/sadd/{PROACTIVE_USERS_SET_KEY}/{chat_id}",
                 headers={"Authorization": f"Bearer {self.kv_token}"},
-                timeout=2.5,
+                timeout=3.0,
             )
-            return resp.status_code == 200
+            ok, _ = self._parse_kv_response(f"SADD {PROACTIVE_USERS_SET_KEY}", resp)
+            return ok
         except Exception as e:
-            print(f"[AutoChat KV SADD Warning] {e}")
+            self.last_redis_error = f"SADD {PROACTIVE_USERS_SET_KEY} Exception: {e}"
+            print(f"[AutoChat Redis Error] {self.last_redis_error}")
             return False
 
     def _kv_smembers_active_chats(self) -> List[str]:
-        """Reads ALL registered `chat_id`s from Upstash/Redis Set `active_chat_ids` (`SMEMBERS active_chat_ids`)."""
+        """Reads ALL registered `chat_id`s from clean Redis Set `bot_proactive_users_v2` (`SMEMBERS`)."""
         if not (self.kv_url and self.kv_token):
             return []
         try:
             resp = http_get(
-                f"{self.kv_url}/smembers/{ACTIVE_CHAT_IDS_KEY}",
+                f"{self.kv_url}/smembers/{PROACTIVE_USERS_SET_KEY}",
                 headers={"Authorization": f"Bearer {self.kv_token}"},
                 timeout=3.0,
             )
-            if resp.status_code == 200:
-                res = resp.json().get("result")
-                if isinstance(res, list):
-                    return [str(x).strip() for x in res if str(x).strip()]
+            ok, res = self._parse_kv_response(f"SMEMBERS {PROACTIVE_USERS_SET_KEY}", resp)
+            if ok and isinstance(res, list):
+                return [str(x).strip() for x in res if str(x).strip()]
         except Exception as e:
-            print(f"[AutoChat KV SMEMBERS Warning] {e}")
+            self.last_redis_error = f"SMEMBERS {PROACTIVE_USERS_SET_KEY} Exception: {e}"
+            print(f"[AutoChat Redis Error] {self.last_redis_error}")
         return []
 
-    def _add_to_registry(self, chat_id: int) -> None:
+    def _kv_hset_user_profile(self, chat_id: int, rec: Dict[str, Any]) -> bool:
+        """Persists user profile (`first_name`, `username`, `proactive_enabled`, `last_language`) into Redis Hash `bot_user_profiles_v2` (`HSET`)."""
         if not (self.kv_url and self.kv_token):
-            return
-        # Primary: atomic Redis Set `SADD active_chat_ids <chat_id>` (zero race conditions, 1 RTT)
-        self._kv_sadd_active_chat(chat_id)
-        # Keep legacy JSON list synced only if already present
-        reg = self._kv_get_json("autochat:registry")
-        if isinstance(reg, list):
-            s_id = str(chat_id)
-            if s_id not in reg:
-                reg.append(s_id)
-                self._kv_set_json("autochat:registry", reg[-5000:])
+            return False
+        profile = {
+            "chat_id": str(chat_id),
+            "first_name": str(rec.get("first_name") or "").strip(),
+            "username": str(rec.get("username") or "").lstrip("@").strip(),
+            "proactive_enabled": bool(rec.get("proactive_enabled", rec.get("enabled", True))),
+            "last_language": str(rec.get("last_language") or "km").strip() or "km",
+            "updated_at": str(rec.get("updated_at") or _get_cambodia_now().isoformat()),
+        }
+        try:
+            resp = http_post(
+                f"{self.kv_url}/hset/{USER_PROFILES_HASH_KEY}/{chat_id}",
+                headers={"Authorization": f"Bearer {self.kv_token}"},
+                data=json.dumps(profile, ensure_ascii=False).encode("utf-8"),
+                timeout=3.0,
+            )
+            ok, _ = self._parse_kv_response(f"HSET {USER_PROFILES_HASH_KEY}", resp)
+            return ok
+        except Exception as e:
+            self.last_redis_error = f"HSET {USER_PROFILES_HASH_KEY} Exception: {e}"
+            print(f"[AutoChat Redis Error] {self.last_redis_error}")
+            return False
+
+    def _kv_hgetall_user_profiles(self) -> Dict[int, Dict[str, Any]]:
+        """Reads ALL user profiles from Redis Hash `bot_user_profiles_v2` (`HGETALL`)."""
+        if not (self.kv_url and self.kv_token):
+            return {}
+        profiles: Dict[int, Dict[str, Any]] = {}
+        try:
+            resp = http_get(
+                f"{self.kv_url}/hgetall/{USER_PROFILES_HASH_KEY}",
+                headers={"Authorization": f"Bearer {self.kv_token}"},
+                timeout=3.0,
+            )
+            ok, res = self._parse_kv_response(f"HGETALL {USER_PROFILES_HASH_KEY}", resp)
+            if not ok or not res:
+                return {}
+            pairs: List[Tuple[Any, Any]] = []
+            if isinstance(res, dict):
+                pairs = list(res.items())
+            elif isinstance(res, list):
+                for idx in range(0, len(res) - 1, 2):
+                    pairs.append((res[idx], res[idx + 1]))
+            for raw_k, raw_v in pairs:
+                try:
+                    cid = int(str(raw_k).strip())
+                except Exception:
+                    continue
+                val_obj = raw_v
+                if isinstance(raw_v, str):
+                    try:
+                        val_obj = json.loads(raw_v)
+                    except Exception:
+                        val_obj = {"first_name": raw_v}
+                if isinstance(val_obj, dict):
+                    profiles[cid] = self._normalize_record(cid, val_obj)
+        except Exception as e:
+            self.last_redis_error = f"HGETALL {USER_PROFILES_HASH_KEY} Exception: {e}"
+            print(f"[AutoChat Redis Error] {self.last_redis_error}")
+        return profiles
+
+    def _add_to_registry(self, chat_id: int, rec: Optional[Dict[str, Any]] = None) -> bool:
+        if not (self.kv_url and self.kv_token):
+            return True
+        ok_set = self._kv_sadd_active_chat(chat_id)
+        ok_hash = self._kv_hset_user_profile(chat_id, rec or {"chat_id": str(chat_id), "proactive_enabled": True})
+        return ok_set and ok_hash
 
     def get_record(self, chat_id: int) -> Optional[Dict[str, Any]]:
         t_key = self._ttl_key(chat_id)
@@ -522,7 +613,7 @@ class AutoChatStore:
         _AUTOCHAT_PREF_CACHE[self._ttl_key(chat_id)] = (time.time(), dict(clean))
         self._save_local()
         self._kv_set_json(f"autochat:user:{chat_id}", clean)
-        self._add_to_registry(chat_id)
+        self._kv_ok_last = self._add_to_registry(chat_id, clean)
         self._firestore_set(chat_id, clean)
         self._rtdb_set(chat_id, clean)
         return clean
@@ -545,17 +636,18 @@ class AutoChatStore:
         chat_id: int,
         first_name: str = "",
         last_language: Optional[str] = None,
-        sample_text: str = ""
+        sample_text: str = "",
+        username: str = "",
     ) -> Dict[str, Any]:
         """
-        Automatically records every user who interacts with the bot into persistent DB.
+        Automatically records every Private Chat user (`chat_id > 0`) who interacts with the bot
+        into Redis Set `bot_proactive_users_v2` + Hash `bot_user_profiles_v2` (+ Firestore/RTDB/Local).
         - New users default to `proactive_enabled = True` and `last_language = "km"`.
-        - Command messages (starting with `/`, e.g. `/start`, `/sendcare`, `/testcare`, `/autochat`, `/myid`)
-          NEVER change `last_language` to `"en"` (preserves existing language or defaults to `"km"`).
-        - Existing users keep their `proactive_enabled` setting intact (never re-enabling opt-outs!),
-          while refreshing `first_name`, `last_language` (only on non-command messages), and `updated_at`.
+        - Command messages (starting with `/`) NEVER change `last_language` to `"en"`.
+        - Existing users keep their `proactive_enabled` setting intact (never re-enabling opt-outs!).
         """
         clean_name = (first_name or "").strip()
+        clean_uname = (username or "").lstrip("@").strip()
         raw_text = (sample_text or "").strip()
         is_command = raw_text.startswith("/")
 
@@ -576,16 +668,16 @@ class AutoChatStore:
         if prev_seen and (now - prev_seen[0]) < AUTOCHAT_CACHE_TTL_SEC:
             lang_unchanged = (effective_lang_update is None) or (effective_lang_update == prev_seen[2])
             if (not clean_name or clean_name == prev_seen[1]) and lang_unchanged:
-                return self.get_record(chat_id) or self._normalize_record(
-                    chat_id,
-                    {"first_name": clean_name, "last_language": prev_seen[2] or "km"},
-                )
+                existing_cached = self.get_record(chat_id)
+                if existing_cached and (not clean_uname or clean_uname == existing_cached.get("username")):
+                    return existing_cached
 
         existing = self.get_record(chat_id)
         if existing is None:
             rec = self._save_record(chat_id, {
                 "chat_id": str(chat_id),
                 "first_name": clean_name,
+                "username": clean_uname,
                 "proactive_enabled": True,
                 "last_language": effective_lang_update or "km",
                 "last_sent": {},
@@ -599,16 +691,21 @@ class AutoChatStore:
             if clean_name and clean_name != updated.get("first_name"):
                 updated["first_name"] = clean_name
                 needs_update = True
+            if clean_uname and clean_uname != updated.get("username"):
+                updated["username"] = clean_uname
+                needs_update = True
             if effective_lang_update is not None and effective_lang_update != updated.get("last_language"):
                 updated["last_language"] = effective_lang_update
                 needs_update = True
-            # Refresh updated_at occasionally (every 30m) even if name/lang unchanged
+            # Refresh Redis Set/Hash on cold container (!prev_seen) or whenever profile changed
             if needs_update or not prev_seen:
                 rec = self._save_record(chat_id, updated)
             else:
                 rec = updated
 
-        _AUTOCHAT_SEEN_META[s_key] = (now, rec.get("first_name", ""), rec.get("last_language", "km"))
+        # Only cache warm-container skip marker if Redis write succeeded (or Redis unconfigured)
+        if getattr(self, "_kv_ok_last", True):
+            _AUTOCHAT_SEEN_META[s_key] = (now, rec.get("first_name", ""), rec.get("last_language", "km"))
         return rec
 
     def was_slot_sent_today(self, chat_id: int, slot: str, date_str: str) -> bool:
@@ -668,6 +765,8 @@ class AutoChatStore:
                 existing = users_by_id[cid]
                 if not norm.get("first_name") and existing.get("first_name"):
                     norm["first_name"] = existing["first_name"]
+                if not norm.get("username") and existing.get("username"):
+                    norm["username"] = existing["username"]
                 if not existing.get("proactive_enabled", True) or not norm.get("proactive_enabled", True):
                     norm["proactive_enabled"] = False
                     norm["enabled"] = False
@@ -689,13 +788,16 @@ class AutoChatStore:
             if isinstance(rec, dict):
                 _merge_user(k, rec)
 
-        # Source 2b: Vercel KV / Upstash Redis Set (`SMEMBERS active_chat_ids`) + legacy `autochat:registry`
+        # Source 2b: Clean Redis Set (`SMEMBERS bot_proactive_users_v2`) + Hash (`HGETALL bot_user_profiles_v2`)
+        kv_profiles = self._kv_hgetall_user_profiles()
+        for p_cid, p_rec in kv_profiles.items():
+            _merge_user(p_cid, p_rec)
         for cid_raw in self._kv_smembers_active_chats():
-            _merge_user(cid_raw)
-        kv_reg = self._kv_get_json("autochat:registry")
-        if isinstance(kv_reg, list):
-            for cid_raw in kv_reg:
-                _merge_user(cid_raw)
+            try:
+                cid_i = int(str(cid_raw).strip())
+            except Exception:
+                continue
+            _merge_user(cid_i, kv_profiles.get(cid_i))
 
         # Source 2c: Firestore collection scan (with nextPageToken pagination across ALL users!)
         if self.firebase_project:
@@ -746,6 +848,8 @@ class AutoChatStore:
                 final_rec = dict(full_rec)
                 if not final_rec.get("first_name") and u_rec.get("first_name"):
                     final_rec["first_name"] = u_rec["first_name"]
+                if not final_rec.get("username") and u_rec.get("username"):
+                    final_rec["username"] = u_rec["username"]
             else:
                 enabled = True if cid in owner_ids else (u_rec.get("proactive_enabled", True) is not False)
                 final_rec = dict(u_rec)
@@ -1116,6 +1220,14 @@ def get_proactive_care_status(store: Optional[AutoChatStore] = None) -> Dict[str
         )
     sent_slots = [s for s in VALID_PROACTIVE_SLOTS if slot_counts.get(s, 0) > 0]
     last_ping = ac_store.get_last_ping()
+    active_user_profiles = [
+        {
+            "chat_id": int(u["chat_id_int"]),
+            "first_name": str(u.get("first_name") or "").strip(),
+            "username": str(u.get("username") or "").lstrip("@").strip(),
+        }
+        for u in users
+    ]
     return {
         "now_ict": now_ict.strftime("%Y-%m-%d %H:%M:%S ICT"),
         "date": today_ict,
@@ -1123,6 +1235,8 @@ def get_proactive_care_status(store: Optional[AutoChatStore] = None) -> Dict[str
         "slot_counts": slot_counts,
         "sent_slots": sent_slots,
         "total_active_users": total_active,
+        "active_users": active_user_profiles,
+        "last_redis_error": getattr(ac_store, "last_redis_error", None),
     }
 
 

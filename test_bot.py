@@ -3194,15 +3194,29 @@ def test_complete_upgrade_suite():
         assert any("[EN]" in (h.get("parts") or [{}])[0].get("text", "") for h in h_en)
         assert any("[KM]" in (h.get("parts") or [{}])[0].get("text", "") for h in h_km)
 
-        # Verify Redis Set `SADD active_chat_ids`, priority-first registration on `/start`, `/sendcare`, & `reset_proactive_slot`
+        # Verify Redis Set `SADD bot_proactive_users_v2` + Hash `HSET bot_user_profiles_v2`,
+        # WRONGTYPE error visibility, private-only guard, /addcare, /carestatus user list, and 403 isolation
         redis_set = set()
+        redis_hash = {}
         redis_kv = {}
+        simulate_wrongtype = {"active": False}
+        blocked_cids = set()
 
         def _fake_upstash_post(url, **kw):
+            if simulate_wrongtype["active"] and ("/sadd/" in url or "/hset/" in url):
+                err_r = MagicMock(status_code=400)
+                err_r.text = '{"error":"WRONGTYPE Operation against a key holding the wrong kind of value"}'
+                err_r.json.return_value = {"error": "WRONGTYPE Operation against a key holding the wrong kind of value"}
+                return err_r
             r = MagicMock(status_code=200)
-            if "/sadd/active_chat_ids/" in url:
+            if "/sadd/bot_proactive_users_v2/" in url:
                 cid_s = url.rsplit("/", 1)[-1]
                 redis_set.add(cid_s)
+                r.json.return_value = {"result": 1}
+            elif "/hset/bot_user_profiles_v2/" in url:
+                cid_s = url.rsplit("/", 1)[-1]
+                raw_d = kw.get("data", b"")
+                redis_hash[cid_s] = raw_d.decode("utf-8") if isinstance(raw_d, bytes) else str(raw_d)
                 r.json.return_value = {"result": 1}
             elif "/set/" in url:
                 k = url.split("/set/", 1)[1]
@@ -3210,6 +3224,12 @@ def test_complete_upgrade_suite():
                 redis_kv[k] = raw_d.decode("utf-8") if isinstance(raw_d, bytes) else str(raw_d)
                 r.json.return_value = {"result": "OK"}
             elif "sendMessage" in url:
+                payload_j = kw.get("json") or {}
+                if int(payload_j.get("chat_id", 0)) in blocked_cids:
+                    r.status_code = 403
+                    r.text = '{"ok":false,"description":"Forbidden: bot was blocked by the user"}'
+                    r.json.return_value = {"ok": False, "description": "Forbidden: bot was blocked by the user"}
+                    return r
                 r.json.return_value = {"ok": True}
             else:
                 r.json.return_value = {"ok": True}
@@ -3217,8 +3237,13 @@ def test_complete_upgrade_suite():
 
         def _fake_upstash_get(url, **kw):
             r = MagicMock(status_code=200)
-            if "/smembers/active_chat_ids" in url:
+            if "/smembers/bot_proactive_users_v2" in url:
                 r.json.return_value = {"result": sorted(redis_set)}
+            elif "/hgetall/bot_user_profiles_v2" in url:
+                flat = []
+                for hk, hv in sorted(redis_hash.items()):
+                    flat.extend([hk, hv])
+                r.json.return_value = {"result": flat}
             elif "/get/" in url:
                 k = url.split("/get/", 1)[1]
                 r.json.return_value = {"result": redis_kv.get(k)}
@@ -3245,10 +3270,43 @@ def test_complete_upgrade_suite():
             sc_replies = []
             sc_bot.send_message = lambda cid, txt, **kw: sc_replies.append((cid, txt)) or True
 
-            # 1) Regular user sends `/start` (even with Telegram UI language_code="en") -> MUST be added via `SADD active_chat_ids` AND keep default `last_language == "km"`!
-            sc_bot.handle_update({"message": {"chat": {"id": 888111}, "from": {"first_name": "Dara", "language_code": "en"}, "message_id": 1, "text": "/start"}})
-            assert "888111" in redis_set, redis_set
+            # 1) Regular user sends `/start` (with username & UI lang="en") -> SADD bot_proactive_users_v2 + HSET bot_user_profiles_v2, keep "km"
+            sc_bot.handle_update({"message": {"chat": {"id": 888111, "type": "private"}, "from": {"first_name": "Dara", "username": "dara_study", "language_code": "en"}, "message_id": 1, "text": "/start"}})
+            assert "888111" in redis_set and "888111" in redis_hash, (redis_set, redis_hash)
             assert (set_store.get_record(888111) or {}).get("last_language") == "km", set_store.get_record(888111)
+            assert (set_store.get_record(888111) or {}).get("username") == "dara_study"
+
+            # 1b) Group chat (-100999888) MUST NOT be added to proactive private user registry
+            sc_bot.handle_update({"message": {"chat": {"id": -100999888, "type": "supergroup"}, "from": {"first_name": "Grp"}, "message_id": 10, "text": "/myid"}})
+            assert "-100999888" not in redis_set and "-100999888" not in redis_hash
+
+            # 1c) Callback query from private user `999222` registers them before callback action
+            sc_bot.answer_callback_query = lambda *a, **k: True
+            sc_bot.handle_update({"callback_query": {"id": "cq_reg", "data": "noop", "from": {"first_name": "Sokha", "username": "sokha_kh"}, "message": {"chat": {"id": 999222}, "message_id": 11}}})
+            assert "999222" in redis_set and "999222" in redis_hash, (redis_set, redis_hash)
+
+            # 1d) Redis WRONGTYPE error must be recorded & visible (never silently swallowed)
+            simulate_wrongtype["active"] = True
+            set_store.register_active_chat(777333, first_name="TestErr", sample_text="សួស្តី")
+            assert set_store.last_redis_error and "WRONGTYPE" in set_store.last_redis_error
+            assert "777333" not in redis_set
+            simulate_wrongtype["active"] = False
+            set_store.last_redis_error = None
+
+            # 1e) `/addcare` owner guard + manual registration of `820806748` + negative ID guard
+            sc_replies.clear()
+            sc_bot.handle_update({"message": {"chat": {"id": 888111}, "message_id": 12, "text": "/addcare 820806748"}})
+            assert sc_replies and "សម្រាប់តែម្ចាស់" in sc_replies[-1][1], sc_replies
+
+            sc_replies.clear()
+            sc_bot.handle_update({"message": {"chat": {"id": 7490981151}, "message_id": 13, "text": "/addcare -100555"}})
+            assert sc_replies and "មិនត្រឹមត្រូវ" in sc_replies[-1][1], sc_replies
+
+            sc_replies.clear()
+            sc_bot.handle_update({"message": {"chat": {"id": 7490981151}, "message_id": 14, "text": "/addcare 820806748"}})
+            assert "820806748" in redis_set and "820806748" in redis_hash, (redis_set, redis_hash)
+            assert set_store.is_enabled(820806748) is True
+            assert sc_replies and "✅ បានបញ្ចូលគណនី" in sc_replies[-1][1] and "820806748" in sc_replies[-1][1], sc_replies
 
             # 2) Non-owner cannot run `/sendcare` (and `/sendcare` command MUST NOT flip language to `"en"`)
             sc_replies.clear()
@@ -3256,12 +3314,16 @@ def test_complete_upgrade_suite():
             assert sc_replies and "សម្រាប់តែម្ចាស់" in sc_replies[-1][1], sc_replies
             assert (set_store.get_record(888111) or {}).get("last_language") == "km"
 
-            # 3) Owner (`7490981151`) runs `/sendcare morning` -> real broadcast (`force=True`) to BOTH `7490981151` & `888111`, AND owner stays `"km"`!
+            # 3) Owner (`7490981151`) runs `/sendcare morning` with user `999222` blocking bot (403) -> delivers to 7490981151, 888111, 820806748 and isolates 999222!
+            blocked_cids.add(999222)
             sc_replies.clear()
             sc_bot.handle_update({"message": {"chat": {"id": 7490981151}, "from": {"language_code": "en"}, "message_id": 3, "text": "/sendcare morning"}})
             assert sc_replies and "✅ បានផ្ញើទៅកាន់:" in sc_replies[-1][1], sc_replies
-            assert "7490981151" in sc_replies[-1][1] and "888111" in sc_replies[-1][1], sc_replies
+            assert "7490981151" in sc_replies[-1][1] and "888111" in sc_replies[-1][1] and "820806748" in sc_replies[-1][1], sc_replies
+            assert "999222" not in sc_replies[-1][1]
+            assert set_store.is_enabled(999222) is False
             assert (set_store.get_record(7490981151) or {}).get("last_language") == "km"
+            blocked_cids.clear()
 
             # 3b) Direct command protection + Khmer-first language detection rules
             assert proactive_service.detect_user_language("/start", tg_language_code="en", default=None) is None
@@ -3269,16 +3331,12 @@ def test_complete_upgrade_suite():
             assert proactive_service.detect_user_language("https://youtu.be/abc123", tg_language_code="en", default=None) is None
             assert proactive_service.detect_user_language("សួស្តី hello", default=None) == "km"
             assert proactive_service.detect_user_language("Hello, how are you today?", default=None) == "en"
-            # Even if caller passes last_language="en" with a command, register_active_chat MUST NOT switch to "en"
             cmd_rec = set_store.register_active_chat(888111, first_name="Dara", last_language="en", sample_text="/myid")
             assert cmd_rec["last_language"] == "km", cmd_rec
-            # Only pure foreign non-command conversation switches to "en"
             en_rec = set_store.register_active_chat(888111, first_name="Dara", sample_text="Good morning, how are you?")
             assert en_rec["last_language"] == "en", en_rec
-            # Subsequent slash command preserves existing language ("en")
             keep_rec = set_store.register_active_chat(888111, first_name="Dara", sample_text="/testcare")
             assert keep_rec["last_language"] == "en", keep_rec
-            # Khmer message switches back to "km"
             km_rec = set_store.register_active_chat(888111, first_name="Dara", sample_text="សួស្តី អរគុណច្រើន")
             assert km_rec["last_language"] == "km", km_rec
 
@@ -3289,7 +3347,7 @@ def test_complete_upgrade_suite():
             assert rst["ok"] is True and 7490981151 in rst["cleared_chat_ids"], rst
             assert set_store.was_slot_sent_today(7490981151, "morning", today_str) is False
 
-            # 5) Verify `/carestatus` before and after `proactive_last_ping` + non-owner guard
+            # 5) Verify `/carestatus` lists active user chat_ids & names + last_ping + non-owner guard
             sc_replies.clear()
             sc_bot.handle_update({"message": {"chat": {"id": 888111}, "message_id": 4, "text": "/carestatus"}})
             assert sc_replies and "សម្រាប់តែម្ចាស់" in sc_replies[-1][1], sc_replies
@@ -3298,16 +3356,18 @@ def test_complete_upgrade_suite():
             sc_bot.handle_update({"message": {"chat": {"id": 7490981151}, "message_id": 5, "text": "/carestatus"}})
             assert sc_replies and "មិនទាន់មាន Cron ហៅចូលនៅឡើយទេ" in sc_replies[-1][1], sc_replies
             assert "Asia/Phnom_Penh" in sc_replies[-1][1] and "អ្នកប្រើសកម្មសរុប" in sc_replies[-1][1]
+            assert "888111" in sc_replies[-1][1] and "Dara (@dara_study)" in sc_replies[-1][1] and "820806748" in sc_replies[-1][1], sc_replies[-1][1]
 
             # Record proactive_last_ping into Redis and mark morning sent today
+            set_store.record_proactive_ping(slot="morning", status="success", detail="បានផ្ញើ 3 នាក់")
             set_store.mark_slot_sent(7490981151, "morning", today_str)
-            set_store.record_proactive_ping(slot="morning", status="success", detail="បានផ្ញើ 2 នាក់")
             assert "proactive_last_ping" in redis_kv
             sc_replies.clear()
             sc_bot.handle_update({"message": {"chat": {"id": 7490981151}, "message_id": 6, "text": "/carestatus"}})
             status_txt = sc_replies[-1][1]
             assert "morning" in status_txt and "success" in status_txt and "ICT" in status_txt, status_txt
             assert "បានផ្ញើរួចហើយ" in status_txt and "មិនទាន់មាន Cron ហៅចូលនៅឡើយទេ" not in status_txt, status_txt
+            assert "7490981151" in status_txt and "888111" in status_txt and "820806748" in status_txt, status_txt
 
         # Verify daily-care.yml uses `?slot=...&key=$CRON_SECRET`
         wf_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".github", "workflows", "daily-care.yml")
