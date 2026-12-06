@@ -26,6 +26,7 @@ home_locations.json
 model_preferences.json
 autochat_prefs.json
 voice_clones.json
+excel_states.json
 .preview_cache/
 *.png
 *.mp3

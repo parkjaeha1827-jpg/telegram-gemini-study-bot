@@ -3468,9 +3468,9 @@ def test_voice_cloning_tts():
             for ln in rf.read().splitlines()
             if ln.strip() and not ln.strip().startswith("#")
         }
-    for banned in ("torch", "torchaudio", "tts", "transformers", "scipy", "gradio_client", "huggingface_hub", "imageio-ffmpeg"):
+    for banned in ("pandas", "torch", "torchaudio", "tts", "transformers", "scipy", "gradio_client", "huggingface_hub", "imageio-ffmpeg"):
         assert banned not in pkg_names, f"Banned/bloat package '{banned}' found in requirements.txt"
-    assert pkg_names == {"requests", "python-dotenv", "pillow", "edge-tts", "pytubefix", "yt-dlp"}, pkg_names
+    assert pkg_names == {"requests", "python-dotenv", "pillow", "edge-tts", "pytubefix", "yt-dlp", "openpyxl"}, pkg_names
 
     # Verify cold-start does not import voice_clone or voice_clone_service
     cold_vc = (
@@ -4191,6 +4191,391 @@ def test_voice_cloning_tts():
     print("✓ Voice Cloning TTS (isolated voice_clone.py, Vercel <250MB pure-requests, Seed-VC/OpenVoiceV2/Replicate & fault isolation) passed.")
 
 
+def test_excel_automation_engine():
+    print("Testing Smart Excel Auto-Fill Engine (openpyxl, Deep Inspector, Safe Merged/Formula Writer, Photo/Voice/Text)...")
+    import io
+    import json
+    import tempfile
+    from unittest.mock import MagicMock, patch
+    from openpyxl import Workbook, load_workbook
+    from openpyxl.styles import Alignment, Border, Font, Side
+    import excel_engine
+    from bot_core import TelegramBot
+
+    # 1. Verify requirements.txt includes openpyxl and NO heavy pandas
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "requirements.txt"), "r", encoding="utf-8") as rf:
+        reqs_txt = rf.read().lower()
+    assert "openpyxl" in reqs_txt and "pandas" not in reqs_txt, reqs_txt
+
+    # 2. Build a realistic formatted `.xlsx` workbook with Merged Cells, Khmer OS fonts, Borders, Alignment, & Formulas
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "ពិន្ទុ"
+    thin = Side(style="thin", color="000000")
+    brd = Border(left=thin, right=thin, top=thin, bottom=thin)
+    kh_font = Font(name="Khmer OS Battambang", size=11, color="1F4E78")
+    center_align = Alignment(horizontal="center", vertical="center")
+
+    ws.merge_cells("A1:F1")
+    ws["A1"] = "តារាងពិន្ទុសិស្សប្រចាំខែ"
+    ws["A1"].font = Font(name="Khmer OS Moul Light", size=13, bold=True)
+    ws["A1"].alignment = center_align
+
+    ws.merge_cells("B2:C2")
+    ws["B2"] = "ព័ត៌មានសិស្ស"
+    ws.column_dimensions["B"].width = 24.5
+
+    headers = ["ល.រ", "ឈ្មោះ", "គណិត", "រូប", "គីមី", "សរុប"]
+    for idx, h in enumerate(headers, start=1):
+        c = ws.cell(row=3, column=idx, value=h)
+        c.font = kh_font
+        c.border = brd
+        c.alignment = center_align
+
+    # Row 4 (filled template row with formula)
+    row4_vals = [1, "សុខា", 80, 75, 90, "=SUM(C4:E4)"]
+    for idx, v in enumerate(row4_vals, start=1):
+        c = ws.cell(row=4, column=idx, value=v)
+        c.font = kh_font
+        c.border = brd
+        c.alignment = center_align
+
+    # Row 5 (partially empty scores + formula)
+    row5_vals = [2, "ដារ៉ា", None, None, None, "=SUM(C5:E5)"]
+    for idx, v in enumerate(row5_vals, start=1):
+        c = ws.cell(row=5, column=idx, value=v)
+        c.font = kh_font
+        c.border = brd
+        c.alignment = center_align
+
+    ws2 = wb.create_sheet(title="សង្ខេប")
+    ws2["A1"] = "ចំនួនសរុប"
+
+    tmpl_buf = io.BytesIO()
+    wb.save(tmpl_buf)
+    tmpl_bytes = tmpl_buf.getvalue()
+
+    # 3. Verify Deep Sheet Inspector
+    insp = excel_engine.inspect_workbook(tmpl_bytes)
+    assert insp["sheetnames"] == ["ពិន្ទុ", "សង្ខេប"]
+    sh1 = insp["sheets"][0]
+    assert "A1:F1" in sh1["merged_ranges"] and "B2:C2" in sh1["merged_ranges"]
+    f_cells = [fc["cell"] for fc in sh1["formula_cells"]]
+    assert "F4" in f_cells and "F5" in f_cells
+    schema_txt = excel_engine.format_schema_for_prompt(insp)
+    assert "Merged Ranges" in schema_txt and "F4=[FORMULA:=SUM(C4:E4)]" in schema_txt
+
+    # 4. Verify Safe Workbook Writer:
+    #    - Writing to merged sub-cell "D1" & "C2" redirects to top-left ("A1", "B2") without MergedCell error
+    #    - Trying to overwrite protected formula "F4" with 999 is blocked
+    #    - Adding new row 6 clones Khmer OS Battambang font, border, alignment, AND translates formula =SUM(C6:E6)
+    #    - Direct update on row 7 auto-clones template styling & formula =SUM(C7:E7)
+    plan = {
+        "is_excel_task": True,
+        "summary_kh": "បានបំពេញពិន្ទុដារ៉ា និងបន្ថែមសិស្សថ្មី ២ នាក់",
+        "output_filename": "scores_updated.xlsx",
+        "allow_formula_overwrite": False,
+        "new_rows": [
+            {"sheet": "ពិន្ទុ", "template_row": 4, "target_row": 6, "values": {"A": "3", "B": "នីសា", "C": "88", "D": 92, "E": 85}},
+        ],
+        "updates": [
+            {"sheet": "ពិន្ទុ", "cell": "D1", "value": "តារាងពិន្ទុខែធ្នូ"},
+            {"sheet": "ពិន្ទុ", "cell": "C2", "value": "សិស្សឆ្នើម"},
+            {"sheet": "ពិន្ទុ", "cell": "C5", "value": "95"},
+            {"sheet": "ពិន្ទុ", "cell": "D5", "value": 85},
+            {"sheet": "ពិន្ទុ", "cell": "E5", "value": 90},
+            {"sheet": "ពិន្ទុ", "cell": "F4", "value": 999},  # MUST be ignored to protect formula!
+            {"sheet": "ពិន្ទុ", "cell": "A7", "value": "004"},
+            {"sheet": "ពិន្ទុ", "cell": "B7", "value": "វណ្ណា"},
+            {"sheet": "ពិន្ទុ", "cell": "C7", "value": 70},
+        ],
+    }
+    out_bytes, out_name, sum_kh = excel_engine.apply_excel_plan_safely(tmpl_bytes, plan)
+    assert out_name == "scores_updated.xlsx" and "បានការពាររូបមន្តដើម" in sum_kh
+
+    wb_out = load_workbook(io.BytesIO(out_bytes), data_only=False)
+    ws_out = wb_out["ពិន្ទុ"]
+    assert ws_out["A1"].value == "តារាងពិន្ទុខែធ្នូ"
+    assert ws_out["B2"].value == "សិស្សឆ្នើម"
+    assert ws_out["C5"].value == 95 and isinstance(ws_out["C5"].value, int)
+    assert ws_out["F4"].value == "=SUM(C4:E4)", f"Formula F4 overwritten! {ws_out['F4'].value}"
+    assert ws_out["B6"].value == "នីសា" and ws_out["C6"].value == 88
+    assert ws_out["F6"].value == "=SUM(C6:E6)"
+    assert ws_out["A7"].value == "004"  # Leading-zero ID preserved as str
+    assert ws_out["F7"].value == "=SUM(C7:E7)"
+    assert ws_out["B6"].font.name == "Khmer OS Battambang"
+    assert ws_out["B6"].border.bottom.style == "thin"
+    assert ws_out["B6"].alignment.horizontal == "center"
+    assert ws_out.column_dimensions["B"].width == 24.5
+
+    # 5. Verify Create New Excel Workbook from scratch
+    scratch_plan = {
+        "is_excel_task": True,
+        "summary_kh": "បានបង្កើតតារាងចំណាយថ្មី",
+        "output_filename": "expenses.xlsx",
+        "sheets": [{
+            "name": "ចំណាយ",
+            "title": "បញ្ជីចំណាយប្រចាំថ្ងៃ",
+            "headers": ["ល.រ", "មុខទំនិញ", "តម្លៃ"],
+            "rows": [[1, "ប៊ិច", 2000], [2, "សៀវភៅ", 5000]],
+            "formulas": [{"cell": "C5", "formula": "=SUM(C3:C4)"}],
+        }],
+    }
+    scr_bytes, scr_name, _ = excel_engine.create_new_excel_workbook(scratch_plan)
+    wb_scr = load_workbook(io.BytesIO(scr_bytes), data_only=False)
+    ws_scr = wb_scr["ចំណាយ"]
+    assert scr_name == "expenses.xlsx" and ws_scr["A1"].value == "បញ្ជីចំណាយប្រចាំថ្ងៃ"
+    assert ws_scr["C5"].value == "=SUM(C3:C4)" and ws_scr["B3"].border.top.style == "thin"
+
+    # 6. Verify all 3 TelegramBot flows (Upload `.xlsx`, Reply to `.xlsx`, & Cold-start KV Smart State + Photo/Voice/Text)
+    with tempfile.TemporaryDirectory() as tmp:
+        state_file = os.path.join(tmp, "excel_states.json")
+        bot = TelegramBot(token="fake_token")
+        bot.excel_state_store = excel_engine.ExcelFileStateStore(storage_path=state_file)
+
+        sent_msgs = []
+        sent_docs = []
+        bot.send_chat_action = lambda cid, act="typing": None
+        bot.send_message = lambda cid, txt, **kw: sent_msgs.append((cid, txt, kw))
+        bot.send_document = lambda **kw: (sent_docs.append(kw) or f"NEW_XLSX_FID_{len(sent_docs)}")
+
+        tg_files = {"UP_XLSX_1": tmpl_bytes, "PHOTO_LIST_1": b"\xff\xd8\xffFAKE_JPEG", "VOICE_1": b"OggS_FAKE"}
+        bot.get_file_bytes = lambda fid: tg_files.get(fid)
+
+        # Flow A: Upload `.xlsx` without caption -> saves Smart State & replies with schema summary
+        bot.handle_update({
+            "message": {
+                "chat": {"id": 4444},
+                "message_id": 10,
+                "document": {
+                    "file_id": "UP_XLSX_1",
+                    "file_name": "class_scores.xlsx",
+                    "mime_type": excel_engine.EXCEL_MIME_TYPE,
+                    "file_size": len(tmpl_bytes),
+                },
+            }
+        })
+        assert len(sent_msgs) == 1 and "class_scores.xlsx" in sent_msgs[0][1]
+        saved_st = bot.excel_state_store.get_state(4444)
+        assert saved_st and saved_st["telegram_file_id"] == "UP_XLSX_1"
+
+        # Flow B: Reply with a Photo to an `.xlsx` document -> Gemini Vision maps table & sendDocument returns updated `.xlsx`
+        gemini_calls = []
+
+        def _fake_excel_gemini(url, **kw):
+            gemini_calls.append((url, kw.get("json")))
+            r = MagicMock(status_code=200)
+            r.json.return_value = {
+                "candidates": [{
+                    "content": {
+                        "parts": [{
+                            "text": json.dumps({
+                                "is_excel_task": True,
+                                "summary_kh": "បានអានរូបថត និងបំពេញពិន្ទុដារ៉ា",
+                                "output_filename": "class_scores_filled.xlsx",
+                                "updates": [
+                                    {"sheet": "ពិន្ទុ", "cell": "C5", "value": 82},
+                                    {"sheet": "ពិន្ទុ", "cell": "D5", "value": 88},
+                                    {"sheet": "ពិន្ទុ", "cell": "E5", "value": 91},
+                                ],
+                            }, ensure_ascii=False)
+                        }]
+                    }
+                }]
+            }
+            return r
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake_gem_key"}, clear=False), \
+             patch("excel_engine.http_post", side_effect=_fake_excel_gemini):
+            bot.handle_update({
+                "message": {
+                    "chat": {"id": 4444},
+                    "message_id": 11,
+                    "caption": "បំពេញពិន្ទុដារ៉ាពីរូបនេះ",
+                    "photo": [{"file_id": "PHOTO_LIST_1", "width": 800, "height": 600}],
+                    "reply_to_message": {
+                        "message_id": 10,
+                        "document": {
+                            "file_id": "UP_XLSX_1",
+                            "file_name": "class_scores.xlsx",
+                            "mime_type": excel_engine.EXCEL_MIME_TYPE,
+                        },
+                    },
+                }
+            })
+
+        assert len(gemini_calls) == 1
+        assert "gemini-2.5-flash" in gemini_calls[0][0]
+        assert gemini_calls[0][1]["generationConfig"]["responseMimeType"] == "application/json"
+        parts_sent = gemini_calls[0][1]["contents"][0]["parts"]
+        assert parts_sent[0]["inline_data"]["mime_type"] == "image/jpeg"
+        assert len(sent_docs) == 1 and sent_docs[0]["filename"] == "class_scores_filled.xlsx"
+        wb_b = load_workbook(io.BytesIO(sent_docs[0]["file_bytes"]), data_only=False)
+        assert wb_b["ពិន្ទុ"]["C5"].value == 82 and wb_b["ពិន្ទុ"]["F5"].value == "=SUM(C5:E5)"
+        assert bot.excel_state_store.get_state(4444)["telegram_file_id"] == "NEW_XLSX_FID_1"
+
+        # Flow C: Cold-start new Vercel Bot instance fetches saved state from KV & processes follow-up Voice message
+        tg_files["NEW_XLSX_FID_1"] = sent_docs[0]["file_bytes"]
+        kv_state_json = json.dumps({
+            "telegram_file_id": "NEW_XLSX_FID_1",
+            "file_name": "class_scores_filled.xlsx",
+            "sheet_schema": insp,
+            "updated_at": "2026-12-06 11:05:00",
+        }, ensure_ascii=False)
+
+        cold_bot = TelegramBot(token="fake_token")
+        cold_docs = []
+        cold_msgs = []
+        cold_bot.send_chat_action = lambda cid, act="typing": None
+        cold_bot.send_message = lambda cid, txt, **kw: cold_msgs.append((cid, txt))
+        cold_bot.send_document = lambda **kw: (cold_docs.append(kw) or "NEW_XLSX_FID_2")
+        cold_bot.get_file_bytes = lambda fid: tg_files.get(fid)
+
+        def _fake_kv_get(url, **kw):
+            r = MagicMock(status_code=200)
+            if "excel_state:4444" in url:
+                r.json.return_value = {"result": kv_state_json}
+            else:
+                r.json.return_value = {"result": None}
+            return r
+
+        with patch.dict(os.environ, {
+            "GEMINI_API_KEY": "fake_gem_key",
+            "KV_REST_API_URL": "https://fake-kv.upstash.io",
+            "KV_REST_API_TOKEN": "fake_tok",
+        }, clear=False), \
+             patch("excel_engine.requests.get", side_effect=_fake_kv_get), \
+             patch("excel_engine.requests.post", return_value=MagicMock(status_code=200)), \
+             patch("excel_engine.http_post", side_effect=_fake_excel_gemini):
+            cold_bot.excel_state_store = excel_engine.ExcelFileStateStore(
+                storage_path=os.path.join(tmp, "cold_empty.json")
+            )
+            cold_bot.handle_update({
+                "message": {
+                    "chat": {"id": 4444},
+                    "message_id": 12,
+                    "voice": {"file_id": "VOICE_1", "duration": 4},
+                }
+            })
+        assert len(cold_docs) == 1
+        assert len(gemini_calls) == 2 and gemini_calls[1][1]["contents"][0]["parts"][0]["inline_data"]["mime_type"] == "audio/ogg"
+
+        # /excelclear removes session cleanly
+        cold_bot.handle_update({"message": {"chat": {"id": 4444}, "message_id": 13, "text": "/excelclear"}})
+        assert cold_bot.excel_state_store.get_state(4444) is None
+
+        # Flow D: 120-row student list -> full-row inspection + QA counting (`answer_question`) + pre-asked question on captionless upload
+        big_wb = Workbook()
+        bws = big_wb.active
+        bws.title = "សិស្ស"
+        bws.append(["ល.រ", "ឈ្មោះ", "ភេទ"])
+        for i in range(1, 121):
+            bws.append([i, f"សិស្ស_{i}", "ស្រី" if i <= 65 else "ប្រុស"])
+        big_buf = io.BytesIO()
+        big_wb.save(big_buf)
+        big_bytes = big_buf.getvalue()
+
+        big_insp = excel_engine.inspect_workbook(big_bytes)
+        assert big_insp["total_data_rows"] == 121
+        big_prompt = excel_engine.format_schema_for_prompt(big_insp)
+        assert "Row 121:" in big_prompt and "សិស្ស_120" in big_prompt
+
+        tg_files["BIG_XLSX"] = big_bytes
+        tg_files["OLD_XLS"] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1FAKE_LEGACY_XLS"
+        qa_bot = TelegramBot(token="fake_token")
+        qa_bot.excel_state_store = excel_engine.ExcelFileStateStore(storage_path=os.path.join(tmp, "qa_states.json"))
+        qa_bot.solver.memory.storage_path = os.path.join(tmp, "qa_chat_hist.json")
+        qa_bot.solver.memory._cache.clear()
+        qa_msgs = []
+        qa_docs = []
+        qa_bot.send_chat_action = lambda cid, act="typing": None
+        qa_bot.send_message = lambda cid, txt, **kw: qa_msgs.append((cid, txt, kw))
+        qa_bot.send_document = lambda **kw: (qa_docs.append(kw) or "BIG_DOC_SENT")
+        qa_bot.get_file_bytes = lambda fid: tg_files.get(fid)
+
+        # Simulate user asked a question right BEFORE forwarding the caption-less `.xlsx`
+        qa_bot.solver.memory.append_in_memory(
+            7777,
+            "ពិនិត្យមើលតើមានសិស្សក្នុងហ្នឹងប៉ុន្មាននាក់ ស្រីប៉ុន្មាន?",
+            "សូមផ្ញើឯកសារ Excel មកឱ្យខ្ញុំពិនិត្យមើល។",
+        )
+
+        def _fake_qa_gemini(url, **kw):
+            r = MagicMock(status_code=200)
+            r.json.return_value = {
+                "candidates": [{
+                    "content": {
+                        "parts": [{
+                            "text": json.dumps({
+                                "is_excel_task": True,
+                                "action": "answer_question",
+                                "answer_kh": "មានសិស្សសរុប ១២០ នាក់ ក្នុងនោះសិស្សស្រី ៦៥ នាក់ និងប្រុស ៥៥ នាក់។",
+                            }, ensure_ascii=False)
+                        }]
+                    }
+                }]
+            }
+            return r
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake_gem_key"}, clear=False), \
+             patch("excel_engine.http_post", side_effect=_fake_qa_gemini):
+            qa_bot.handle_update({
+                "message": {
+                    "chat": {"id": 7777},
+                    "message_id": 20,
+                    "document": {
+                        "file_id": "BIG_XLSX",
+                        "file_name": "students_120.xlsx",
+                        "mime_type": excel_engine.EXCEL_MIME_TYPE,
+                        "file_size": len(big_bytes),
+                    },
+                }
+            })
+        assert len(qa_docs) == 0, "QA question MUST reply with text, NOT re-send unchanged xlsx!"
+        assert len(qa_msgs) == 1 and "students_120.xlsx" in qa_msgs[0][1] and "១២០ នាក់" in qa_msgs[0][1], qa_msgs
+
+        # Follow-up short query "ស្រីប៉ុន្មាននាក់?" using Priority 3 (`last_excel_file_id`)
+        qa_msgs.clear()
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake_gem_key"}, clear=False), \
+             patch("excel_engine.http_post", side_effect=_fake_qa_gemini):
+            qa_bot.handle_update({"message": {"chat": {"id": 7777}, "message_id": 21, "text": "ស្រីប៉ុន្មាននាក់?"}})
+        assert len(qa_msgs) == 1 and "៦៥ នាក់" in qa_msgs[0][1]
+
+        # Reply "នេះ" to an Excel document (Priority 2)
+        qa_msgs.clear()
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake_gem_key"}, clear=False), \
+             patch("excel_engine.http_post", side_effect=_fake_qa_gemini):
+            qa_bot.handle_update({
+                "message": {
+                    "chat": {"id": 7777},
+                    "message_id": 22,
+                    "text": "នេះ",
+                    "reply_to_message": {
+                        "message_id": 20,
+                        "document": {
+                            "file_id": "BIG_XLSX",
+                            "file_name": "students_120.xlsx",
+                            "mime_type": excel_engine.EXCEL_MIME_TYPE,
+                        },
+                    },
+                }
+            })
+        assert len(qa_msgs) == 1 and "១២០ នាក់" in qa_msgs[0][1]
+
+        # Legacy `.xls` binary magic gives clear guidance instead of crashing
+        qa_msgs.clear()
+        qa_bot.handle_update({
+            "message": {
+                "chat": {"id": 7777},
+                "message_id": 23,
+                "document": {"file_id": "OLD_XLS", "file_name": "legacy.xls", "file_size": 100},
+            }
+        })
+        assert len(qa_msgs) == 1 and ".xlsx" in qa_msgs[0][1]
+
+    print("✓ Smart Excel Auto-Fill Engine (openpyxl, Deep Inspector, Safe Merged/Formula Writer, Photo/Voice/Text) passed.")
+
+
 if __name__ == "__main__":
     print("========================================")
     print("🧪 Running Verification Tests")
@@ -4225,6 +4610,7 @@ if __name__ == "__main__":
     test_fullstack_ultra_fast_optimization()
     test_complete_upgrade_suite()
     test_voice_cloning_tts()
+    test_excel_automation_engine()
     print("========================================")
     print("🎉 ALL TESTS PASSED SUCCESSFULLY!")
     print("========================================")

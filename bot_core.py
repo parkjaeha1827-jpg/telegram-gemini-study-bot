@@ -73,7 +73,25 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "build_essay_prompt": ("prompts.khmer_essay", "build_essay_prompt"),
     "is_essay_output": ("prompts.khmer_essay", "is_essay_output"),
     "build_health_analysis_prompt": ("health_service", "build_health_analysis_prompt"),
+    "ExcelFileStateStore": ("excel_engine", "ExcelFileStateStore"),
+    "EXCEL_MIME_TYPE": ("excel_engine", "EXCEL_MIME_TYPE"),
+    "MAX_EXCEL_FILE_BYTES": ("excel_engine", "MAX_EXCEL_FILE_BYTES"),
+    "is_excel_document": ("excel_engine", "is_excel_document"),
+    "is_legacy_xls_bytes": ("excel_engine", "is_legacy_xls_bytes"),
+    "is_clear_excel_intent": ("excel_engine", "is_clear_excel_intent"),
+    "is_create_excel_intent": ("excel_engine", "is_create_excel_intent"),
+    "has_excel_update_hint": ("excel_engine", "has_excel_update_hint"),
+    "inspect_workbook": ("excel_engine", "inspect_workbook"),
+    "summarize_schema_for_user": ("excel_engine", "summarize_schema_for_user"),
+    "plan_excel_updates_with_gemini": ("excel_engine", "plan_excel_updates_with_gemini"),
+    "apply_excel_plan_safely": ("excel_engine", "apply_excel_plan_safely"),
+    "create_new_excel_workbook": ("excel_engine", "create_new_excel_workbook"),
 }
+
+_FAST_EXCEL_PREFILTER_RE = re.compile(
+    r'(?:^/excel\b|^/excelclear\b|^/exceldone\b|^/xlsx\b|excel|\.xlsx|\.xls|\bxlsx\b|spreadsheet|workbook)',
+    re.IGNORECASE,
+)
 
 # Zero-import fast prefilters so casual chat skips loading domain modules on cold start
 _FAST_IMG_HINT_RE = re.compile(
@@ -180,6 +198,7 @@ class TelegramBot:
         self._autochat_store = None
         self._essay_pref_store = None
         self._voice_clone_store = None
+        self._excel_state_store = None
 
     @property
     def solver(self):
@@ -244,6 +263,449 @@ class TelegramBot:
     @voice_clone_store.setter
     def voice_clone_store(self, value: Any) -> None:
         self._voice_clone_store = value
+
+    @property
+    def excel_state_store(self):
+        if self._excel_state_store is None:
+            self._excel_state_store = _lazy("ExcelFileStateStore")()
+        return self._excel_state_store
+
+    @excel_state_store.setter
+    def excel_state_store(self, value: Any) -> None:
+        self._excel_state_store = value
+
+    def _has_excel_state_source(self) -> bool:
+        if self._excel_state_store is not None:
+            return True
+        state_file = "/tmp/excel_states.json" if os.name != "nt" else os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "excel_states.json"
+        )
+        if os.path.exists(state_file):
+            return True
+        if os.environ.get("KV_REST_API_URL") or os.environ.get("UPSTASH_REDIS_REST_URL"):
+            return True
+        if os.environ.get("FIREBASE_PROJECT_ID") or os.environ.get("FIRESTORE_PROJECT_ID"):
+            return True
+        return False
+
+    def _download_excel_bytes_smart(self, chat_id: int, file_id: str) -> Optional[bytes]:
+        if not file_id:
+            return None
+        cached = self.excel_state_store.get_tmp_cache(chat_id, file_id)
+        if cached:
+            return cached
+        raw = self.get_file_bytes(file_id)
+        if raw:
+            self.excel_state_store.save_tmp_cache(chat_id, file_id, raw)
+        return raw
+
+    def _safe_get_chat_history(self, chat_id: int) -> List[Dict[str, Any]]:
+        try:
+            mem = getattr(self.solver, "memory", None)
+            if mem and hasattr(mem, "get_history"):
+                return mem.get_history(chat_id)
+        except Exception:
+            pass
+        return []
+
+    def _record_excel_memory_turn(self, chat_id: int, user_note: str, bot_note: str) -> None:
+        try:
+            if hasattr(self.solver, "_record_turn_nonblocking"):
+                self.solver._record_turn_nonblocking(chat_id, user_note, bot_note, defer_persist=True)
+            if hasattr(self.solver, "persist_turn_sync") and not is_requests_mocked():
+                self.solver.persist_turn_sync(chat_id)
+        except Exception as e:
+            print(f"[Excel Memory Record Warning] {e}")
+
+    def _recover_excel_state_from_chat_memory(self, chat_id: int) -> Optional[Dict[str, Any]]:
+        """Backup recovery of `last_excel_file_id` & `last_excel_filename` from ChatMemory turns."""
+        hist = self._safe_get_chat_history(chat_id)
+        for turn in reversed(hist):
+            parts = turn.get("parts") or []
+            for p in parts:
+                if not isinstance(p, dict):
+                    continue
+                txt = str(p.get("text") or "")
+                m = re.search(r"\[ឯកសារ Excel:\s*([^|\]]+?)\s*\|\s*last_excel_file_id=([^\]]+)\]", txt)
+                if m:
+                    fname = m.group(1).strip()
+                    fid = m.group(2).strip()
+                    if fid:
+                        return {
+                            "telegram_file_id": fid,
+                            "last_excel_file_id": fid,
+                            "file_name": fname,
+                            "last_excel_filename": fname,
+                            "sheet_schema": {},
+                        }
+        return None
+
+    @staticmethod
+    def _extract_last_unanswered_question(history: List[Dict[str, Any]]) -> str:
+        """Extracts the most recent real user question sent just before a caption-less `.xlsx` upload."""
+        for turn in reversed(history[-4:]):
+            if turn.get("role") != "user":
+                continue
+            parts = turn.get("parts") or []
+            txt = " ".join(str(p.get("text", "")).strip() for p in parts if isinstance(p, dict)).strip()
+            if not txt or txt.startswith("[ឯកសារ Excel:") or txt.startswith("/"):
+                continue
+            if re.search(
+                r"(?:\?|ប៉ុន្មាន|ស្រី|ប្រុស|សិស្ស|តារាង|ឯកសារ|ពិនិត្យ|មើល|រាប់|បញ្ចូល|បំពេញ|មិច|ម៉េច|excel|sheet|count|how\s+many|check|fill)",
+                txt,
+                re.IGNORECASE,
+            ):
+                return txt
+            break
+        return ""
+
+    def _send_and_save_excel_result(
+        self,
+        chat_id: int,
+        message_id: Any,
+        out_bytes: bytes,
+        out_filename: str,
+        summary_kh: str,
+        user_note: str = "",
+    ) -> None:
+        caption_txt = (
+            f"📊 <b>{html.escape(summary_kh)}</b>\n"
+            f"📁 <code>{html.escape(out_filename)}</code>\n\n"
+            f"💡 <i>អ្នកអាចសួរព័ត៌មាន ឬផ្ញើទិន្នន័យ (អក្សរ សម្លេង រូបថត) បន្តកែឯកសារនេះទៀតបាន ឬវាយ /excelclear ពេលរួចរាល់។</i>"
+        )
+        new_fid = self.send_document(
+            chat_id=chat_id,
+            file_bytes=out_bytes,
+            filename=out_filename,
+            mime_type=_lazy("EXCEL_MIME_TYPE"),
+            caption=caption_txt[:1024],
+            reply_to_message_id=message_id,
+            parse_mode="HTML",
+        )
+        if not new_fid:
+            self.send_message(
+                chat_id,
+                "❌ មិនអាចផ្ញើឯកសារ Excel ត្រឡប់មកវិញបានទេ។ សូមសាកល្បងម្ដងទៀត។",
+                reply_to_message_id=message_id,
+            )
+            return
+        try:
+            new_schema = _lazy("inspect_workbook")(out_bytes)
+        except Exception:
+            new_schema = {}
+        if new_fid != "ok":
+            self.excel_state_store.save_state(
+                chat_id=chat_id,
+                telegram_file_id=new_fid,
+                file_name=out_filename,
+                sheet_schema=new_schema,
+            )
+            self.excel_state_store.save_tmp_cache(chat_id, new_fid, out_bytes)
+            self._record_excel_memory_turn(
+                chat_id,
+                user_note or f"[ឯកសារ Excel: {out_filename} | last_excel_file_id={new_fid}]",
+                summary_kh,
+            )
+
+    def _execute_excel_plan_and_respond(
+        self,
+        chat_id: int,
+        message_id: Any,
+        plan: Dict[str, Any],
+        excel_bytes: Optional[bytes],
+        inspection: Optional[Dict[str, Any]],
+        target_fname: str,
+        user_prompt: str,
+        prefix_message: str = "",
+    ) -> None:
+        action = str(plan.get("action") or "").strip().lower()
+        has_edits = bool((plan.get("updates") or []) or (plan.get("formulas") or []) or (plan.get("new_rows") or []))
+        answer_kh = _clean_text(str(plan.get("answer_kh") or "").strip())
+
+        if (action == "answer_question" or not has_edits) and answer_kh and excel_bytes is not None:
+            full_reply = f"{prefix_message}\n\n{answer_kh}" if prefix_message else answer_kh
+            self.send_message(chat_id, full_reply, reply_to_message_id=message_id, parse_mode="HTML" if prefix_message else None)
+            self._record_excel_memory_turn(chat_id, user_prompt or "[សួរព័ត៌មាន Excel]", answer_kh)
+            return
+
+        if prefix_message:
+            self.send_message(chat_id, prefix_message, reply_to_message_id=message_id, parse_mode="HTML")
+
+        if excel_bytes is not None and inspection is not None:
+            out_bytes, out_name, summary_kh = _lazy("apply_excel_plan_safely")(
+                excel_bytes, plan, fallback_filename=target_fname
+            )
+        else:
+            out_bytes, out_name, summary_kh = _lazy("create_new_excel_workbook")(
+                plan, fallback_filename="spreadsheet.xlsx"
+            )
+        self._send_and_save_excel_result(chat_id, message_id, out_bytes, out_name, summary_kh, user_note=user_prompt)
+
+    def _try_handle_excel_workflow(
+        self,
+        chat_id: int,
+        message_id: Any,
+        text: str,
+        caption: str,
+        document: Any,
+        reply_to_msg: Dict[str, Any],
+        photo: Any,
+        voice: Any,
+        audio: Any,
+    ) -> bool:
+        """
+        Handles Excel (.xlsx) workflows across all 3 priority file sources & all 3 input modalities:
+        Priority 1: Document attached to current message (`message.get("document")`).
+        Priority 2: Document attached to replied message (`reply_to_message.get("document")`).
+        Priority 3: Persisted `last_excel_file_id` from KV/Firestore/ChatMemory across Vercel requests.
+        Supports both Question Answering (`answer_question`) & Multimodal Editing (`edit_excel`/`create_excel`).
+        """
+        user_prompt = (caption or text or "").strip()
+
+        # Quick zero-import exit when no Excel signal or state exists
+        replied_doc = (reply_to_msg or {}).get("document") if isinstance(reply_to_msg, dict) else None
+        is_doc_excel = bool(document and _lazy("is_excel_document")(document))
+        is_reply_excel = bool(replied_doc and _lazy("is_excel_document")(replied_doc))
+        has_fast_kw = bool(user_prompt and _FAST_EXCEL_PREFILTER_RE.search(user_prompt))
+
+        if not is_doc_excel and not is_reply_excel and not has_fast_kw:
+            if not self._has_excel_state_source():
+                return False
+
+        if user_prompt and _lazy("is_clear_excel_intent")(user_prompt):
+            self.excel_state_store.clear_state(chat_id)
+            self.send_message(
+                chat_id,
+                "✅ បានបិទ និងសម្អាត Session ការងារ Excel រួចរាល់ហើយ! ពេលនេះអ្នកអាចសួរមេរៀន ឬជជែកធម្មតាបាន។",
+                reply_to_message_id=message_id,
+            )
+            return True
+
+        recent_hist = self._safe_get_chat_history(chat_id)
+
+        # Priority 1: User just uploaded or forwarded an `.xlsx` / `.xls` document
+        if is_doc_excel:
+            fid = str(document.get("file_id") or "").strip()
+            fname = str(document.get("file_name") or "workbook.xlsx").strip()
+            fsize = int(document.get("file_size") or 0)
+            if fsize > _lazy("MAX_EXCEL_FILE_BYTES"):
+                self.send_message(
+                    chat_id,
+                    "⚠️ ឯកសារ Excel នេះធំលើស 15MB ហើយ! សូមផ្ញើឯកសារតូចជាង 15MB។",
+                    reply_to_message_id=message_id,
+                )
+                return True
+
+            self.send_chat_action(chat_id, "typing")
+            excel_bytes = self._download_excel_bytes_smart(chat_id, fid)
+            if not excel_bytes:
+                self.send_message(
+                    chat_id,
+                    "❌ មិនអាចទាញយកឯកសារ Excel ពី Telegram Server បានទេ។ សូមព្យាយាមផ្ញើម្ដងទៀត។",
+                    reply_to_message_id=message_id,
+                )
+                return True
+
+            if _lazy("is_legacy_xls_bytes")(excel_bytes):
+                self.send_message(
+                    chat_id,
+                    "⚠️ ឯកសារនេះជាទម្រង់ Excel ចាស់ (.xls)។ សូម Save As ជា <code>.xlsx</code> (Excel Workbook) រួចផ្ញើចូលម្ដងទៀត ដើម្បីឱ្យខ្ញុំអាន និងបំពេញដោយរក្សាទ្រង់ទ្រាយដើម ១០០%!",
+                    reply_to_message_id=message_id,
+                    parse_mode="HTML",
+                )
+                return True
+
+            try:
+                inspection = _lazy("inspect_workbook")(excel_bytes)
+            except Exception as e:
+                self.send_message(
+                    chat_id,
+                    f"⚠️ មិនអាចអានរចនាសម្ព័ន្ធឯកសារ `.xlsx` នេះបានទេ៖ {e}",
+                    reply_to_message_id=message_id,
+                )
+                return True
+
+            self.excel_state_store.save_state(
+                chat_id=chat_id,
+                telegram_file_id=fid,
+                file_name=fname,
+                sheet_schema=inspection,
+            )
+
+            if not caption:
+                summary_msg = _lazy("summarize_schema_for_user")(inspection, fname)
+                last_q = self._extract_last_unanswered_question(recent_hist)
+                self._record_excel_memory_turn(
+                    chat_id,
+                    f"[ឯកសារ Excel: {fname} | last_excel_file_id={fid}]",
+                    summary_msg,
+                )
+                if last_q:
+                    ok, plan, _ = _lazy("plan_excel_updates_with_gemini")(
+                        user_text=last_q,
+                        template_inspection=inspection,
+                        template_filename=fname,
+                        explicit_excel_context=True,
+                        api_key=getattr(self.solver, "api_key", None) or None,
+                        recent_chat_history=recent_hist,
+                    )
+                    if ok and plan and plan.get("is_excel_task", True):
+                        self._execute_excel_plan_and_respond(
+                            chat_id=chat_id,
+                            message_id=message_id,
+                            plan=plan,
+                            excel_bytes=excel_bytes,
+                            inspection=inspection,
+                            target_fname=fname,
+                            user_prompt=last_q,
+                            prefix_message=summary_msg,
+                        )
+                        return True
+                self.send_message(chat_id, summary_msg, reply_to_message_id=message_id, parse_mode="HTML")
+                return True
+
+            ok, plan, err_msg = _lazy("plan_excel_updates_with_gemini")(
+                user_text=caption,
+                template_inspection=inspection,
+                template_filename=fname,
+                explicit_excel_context=True,
+                api_key=getattr(self.solver, "api_key", None) or None,
+                recent_chat_history=recent_hist,
+            )
+            if not ok or not plan:
+                self.send_message(chat_id, err_msg or "⚠️ មិនអាចវិភាគសំណើ Excel បានទេ។", reply_to_message_id=message_id)
+                return True
+
+            self._record_excel_memory_turn(
+                chat_id,
+                f"[ឯកសារ Excel: {fname} | last_excel_file_id={fid}] {caption}",
+                plan.get("answer_kh") or plan.get("summary_kh") or "OK",
+            )
+            self._execute_excel_plan_and_respond(
+                chat_id=chat_id,
+                message_id=message_id,
+                plan=plan,
+                excel_bytes=excel_bytes,
+                inspection=inspection,
+                target_fname=fname,
+                user_prompt=caption,
+            )
+            return True
+
+        # Priority 2 (reply_to_message.document) & Priority 3 (`last_excel_file_id` from persistent state/ChatMemory)
+        active_state = None
+        if not is_reply_excel:
+            active_state = self.excel_state_store.get_state(chat_id)
+            if active_state is None:
+                active_state = self._recover_excel_state_from_chat_memory(chat_id)
+        wants_create = bool(user_prompt and _lazy("is_create_excel_intent")(user_prompt))
+
+        if not is_reply_excel and active_state is None and not wants_create:
+            return False
+
+        # Guard: if active_state exists from earlier, never hijack explicit math homework / weather / health / essay / video
+        if not is_reply_excel and not has_fast_kw and not wants_create and active_state is not None:
+            if user_prompt and re.search(
+                r'(?:^\s*/health\b|ដោះស្រាយលំហាត់|វិញ្ញាសា|តែងសេចក្តី|តែងសេចក្ដី|អាកាសធាតុ|មេឃភ្លៀង|បង្កើតរូបភាព|បង្កើតវីដេអូ|សរសេរកូដ)',
+                user_prompt,
+                re.IGNORECASE,
+            ):
+                return False
+
+        target_fid = ""
+        target_fname = "workbook.xlsx"
+        excel_bytes = None
+        inspection = None
+
+        if is_reply_excel:
+            target_fid = str(replied_doc.get("file_id") or "").strip()
+            target_fname = str(replied_doc.get("file_name") or "workbook.xlsx").strip()
+            excel_bytes = self._download_excel_bytes_smart(chat_id, target_fid)
+            if not excel_bytes:
+                self.send_message(
+                    chat_id,
+                    "❌ មិនអាចទាញយកឯកសារ Excel ដែលអ្នក Reply បានទេ។ សូមសាកផ្ញើឯកសារម្ដងទៀត។",
+                    reply_to_message_id=message_id,
+                )
+                return True
+            if _lazy("is_legacy_xls_bytes")(excel_bytes):
+                self.send_message(
+                    chat_id,
+                    "⚠️ ឯកសារនេះជាទម្រង់ Excel ចាស់ (.xls)។ សូម Save As ជា <code>.xlsx</code> រួចផ្ញើចូលម្ដងទៀត!",
+                    reply_to_message_id=message_id,
+                    parse_mode="HTML",
+                )
+                return True
+            try:
+                inspection = _lazy("inspect_workbook")(excel_bytes)
+            except Exception as e:
+                self.send_message(chat_id, f"⚠️ មិនអាចអាន Excel បានទេ៖ {e}", reply_to_message_id=message_id)
+                return True
+            self.excel_state_store.save_state(chat_id, target_fid, target_fname, inspection)
+        elif active_state is not None and (not wants_create or not re.search(r'(?:ថ្មី|ពីទទេ|\bnew\b)', user_prompt, re.IGNORECASE)):
+            target_fid = active_state.get("last_excel_file_id") or active_state["telegram_file_id"]
+            target_fname = active_state.get("last_excel_filename") or active_state["file_name"]
+            excel_bytes = self._download_excel_bytes_smart(chat_id, target_fid)
+            if excel_bytes:
+                try:
+                    inspection = _lazy("inspect_workbook")(excel_bytes)
+                except Exception:
+                    inspection = active_state.get("sheet_schema") or None
+            else:
+                if not has_fast_kw:
+                    return False
+                self.send_message(
+                    chat_id,
+                    "⚠️ មិនអាចទាញយកឯកសារ Excel ចាស់ពី Telegram បានទេ។ សូមផ្ញើឯកសារ `.xlsx` ម្ដងទៀត។",
+                    reply_to_message_id=message_id,
+                )
+                return True
+
+        img_bytes = None
+        aud_bytes = None
+        aud_mime = "audio/ogg"
+        if photo:
+            img_fid = photo[-1].get("file_id", "")
+            img_bytes = self.get_file_bytes(img_fid)
+        elif voice or audio:
+            m_obj = voice or audio
+            aud_mime = "audio/ogg" if voice else "audio/mp3"
+            aud_bytes = self.get_file_bytes(m_obj.get("file_id", ""))
+
+        explicit_ctx = bool(is_reply_excel or wants_create or (user_prompt and _lazy("has_excel_update_hint")(user_prompt)))
+
+        self.send_chat_action(chat_id, "typing")
+        ok, plan, err_msg = _lazy("plan_excel_updates_with_gemini")(
+            user_text=user_prompt,
+            template_inspection=inspection,
+            template_filename=target_fname,
+            image_bytes=img_bytes,
+            image_mime_type="image/jpeg",
+            audio_bytes=aud_bytes,
+            audio_mime_type=aud_mime,
+            explicit_excel_context=explicit_ctx,
+            api_key=getattr(self.solver, "api_key", None) or None,
+            recent_chat_history=recent_hist,
+        )
+        if not ok or not plan:
+            if explicit_ctx:
+                self.send_message(chat_id, err_msg or "⚠️ មិនអាចដំណើរការ Excel បានទេ។", reply_to_message_id=message_id)
+                return True
+            return False
+
+        if not bool(plan.get("is_excel_task", True)) and not explicit_ctx:
+            return False
+
+        self._execute_excel_plan_and_respond(
+            chat_id=chat_id,
+            message_id=message_id,
+            plan=plan,
+            excel_bytes=excel_bytes,
+            inspection=inspection,
+            target_fname=target_fname,
+            user_prompt=user_prompt,
+        )
+        return True
 
     def _send_chat_action_sync(self, chat_id: int, action: str = "typing") -> None:
         """Synchronously sends Telegram chat action over Keep-Alive session (used in parallel IO pool)."""
@@ -2648,7 +3110,7 @@ class TelegramBot:
             self._handle_callback_query(callback_query)
             return
 
-        message = update.get("message") or update.get("edited_message")
+        message = update.get("message") or update.get("edited_message") or update.get("channel_post")
         if not message:
             return
 
@@ -2829,6 +3291,41 @@ class TelegramBot:
                     )
                     return
 
+            if lower_cmd.startswith(("/excelclear", "/exceldone")):
+                self.excel_state_store.clear_state(chat_id)
+                self.send_message(
+                    chat_id,
+                    "✅ បានបិទ និងសម្អាត Session ការងារ Excel រួចរាល់ហើយ! ពេលនេះអ្នកអាចសួរមេរៀន ឬជជែកធម្មតាបាន។",
+                    reply_to_message_id=message_id,
+                )
+                return
+            if lower_cmd.startswith(("/excel", "/xlsx")):
+                arg_txt = text.split(None, 1)[1].strip() if len(text.split(None, 1)) > 1 else ""
+                if not arg_txt and not (reply_to_msg or {}).get("document"):
+                    self.send_message(
+                        chat_id,
+                        "📊 <b>មុខងារបំពេញ និងបង្កើតឯកសារ Excel ស្វ័យប្រវត្តិ</b>\n\n"
+                        "• ផ្ញើឯកសារ <code>.xlsx</code> ចូលមក Bot (មាន ឬគ្មាន Caption)\n"
+                        "• ផ្ញើ <b>អក្សរ</b>, <b>សារសម្លេង</b> ឬ <b>រូបថត</b> ដើម្បីបំពេញទិន្នន័យចូលតារាង\n"
+                        "• ឬសរសេរ <code>/excel បង្កើតតារាងពិន្ទុសិស្ស...</code> ដើម្បីបង្កើតឯកសារថ្មី\n"
+                        "• វាយ <code>/excelclear</code> ដើម្បីបញ្ចប់ Session Excel",
+                        reply_to_message_id=message_id,
+                        parse_mode="HTML",
+                    )
+                    return
+                if self._try_handle_excel_workflow(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=arg_txt or text,
+                    caption="",
+                    document=None,
+                    reply_to_msg=reply_to_msg,
+                    photo=photo,
+                    voice=voice,
+                    audio=audio,
+                ):
+                    return
+
             self._handle_command(chat_id, message_id, text)
             return
 
@@ -2856,6 +3353,20 @@ class TelegramBot:
                 matched_url, platform_code = video_detection
                 self._handle_video_download(chat_id, message_id, matched_url, platform_code)
                 return
+
+        # Handle Smart Excel (.xlsx) Auto-Fill / Generator (Text, Voice, Photo, Reply, & Document)
+        if self._try_handle_excel_workflow(
+            chat_id=chat_id,
+            message_id=message_id,
+            text=text,
+            caption=caption,
+            document=document,
+            reply_to_msg=reply_to_msg,
+            photo=photo,
+            voice=voice,
+            audio=audio,
+        ):
+            return
 
         # Handle Uploaded Code Document (Fix/Edit/Preview Code Files)
         if document:
