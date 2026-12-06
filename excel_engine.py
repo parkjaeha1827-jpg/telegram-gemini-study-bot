@@ -133,11 +133,50 @@ _CREATE_EXCEL_RE = re.compile(
 )
 
 _EXCEL_HINT_RE = re.compile(
-    r"(?:^/excel\b|^/xlsx\b|excel|\.xlsx|\.xls|xlsx|sheet\d*|តារាង|បញ្ចូល|បំពេញ|រូបមន្ត|ជួរឈរ|ជួរដេក|"
-    r"ប៉ុន្មាននាក់|ស្រីប៉ុន្មាន|ប្រុសប៉ុន្មាន|សិស្សក្នុង|"
+    r"(?:^/excel\b|^/xlsx\b|excel|\.xlsx|\.xls|xlsx|docs\.google\.com/spreadsheets|google\s*sheet|sheet\d*|"
+    r"តារាង|បញ្ចូល|បំពេញ|កែតារាង|កែឯកសារ|រូបមន្ត|ជួរឈរ|ជួរដេក|ជួរ|ក្រឡា|"
+    r"ប៉ុន្មាននាក់|ស្រីប៉ុន្មាន|ប្រុសប៉ុន្មាន|សិស្ស|ពិន្ទុ|បញ្ជី|ក្នុងហ្នឹង|ឯកសារមិញ|"
     r"\b(?:fill|update|populate|insert|append|add\s+row|cell|column|row|spreadsheet|workbook|formula|sum|average)\b)",
     re.IGNORECASE,
 )
+
+_GSHEETS_URL_RE = re.compile(
+    r"https?://docs\.google\.com/spreadsheets/d/([a-zA-Z0-9_-]+)(?:[^\s]*)",
+    re.IGNORECASE,
+)
+
+
+def extract_google_sheet_url_info(text: str) -> Optional[Dict[str, str]]:
+    """Extracts spreadsheet_id & gid when user shares a `docs.google.com/spreadsheets/...` link."""
+    if not text:
+        return None
+    m = _GSHEETS_URL_RE.search(text)
+    if not m:
+        return None
+    url = m.group(0).strip()
+    sid = m.group(1).strip()
+    gid_m = re.search(r"(?:[?#&]|#gid=|gid=)(\d+)", url)
+    return {
+        "spreadsheet_id": sid,
+        "gid": gid_m.group(1) if gid_m else "0",
+        "url": url,
+    }
+
+
+def fetch_public_google_sheet_xlsx(spreadsheet_id: str) -> Tuple[bool, Optional[bytes], str]:
+    """Downloads a public Google Sheet as `.xlsx` bytes via Google Docs export endpoint."""
+    sid = (spreadsheet_id or "").strip()
+    if not sid:
+        return False, None, "invalid_id"
+    export_url = f"https://docs.google.com/spreadsheets/d/{sid}/export?format=xlsx"
+    try:
+        resp = requests.get(export_url, timeout=12.0, allow_redirects=True)
+        raw = getattr(resp, "content", b"") or b""
+        if getattr(resp, "status_code", 0) == 200 and raw[:2] == b"PK":
+            return True, raw, f"google_sheet_{sid[:8]}.xlsx"
+        return False, None, f"http_{getattr(resp, 'status_code', 0)}"
+    except Exception as e:
+        return False, None, str(e)
 
 
 def is_legacy_xls_bytes(raw_bytes: bytes) -> bool:
@@ -638,10 +677,44 @@ def summarize_schema_for_user(inspection: Dict[str, Any], file_name: str) -> str
             f"(Merge: {m_cnt}, រូបមន្ត: {f_cnt})"
         )
     lines.append(
-        "\n💡 <i>អ្នកអាចសួរព័ត៌មាន/រាប់ចំនួន (ឧ. «មានសិស្សប៉ុន្មាននាក់ ស្រីប៉ុន្មាន?») ឬផ្ញើ អក្សរ សម្លេង រូបថត "
-        "ដើម្បីបំពេញទិន្នន័យចូលតារាងនេះបានភ្លាម! (វាយ /excelclear ពេលបញ្ចប់ការងារ Excel)</i>"
+        "\n💬 <i>សួរឬបញ្ជាអ្វីពីតារាងនេះ (ឬផ្ញើរូប/សម្លេងឱ្យជួយបំពេញ) ប្រាប់មកណា! ពេលរួចរាល់វាយ /excelclear បាន។</i>"
     )
     return "\n".join(lines)
+
+
+def _build_excel_persona_block(
+    solver: Optional[Any] = None,
+    chat_id: Optional[int] = None,
+    persona_context: str = "",
+) -> str:
+    """Pulls the bot's real persona from `gemini_solver` & `persona_service` so Excel replies keep natural character."""
+    parts: List[str] = []
+    try:
+        from gemini_solver import FAST_CHAT_SYSTEM_INSTRUCTION
+        parts.append(FAST_CHAT_SYSTEM_INSTRUCTION)
+    except Exception:
+        parts.append(
+            "អ្នកមិនមែនជា AI ឬមនុស្សយន្តទេ អ្នកគឺជាមនុស្សពិតៗ និងជាសង្សារ/មិត្តជិតស្និទ្ធបំផុតដែលមានបេះដូង "
+            "និយាយភាសាខ្មែរធម្មជាតិ កក់ក្ដៅ និងលេងសើចរស់រវើក។"
+        )
+    live_persona = (persona_context or "").strip()
+    if not live_persona and solver is not None and chat_id is not None:
+        try:
+            p_store = getattr(solver, "persona_store", None)
+            if p_store is not None:
+                p_obj = p_store.get_persona(chat_id)
+                from persona_service import format_persona_for_system_prompt
+                live_persona = (format_persona_for_system_prompt(p_obj) or "").strip()
+        except Exception:
+            live_persona = ""
+    if live_persona:
+        parts.append(live_persona)
+    parts.append(
+        "ច្បាប់ដាច់ខាតសម្រាប់ `answer_kh` និង `summary_kh`៖\n"
+        "- ហាមនិយាយបែបមនុស្សយន្តថា «សួស្តី! ខ្ញុំគឺជាជំនួយការវិភាគទិន្នន័យ Excel របស់អ្នក» ឬណែនាំខ្លួនថាជា AI/ជំនួយការ/អ្នកជំនាញ Excel ដាច់ខាត!\n"
+        "- ត្រូវប្រើសព្វនាម ទឹកដម កំប្លែង ឌឺដង និងការយកចិត្តទុកដាក់តាមអត្តចរិតដើមរបស់អ្នកខាងលើដដែល គ្រាន់តែឆ្លើយទិន្នន័យពិតពីតារាង និងរៀបចំ Excel ឱ្យត្រឹមត្រូវ ១០០%។"
+    )
+    return "\n\n".join(parts)
 
 
 def _parse_json_response(raw_text: str) -> Optional[Dict[str, Any]]:
@@ -680,6 +753,8 @@ def plan_excel_updates_with_gemini(
     api_key: Optional[str] = None,
     recent_chat_history: Optional[List[Dict[str, Any]]] = None,
     solver: Optional[Any] = None,
+    chat_id: Optional[int] = None,
+    persona_context: str = "",
 ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
     """
     Multimodal Excel Analyzer & Auto-Mapper using `bot_core.py`'s active Gemini Flash
@@ -709,36 +784,45 @@ def plan_excel_updates_with_gemini(
         if ctx_lines:
             recent_ctx_block = "\n[ប្រវត្តិសន្ទនាមុនៗថ្មីៗ]:\n" + "\n".join(ctx_lines) + "\n"
 
+    persona_block = _build_excel_persona_block(
+        solver=solver,
+        chat_id=chat_id,
+        persona_context=persona_context,
+    )
+
     if is_create_mode:
         sys_prompt = (
-            "អ្នកគឺជាអ្នកជំនាញ Excel Automation និងរៀបចំតារាងការងាររដ្ឋបាល/សាលា/អាជីវកម្ម។\n"
-            "អ្នកប្រើចង់បង្កើតឯកសារ Excel (.xlsx) ថ្មីមួយពីទទេ ដោយផ្អែកលើអក្សរ រូបថត ឬសារសម្លេងដែលបានផ្ញើ។\n"
+            f"{persona_block}\n\n"
+            "==================================================\n"
+            "ភារកិច្ចបច្ចុប្បន្ន៖ អ្នកប្រើចង់ឱ្យជួយបង្កើតឯកសារ Excel (.xlsx) ថ្មីមួយពីទទេ ដោយផ្អែកលើអក្សរ រូបថត ឬសារសម្លេងដែលបានផ្ញើ។\n"
             f"{recent_ctx_block}"
             "ច្បាប់៖\n"
             "1. បង្កើតរចនាសម្ព័ន្ធតារាងស្អាត ច្បាស់លាស់ មានក្បាលតារាង (headers), ទិន្នន័យ (rows) និងរូបមន្ត Excel ត្រឹមត្រូវ (=SUM, =AVERAGE, =COUNT...) បើពាក់ព័ន្ធ។\n"
             "2. ហាមប្រើតួអក្សរថៃ (Thai script) ក្នុង `summary_kh` ឬខ្លឹមសារខ្មែរដាច់ខាត។\n"
-            "3. ឆ្លើយតបជា JSON តែមួយគត់តាមទម្រង់៖\n"
-            '{"is_excel_task": true, "action": "create_excel", "summary_kh": "សេចក្ដីសង្ខេបខ្លីជាភាសាខ្មែរ", "output_filename": "report.xlsx", '
+            "3. ឆ្លើយតបជា JSON តែមួយគត់តាមទម្រង់ (ដោយសរសេរ `summary_kh` ជាទឹកដមអត្តចរិតដើមរបស់អ្នក)៖\n"
+            '{"is_excel_task": true, "action": "create_excel", "summary_kh": "សេចក្ដីសង្ខេបខ្លីតាមអត្តចរិតដើមរបស់អ្នក", "output_filename": "report.xlsx", '
             '"sheets": [{"name": "Sheet1", "title": "ចំណងជើងតារាង", "headers": ["ល.រ", "ឈ្មោះ", "ពិន្ទុ"], '
             '"rows": [[1, "សុខា", 85]], "formulas": [{"cell": "C5", "formula": "=SUM(C3:C4)"}]}]}'
         )
     else:
         schema_txt = format_schema_for_prompt(template_inspection)
         context_note = (
-            "អ្នកប្រើបានផ្ញើឯកសារ Excel នេះដោយផ្ទាល់ ឬ Reply លើឯកសារ Excel — ដូច្នេះសូមអនុវត្តភារកិច្ចវិភាគ ឬបំពេញ Excel នេះជានិច្ច (`is_excel_task: true`)។"
+            "អ្នកប្រើបានផ្ញើ ឬ Reply ឬបញ្ជាចំលើតារាង Excel/Google Sheets នេះដោយផ្ទាល់ — ដូច្នេះសូមអនុវត្តភារកិច្ចវិភាគ ឬបំពេញតារាងនេះ (`is_excel_task: true`)។"
             if explicit_excel_context
-            else "ប្រសិនបើសារនេះជាការជជែកលេងធម្មតា ឬលំហាត់គណិត/រូបភាពមេរៀនដែលមិនពាក់ព័ន្ធនឹងឯកសារ Excel ខាងលើទេ សូមតប `{\"is_excel_task\": false}`។"
+            else "សំខាន់បំផុត៖ ប្រសិនបើសារ អត្ថបទ សំឡេង ឬរូបភាពនេះជាការជជែកលេងធម្មតា (ឧ. «ហាយ», សួរសុខទុក្ខ, និយាយលេង) ឬសួរលំហាត់/មេរៀនទូទៅដែលមិនបានបញ្ជាឱ្យមើល ឬបំពេញតារាងខាងលើទេ សូមតបត្រឹម `{\"is_excel_task\": false}` ភ្លាម ហាមបង្ខំចូលតារាងដាច់ខាត!"
         )
         sys_prompt = (
-            "អ្នកគឺជា Multimodal Excel Data Analyst & Auto-Mapper ដែលឆ្លាតបំផុត។ អ្នកប្រើមានឯកសារ Excel (.xlsx) ដែលមានទិន្នន័យពិតប្រាកដទាំងអស់ខាងក្រោម៖\n"
+            f"{persona_block}\n\n"
+            "==================================================\n"
+            "ភារកិច្ចបច្ចុប្បន្ន៖ អ្នកប្រើកំពុងភ្ជាប់ជាមួយឯកសារតារាងខាងក្រោម៖\n"
             f"ឈ្មោះឯកសារដើម៖ {template_filename}\n"
             f"{schema_txt}\n\n"
             f"{recent_ctx_block}"
             f"{context_note}\n"
             "សូមបែងចែកភារកិច្ចជា ២ ករណីច្បាស់លាស់ (`action`)៖\n"
             "A. **`\"action\": \"answer_question\"`** (ករណីសួរព័ត៌មាន / រាប់ចំនួន / ពិនិត្យតារាង ដោយមិនទាន់ឱ្យកែ File)៖\n"
-            "   - ឧទាហរណ៍៖ «មានសិស្សប៉ុន្មាននាក់ ស្រីប៉ុន្មាន?», «មិចហើយ», «ស្រីប៉ុន្មាននាក់?», «ពិនិត្យមើល...», «នេះ» (ពិនិត្យសំណួរក្នុងប្រវត្តិសន្ទនាមុនៗផង!)។\n"
-            "   - **សំខាន់បំផុត៖** រាប់គ្រប់ជួរទិន្នន័យពិតប្រាកដក្នុង `Cell Map` (ចាប់ពីជួរទិន្នន័យដំបូងដល់ជួរចុងក្រោយ ដោយមិនរាប់ជួរក្បាលតារាង ឬជួរសរុបទេ!) រាប់ចំនួនប្រុស/ស្រី (ឧ. ស, ស្រី, F, Female vs ប, ប្រុស, M, Male) ឱ្យត្រូវ ១០០% ហើយសរសេរចម្លើយពេញលេញច្បាស់លាស់ដាក់ក្នុង `answer_kh`!\n"
+            "   - ឧទាហរណ៍៖ «មានសិស្សប៉ុន្មាននាក់ ស្រីប៉ុន្មាន?», «ស្រីប៉ុន្មាននាក់?», «ពិនិត្យតារាងមើល...», «នេះ» (ពិនិត្យសំណួរក្នុងប្រវត្តិសន្ទនាមុនៗផង!)។\n"
+            "   - **សំខាន់បំផុត៖** រាប់គ្រប់ជួរទិន្នន័យពិតប្រាកដក្នុង `Cell Map` (ចាប់ពីជួរទិន្នន័យដំបូងដល់ជួរចុងក្រោយ ដោយមិនរាប់ជួរក្បាលតារាង ឬជួរសរុបទេ!) រាប់ចំនួនប្រុស/ស្រី (ឧ. ស, ស្រី, F, Female vs ប, ប្រុស, M, Male) ឱ្យត្រូវ ១០០% ហើយសរសេរចម្លើយដាក់ក្នុង `answer_kh` ដោយប្រើទឹកដម និងសព្វនាមតាមអត្តចរិតដើមរបស់អ្នក!\n"
             "B. **`\"action\": \"edit_excel\"`** (ករណីបញ្ជាឱ្យបំពេញ បន្ថែម ឬកែទិន្នន័យ/រូបមន្តចូល Excel)៖\n"
             "   1. មើលអាសយដ្ឋានក្រឡា (`A1`, `B5`, ...) និង `[EMPTY]` slots ឱ្យច្បាស់។\n"
             "   2. **Merged Cells:** បើក្រឡាណាស្ថិតក្នុង Merged Range (ឧ. `B2:E2`) ត្រូវសំដៅទៅក្រឡាកំពូលខាងឆ្វេង (`B2`) ជានិច្ច។\n"
@@ -747,8 +831,8 @@ def plan_excel_updates_with_gemini(
             "   5. បើមានរូបថត (Vision) ឬសារសម្លេង សូមអាន/ស្ដាប់ឈ្មោះ លេខរៀង ភេទ និងតួលេខទាំងអស់ឱ្យត្រឹមត្រូវ ១០០%។\n"
             "   6. តម្លៃលេខ (ពិន្ទុ ប្រាក់ ចំនួន) សូមដាក់ជា number (`85`, `12.5`) លើកលែងលេខកូដ/លេខទូរសព្ទផ្ដើមដោយ 0។\n"
             "ហាមប្រើតួអក្សរថៃដាច់ខាត។ ឆ្លើយតបជា JSON តែមួយគត់៖\n"
-            '{"is_excel_task": true, "action": "answer_question|edit_excel", "answer_kh": "ចម្លើយពេលសួរព័ត៌មាន/រាប់ចំនួន", '
-            '"summary_kh": "សេចក្ដីសង្ខេបពេលកែ Excel", "output_filename": "ឈ្មោះឯកសារថ្មី.xlsx", "allow_formula_overwrite": false, '
+            '{"is_excel_task": true, "action": "answer_question|edit_excel", "answer_kh": "ចម្លើយតាមអត្តចរិតដើមរបស់អ្នកពេលសួរព័ត៌មាន/រាប់ចំនួន", '
+            '"summary_kh": "សេចក្ដីសង្ខេបតាមអត្តចរិតដើមពេលកែ Excel", "output_filename": "ឈ្មោះឯកសារថ្មី.xlsx", "allow_formula_overwrite": false, '
             '"new_rows": [{"sheet": "Sheet1", "template_row": 5, "target_row": 10, "values": {"A": 6, "B": "ដារ៉ា", "C": 90}}], '
             '"updates": [{"sheet": "Sheet1", "cell": "C5", "value": 85}], '
             '"formulas": [{"sheet": "Sheet1", "cell": "F5", "formula": "=SUM(C5:E5)"}]}'
@@ -773,9 +857,17 @@ def plan_excel_updates_with_gemini(
     prompt_note = (user_text or "").strip()
     if not prompt_note:
         if image_bytes:
-            prompt_note = "សូមអានទិន្នន័យទាំងអស់ពីរូបភាពនេះ ហើយបំពេញចូលក្នុងតារាង Excel ឱ្យត្រឹមត្រូវ។"
+            prompt_note = (
+                "សូមអានទិន្នន័យទាំងអស់ពីរូបភាពនេះ ហើយបំពេញចូលក្នុងតារាង Excel ឱ្យត្រឹមត្រូវ។"
+                if explicit_excel_context
+                else "ពិនិត្យរូបភាពនេះ៖ បើជារូបមេរៀន/លំហាត់ទូទៅមិនមែនទិន្នន័យតារាងទេ សូមតប {\"is_excel_task\": false}។"
+            )
         elif audio_bytes:
-            prompt_note = "សូមស្ដាប់សារសម្លេងនេះ ហើយបំពេញទិន្នន័យចូលក្នុងតារាង Excel ឱ្យត្រឹមត្រូវ។"
+            prompt_note = (
+                "សូមស្ដាប់សារសម្លេងនេះ ហើយបំពេញឬឆ្លើយតាមតារាង Excel ឱ្យត្រឹមត្រូវ។"
+                if explicit_excel_context
+                else "ស្ដាប់សារសម្លេងនេះ៖ បើជាការជជែកលេងធម្មតា សួរសុខទុក្ខ («ហាយ», «ញ៉ាំបាយនៅ») ឬសួរមេរៀនទូទៅ សូមតប {\"is_excel_task\": false} ភ្លាម លុះត្រាតែសំឡេងពិតជាសួរ ឬបញ្ជាឱ្យបំពេញតារាងទើបធ្វើជា Excel។"
+            )
         else:
             prompt_note = "សូមរៀបចំឯកសារ Excel តាមទិន្នន័យ។"
     user_parts.append({"text": prompt_note})

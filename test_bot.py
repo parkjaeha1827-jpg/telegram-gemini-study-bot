@@ -4616,6 +4616,54 @@ def test_excel_automation_engine():
         assert any("gemini-2.5-flash-lite" in u for u in called_urls)
         assert all("gemini-2.5-pro" not in u for u in called_urls)
 
+        # Smart Intent Gate (Conditions 1-3): casual messages ("ហាយ", banter, homework) MUST NEVER be hijacked
+        # by Excel Mode even when `last_excel_file_id` is present in state!
+        qa_msgs.clear()
+        qa_docs.clear()
+        solver_mock_replies = []
+        qa_bot.solver.solve = lambda **kw: (solver_mock_replies.append(kw.get("prompt")) or (True, "ហាយ! បងទៅណាបាត់ហ្នឹង?"))
+        # Pre-populate active Excel state for chat 7777
+        assert qa_bot.excel_state_store.get_state(7777) is not None
+        with patch("excel_engine.http_post", side_effect=AssertionError("excel_engine MUST NOT be called for casual chat!")):
+            qa_bot.handle_update({"message": {"chat": {"id": 7777}, "message_id": 24, "text": "ហាយ"}})
+            qa_bot.handle_update({"message": {"chat": {"id": 7777}, "message_id": 25, "text": "ញ៉ាំបាយហើយនៅ?"}})
+            qa_bot.handle_update({"message": {"chat": {"id": 7777}, "message_id": 26, "text": "ដោះស្រាយលំហាត់ 2x+4=10"}})
+        assert len(solver_mock_replies) == 3 and "ហាយ" in solver_mock_replies[0]
+        assert any("បងទៅណាបាត់ហ្នឹង" in m[1] for m in qa_msgs)
+
+        # Trigger 3: Google Sheets URL (`docs.google.com/spreadsheets/...`) fetches & inspects/answers cleanly
+        qa_msgs.clear()
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake_key_only"}, clear=False), \
+             patch("excel_engine.requests.get", return_value=MagicMock(status_code=200, content=big_bytes)), \
+             patch("excel_engine.http_post", side_effect=_fake_qa_gemini):
+            qa_bot.handle_update({
+                "message": {
+                    "chat": {"id": 7777},
+                    "message_id": 27,
+                    "text": "https://docs.google.com/spreadsheets/d/SHEET123ABC/edit#gid=0 មានសិស្សប៉ុន្មាននាក់?",
+                }
+            })
+        assert len(qa_msgs) == 1 and "១២០ នាក់" in qa_msgs[0][1]
+
+        # Verify excel_engine prompt restores original bot persona & forbids robotic "ជំនួយការវិភាគទិន្នន័យ Excel"
+        captured_sys = []
+        def _fake_capture_prompt(url, **kw):
+            captured_sys.append(kw.get("json", {}).get("systemInstruction", {}).get("parts", [{}])[0].get("text", ""))
+            return _fake_qa_gemini(url, **kw)
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake_key_only"}, clear=False), \
+             patch("excel_engine.http_post", side_effect=_fake_capture_prompt):
+            excel_engine.plan_excel_updates_with_gemini(
+                user_text="មានសិស្សប៉ុន្មាននាក់?",
+                template_inspection=insp,
+                template_filename="students_120.xlsx",
+                explicit_excel_context=True,
+                api_key="fake_key_only",
+                solver=cold_bot.solver,
+                chat_id=4444,
+            )
+        assert captured_sys and "សង្សារ" in captured_sys[0]
+        assert "Multimodal Excel Data Analyst" not in captured_sys[0]
+
     print("✓ Smart Excel Auto-Fill Engine (openpyxl, Deep Inspector, Safe Merged/Formula Writer, Photo/Voice/Text) passed.")
 
 

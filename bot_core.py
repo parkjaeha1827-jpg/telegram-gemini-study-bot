@@ -86,10 +86,15 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "plan_excel_updates_with_gemini": ("excel_engine", "plan_excel_updates_with_gemini"),
     "apply_excel_plan_safely": ("excel_engine", "apply_excel_plan_safely"),
     "create_new_excel_workbook": ("excel_engine", "create_new_excel_workbook"),
+    "extract_google_sheet_url_info": ("excel_engine", "extract_google_sheet_url_info"),
+    "fetch_public_google_sheet_xlsx": ("excel_engine", "fetch_public_google_sheet_xlsx"),
 }
 
 _FAST_EXCEL_PREFILTER_RE = re.compile(
-    r'(?:^/excel\b|^/excelclear\b|^/exceldone\b|^/xlsx\b|excel|\.xlsx|\.xls|\bxlsx\b|spreadsheet|workbook)',
+    r'(?:^/excel\b|^/excelclear\b|^/exceldone\b|^/xlsx\b|excel|\.xlsx|\.xls|\bxlsx\b|spreadsheet|workbook|'
+    r'docs\.google\.com/spreadsheets|google\s*sheet|sheet\d*|តារាង|បំពេញ|បញ្ចូល|កែតារាង|កែឯកសារ|'
+    r'រូបមន្ត|ជួរឈរ|ជួរដេក|ជួរ|ក្រឡា|សិស្ស|ប្រុសប៉ុន្មាន|ស្រីប៉ុន្មាន|ប៉ុន្មាននាក់|ពិន្ទុ|បញ្ជី|ក្នុងហ្នឹង|ឯកសារមិញ|'
+    r'\b(?:fill|update|populate|insert|append|add\s+row|cell|column|row|formula|sum|average)\b)',
     re.IGNORECASE,
 )
 
@@ -294,6 +299,13 @@ class TelegramBot:
         cached = self.excel_state_store.get_tmp_cache(chat_id, file_id)
         if cached:
             return cached
+        if str(file_id).startswith("gsheet:"):
+            sid = str(file_id).split(":", 1)[1].strip()
+            ok_gs, raw_gs, _ = _lazy("fetch_public_google_sheet_xlsx")(sid)
+            if ok_gs and raw_gs:
+                self.excel_state_store.save_tmp_cache(chat_id, file_id, raw_gs)
+                return raw_gs
+            return None
         raw = self.get_file_bytes(file_id)
         if raw:
             self.excel_state_store.save_tmp_cache(chat_id, file_id, raw)
@@ -370,8 +382,7 @@ class TelegramBot:
     ) -> None:
         caption_txt = (
             f"📊 <b>{html.escape(summary_kh)}</b>\n"
-            f"📁 <code>{html.escape(out_filename)}</code>\n\n"
-            f"💡 <i>អ្នកអាចសួរព័ត៌មាន ឬផ្ញើទិន្នន័យ (អក្សរ សម្លេង រូបថត) បន្តកែឯកសារនេះទៀតបាន ឬវាយ /excelclear ពេលរួចរាល់។</i>"
+            f"📁 <code>{html.escape(out_filename)}</code>"
         )
         new_fid = self.send_document(
             chat_id=chat_id,
@@ -462,21 +473,39 @@ class TelegramBot:
         """
         user_prompt = (caption or text or "").strip()
 
-        # Quick zero-import exit when no Excel signal or state exists
+        # Smart Intent Trigger Gate (Conditions 1-4): NEVER trap casual chat ("ហាយ"), general QA, or homework!
         replied_doc = (reply_to_msg or {}).get("document") if isinstance(reply_to_msg, dict) else None
         is_doc_excel = bool(document and _lazy("is_excel_document")(document))
         is_reply_excel = bool(replied_doc and _lazy("is_excel_document")(replied_doc))
         has_fast_kw = bool(user_prompt and _FAST_EXCEL_PREFILTER_RE.search(user_prompt))
-
-        if not is_doc_excel and not is_reply_excel and not has_fast_kw:
-            if not self._has_excel_state_source():
+        gsheets_info = (
+            _lazy("extract_google_sheet_url_info")(user_prompt)
+            if (user_prompt and "docs.google.com/spreadsheets" in user_prompt.lower())
+            else None
+        )
+        if not (is_doc_excel or is_reply_excel or gsheets_info or has_fast_kw):
+            # Trigger 4 voice-only follow-up check (no Excel keyword on text/photo -> zero-import exit)
+            if not (voice or audio) or caption or not self._has_excel_state_source():
                 return False
 
-        if user_prompt and _lazy("is_clear_excel_intent")(user_prompt):
+        wants_clear = bool(has_fast_kw and _lazy("is_clear_excel_intent")(user_prompt))
+        wants_create = bool(has_fast_kw and _lazy("is_create_excel_intent")(user_prompt))
+
+        if not (is_doc_excel or is_reply_excel or gsheets_info or wants_clear or wants_create):
+            if not self._has_excel_state_source():
+                return False
+            if not photo and not voice and not audio and not has_fast_kw:
+                return False
+            if photo and not has_fast_kw:
+                return False
+            if (voice or audio) and caption and not has_fast_kw:
+                return False
+
+        if wants_clear:
             self.excel_state_store.clear_state(chat_id)
             self.send_message(
                 chat_id,
-                "✅ បានបិទ និងសម្អាត Session ការងារ Excel រួចរាល់ហើយ! ពេលនេះអ្នកអាចសួរមេរៀន ឬជជែកធម្មតាបាន។",
+                "អូខេ បិទតារាងហ្នឹងសិនហើយណា! មានរឿងអីទៀតនិយាយលេងឬសួរមកធម្មតាវិញបាន។",
                 reply_to_message_id=message_id,
             )
             return True
@@ -549,6 +578,7 @@ class TelegramBot:
                         api_key=getattr(self.solver, "api_key", None) or None,
                         recent_chat_history=recent_hist,
                         solver=self.solver,
+                        chat_id=chat_id,
                     )
                     if ok and plan and plan.get("is_excel_task", True):
                         self._execute_excel_plan_and_respond(
@@ -573,6 +603,7 @@ class TelegramBot:
                 api_key=getattr(self.solver, "api_key", None) or None,
                 recent_chat_history=recent_hist,
                 solver=self.solver,
+                chat_id=chat_id,
             )
             if not ok or not plan:
                 self.send_message(chat_id, err_msg or "⚠️ មិនអាចវិភាគសំណើ Excel បានទេ។", reply_to_message_id=message_id)
@@ -594,19 +625,73 @@ class TelegramBot:
             )
             return True
 
-        # Priority 2 (reply_to_message.document) & Priority 3 (`last_excel_file_id` from persistent state/ChatMemory)
+        # Trigger 3: Google Sheets URL (`docs.google.com/spreadsheets/...`)
+        if gsheets_info:
+            sid = gsheets_info["spreadsheet_id"]
+            self.send_chat_action(chat_id, "typing")
+            ok_gs, gs_bytes, gs_name_or_err = _lazy("fetch_public_google_sheet_xlsx")(sid)
+            if not ok_gs or not gs_bytes:
+                self.send_message(
+                    chat_id,
+                    "តារាង Google Sheets នេះបិទសិទ្ធិឯកជនហើយ មិនអាចទាញមកអានបានទេ! សូមបើកសិទ្ធិ «Anyone with the link» ឬផ្ញើជា File `.xlsx` មកផ្ទាល់ណា។",
+                    reply_to_message_id=message_id,
+                )
+                return True
+            try:
+                gs_insp = _lazy("inspect_workbook")(gs_bytes)
+            except Exception as e:
+                self.send_message(chat_id, f"⚠️ មិនអាចអាន Google Sheet នេះបានទេ៖ {e}", reply_to_message_id=message_id)
+                return True
+
+            gs_fid = f"gsheet:{sid}"
+            self.excel_state_store.save_state(chat_id, gs_fid, gs_name_or_err, gs_insp)
+            self.excel_state_store.save_tmp_cache(chat_id, gs_fid, gs_bytes)
+            prompt_without_url = re.sub(r"https?://\S+", "", user_prompt).strip()
+            if not prompt_without_url:
+                summary_msg = _lazy("summarize_schema_for_user")(gs_insp, gs_name_or_err)
+                self._record_excel_memory_turn(
+                    chat_id,
+                    f"[ឯកសារ Excel: {gs_name_or_err} | last_excel_file_id={gs_fid}]",
+                    summary_msg,
+                )
+                self.send_message(chat_id, summary_msg, reply_to_message_id=message_id, parse_mode="HTML")
+                return True
+            ok, plan, err_msg = _lazy("plan_excel_updates_with_gemini")(
+                user_text=prompt_without_url,
+                template_inspection=gs_insp,
+                template_filename=gs_name_or_err,
+                explicit_excel_context=True,
+                api_key=getattr(self.solver, "api_key", None) or None,
+                recent_chat_history=recent_hist,
+                solver=self.solver,
+                chat_id=chat_id,
+            )
+            if not ok or not plan:
+                self.send_message(chat_id, err_msg or "⚠️ មិនអាចវិភាគ Google Sheet នេះបានទេ។", reply_to_message_id=message_id)
+                return True
+            self._execute_excel_plan_and_respond(
+                chat_id=chat_id,
+                message_id=message_id,
+                plan=plan,
+                excel_bytes=gs_bytes,
+                inspection=gs_insp,
+                target_fname=gs_name_or_err,
+                user_prompt=prompt_without_url,
+            )
+            return True
+
+        # Trigger 2 (reply_to_message.document) & Trigger 4 (`last_excel_file_id` + relevant message)
         active_state = None
         if not is_reply_excel:
             active_state = self.excel_state_store.get_state(chat_id)
             if active_state is None:
                 active_state = self._recover_excel_state_from_chat_memory(chat_id)
-        wants_create = bool(user_prompt and _lazy("is_create_excel_intent")(user_prompt))
 
         if not is_reply_excel and active_state is None and not wants_create:
             return False
 
-        # Guard: if active_state exists from earlier, never hijack explicit math homework / weather / health / essay / video
-        if not is_reply_excel and not has_fast_kw and not wants_create and active_state is not None:
+        # Never hijack explicit math homework / weather / health / essay / video / image gen / code
+        if not is_reply_excel and not wants_create and active_state is not None:
             if user_prompt and re.search(
                 r'(?:^\s*/health\b|ដោះស្រាយលំហាត់|វិញ្ញាសា|តែងសេចក្តី|តែងសេចក្ដី|អាកាសធាតុ|មេឃភ្លៀង|បង្កើតរូបភាព|បង្កើតវីដេអូ|សរសេរកូដ)',
                 user_prompt,
@@ -674,7 +759,16 @@ class TelegramBot:
             aud_mime = "audio/ogg" if voice else "audio/mp3"
             aud_bytes = self.get_file_bytes(m_obj.get("file_id", ""))
 
-        explicit_ctx = bool(is_reply_excel or wants_create or (user_prompt and _lazy("has_excel_update_hint")(user_prompt)))
+        explicit_ctx = bool(
+            is_reply_excel
+            or wants_create
+            or bool(user_prompt and re.search(
+                r'(?:^/excel\b|^/xlsx\b|excel|\.xlsx|\.xls|xlsx|spreadsheet|workbook|google\s*sheet|sheet\d*|'
+                r'តារាង|កែតារាង|កែឯកសារ|បំពេញ|ស្រីប៉ុន្មាន|ប្រុសប៉ុន្មាន|ក្នុងហ្នឹង|ឯកសារមិញ)',
+                user_prompt,
+                re.IGNORECASE,
+            ))
+        )
 
         self.send_chat_action(chat_id, "typing")
         ok, plan, err_msg = _lazy("plan_excel_updates_with_gemini")(
@@ -689,6 +783,7 @@ class TelegramBot:
             api_key=getattr(self.solver, "api_key", None) or None,
             recent_chat_history=recent_hist,
             solver=self.solver,
+            chat_id=chat_id,
         )
         if not ok or not plan:
             if explicit_ctx:
