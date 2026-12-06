@@ -35,16 +35,89 @@ from openpyxl.utils import column_index_from_string, get_column_letter
 from openpyxl.utils.cell import coordinate_from_string
 
 from http_client import http_post
-from gemini_solver import filter_healthy_keys, get_gemini_api_keys, mark_key_cooldown
+from gemini_solver import (
+    FLASH_LITE_MODEL,
+    FLASH_MODEL,
+    PRO_MODEL,
+    filter_healthy_keys,
+    get_gemini_api_keys,
+    get_next_gemini_api_key,
+    mark_key_cooldown,
+)
 
 EXCEL_MIME_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 MAX_EXCEL_FILE_BYTES = 15 * 1024 * 1024
-EXCEL_MODELS = (
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-flash-latest",
+_DEPRECATED_OR_BLOCKED_EXCEL_MODELS = frozenset({
+    PRO_MODEL,
     "gemini-2.5-pro",
+    "gemini-1.5-flash-8b",
+    "gemini-1.5-flash",
+    "gemini-1.5-pro",
+    "gemini-2.0-flash",
+})
+EXCEL_MODELS = (
+    FLASH_MODEL,
+    FLASH_LITE_MODEL,
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-flash-lite-latest",
+    "gemini-flash-latest",
+    "gemini-3.1-pro-preview",
 )
+
+
+def get_excel_models(solver: Optional[Any] = None) -> List[str]:
+    """
+    Returns ordered Gemini models matching `bot_core.py`'s `GeminiSolver` fallback chain
+    (`gemini-2.5-flash` -> `gemini-2.5-flash-lite` -> lite/latest backups), strictly
+    excluding `gemini-2.5-pro` and deprecated 404 models.
+    """
+    candidates: List[str] = [FLASH_MODEL, FLASH_LITE_MODEL]
+    if solver is not None:
+        raw_primary = getattr(solver, "primary_model", None)
+        if isinstance(raw_primary, str) and raw_primary.strip():
+            candidates.append(raw_primary.strip())
+        solver_candidates = getattr(solver, "candidate_models", None)
+        if isinstance(solver_candidates, (list, tuple)):
+            for m in solver_candidates:
+                if isinstance(m, str) and m.strip():
+                    candidates.append(m.strip())
+    candidates.extend(EXCEL_MODELS)
+    return [
+        m for m in dict.fromkeys(candidates)
+        if m and m not in _DEPRECATED_OR_BLOCKED_EXCEL_MODELS
+    ]
+
+
+def _get_ordered_excel_keys(
+    api_key: Optional[str] = None,
+    solver: Optional[Any] = None,
+) -> List[str]:
+    """Mirrors `GeminiSolver._ordered_api_keys()` with round-robin rotation & cooldown filtering."""
+    keys: List[str] = []
+    if api_key and str(api_key).strip():
+        keys.extend(get_gemini_api_keys(str(api_key).strip()))
+    if solver is not None:
+        solver_keys = getattr(solver, "api_keys", None)
+        if isinstance(solver_keys, (list, tuple)):
+            for k in solver_keys:
+                if k and str(k).strip():
+                    keys.append(str(k).strip())
+        s_primary = getattr(solver, "api_key", None)
+        if s_primary and str(s_primary).strip():
+            keys.append(str(s_primary).strip())
+    if not keys:
+        keys = get_gemini_api_keys(api_key)
+    deduped = list(dict.fromkeys(k for k in keys if k))
+    if not deduped:
+        return []
+    if len(deduped) == 1:
+        return deduped
+    first = get_next_gemini_api_key(",".join(deduped))
+    if first in deduped:
+        idx = deduped.index(first)
+        deduped = deduped[idx:] + deduped[:idx]
+    return filter_healthy_keys(deduped)
 
 _EXCEL_DOC_EXTENSIONS = (".xlsx", ".xlsm", ".xls")
 
@@ -606,17 +679,20 @@ def plan_excel_updates_with_gemini(
     explicit_excel_context: bool = False,
     api_key: Optional[str] = None,
     recent_chat_history: Optional[List[Dict[str, Any]]] = None,
+    solver: Optional[Any] = None,
 ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
     """
-    Multimodal Excel Analyzer & Auto-Mapper using `gemini-2.5-flash` (`responseMimeType='application/json'`):
+    Multimodal Excel Analyzer & Auto-Mapper using `bot_core.py`'s active Gemini Flash
+    model & fallback chain (`gemini-2.5-flash` -> `gemini-2.5-flash-lite` -> lite/latest
+    backups, excluding `gemini-2.5-pro`):
     - Reads ALL rows & columns of the workbook to either:
       1) `action="answer_question"`: Answer questions, count students/genders/totals, or summarize data in Khmer text.
       2) `action="edit_excel"`: Map Photo/Voice/Text data into cells (`updates`, `formulas`, `new_rows`).
       3) `action="create_excel"`: Generate a clean new workbook from scratch.
     Returns `(ok, plan_dict_or_none, error_message)`.
     """
-    keys = filter_healthy_keys(get_gemini_api_keys(api_key))
-    if not keys:
+    ordered_keys = _get_ordered_excel_keys(api_key=api_key, solver=solver)
+    if not ordered_keys:
         return False, None, "❌ មិនទាន់បានកំណត់ GEMINI_API_KEY សម្រាប់ដំណើរការ Excel ទេ។"
 
     is_create_mode = template_inspection is None
@@ -714,18 +790,35 @@ def plan_excel_updates_with_gemini(
         },
     }
 
+    models_to_try = get_excel_models(solver=solver)
     last_err = ""
-    for model_name in EXCEL_MODELS:
-        for active_key in keys:
+    for model_name in models_to_try:
+        base_model_payload = dict(base_payload)
+        gen_cfg = dict(base_payload["generationConfig"])
+        if model_name == FLASH_MODEL:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        base_model_payload["generationConfig"] = gen_cfg
+
+        for active_key in ordered_keys:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={active_key}"
             headers = {"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": active_key}
-            payload = dict(base_payload)
-            payload["generationConfig"] = dict(base_payload["generationConfig"])
+            payload = dict(base_model_payload)
+            payload["generationConfig"] = dict(base_model_payload["generationConfig"])
             try:
-                resp = http_post(url, headers=headers, json=payload, timeout=30.0)
-                if resp.status_code == 400 and "responseMimeType" in payload["generationConfig"]:
-                    payload["generationConfig"].pop("responseMimeType", None)
-                    resp = http_post(url, headers=headers, json=payload, timeout=30.0)
+                resp = http_post(url, headers=headers, json=payload, timeout=22.0)
+
+                if resp.status_code == 400 and "thinkingConfig" in payload.get("generationConfig", {}):
+                    nt_cfg = dict(payload["generationConfig"])
+                    nt_cfg.pop("thinkingConfig", None)
+                    payload = dict(payload, generationConfig=nt_cfg)
+                    resp = http_post(url, headers=headers, json=payload, timeout=22.0)
+
+                if resp.status_code == 400 and "responseMimeType" in payload.get("generationConfig", {}):
+                    nm_cfg = dict(payload["generationConfig"])
+                    nm_cfg.pop("responseMimeType", None)
+                    payload = dict(payload, generationConfig=nm_cfg)
+                    resp = http_post(url, headers=headers, json=payload, timeout=22.0)
+
                 if resp.status_code == 200:
                     resp.encoding = "utf-8"
                     body = resp.json()
@@ -741,15 +834,35 @@ def plan_excel_updates_with_gemini(
                         if parsed:
                             return True, parsed, ""
                     last_err = f"[{model_name}] Empty or unparseable JSON"
-                else:
-                    last_err = f"[{model_name}] HTTP {resp.status_code}: {resp.text[:250]}"
-                    if resp.status_code in (429, 503):
-                        mark_key_cooldown(active_key)
+                    break
+
+                resp_text = getattr(resp, "text", "") or ""
+                if "API_KEY_INVALID" in resp_text or "API key not valid" in resp_text:
+                    last_err = f"[{model_name}] API_KEY_INVALID"
+                    if active_key != ordered_keys[-1]:
                         continue
-                    if resp.status_code == 404:
-                        break
+                    return False, None, "⚠️ Google Gemini API Key មិនត្រឹមត្រូវឡើយ។ សូមពិនិត្យមើល API Key ឡើងវិញ។"
+
+                last_err = f"[{model_name}] HTTP {resp.status_code}: {resp_text[:250]}"
+                if resp.status_code in (429, 503):
+                    mark_key_cooldown(active_key)
+                if resp.status_code in (429, 403, 503) and active_key != ordered_keys[-1]:
+                    print(f"[Key Rotation] {model_name} hit HTTP {resp.status_code} -> cooling key 60s & trying next API key")
+                    continue
+                if resp.status_code in (404, 429, 503):
+                    print(f"[Excel-Router] Failover: {model_name} hit HTTP {resp.status_code} -> switching to next model")
+                    break
+                break
             except Exception as e:
+                print(f"[Excel-Router] Failover: {model_name} error ({type(e).__name__}) -> switching to next model")
                 last_err = f"[{model_name}] {e}"
+                break
+
+    if "429" in str(last_err):
+        return False, None, "⚠️ ប្រព័ន្ធកំពុងមានអ្នកប្រើប្រាស់ច្រើនក្នុងពេលតែមួយ (Rate limit / Quota)។ សូមមេត្តារង់ចាំប្រហែល ៣០ វិនាទី រួចសាកល្បងផ្ញើសារម្ដងទៀត។"
+
+    if "503" in str(last_err):
+        return False, None, "⚠️ ម៉ាស៊ីនបម្រើការកំពុងមមាញឹកខ្លាំង (High Server Demand)។ សូមមេត្តារង់ចាំបន្តិច រួចផ្ញើសារម្ដងទៀត។"
 
     return False, None, f"⚠️ មិនអាចវិភាគទិន្នន័យ Excel បានទេ៖ {last_err}"
 

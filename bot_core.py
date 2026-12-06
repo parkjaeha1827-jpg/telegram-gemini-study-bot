@@ -548,6 +548,7 @@ class TelegramBot:
                         explicit_excel_context=True,
                         api_key=getattr(self.solver, "api_key", None) or None,
                         recent_chat_history=recent_hist,
+                        solver=self.solver,
                     )
                     if ok and plan and plan.get("is_excel_task", True):
                         self._execute_excel_plan_and_respond(
@@ -571,6 +572,7 @@ class TelegramBot:
                 explicit_excel_context=True,
                 api_key=getattr(self.solver, "api_key", None) or None,
                 recent_chat_history=recent_hist,
+                solver=self.solver,
             )
             if not ok or not plan:
                 self.send_message(chat_id, err_msg or "⚠️ មិនអាចវិភាគសំណើ Excel បានទេ។", reply_to_message_id=message_id)
@@ -686,6 +688,7 @@ class TelegramBot:
             explicit_excel_context=explicit_ctx,
             api_key=getattr(self.solver, "api_key", None) or None,
             recent_chat_history=recent_hist,
+            solver=self.solver,
         )
         if not ok or not plan:
             if explicit_ctx:

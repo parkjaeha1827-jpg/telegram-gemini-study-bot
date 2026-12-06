@@ -4573,6 +4573,49 @@ def test_excel_automation_engine():
         })
         assert len(qa_msgs) == 1 and ".xlsx" in qa_msgs[0][1]
 
+        # Model list must match bot_core GeminiSolver Flash/Lite fallback chain and NEVER include gemini-2.5-pro
+        assert "gemini-2.5-pro" not in excel_engine.EXCEL_MODELS
+        resolved_models = excel_engine.get_excel_models(solver=cold_bot.solver)
+        assert resolved_models[0] == "gemini-2.5-flash"
+        assert "gemini-2.5-flash-lite" in resolved_models
+        assert "gemini-2.5-pro" not in resolved_models
+
+        called_urls = []
+        def _fake_404_failover(url, **kw):
+            called_urls.append(url)
+            if "gemini-2.5-flash:" in url:
+                r404 = MagicMock(status_code=404, text='{"error":{"code":404}}')
+                return r404
+            r200 = MagicMock(status_code=200)
+            r200.json.return_value = {
+                "candidates": [{
+                    "content": {
+                        "parts": [{
+                            "text": json.dumps({
+                                "is_excel_task": True,
+                                "action": "answer_question",
+                                "answer_kh": "សិស្សសរុប ១២០ នាក់",
+                            }, ensure_ascii=False)
+                        }]
+                    }
+                }]
+            }
+            return r200
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake_key_only"}, clear=False), \
+             patch("excel_engine.http_post", side_effect=_fake_404_failover):
+            ok_fb, plan_fb, err_fb = excel_engine.plan_excel_updates_with_gemini(
+                user_text="មានសិស្សប៉ុន្មាននាក់?",
+                template_inspection=insp,
+                template_filename="students_120.xlsx",
+                explicit_excel_context=True,
+                api_key="fake_key_only",
+                solver=cold_bot.solver,
+            )
+        assert ok_fb and plan_fb["action"] == "answer_question", f"Failover failed: {err_fb}"
+        assert any("gemini-2.5-flash-lite" in u for u in called_urls)
+        assert all("gemini-2.5-pro" not in u for u in called_urls)
+
     print("✓ Smart Excel Auto-Fill Engine (openpyxl, Deep Inspector, Safe Merged/Formula Writer, Photo/Voice/Text) passed.")
 
 
