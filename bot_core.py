@@ -3369,6 +3369,24 @@ class TelegramBot:
             if lower_cmd.startswith("/mp3"):
                 self._handle_mp3_command(chat_id, message_id, raw_text=text)
                 return
+            if lower_cmd == "/vpn" or lower_cmd.startswith("/vpn@"):
+                try:
+                    import vpn_registrar as _vpn_mod
+                    _vpn_mod.dispatch_vpn_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=text,
+                    )
+                    return
+                except Exception as e:
+                    print(f"[VPN Command Error] {e}")
+                    self.send_message(
+                        chat_id,
+                        f"⚠️ មុខងារចុះឈ្មោះ VPN មានបញ្ហាបណ្ដោះអាសន្ន៖ {e}",
+                        reply_to_message_id=message_id,
+                    )
+                    return
             if lower_cmd.startswith(("/setvoice", "/voices", "/say", "/clone")):
                 try:
                     import voice_clone as _vc_mod
@@ -3905,6 +3923,8 @@ class TelegramBot:
                 "• អាចសួរបញ្ជាក់ចំណុចមិនយល់បន្ថែមបាន\n\n"
                 "5️⃣ *ទម្រង់រូបភាព Rendered HD:*\n"
                 "• Bot នឹង Render ចម្លើយ ១ លំហាត់ = ១ រូបភាពកាតពណ៌សធំច្បាស់ពេញទំព័រ ដោយមានក្បាលលំហាត់ ជំហានដោះស្រាយ និងចម្លើយចុងក្រោយពេញលេញ មិនដាច់ពាក់កណ្តាលទីឡើយ!\n\n"
+                "6️⃣ *ចុះឈ្មោះគណនី VPN ស្វ័យប្រវត្តិ (`/vpn`):*\n"
+                "• វាយ `/vpn <link_server> [username] [password]` ដើម្បីឱ្យ Bot ចូលចុះឈ្មោះគណនី VPN និងស្រង់កូដ Config ជូនងាយ Copy!\n\n"
                 "💡 *ចំណាំ:* Bot ត្រូវបានរចនាឡើងដើម្បីពន្យល់ឲ្យយល់ និងជួយសម្រួលដល់ការសិក្សាស្រាវជ្រាវ!"
             )
             self.send_message(chat_id, help_msg, reply_to_message_id=message_id)
@@ -3963,6 +3983,23 @@ class TelegramBot:
                 f"📔 <b>កំណត់ត្រាវិវត្តន៍ប្រចាំថ្ងៃ:</b>\n{html.escape(notes)}"
             )
             self.send_message(chat_id, persona_msg, reply_to_message_id=message_id, parse_mode="HTML")
+
+        elif cmd == "/vpn" or cmd.startswith("/vpn@"):
+            try:
+                import vpn_registrar as _vpn_mod
+                _vpn_mod.dispatch_vpn_command(
+                    self,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    raw_text=command_text,
+                )
+            except Exception as e:
+                print(f"[VPN Command Error] {e}")
+                self.send_message(
+                    chat_id,
+                    f"⚠️ មុខងារចុះឈ្មោះ VPN មានបញ្ហាបណ្ដោះអាសន្ន៖ {e}",
+                    reply_to_message_id=message_id,
+                )
 
         else:
             self.send_message(
