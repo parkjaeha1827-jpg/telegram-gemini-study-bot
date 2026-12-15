@@ -3387,6 +3387,27 @@ class TelegramBot:
                         reply_to_message_id=message_id,
                     )
                     return
+            if lower_cmd in ("/read", "/voice") or lower_cmd.startswith(("/read@", "/voice@")):
+                try:
+                    import voice_reader_service as _vread_mod
+                    _vread_mod.dispatch_read_aloud_request(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        instruction_text=text,
+                        photo=photo,
+                        document=document,
+                        reply_to_msg=reply_to_msg,
+                    )
+                    return
+                except Exception as e:
+                    print(f"[VoiceReader Command Error] {e}")
+                    self.send_message(
+                        chat_id,
+                        f"⚠️ មុខងារអានអត្ថបទជាសម្លេងមានបញ្ហាបណ្ដោះអាសន្ន៖ {e}",
+                        reply_to_message_id=message_id,
+                    )
+                    return
             if lower_cmd.startswith(("/setvoice", "/voices", "/say", "/clone")):
                 try:
                     import voice_clone as _vc_mod
@@ -3483,6 +3504,22 @@ class TelegramBot:
             audio=audio,
         ):
             return
+
+        # Handle Read-Aloud Document (PDF / Word .docx / .doc / .txt / .md / Image Document with read caption)
+        if document and caption:
+            try:
+                import voice_reader_service as _vread_mod
+                if _vread_mod.is_read_aloud_request(caption) and _vread_mod.is_readable_document(document):
+                    _vread_mod.dispatch_read_aloud_request(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        instruction_text=caption,
+                        document=document,
+                    )
+                    return
+            except Exception as e:
+                print(f"[VoiceReader Document Error] {e}")
 
         # Handle Uploaded Code Document (Fix/Edit/Preview Code Files)
         if document:
@@ -3634,10 +3671,26 @@ class TelegramBot:
             self.solver.maybe_reflect_async(chat_id, caption or answer)
             return
 
-        # Handle Photo (Image-to-Video, /health lab/BP analysis, OR Homework Image Solver)
+        # Handle Photo (Read-Aloud OCR-to-Voice, Image-to-Video, /health lab/BP analysis, OR Homework Image Solver)
         if photo:
             best_photo = photo[-1]
             file_id = best_photo.get("file_id")
+
+            # Check if user attached a photo with a read-aloud caption ("អាន", "អានអត្ថបទ", "read", "/read", etc.)
+            if caption:
+                try:
+                    import voice_reader_service as _vread_mod
+                    if _vread_mod.is_read_aloud_request(caption):
+                        _vread_mod.dispatch_read_aloud_request(
+                            self,
+                            chat_id=chat_id,
+                            message_id=message_id,
+                            instruction_text=caption,
+                            photo=photo,
+                        )
+                        return
+                except Exception as e:
+                    print(f"[VoiceReader Photo Error] {e}")
 
             # Check if user attached a photo with a /health caption (BP monitor / blood test slip)
             if caption and caption.split()[0].lower().startswith("/health"):
@@ -3711,8 +3764,28 @@ class TelegramBot:
             self._send_rendered_solution_or_text(chat_id, answer, message_id, force_photo=True)
             return
 
-        # Handle Text (AI Image / AI Video / App Builder / Math / Science / Emotional Chat)
+        # Handle Text (Reply Read-Aloud / AI Image / AI Video / App Builder / Math / Science / Emotional Chat)
         if text:
+            # 0. Reply Read-Aloud: user replied "អាន" / "read" / "tts" to a Photo or readable Document (PDF/Word/TXT/Image)
+            if reply_to_msg and (reply_to_msg.get("photo") or reply_to_msg.get("document")):
+                try:
+                    import voice_reader_service as _vread_mod
+                    has_readable_target = bool(
+                        reply_to_msg.get("photo")
+                        or _vread_mod.is_readable_document(reply_to_msg.get("document"))
+                    )
+                    if has_readable_target and _vread_mod.is_read_aloud_request(text):
+                        _vread_mod.dispatch_read_aloud_request(
+                            self,
+                            chat_id=chat_id,
+                            message_id=message_id,
+                            instruction_text=text,
+                            reply_to_msg=reply_to_msg,
+                        )
+                        return
+                except Exception as e:
+                    print(f"[VoiceReader Reply Error] {e}")
+
             # 1. Natural Intent: AI Image Generator ("បង្កើតរូបភាព...", "គូររូប...")
             if "parse_image_intent" in globals() or _FAST_IMG_HINT_RE.search(text):
                 img_intent_prompt = _lazy("parse_image_intent")(text)
@@ -3925,6 +3998,9 @@ class TelegramBot:
                 "• Bot នឹង Render ចម្លើយ ១ លំហាត់ = ១ រូបភាពកាតពណ៌សធំច្បាស់ពេញទំព័រ ដោយមានក្បាលលំហាត់ ជំហានដោះស្រាយ និងចម្លើយចុងក្រោយពេញលេញ មិនដាច់ពាក់កណ្តាលទីឡើយ!\n\n"
                 "6️⃣ *ចុះឈ្មោះគណនី VPN ស្វ័យប្រវត្តិ (`/vpn`):*\n"
                 "• វាយ `/vpn <link_server> [username] [password]` ដើម្បីឱ្យ Bot ចូលចុះឈ្មោះគណនី VPN និងស្រង់កូដ Config ជូនងាយ Copy!\n\n"
+                "7️⃣ *អានអត្ថបទ / រូបភាព / PDF / Word ជាសម្លេង (`/read`):*\n"
+                "• ផ្ញើរូបភាព, PDF, Word (`.docx`), ឬ `.txt` ភ្ជាប់ Caption ពាក្យ `អាន` / `អានសង្ខេប` / `អាន ទំព័រទី ២` / `អាន ស្រី` (ឬ Reply ពាក្យ `អាន` លើឯកសារ)\n"
+                "• ឬវាយ `/read <អត្ថបទផ្ទាល់>` ដើម្បីបម្លែងជាសារសម្លេង!\n\n"
                 "💡 *ចំណាំ:* Bot ត្រូវបានរចនាឡើងដើម្បីពន្យល់ឲ្យយល់ និងជួយសម្រួលដល់ការសិក្សាស្រាវជ្រាវ!"
             )
             self.send_message(chat_id, help_msg, reply_to_message_id=message_id)
@@ -3998,6 +4074,23 @@ class TelegramBot:
                 self.send_message(
                     chat_id,
                     f"⚠️ មុខងារចុះឈ្មោះ VPN មានបញ្ហាបណ្ដោះអាសន្ន៖ {e}",
+                    reply_to_message_id=message_id,
+                )
+
+        elif cmd in ("/read", "/voice") or cmd.startswith(("/read@", "/voice@")):
+            try:
+                import voice_reader_service as _vread_mod
+                _vread_mod.dispatch_read_aloud_request(
+                    self,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    instruction_text=command_text,
+                )
+            except Exception as e:
+                print(f"[VoiceReader Command Error] {e}")
+                self.send_message(
+                    chat_id,
+                    f"⚠️ មុខងារអានអត្ថបទជាសម្លេងមានបញ្ហាបណ្ដោះអាសន្ន៖ {e}",
                     reply_to_message_id=message_id,
                 )
 
