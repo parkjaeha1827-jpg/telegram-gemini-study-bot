@@ -3404,7 +3404,7 @@ class TelegramBot:
                     print(f"[VoiceReader Command Error] {e}")
                     self.send_message(
                         chat_id,
-                        f"⚠️ មុខងារអានអត្ថបទជាសម្លេងមានបញ្ហាបណ្ដោះអាសន្ន៖ {e}",
+                        "⚠️ សូមអភ័យទោស ប្រព័ន្ធអានអត្ថបទកំពុងមមាញឹកខ្លាំងមួយភ្លែត សូមព្យាយាមផ្ញើម្ដងទៀតនៅបន្តិចទៀត។",
                         reply_to_message_id=message_id,
                     )
                     return
@@ -4090,7 +4090,7 @@ class TelegramBot:
                 print(f"[VoiceReader Command Error] {e}")
                 self.send_message(
                     chat_id,
-                    f"⚠️ មុខងារអានអត្ថបទជាសម្លេងមានបញ្ហាបណ្ដោះអាសន្ន៖ {e}",
+                    "⚠️ សូមអភ័យទោស ប្រព័ន្ធអានអត្ថបទកំពុងមមាញឹកខ្លាំងមួយភ្លែត សូមព្យាយាមផ្ញើម្ដងទៀតនៅបន្តិចទៀត។",
                     reply_to_message_id=message_id,
                 )
 

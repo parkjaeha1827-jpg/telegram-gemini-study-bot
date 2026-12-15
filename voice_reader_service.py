@@ -15,6 +15,7 @@ Provides:
 import os
 import re
 import io
+import time
 import base64
 import asyncio
 import tempfile
@@ -26,12 +27,19 @@ MAX_GEMINI_PDF_BYTES = 15 * 1024 * 1024  # 15 MB limit for Gemini inline multimo
 MAX_TELEGRAM_DOWNLOAD_BYTES = 20 * 1024 * 1024  # 20 MB Telegram Bot API limit
 DEFAULT_CHUNK_MAX_CHARS = 1800
 DEFAULT_MAX_VOICE_PARTS = 5
+GEMINI_RETRY_DELAY_SECONDS = 1.5
 
-GEMINI_READER_MODELS = (
+BUSY_ERROR_MESSAGE_KH = (
+    "សូមអភ័យទោស ប្រព័ន្ធអានអត្ថបទកំពុងមមាញឹកខ្លាំងមួយភ្លែត "
+    "សូមព្យាយាមផ្ញើម្ដងទៀតនៅបន្តិចទៀត។"
+)
+
+GEMINI_READER_MODELS: List[str] = [
     "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
     "gemini-2.0-flash",
     "gemini-flash-latest",
-)
+]
 
 READABLE_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 READABLE_TEXT_EXTS = {".txt", ".md"}
@@ -186,52 +194,25 @@ def _collect_gemini_api_keys(explicit_keys: Optional[List[str]] = None) -> List[
     return keys
 
 
-def _call_gemini_extract(
+def call_gemini_with_fallback(
     prompt: str,
     api_keys: List[str],
     file_bytes: Optional[bytes] = None,
     mime_type: Optional[str] = None,
-    timeout_seconds: int = 38,
+    timeout_seconds: int = 18,
 ) -> Tuple[bool, str]:
     """
-    Calls Gemini Multimodal API (`gemini-2.5-flash` with fallback chain) for accurate
-    Image/PDF OCR extraction (especially 100% clean Khmer Unicode) or text summarization.
-    Uses `google.genai` `types.Part.from_bytes` if installed, otherwise lightweight REST `inline_data`.
+    Multi-Model + Multi-Key Gemini Fallback Caller:
+    - Order: `gemini-2.5-flash` -> `gemini-2.5-flash-lite` -> `gemini-2.0-flash` -> `gemini-flash-latest`.
+    - Supports comma-separated API keys rotation on 429 rate limits.
+    - On 503 (High Demand / Overloaded), 429, 500, 504, or Timeout: logs detailed error to console,
+      waits `1.5s`, and automatically switches to the next model in the list.
+    - NEVER leaks raw JSON errors to the end user; returns clean polite Khmer message on total failure.
     """
     if not api_keys:
-        return False, "មិនមាន Gemini API Key សម្រាប់ស្រង់អត្ថបទទេ។"
+        print("[VoiceReader Gemini] No GEMINI_API_KEY configured in environment.")
+        return False, BUSY_ERROR_MESSAGE_KH
 
-    # Attempt google-genai SDK first only if already installed in environment
-    try:
-        from google import genai  # type: ignore
-        from google.genai import types as genai_types  # type: ignore
-
-        for model_name in GEMINI_READER_MODELS:
-            for key in api_keys:
-                try:
-                    client = genai.Client(api_key=key)
-                    req_contents: List[Any] = []
-                    if file_bytes and mime_type:
-                        req_contents.append(
-                            genai_types.Part.from_bytes(data=file_bytes, mime_type=mime_type)
-                        )
-                    req_contents.append(prompt)
-                    resp = client.models.generate_content(
-                        model=model_name,
-                        contents=req_contents,
-                    )
-                    out_txt = (getattr(resp, "text", None) or "").strip()
-                    if out_txt:
-                        return True, out_txt
-                except Exception as sdk_err:
-                    err_low = str(sdk_err).lower()
-                    if "404" in err_low or "not found" in err_low:
-                        break
-                    continue
-    except Exception:
-        pass
-
-    # Lightweight Gemini REST API (native Vercel Serverless path — zero extra SDK overhead)
     parts: List[Dict[str, Any]] = []
     if file_bytes and mime_type:
         parts.append(
@@ -258,9 +239,10 @@ def _call_gemini_extract(
         ],
     }
 
-    last_err = ""
-    for model_name in GEMINI_READER_MODELS:
-        for key in api_keys:
+    total_models = len(GEMINI_READER_MODELS)
+    for m_idx, model_name in enumerate(GEMINI_READER_MODELS):
+        need_backoff_before_next_model = False
+        for k_idx, key in enumerate(api_keys):
             url = (
                 f"https://generativelanguage.googleapis.com/v1beta/models/"
                 f"{model_name}:generateContent?key={key}"
@@ -272,7 +254,8 @@ def _call_gemini_extract(
                     headers={"Content-Type": "application/json; charset=utf-8"},
                     timeout=timeout_seconds,
                 )
-                if resp.status_code == 200:
+                status = resp.status_code
+                if status == 200:
                     body = resp.json()
                     cands = body.get("candidates") or []
                     if cands:
@@ -283,16 +266,64 @@ def _call_gemini_extract(
                             if isinstance(p, dict) and p.get("text") and not p.get("thought")
                         ).strip()
                         if extracted:
+                            print(f"[VoiceReader Gemini] Success via {model_name} (key #{k_idx + 1}, {len(extracted)} chars)")
                             return True, extracted
-                elif resp.status_code == 404:
-                    last_err = f"{model_name} 404"
+                    print(f"[VoiceReader Gemini] {model_name} (key #{k_idx + 1}) returned empty candidate text")
+                    need_backoff_before_next_model = True
                     break
-                else:
-                    last_err = f"{model_name} HTTP {resp.status_code}: {(resp.text or '')[:140]}"
+
+                snippet = " ".join((resp.text or "").split())[:220]
+                print(f"[VoiceReader Gemini] {model_name} (key #{k_idx + 1}) HTTP {status}: {snippet}")
+
+                if status == 404:
+                    # Model unavailable -> jump straight to next model
+                    break
+                if status == 429:
+                    # Per-key rate limit -> try next key first; if last key, backoff & move to next model
+                    if k_idx < len(api_keys) - 1:
+                        continue
+                    need_backoff_before_next_model = True
+                    break
+                if status in (500, 503, 504):
+                    # Server overload / high demand -> backoff 1.5s and switch to next model immediately
+                    need_backoff_before_next_model = True
+                    break
+                if status in (401, 403):
+                    # Invalid key -> try next key
+                    continue
+                # Other 4xx -> switch to next model
+                break
+            except requests.exceptions.Timeout:
+                print(f"[VoiceReader Gemini] {model_name} (key #{k_idx + 1}) timed out after {timeout_seconds}s")
+                need_backoff_before_next_model = True
+                break
             except Exception as e:
-                last_err = f"{model_name} error: {e}"
-                continue
-    return False, last_err or "មិនអាចស្រង់អត្ថបទតាម Gemini API បានទេ។"
+                print(f"[VoiceReader Gemini] {model_name} (key #{k_idx + 1}) exception: {type(e).__name__}: {e}")
+                need_backoff_before_next_model = True
+                break
+
+        if need_backoff_before_next_model and m_idx < total_models - 1:
+            time.sleep(GEMINI_RETRY_DELAY_SECONDS)
+
+    print("[VoiceReader Gemini] All fallback models exhausted — returning clean Khmer busy message.")
+    return False, BUSY_ERROR_MESSAGE_KH
+
+
+def _call_gemini_extract(
+    prompt: str,
+    api_keys: List[str],
+    file_bytes: Optional[bytes] = None,
+    mime_type: Optional[str] = None,
+    timeout_seconds: int = 18,
+) -> Tuple[bool, str]:
+    """Backwards-compatible alias delegating to `call_gemini_with_fallback`."""
+    return call_gemini_with_fallback(
+        prompt=prompt,
+        api_keys=api_keys,
+        file_bytes=file_bytes,
+        mime_type=mime_type,
+        timeout_seconds=timeout_seconds,
+    )
 
 
 def _build_extraction_prompt(
@@ -410,7 +441,8 @@ def _extract_docx_text(docx_bytes: bytes) -> Tuple[bool, str]:
             return False, "រកមិនឃើញអត្ថបទនៅក្នុងឯកសារ Word នេះទេ។"
         return True, combined
     except Exception as e:
-        return False, f"មិនអាចអានឯកសារ `.docx` បានទេ៖ {e}"
+        print(f"[VoiceReader DOCX Error] {e}")
+        return False, "មិនអាចអានឯកសារ `.docx` នេះបានទេ សូមពិនិត្យថាឯកសារមិនខូច រួចផ្ញើម្ដងទៀត។"
 
 
 def extract_readable_text(
@@ -467,51 +499,52 @@ def extract_readable_text(
         decoded = decoded.strip()
         if not decoded:
             return False, "ឯកសារអត្ថបទនេះទទេ គ្មានខ្លឹមសារសម្រាប់អានទេ។"
-        if (summarize or page_spec) and keys:
-            prompt = _build_extraction_prompt("ឯកសារអត្ថបទ", summarize=summarize, page_spec=page_spec) + "\n\n" + decoded[:28000]
-            ok, res = _call_gemini_extract(prompt, keys)
+        if summarize and keys:
+            prompt = _build_extraction_prompt("ឯកសារអត្ថបទ", summarize=True, page_spec=page_spec) + "\n\n" + decoded[:28000]
+            ok, res = call_gemini_with_fallback(prompt, keys)
             if ok and res and "NO_TEXT_FOUND" not in res:
                 return True, res
         return True, decoded
 
-    # 4. Word `.docx`
+    # 4. Word `.docx` (offline direct extraction via `python-docx`; Gemini ONLY when `summarize` requested)
     if ext == ".docx" or mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
         ok_docx, docx_text = _extract_docx_text(file_bytes)
         if not ok_docx:
             return False, docx_text
-        if (summarize or page_spec) and keys:
-            prompt = _build_extraction_prompt("ឯកសារ Word", summarize=summarize, page_spec=page_spec) + "\n\n" + docx_text[:28000]
-            ok_sum, res_sum = _call_gemini_extract(prompt, keys)
+        if summarize and keys:
+            prompt = _build_extraction_prompt("ឯកសារ Word", summarize=True, page_spec=page_spec) + "\n\n" + docx_text[:28000]
+            ok_sum, res_sum = call_gemini_with_fallback(prompt, keys)
             if ok_sum and res_sum and "NO_TEXT_FOUND" not in res_sum:
                 return True, res_sum
         return True, docx_text
 
-    # 5. PDF (`.pdf`) — Primary: Gemini Multimodal PDF (<15MB) for 100% Khmer Unicode accuracy; Fallback: pypdf
+    # 5. PDF (`.pdf`) — Step 1: Multi-model Gemini Multimodal PDF (<15MB) for 100% Khmer Unicode; Step 2: Offline pypdf fallback
     if ext == ".pdf" or mime == "application/pdf":
         if len(file_bytes) < MAX_GEMINI_PDF_BYTES and keys:
             prompt = _build_extraction_prompt("ឯកសារ PDF", summarize=summarize, page_spec=page_spec)
-            ok_pdf, res_pdf = _call_gemini_extract(
+            ok_pdf, res_pdf = call_gemini_with_fallback(
                 prompt,
                 keys,
                 file_bytes=file_bytes,
                 mime_type="application/pdf",
-                timeout_seconds=42,
+                timeout_seconds=18,
             )
             if ok_pdf and res_pdf:
                 if "NO_TEXT_FOUND" in res_pdf and len(res_pdf) < 40:
                     return False, "រកមិនឃើញអត្ថបទដែលអាចអានបាននៅក្នុងឯកសារ PDF នេះទេ។"
                 return True, res_pdf
 
-        # Fallback to pypdf
+        # Step 2 (Offline Fallback): extract via pypdf automatically if Gemini models hit 503/429 or PDF >= 15MB
         fallback_txt = _extract_pdf_with_pypdf(file_bytes, page_spec=page_spec)
         if fallback_txt:
+            print(f"[VoiceReader PDF] Used offline pypdf fallback ({len(fallback_txt)} chars)")
             if summarize and keys:
                 prompt = _build_extraction_prompt("ឯកសារ PDF", summarize=True, page_spec="") + "\n\n" + fallback_txt[:28000]
-                ok_sum, res_sum = _call_gemini_extract(prompt, keys)
+                ok_sum, res_sum = call_gemini_with_fallback(prompt, keys)
                 if ok_sum and res_sum and "NO_TEXT_FOUND" not in res_sum:
                     return True, res_sum
             return True, fallback_txt
-        return False, "មិនអាចស្រង់អត្ថបទពីឯកសារ PDF នេះបានទេ (ឯកសារអាចធំលើស 15MB ឬត្រូវបានចាក់សោ)។"
+        return False, BUSY_ERROR_MESSAGE_KH
 
     # 6. Image (`photo` or `image/*` document)
     if mime.startswith("image/") or ext in READABLE_IMAGE_EXTS:
@@ -519,15 +552,15 @@ def extract_readable_text(
             "image/png" if ext == ".png" else ("image/webp" if ext == ".webp" else "image/jpeg")
         )
         prompt = _build_extraction_prompt("រូបភាព", summarize=summarize, page_spec=page_spec)
-        ok_img, res_img = _call_gemini_extract(
+        ok_img, res_img = call_gemini_with_fallback(
             prompt,
             keys,
             file_bytes=file_bytes,
             mime_type=img_mime,
-            timeout_seconds=35,
+            timeout_seconds=18,
         )
         if not ok_img:
-            return False, f"មិនអាចស្រង់អត្ថបទពីរូបភាពបានទេ៖ {res_img}"
+            return False, BUSY_ERROR_MESSAGE_KH
         if "NO_TEXT_FOUND" in res_img and len(res_img) < 40:
             return False, "រកមិនឃើញអត្ថបទនៅក្នុងរូបភាពនេះទេ។"
         return True, res_img
@@ -717,7 +750,8 @@ def synthesize_voice_chunks(
         else:
             mp3_list = asyncio.run(_synthesize_chunks_async(chunks, voice_name))
     except Exception as e:
-        return {"ok": False, "error": f"បង្កើតសម្លេងមិនបានជោគជ័យ ({e})"}
+        print(f"[VoiceReader TTS Error] {e}")
+        return {"ok": False, "error": "ប្រព័ន្ធបង្កើតសម្លេងកំពុងមមាញឹកមួយភ្លែត សូមព្យាយាមម្ដងទៀតនៅបន្តិចទៀត។"}
 
     if not mp3_list:
         return {"ok": False, "error": "ប្រព័ន្ធ edge-tts មិនអាចបង្កើតឯកសារសម្លេងបានទេ។"}
@@ -828,7 +862,10 @@ def dispatch_read_aloud_request(
         api_keys=solver_keys,
     )
     if not ok_ext:
-        bot.send_message(chat_id, f"⚠️ {extracted_or_err}", reply_to_message_id=message_id)
+        err_msg = (extracted_or_err or BUSY_ERROR_MESSAGE_KH).strip()
+        if not err_msg.startswith(("⚠️", "❌", "📄")):
+            err_msg = f"⚠️ {err_msg}"
+        bot.send_message(chat_id, err_msg, reply_to_message_id=message_id)
         return True
 
     bot.send_chat_action(chat_id, "record_voice")
