@@ -41,14 +41,15 @@ except Exception:
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 MAX_RESTORE_PIECES = 10
-MAX_PIECE_DIM_PX = 1024
-PIECE_JPEG_QUALITY = 82
+MAX_PIECE_DIM_PX = 1400
+PIECE_JPEG_QUALITY = 88
+GEMINI_25_THINKING_BUDGET = 2048
 SESSION_TTL_SECONDS = 30 * 60
 
 # Working Gemini Vision model chain synced with `voice_reader_service.py` & `gemini_solver.py`
-# (excludes `gemini-2.5-flash-lite` which returns 404; `thinkingBudget: 0` ONLY on `gemini-2.5-flash`)
+# (`thinkingConfig` with `thinkingBudget=2048` ONLY on `gemini-2.5-flash`; NEVER on non-2.5 models)
 VISION_RECONSTRUCT_MODELS: List[Tuple[str, float]] = [
-    ("gemini-2.5-flash", 18.0),
+    ("gemini-2.5-flash", 28.0),
     ("gemini-flash-latest", 16.0),
     ("gemini-3.1-flash-lite", 14.0),
     ("gemini-flash-lite-latest", 14.0),
@@ -71,13 +72,57 @@ _RESTORE_TRIGGER_RE = re.compile(
     re.IGNORECASE,
 )
 
-FORENSIC_SYSTEM_PROMPT = """You are a Forensic Document Examiner reconstructing torn paper pieces (Khmer/English, printed or handwritten).
-Tasks:
-1. Identify pieces 1..N, clockwise rotation_deg to make upright, and 2D layout (grid_row, grid_col starting at 0).
-2. Match torn edges and assemble ALL Khmer & English text in reading order (top-to-bottom, left-to-right). Never mix Thai characters into Khmer.
-3. Enclose any missing/torn inferred words in square brackets [...]. Estimate confidence_score (0-100).
+FORENSIC_SYSTEM_PROMPT = """You are an elite Forensic Document Jigsaw Puzzle Solver specializing in Khmer and English torn/shredded paper reconstruction.
+
+CRITICAL RULE:
+The torn paper fragments in the photograph(s) are SCRAMBLED, OUT OF ORDER, ROTATED, OR UPSIDE-DOWN!
+NEVER read the fragments in the photo's visual top-to-bottom or left-to-right order! You MUST physically solve the jigsaw puzzle first.
+
+Solve strictly in 3 reasoning stages inside the JSON output:
+STAGE 1 (`fragments`):
+- Detect EVERY individual torn paper fragment visible across the photo(s) and assign sequential IDs `F1`, `F2`, `F3`, ...
+- For each fragment record:
+  * `id`: "F1", "F2", ...
+  * `photo_index`: 1-based photo number where it appears
+  * `location`: its position inside the photo (e.g. "top-left", "center", "bottom-right")
+  * `rotation_needed`: clockwise rotation degrees (`0`, `90`, `180`, `270`, or exact angle) required to orient its writing upright
+  * `grid_row`, `grid_col`: target 0-based row and column AFTER solving the puzzle
+  * `text_after_rotation`: exact text & partial/cut-off letter strokes readable AFTER rotating it upright
+  * `edges`: describe each side (e.g. "top=straight original margin, right=jagged tear cutting across red ink/ruled lines")
+
+STAGE 2 (`stitching_logic`):
+- Match complementary jagged tear contours, split characters (both English letters and Khmer consonants/vowels/subscripts ជើងអក្សរ/ស្រៈ), notebook ruled/grid lines, ink color, and grammatical/semantic flow.
+- List explicit fragment joins in Khmer/English, e.g. `F3 (180°) + F1 (0°) -> តភ្ជាប់ពាក្យ "moon"`, `F4 នៅជួរលើ F2`.
+
+STAGE 3 (`reconstructed_text` & `confidence`):
+- Output the complete reassembled text in its TRUE original document reading order (top-to-bottom, left-to-right).
+- Preserve exact Khmer Unicode (never mix Thai script into Khmer) and English spelling.
+- Put `[...]` ONLY around words/characters that are genuinely missing due to a missing fragment (never bracket text that was recovered by stitching two fragments together).
+- Set `confidence` (integer 0-100).
+
 Return ONLY valid JSON (no markdown fences):
-{"document_title":"short title or ឯកសារដែលបានផ្គុំឡើងវិញ","confidence_score":88,"pieces":[{"index":1,"rotation_deg":0,"grid_row":0,"grid_col":0,"edge_match":"top-left"}],"reconstructed_text":"full text with \\n and [...]","forensic_notes":"1-2 sentence Khmer summary","visual_description":"short English paper/ink description"}"""
+{
+  "document_title": "Short title or ឯកសារដែលបានផ្គុំឡើងវិញ",
+  "fragments": [
+    {
+      "id": "F1",
+      "photo_index": 1,
+      "location": "top-left",
+      "rotation_needed": 180,
+      "grid_row": 0,
+      "grid_col": 1,
+      "text_after_rotation": "...oon light",
+      "edges": "left=torn edge cutting letter, top=straight margin"
+    }
+  ],
+  "stitching_logic": [
+    "F3 (0°) + F1 (180°) -> តភ្ជាប់គែមរហែក និងពាក្យ 'moon'",
+    "F4 នៅជួរលើ F2 តាមបន្ទាត់ក្រឡាសៀវភៅ"
+  ],
+  "reconstructed_text": "Full properly ordered text with \\n paragraphs and [...] only for truly missing parts",
+  "confidence": 92,
+  "visual_description": "Concise English description of paper color, ruled lines, ink colors, and handwriting/print style"
+}"""
 
 # In-memory warm cache + `/tmp` fallback + Upstash Redis for Vercel stateless persistence
 _RAM_SESSIONS: Dict[str, Dict[str, Any]] = {}
@@ -309,11 +354,14 @@ def _mark_key_cooldown(api_key: str) -> None:
 
 def preprocess_piece_to_tmp(raw_bytes: bytes, idx: int, max_dim: int = MAX_PIECE_DIM_PX) -> Tuple[str, bytes]:
     """
-    Saves & resizes a torn paper photo into `/tmp/torn_piece_<uuid>_<idx>.jpg` via Pillow
-    (EXIF auto-orient, RGB, max 1024px JPEG quality=82 for <1s Gemini upload with crisp handwriting).
+    Saves & prepares a torn paper photo into `/tmp/torn_piece_<uuid>_<idx>.jpg` via Pillow:
+    - EXIF auto-orient & RGB conversion
+    - Resizes to max 1400px preserving aspect ratio (`JPEG`, `quality=88`)
+    - Applies gentle contrast + sharpness boost on dim/low-contrast photos so torn edges,
+      notebook ruled lines, and faint red pen / pencil handwriting stand out clearly.
     Returns `(tmp_file_path, processed_jpeg_bytes)`.
     """
-    from PIL import Image, ImageOps
+    from PIL import Image, ImageOps, ImageEnhance, ImageStat
 
     im = Image.open(io.BytesIO(raw_bytes))
     im = ImageOps.exif_transpose(im)
@@ -327,6 +375,19 @@ def preprocess_piece_to_tmp(raw_bytes: bytes, idx: int, max_dim: int = MAX_PIECE
         resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
         im = im.resize(new_size, resample)
 
+    # Gentle adaptive contrast & sharpness enhancement for dim/hazy photos (faint pencil / red ink / tear lines)
+    try:
+        gray_stat = ImageStat.Stat(im.convert("L"))
+        luma_std = float(gray_stat.stddev[0]) if gray_stat.stddev else 60.0
+        if luma_std < 48.0:
+            contrast_factor = 1.25 if luma_std < 34.0 else 1.16
+            im = ImageEnhance.Contrast(im).enhance(contrast_factor)
+            im = ImageEnhance.Sharpness(im).enhance(1.14)
+        else:
+            im = ImageEnhance.Sharpness(im).enhance(1.06)
+    except Exception:
+        pass
+
     out_path = _tmp_path(f"torn_piece_{uuid.uuid4().hex[:10]}_{idx}.jpg")
     buf = io.BytesIO()
     im.save(buf, format="JPEG", quality=PIECE_JPEG_QUALITY, optimize=True)
@@ -337,7 +398,7 @@ def preprocess_piece_to_tmp(raw_bytes: bytes, idx: int, max_dim: int = MAX_PIECE
 
 
 def _parse_forensic_json(raw_text: str, piece_count: int) -> Dict[str, Any]:
-    """Robustly extracts JSON from Gemini Vision output, falling back cleanly if non-JSON."""
+    """Robustly extracts 3-stage jigsaw JSON (`fragments`, `stitching_logic`, `reconstructed_text`, `confidence`)."""
     txt = (raw_text or "").strip()
     if txt.startswith("```"):
         txt = re.sub(r"^```(?:json)?\s*", "", txt, flags=re.IGNORECASE)
@@ -361,16 +422,20 @@ def _parse_forensic_json(raw_text: str, piece_count: int) -> Dict[str, Any]:
     if not parsed:
         return {
             "document_title": "ឯកសារដែលបានផ្គុំឡើងវិញ",
+            "confidence": 75,
             "confidence_score": 75,
+            "fragments": [],
+            "stitching_logic": [],
             "pieces": [{"index": i + 1, "rotation_deg": 0, "grid_row": 0, "grid_col": i, "edge_match": ""} for i in range(piece_count)],
             "reconstructed_text": txt or "មិនអាចស្រង់អត្ថបទបានច្បាស់លាស់ទេ។",
             "forensic_notes": "បានវិភាគ និងផ្គុំអត្ថបទពីបំណែកក្រដាសដោយស្វ័យប្រវត្តិ។",
             "visual_description": "Clean straightened sheet of white paper with original ink text and all tears seamlessly repaired.",
         }
 
-    # Sanitize & enforce defaults
+    # Confidence (supports both `confidence` and legacy `confidence_score`)
+    raw_conf = parsed.get("confidence") if parsed.get("confidence") is not None else parsed.get("confidence_score", 80)
     try:
-        conf = int(float(parsed.get("confidence_score", 80)))
+        conf = int(float(str(raw_conf).replace("%", "").strip()))
     except Exception:
         conf = 80
     conf = max(0, min(100, conf))
@@ -379,15 +444,80 @@ def _parse_forensic_json(raw_text: str, piece_count: int) -> Dict[str, Any]:
     title = re.sub(r"[\u0E00-\u0E7F]+", "", title).strip() or "ឯកសារដែលបានផ្គុំឡើងវិញ"
     body = str(parsed.get("reconstructed_text") or "").strip()
     body = re.sub(r"[\u0E00-\u0E7F]+", "", body).strip()
+    vis_desc = str(parsed.get("visual_description") or "").strip()
+
+    # Normalize `fragments` (Stage 1) and synthesize `pieces` for Pillow stitcher compatibility
+    raw_frags = parsed.get("fragments") if isinstance(parsed.get("fragments"), list) else []
+    fragments: List[Dict[str, Any]] = []
+    pieces_compat: List[Dict[str, Any]] = []
+    for idx, f in enumerate(raw_frags, start=1):
+        if not isinstance(f, dict):
+            continue
+        fid = str(f.get("id") or f"F{idx}").strip()
+        try:
+            rot = int(float(f.get("rotation_needed") if f.get("rotation_needed") is not None else f.get("rotation_deg", 0)))
+        except Exception:
+            rot = 0
+        try:
+            p_idx = int(f.get("photo_index") or idx)
+        except Exception:
+            p_idx = idx
+        try:
+            g_row = int(f.get("grid_row") or 0)
+        except Exception:
+            g_row = 0
+        try:
+            g_col = int(f.get("grid_col") if f.get("grid_col") is not None else (idx - 1))
+        except Exception:
+            g_col = idx - 1
+        frag_clean = {
+            "id": fid,
+            "photo_index": p_idx,
+            "location": str(f.get("location") or "").strip(),
+            "rotation_needed": rot,
+            "grid_row": g_row,
+            "grid_col": g_col,
+            "text_after_rotation": re.sub(r"[\u0E00-\u0E7F]+", "", str(f.get("text_after_rotation") or "")).strip(),
+            "edges": str(f.get("edges") or "").strip(),
+        }
+        fragments.append(frag_clean)
+        pieces_compat.append({
+            "index": p_idx,
+            "rotation_deg": rot,
+            "grid_row": g_row,
+            "grid_col": g_col,
+            "edge_match": f"{fid} ({frag_clean['location']})",
+        })
+
+    if not pieces_compat and isinstance(parsed.get("pieces"), list):
+        pieces_compat = parsed["pieces"]
+
+    # Normalize `stitching_logic` (Stage 2) as clean list of strings
+    raw_logic = parsed.get("stitching_logic")
+    stitching_logic: List[str] = []
+    if isinstance(raw_logic, list):
+        for step in raw_logic:
+            s = re.sub(r"[\u0E00-\u0E7F]+", "", str(step or "")).strip()
+            if s:
+                stitching_logic.append(s)
+    elif isinstance(raw_logic, str) and raw_logic.strip():
+        for line in raw_logic.replace("\r\n", "\n").split("\n"):
+            s = re.sub(r"[\u0E00-\u0E7F]+", "", line).strip(" -•*")
+            if s:
+                stitching_logic.append(s)
+
     notes = str(parsed.get("forensic_notes") or "").strip()
     notes = re.sub(r"[\u0E00-\u0E7F]+", "", notes).strip()
-    vis_desc = str(parsed.get("visual_description") or "").strip()
-    pieces = parsed.get("pieces") if isinstance(parsed.get("pieces"), list) else []
+    if not notes and stitching_logic:
+        notes = "; ".join(stitching_logic[:3])
 
     return {
         "document_title": title,
+        "confidence": conf,
         "confidence_score": conf,
-        "pieces": pieces,
+        "fragments": fragments,
+        "stitching_logic": stitching_logic,
+        "pieces": pieces_compat,
         "reconstructed_text": body or "រកមិនឃើញអត្ថបទច្បាស់លាស់នៅលើបំណែកក្រដាសនេះទេ។",
         "forensic_notes": notes,
         "visual_description": vis_desc or "Flat straightened white paper document with original ink text and zero tear lines.",
@@ -400,9 +530,12 @@ def analyze_and_reconstruct_text(
     user_hint: str = "",
 ) -> Tuple[bool, Dict[str, Any], str]:
     """
-    Stage 1: Sends all resized torn paper pieces to Gemini Vision (`gemini-2.5-pro` primary,
-    automatic fallback to `gemini-2.5-flash` -> `gemini-2.5-flash-lite` -> `gemini-flash-latest`).
-    Returns `(ok, parsed_result_dict, model_used_or_error)`.
+    Stage 1 (Scrambled Jigsaw Puzzle Vision Solver):
+    - `gemini-2.5-flash` with controlled `thinkingBudget: 2048`, `temperature: 0.1`,
+      `maxOutputTokens: 4096`, Timeout `28s` so it solves unordered/rotated/upside-down fragments accurately.
+    - Fallbacks (`gemini-flash-latest`, `gemini-3.1-flash-lite`, `gemini-flash-lite-latest`, `gemini-2.0-flash`)
+      strictly WITHOUT `thinkingConfig`.
+    Returns `(ok, parsed_result_dict, model_used_or_aggregated_errors)`.
     """
     if not api_keys:
         return False, {}, "មិនទាន់បានកំណត់ GEMINI_API_KEY ទេ។"
@@ -411,7 +544,7 @@ def analyze_and_reconstruct_text(
 
     parts: List[Dict[str, Any]] = []
     for idx, jpg in enumerate(piece_jpegs, start=1):
-        parts.append({"text": f"--- Torn Paper Piece #{idx} ---"})
+        parts.append({"text": f"--- Photo #{idx} (contains scrambled/rotated torn paper fragment(s)) ---"})
         parts.append({
             "inline_data": {
                 "mime_type": "image/jpeg",
@@ -422,9 +555,15 @@ def analyze_and_reconstruct_text(
     hint_line = f"\nUser note: {user_hint.strip()}\n" if (user_hint or "").strip() else ""
     parts.append({
         "text": (
-            f"Reconstruct this torn document from the {len(piece_jpegs)} photograph(s) above.{hint_line}\n"
-            "Match tear edges, estimate rotation for every piece, assemble the full Khmer/English text "
-            "in reading order, enclose any missing/inferred words in [...], and return ONLY the JSON object."
+            f"IMPORTANT: The torn paper fragments across the {len(piece_jpegs)} photograph(s) above are "
+            "SCRAMBLED, OUT OF ORDER, ROTATED, OR UPSIDE-DOWN. Do NOT read them in the photo's top-to-bottom order!"
+            f"{hint_line}\n"
+            "Step 1: List every fragment (F1, F2, ...) with its photo location, clockwise rotation_needed to make text upright, "
+            "text_after_rotation, and edges.\n"
+            "Step 2: Explain stitching_logic by matching jagged tear edges, split English/Khmer letters (ស្រៈ/ជើងអក្សរ), "
+            "notebook lines, and grammar (e.g. 'F3 + F1 -> ...').\n"
+            "Step 3: Output the properly reordered reconstructed_text (use [...] ONLY for truly missing parts) and confidence (0-100).\n"
+            "Return ONLY the JSON object."
         )
     })
 
@@ -432,8 +571,8 @@ def analyze_and_reconstruct_text(
         "system_instruction": {"parts": [{"text": FORENSIC_SYSTEM_PROMPT}]},
         "contents": [{"role": "user", "parts": parts}],
         "generationConfig": {
-            "temperature": 0.2,
-            "maxOutputTokens": 2048,
+            "temperature": 0.1,
+            "maxOutputTokens": 4096,
             "responseMimeType": "application/json",
         },
         "safetySettings": [
@@ -448,9 +587,9 @@ def analyze_and_reconstruct_text(
     for model_name, req_timeout in VISION_RECONSTRUCT_MODELS:
         model_payload = dict(base_payload)
         gen_cfg = dict(base_payload["generationConfig"])
-        # STRICT: Only attach `thinkingConfig` to `gemini-2.5-flash` (other models like 2.0-flash reject it with 400)
-        if model_name == "gemini-2.5-flash":
-            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        # STRICT: Only attach controlled `thinkingConfig` (`thinkingBudget: 2048`) to `gemini-2.5-*` models
+        if model_name.startswith("gemini-2.5-"):
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": GEMINI_25_THINKING_BUDGET}
         model_payload["generationConfig"] = gen_cfg
 
         model_err = ""
@@ -643,16 +782,30 @@ def generate_photorealistic_stitched_image(
     """
     doc_title = str(analysis.get("document_title") or "Document")
     vis_desc = str(analysis.get("visual_description") or "Flat straightened white paper document.")
-    recon_excerpt = str(analysis.get("reconstructed_text") or "")[:900]
+    recon_excerpt = str(analysis.get("reconstructed_text") or "")[:1200]
+    stitching_steps = analysis.get("stitching_logic") or []
+    stitch_map_txt = "\n".join(f"- {s}" for s in stitching_steps[:8]) if isinstance(stitching_steps, list) else str(stitching_steps)
+    frag_lines: List[str] = []
+    for f in (analysis.get("fragments") or [])[:10]:
+        if isinstance(f, dict):
+            frag_lines.append(
+                f"{f.get('id', '?')} (loc={f.get('location', '?')}, rotate={f.get('rotation_needed', 0)}deg, "
+                f"target=row{f.get('grid_row', 0)}/col{f.get('grid_col', 0)})"
+            )
+    frag_map_txt = "; ".join(frag_lines)
 
     edit_prompt = (
-        "Photorealistically reassemble and stitch ALL of these torn paper pieces into ONE complete, flat, "
+        "Photorealistically MOVE, ROTATE, and STITCH ALL of these scrambled torn paper fragments into ONE complete, flat, "
         "straightened rectangular sheet of paper photographed cleanly from directly above (top-down scan view). "
-        "Completely remove every tear line, jagged edge, gap, fold, crease, shadow, and background table surface. "
-        "Preserve the exact original handwriting or printed text, Khmer and English characters, ink color, "
-        "stamps, signatures, and paper texture faithfully without inventing unrelated graphics.\n"
+        "DO NOT keep the fragments in their scrambled/scattered input positions! Reorder and rotate every fragment according "
+        "to the exact Jigsaw Stitching Map below so all torn edges and split characters align seamlessly.\n"
+        "Completely remove every tear line, jagged gap, fold, shadow, and background table surface while preserving "
+        "the exact original handwriting or printed text, Khmer and English characters, ink color, ruled lines, stamps, "
+        "signatures, and paper texture.\n"
         f"Paper appearance: {vis_desc}\n"
-        f"Reconstructed text reference (keep faithful to original ink): {recon_excerpt}"
+        + (f"Fragment rotations & target positions: {frag_map_txt}\n" if frag_map_txt else "")
+        + (f"Jigsaw Stitching Map:\n{stitch_map_txt}\n" if stitch_map_txt else "")
+        + f"Correctly ordered reconstructed text (MUST appear in this exact order): {recon_excerpt}"
     )
 
     if api_keys:
@@ -1053,35 +1206,61 @@ def run_torn_paper_reconstruction(
         )
         tmp_paths.append(sheet_path)
 
-        conf = int(analysis.get("confidence_score", 80))
+        conf = int(analysis.get("confidence", analysis.get("confidence_score", 80)))
         doc_title = str(analysis.get("document_title") or "ឯកសារដែលបានផ្គុំឡើងវិញ")
         recon_text = str(analysis.get("reconstructed_text") or "")
+        stitching_logic = analysis.get("stitching_logic") or []
+        fragments = analysis.get("fragments") or []
         forensic_notes = str(analysis.get("forensic_notes") or "")
+
+        frag_count_label = len(fragments) if fragments else len(piece_jpegs)
 
         # Send Image #1: Photorealistic Stitched Paper
         cap_1 = (
-            f"🧩 រូបទី ១/២ — រូបភាពក្រដាសដែលបានតភ្ជាប់ឡើងវិញ ({stitch_engine})\n"
-            f"📊 ភាពច្បាស់លាស់: {conf}% • បំណែកសរុប: {len(piece_jpegs)}"
+            f"🧩 រូបទី ១/២ — រូបភាពក្រដាសដែលបានផ្គុំតភ្ជាប់ឡើងវិញ ({stitch_engine})\n"
+            f"📊 ភាពច្បាស់លាស់: {conf}% • បំណែកសរុប: {frag_count_label}"
         )
         bot.send_photo(chat_id, stitched_bytes, caption=cap_1, reply_to_message_id=message_id)
 
         # Send Image #2: Clean Reconstructed A4 Document Sheet (.png)
         cap_2 = (
             f"📄 រូបទី ២/២ — សន្លឹកឯកសារស្អាត A4 ({doc_title})\n"
-            f"📌 ពាក្យក្នុង [...] = អក្សរស្មានបំពេញតាមបរិបទ"
+            f"📌 ពាក្យក្នុង [...] = បំណែកបាត់ពិតប្រាកដដែលស្មានបំពេញ"
         )
         bot.send_photo(chat_id, sheet_bytes, caption=cap_2)
 
-        # Send Full Reconstructed Text Summary (easy to copy)
-        notes_block = f"\n\n🔍 <b>កំណត់សម្គាល់វិភាគ:</b> {html.escape(forensic_notes)}" if forensic_notes else ""
+        # Build concise Fragment & Stitching Map section so user can verify every join (e.g. F3 + F1)
+        stitch_lines: List[str] = []
+        if isinstance(stitching_logic, list) and stitching_logic:
+            for s in stitching_logic[:8]:
+                stitch_lines.append(f"• {html.escape(str(s))}")
+        elif forensic_notes:
+            stitch_lines.append(f"• {html.escape(forensic_notes)}")
+
+        rot_tags: List[str] = []
+        for f in fragments[:10]:
+            if isinstance(f, dict):
+                fid = html.escape(str(f.get("id") or "?"))
+                rot = int(f.get("rotation_needed") or 0)
+                loc = html.escape(str(f.get("location") or ""))
+                rot_tags.append(f"<code>{fid}</code>({loc + ', ' if loc else ''}បង្វិល {rot}°)")
+
+        stitch_block = ""
+        if stitch_lines or rot_tags:
+            stitch_block = "\n\n🔗 <b>របៀបតភ្ជាប់បំណែកនីមួយៗ (Jigsaw Map):</b>\n"
+            if rot_tags:
+                stitch_block += "🧭 " + " | ".join(rot_tags) + "\n"
+            if stitch_lines:
+                stitch_block += "\n".join(stitch_lines)
+
         summary_msg = (
             f"🧩 <b>លទ្ធផលផ្គុំ និងស្ដារក្រដាសរហែក</b>\n"
             f"📌 <b>ចំណងជើង:</b> {html.escape(doc_title)}\n"
-            f"📊 <b>ភាពច្បាស់លាស់ (Confidence):</b> <b>{conf}%</b> ({len(piece_jpegs)} បំណែក • <code>{html.escape(vision_model)}</code>)"
-            f"{notes_block}\n\n"
-            f"📝 <b>អត្ថបទពេញលេញដែលបានផ្គុំឡើងវិញ:</b>\n"
-            f"<pre>{html.escape(recon_text[:3200])}</pre>\n"
-            f"<i>💡 ចំណាំ៖ ពាក្យដែលដាក់ក្នុងសញ្ញា [...] គឺជាពាក្យ/តួអក្សរដែល AI ស្មានបំពេញត្រង់កន្លែងរហែកបាត់។</i>"
+            f"📊 <b>កម្រិតភាពច្បាស់លាស់ (Confidence):</b> <b>{conf}%</b> ({frag_count_label} បំណែក • <code>{html.escape(vision_model)}</code>)\n\n"
+            f"📝 <b>ខ្លឹមសារដែលផ្គុំត្រូវលំដាប់:</b>\n"
+            f"<pre>{html.escape(recon_text[:2800])}</pre>"
+            f"{stitch_block}\n\n"
+            f"<i>💡 ចំណាំ៖ ពាក្យក្នុងសញ្ញា [...] គឺជាផ្នែកដែលបាត់បំណែកពិតប្រាកដហើយ AI ស្មានបំពេញតាមបរិបទ។</i>"
         )
         bot.send_message(chat_id, summary_msg, parse_mode="HTML")
         return True
