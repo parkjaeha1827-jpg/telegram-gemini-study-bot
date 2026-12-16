@@ -45,10 +45,14 @@ MAX_PIECE_DIM_PX = 1024
 PIECE_JPEG_QUALITY = 82
 SESSION_TTL_SECONDS = 30 * 60
 
-VISION_RECONSTRUCT_MODELS: List[Tuple[str, float, bool]] = [
-    ("gemini-2.5-flash", 18.0, True),       # Fast primary with thinkingBudget=0
-    ("gemini-2.0-flash", 15.0, False),      # Fast fallback #2
-    ("gemini-2.5-flash-lite", 12.0, False), # Ultra-fast fallback #3
+# Working Gemini Vision model chain synced with `voice_reader_service.py` & `gemini_solver.py`
+# (excludes `gemini-2.5-flash-lite` which returns 404; `thinkingBudget: 0` ONLY on `gemini-2.5-flash`)
+VISION_RECONSTRUCT_MODELS: List[Tuple[str, float]] = [
+    ("gemini-2.5-flash", 18.0),
+    ("gemini-flash-latest", 16.0),
+    ("gemini-3.1-flash-lite", 14.0),
+    ("gemini-flash-lite-latest", 14.0),
+    ("gemini-2.0-flash", 14.0),
 ]
 
 IMAGE_EDIT_TIMEOUT_SECONDS = 12.0
@@ -67,28 +71,13 @@ _RESTORE_TRIGGER_RE = re.compile(
     re.IGNORECASE,
 )
 
-FORENSIC_SYSTEM_PROMPT = """You are an elite Forensic Document Examiner, Paleographer, and Multilingual Khmer/English Archival Specialist.
-You are given 1 to 10 photographs of torn, shredded, or fragmented paper pieces from a document (handwritten or printed, in Khmer, English, or mixed Khmer-English).
-
-Your forensic reconstruction duties:
-1. Identify EVERY torn paper piece (indexed 1..N in the order provided).
-2. Estimate each piece's exact clockwise rotation angle needed to make its text upright (`0`, `90`, `180`, `270`, or exact degrees like `-12`, `15`).
-3. Match jagged tear edges, paper lines, margins, ink strokes, and split words/characters across pieces to determine their relative 2D layout (`grid_row`, `grid_col` starting at 0).
-4. Reassemble ALL text strictly in its original reading order: top-to-bottom, left-to-right, preserving original Khmer Unicode spelling (ជើងអក្សរ, ស្រៈ, វណ្ណយុត្តិ) and English text accurately. NEVER mix Thai characters into Khmer text.
-5. Where words or characters are torn away, obscured, or missing across tear gaps, infer the most contextually accurate completion and ALWAYS enclose EVERY inferred/reconstructed span inside square brackets `[...]` (e.g., `សូមគោរព[ជូន] លោក[នាយក]` or `Dear [Sir/Madam]`). Never bracket text that is clearly legible on the paper.
-6. Estimate an honest overall `confidence_score` (integer 0 to 100) reflecting how complete and legible the reconstruction is.
-
-Return ONLY valid JSON matching this exact schema (no markdown code fences):
-{
-  "document_title": "Detected short title or ឯកសារដែលបានផ្គុំឡើងវិញ",
-  "confidence_score": 88,
-  "pieces": [
-    {"index": 1, "rotation_deg": 0, "grid_row": 0, "grid_col": 0, "edge_match": "Top-left section"}
-  ],
-  "reconstructed_text": "Full reconstructed document text with paragraphs separated by \\n and missing/inferred words inside [...]",
-  "forensic_notes": "Brief 1-2 sentence Khmer summary explaining how the pieces were matched and which torn areas were reconstructed.",
-  "visual_description": "Concise English description of the physical paper (color, lined/blank, printed/handwritten ink color, stamps/signatures, layout) for photorealistic stitching."
-}"""
+FORENSIC_SYSTEM_PROMPT = """You are a Forensic Document Examiner reconstructing torn paper pieces (Khmer/English, printed or handwritten).
+Tasks:
+1. Identify pieces 1..N, clockwise rotation_deg to make upright, and 2D layout (grid_row, grid_col starting at 0).
+2. Match torn edges and assemble ALL Khmer & English text in reading order (top-to-bottom, left-to-right). Never mix Thai characters into Khmer.
+3. Enclose any missing/torn inferred words in square brackets [...]. Estimate confidence_score (0-100).
+Return ONLY valid JSON (no markdown fences):
+{"document_title":"short title or ឯកសារដែលបានផ្គុំឡើងវិញ","confidence_score":88,"pieces":[{"index":1,"rotation_deg":0,"grid_row":0,"grid_col":0,"edge_match":"top-left"}],"reconstructed_text":"full text with \\n and [...]","forensic_notes":"1-2 sentence Khmer summary","visual_description":"short English paper/ink description"}"""
 
 # In-memory warm cache + `/tmp` fallback + Upstash Redis for Vercel stateless persistence
 _RAM_SESSIONS: Dict[str, Dict[str, Any]] = {}
@@ -455,14 +444,16 @@ def analyze_and_reconstruct_text(
         ],
     }
 
-    last_err = "Gemini Vision unavailable"
-    for model_name, req_timeout, disable_thinking in VISION_RECONSTRUCT_MODELS:
+    errors: List[str] = []
+    for model_name, req_timeout in VISION_RECONSTRUCT_MODELS:
         model_payload = dict(base_payload)
         gen_cfg = dict(base_payload["generationConfig"])
-        if disable_thinking:
+        # STRICT: Only attach `thinkingConfig` to `gemini-2.5-flash` (other models like 2.0-flash reject it with 400)
+        if model_name == "gemini-2.5-flash":
             gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
         model_payload["generationConfig"] = gen_cfg
 
+        model_err = ""
         for key in api_keys:
             url = f"{GEMINI_API_BASE}/models/{model_name}:generateContent?key={key}"
             headers = {
@@ -479,12 +470,9 @@ def analyze_and_reconstruct_text(
                 ):
                     p2 = dict(payload)
                     gc = dict(payload["generationConfig"])
-                    if "thinking" in (resp.text or "").lower():
-                        gc.pop("thinkingConfig", None)
+                    gc.pop("thinkingConfig", None)
                     if "responsemimetype" in (resp.text or "").lower():
                         gc.pop("responseMimeType", None)
-                    else:
-                        gc.pop("thinkingConfig", None)
                     p2["generationConfig"] = gc
                     resp = _post_json(url, headers=headers, payload=p2, timeout=req_timeout)
 
@@ -501,31 +489,35 @@ def analyze_and_reconstruct_text(
                         if text_out:
                             parsed = _parse_forensic_json(text_out, len(piece_jpegs))
                             return True, parsed, model_name
-                    last_err = f"{model_name}: empty response"
+                    model_err = "empty response"
                     break
 
                 if resp.status_code in (429, 503):
                     _mark_key_cooldown(key)
-                    last_err = f"{model_name}: HTTP {resp.status_code}"
+                    model_err = f"HTTP {resp.status_code}"
                     continue
                 if resp.status_code in (401, 403):
-                    last_err = f"{model_name}: HTTP {resp.status_code}"
+                    model_err = f"HTTP {resp.status_code}"
                     continue
                 if resp.status_code == 404:
-                    last_err = f"{model_name}: 404"
+                    model_err = "404"
                     break
-                last_err = f"{model_name}: HTTP {resp.status_code}"
+                short_body = " ".join((resp.text or "").split())[:50]
+                model_err = f"HTTP {resp.status_code}" + (f" ({short_body})" if resp.status_code == 400 and short_body else "")
                 break
             except requests.exceptions.Timeout:
-                last_err = f"{model_name}: Timeout"
+                model_err = f"Timeout ({int(req_timeout)}s)"
                 print(f"[TornPaper Vision] {model_name} timed out ({req_timeout}s) -> switching to fallback")
                 break
             except Exception as e:
-                last_err = f"{model_name}: {type(e).__name__}"
+                model_err = type(e).__name__
                 print(f"[TornPaper Vision] {model_name} error: {e}")
                 break
 
-    return False, {}, last_err
+        if model_err:
+            errors.append(f"{model_name}: {model_err}")
+
+    return False, {}, (" | ".join(errors) if errors else "Gemini Vision unavailable")
 
 
 def stitch_pieces_with_pillow(
