@@ -2861,6 +2861,122 @@ def _try_pytubefix_download_youtube_mp4(
     return None, " | ".join(errs[:2]), oversized_seen
 
 
+def get_yt_cobalt_config() -> Tuple[str, str]:
+    """Reads and sanitizes `COBALT_API_URL` and optional `COBALT_API_KEY` from Env."""
+    raw_url = os.environ.get("COBALT_API_URL") or ""
+    cobalt_url = raw_url.strip().strip('"').strip("'")
+    raw_key = os.environ.get("COBALT_API_KEY") or ""
+    cobalt_key = re.sub(r"[\s'\"]+", "", raw_key)
+    return cobalt_url, cobalt_key
+
+
+def _try_cobalt_tunnel_youtube_mp4(
+    canonical_url: str,
+    video_id: str,
+    max_bytes: int = YT_MAX_DOWNLOAD_BYTES,
+) -> Tuple[Optional[Dict[str, Any]], str, bool]:
+    """
+    Configured Cobalt Tunnel API Downloader (`COBALT_API_URL` + optional `COBALT_API_KEY`):
+    - Sends `POST {COBALT_API_URL}` with `Accept: application/json`, `Content-Type: application/json`
+      (and `Authorization: Api-Key {COBALT_API_KEY}` when configured) and body
+      `{"url": "https://www.youtube.com/watch?v={video_id}", "videoQuality": "720", "filenameStyle": "basic"}` (Timeout 18s).
+    - Accepts `status` in `("tunnel", "redirect")` with `url`, downloads MP4 into `/tmp/yt_<uuid>.mp4`,
+      validates via `is_valid_mp4_file()` (>100KB, <49.5MB, `ftyp`), and retries `360` automatically if 720p > 49MB.
+    """
+    cobalt_urls_raw, cobalt_key = get_yt_cobalt_config()
+    if not cobalt_urls_raw:
+        return None, "", False
+
+    endpoints = [u.strip().strip('"').strip("'") for u in cobalt_urls_raw.split(",") if u.strip()]
+    if not endpoints:
+        return None, "", False
+
+    headers: Dict[str, str] = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": DEFAULT_HEADERS["User-Agent"],
+    }
+    if cobalt_key:
+        headers["Authorization"] = f"Api-Key {cobalt_key}"
+
+    yt_url = f"https://www.youtube.com/watch?v={video_id}"
+    last_err = "cobalt: failed"
+    oversized_seen = False
+
+    for ep_url in endpoints:
+        for quality in ("720", "360"):
+            body = {
+                "url": yt_url,
+                "videoQuality": quality,
+                "filenameStyle": "basic",
+            }
+            try:
+                resp = requests.post(
+                    ep_url,
+                    headers=headers,
+                    json=body,
+                    timeout=18.0,
+                )
+                if resp.status_code != 200:
+                    snippet = " ".join((resp.text or "").split())[:65]
+                    last_err = f"cobalt: HTTP {resp.status_code}" + (f" ({snippet})" if snippet else "")
+                    break  # Don't retry 360p on HTTP 4xx/5xx from API endpoint
+
+                data = resp.json()
+                if not isinstance(data, dict):
+                    last_err = "cobalt: invalid JSON"
+                    break
+
+                status_low = str(data.get("status") or "").strip().lower()
+                tunnel_url = data.get("url")
+                if status_low not in ("tunnel", "redirect") or not isinstance(tunnel_url, str) or not tunnel_url.startswith("http"):
+                    err_obj = data.get("error")
+                    err_code = err_obj.get("code") if isinstance(err_obj, dict) else (err_obj or data.get("text") or "")
+                    err_s = " ".join(str(err_code).split())[:55]
+                    last_err = f"cobalt: status={status_low or 'unknown'}" + (f" ({err_s})" if err_s else "")
+                    break
+
+                tmp_path = get_tmp_media_path(f"yt_{uuid.uuid4().hex[:12]}.mp4")
+                dl_path, measured, dl_status = _download_rapidapi_stream_to_mp4(
+                    tunnel_url,
+                    dest_path=tmp_path,
+                    max_bytes=max_bytes,
+                )
+                if dl_path:
+                    fname_raw = str(data.get("filename") or "").strip()
+                    title_from_fn = os.path.splitext(fname_raw)[0].replace("_", " ").strip() if fname_raw else ""
+                    title = clean_unwanted_thai(title_from_fn) or ""
+                    return _enrich_youtube_metadata({
+                        "success": True,
+                        "local_file_path": dl_path,
+                        "direct_url": tunnel_url,
+                        "title": title,
+                        "author": "",
+                        "size": os.path.getsize(dl_path),
+                        "platform": "YouTube",
+                        "platform_code": "youtube",
+                        "quality": f"{quality}p (Cobalt MP4)",
+                        "prefer_buffer": True,
+                        "original_url": canonical_url,
+                        "web_downloader_url": get_youtube_web_downloader_url(canonical_url),
+                    }, canonical_url), "", False
+
+                if measured and measured > max_bytes:
+                    oversized_seen = True
+                    last_err = f"cobalt_dl({quality}p): {measured / (1024 * 1024):.1f}MB > 49MB"
+                    continue  # Automatically retry with 360p on oversize!
+                last_err = f"cobalt_dl({quality}p): {dl_status}"
+                break
+            except requests.exceptions.Timeout:
+                last_err = "cobalt: Timeout (18s)"
+                break
+            except Exception as e:
+                last_err = f"cobalt: {type(e).__name__}"
+                break
+
+    return None, last_err, oversized_seen
+
+
 def _try_cobalt_download_youtube_mp4(
     canonical_url: str,
     video_id: str,
@@ -3100,8 +3216,10 @@ def extract_youtube_video(url: str) -> Optional[Dict[str, Any]]:
     5. Always surfaces `RapidAPI: SET/OFF | Proxy: SET/OFF | Cookies: OK/MISSING` + real short errors on failure.
     """
     video_id = extract_youtube_video_id(url)
+    cobalt_url, _cobalt_key = get_yt_cobalt_config()
     rapidapi_key, _rapidapi_host = get_yt_rapidapi_config()
     yt_proxy = get_yt_proxy()
+    cobalt_tag = "Cobalt: SET" if cobalt_url else "Cobalt: OFF"
     rapidapi_tag = "RapidAPI: SET" if rapidapi_key else "RapidAPI: OFF"
     proxy_tag = "Proxy: SET" if yt_proxy else "Proxy: OFF"
 
@@ -3126,7 +3244,17 @@ def extract_youtube_video(url: str) -> Optional[Dict[str, Any]]:
     err_details: List[str] = []
     oversized_seen = False
 
-    # Priority #1: RapidAPI YouTube Downloader (if RAPIDAPI_KEY is configured)
+    # Priority #1 (when configured): Cobalt Tunnel API (`COBALT_API_URL` -> tunnel/redirect MP4, bypasses googlevideo IP lock)
+    if cobalt_url:
+        res_cobalt_cfg, reason_cobalt_cfg, over_cobalt_cfg = _try_cobalt_tunnel_youtube_mp4(canonical_url, video_id)
+        if res_cobalt_cfg and res_cobalt_cfg.get("local_file_path"):
+            return res_cobalt_cfg
+        if over_cobalt_cfg:
+            oversized_seen = True
+        if reason_cobalt_cfg:
+            err_details.append(reason_cobalt_cfg)
+
+    # Priority #2: RapidAPI YouTube Downloader (if RAPIDAPI_KEY is configured)
     if rapidapi_key:
         res_rapid, reason_rapid, over_rapid = _try_rapidapi_download_youtube_mp4(canonical_url, video_id)
         if res_rapid and res_rapid.get("local_file_path"):
@@ -3135,14 +3263,17 @@ def extract_youtube_video(url: str) -> Optional[Dict[str, Any]]:
             # Layer 2: Vercel download hit HTTP 403/failed -> let Telegram server try direct sendVideo(mp4_url)
             _ck_path, ck_stat = prepare_yt_cookie_file()
             _cleanup_tmp_file(_ck_path)
-            res_rapid["rapidapi_status_prefix"] = f"{rapidapi_tag} | {proxy_tag} | {ck_stat}"
+            prefix_parts = [f"{rapidapi_tag} | {cobalt_tag} | {proxy_tag} | {ck_stat}"]
+            if err_details:
+                prefix_parts.extend(err_details)
+            res_rapid["rapidapi_status_prefix"] = " | ".join(prefix_parts)
             return res_rapid
         if over_rapid:
             oversized_seen = True
         if reason_rapid:
             err_details.append(reason_rapid)
 
-    # Priority #2: yt-dlp with YT_PROXY & YT_COOKIES_B64 (tv -> web_safari -> mweb -> web)
+    # Priority #3: yt-dlp with YT_PROXY & YT_COOKIES_B64 (tv -> web_safari -> mweb -> web)
     res_ydl_mp4, reason_ydl_mp4, over_ydl, cookie_status = _try_ytdlp_download_youtube_mp4(canonical_url, video_id)
     if res_ydl_mp4 and res_ydl_mp4.get("local_file_path"):
         return res_ydl_mp4
@@ -3151,7 +3282,7 @@ def extract_youtube_video(url: str) -> Optional[Dict[str, Any]]:
     if reason_ydl_mp4:
         err_details.append(reason_ydl_mp4)
 
-    # Priority #3: pytubefix (pure-Python, TV -> WEB, with optional YT_PROXY) direct progressive MP4 < 48MB
+    # Priority #4: pytubefix (pure-Python, TV -> WEB, with optional YT_PROXY) direct progressive MP4 < 48MB
     res_ptf_mp4, reason_ptf_mp4, over_ptf = _try_pytubefix_download_youtube_mp4(canonical_url, video_id)
     if res_ptf_mp4 and res_ptf_mp4.get("local_file_path"):
         return res_ptf_mp4
@@ -3160,16 +3291,15 @@ def extract_youtube_video(url: str) -> Optional[Dict[str, Any]]:
     if reason_ptf_mp4:
         err_details.append(reason_ptf_mp4)
 
-    # Priority #4: Cobalt Tunnel API -> direct /tmp/yt_<uuid>.mp4 download & ftyp validation
-    res_cob_mp4, reason_cob_mp4, over_cob = _try_cobalt_download_youtube_mp4(canonical_url, video_id)
-    if res_cob_mp4 and res_cob_mp4.get("local_file_path"):
-        return res_cob_mp4
-    if over_cob:
-        oversized_seen = True
-    if reason_cob_mp4 and (os.environ.get("COBALT_API_URL") or "").strip():
-        err_details.append(reason_cob_mp4)
+    # Priority #5: Public Cobalt fallback ONLY when COBALT_API_URL was not already tried above
+    if not cobalt_url:
+        res_cob_mp4, _reason_cob_mp4, over_cob = _try_cobalt_download_youtube_mp4(canonical_url, video_id)
+        if res_cob_mp4 and res_cob_mp4.get("local_file_path"):
+            return res_cob_mp4
+        if over_cob:
+            oversized_seen = True
 
-    status_header = f"{rapidapi_tag} | {proxy_tag} | {cookie_status}"
+    status_header = f"{rapidapi_tag} | {cobalt_tag} | {proxy_tag} | {cookie_status}"
     diag_summary = f"{status_header} | {' | '.join(err_details)}" if err_details else status_header
 
     # Priority #5: Legacy external proxy fallback ONLY if needed (preserving full status_header)
