@@ -36,6 +36,7 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "extract_youtube_audio": ("video_service", "extract_youtube_audio"),
     "fetch_video_buffer": ("video_service", "fetch_video_buffer"),
     "fetch_video_to_file": ("video_service", "fetch_video_to_file"),
+    "is_valid_mp4_file": ("video_service", "is_valid_mp4_file"),
     "get_tmp_media_path": ("video_service", "get_tmp_media_path"),
     "get_youtube_web_downloader_url": ("video_service", "get_youtube_web_downloader_url"),
     "clean_unwanted_thai": ("video_service", "clean_unwanted_thai"),
@@ -1005,7 +1006,10 @@ class TelegramBot:
         reply_markup: Optional[Dict[str, Any]] = None,
         supports_streaming: bool = True,
         parse_mode: Optional[str] = "HTML",
-        filename: str = "yt_video.mp4"
+        filename: str = "yt_video.mp4",
+        width: Optional[int] = None,
+        height: Optional[int] = None,
+        duration: Optional[int] = None
     ) -> bool:
         """
         Sends video to Telegram chat via sendVideo.
@@ -1027,6 +1031,12 @@ class TelegramBot:
                     payload["reply_to_message_id"] = reply_to_message_id
                 if reply_markup:
                     payload["reply_markup"] = reply_markup
+                if width and int(width) > 0:
+                    payload["width"] = int(width)
+                if height and int(height) > 0:
+                    payload["height"] = int(height)
+                if duration and int(duration) > 0:
+                    payload["duration"] = int(duration)
 
                 resp = http_post(f"{self.base_url}/sendVideo", headers=_JSON_UTF8_HEADERS, json=payload, timeout=30)
                 if resp.status_code == 200 and resp.json().get("ok"):
@@ -1047,6 +1057,12 @@ class TelegramBot:
                     data["reply_to_message_id"] = reply_to_message_id
                 if reply_markup:
                     data["reply_markup"] = json.dumps(reply_markup)
+                if width and int(width) > 0:
+                    data["width"] = str(int(width))
+                if height and int(height) > 0:
+                    data["height"] = str(int(height))
+                if duration and int(duration) > 0:
+                    data["duration"] = str(int(duration))
 
                 if isinstance(video, str) and os.path.isfile(video):
                     with open(video, "rb") as vf:
@@ -1252,9 +1268,10 @@ class TelegramBot:
         self.send_chat_action(chat_id, "upload_video")
 
         info = _lazy("extract_video_info")(video_url, platform_code)
-        if not info or not info.get("direct_url"):
+        if not info or (not info.get("direct_url") and not info.get("local_file_path")):
             cookie_env = info.get("cookie_env") if isinstance(info, dict) else None
             cookie_configured = bool(info.get("cookie_configured")) if isinstance(info, dict) else False
+            is_yt_over = bool(info.get("oversized")) if isinstance(info, dict) else False
             tech_reason = (info.get("technical_reason") if isinstance(info, dict) else None) or ""
             reason_line = (
                 f"\n\n🔎 <b>Reason:</b> <code>{html.escape(_clean_text(tech_reason))}</code>"
@@ -1262,7 +1279,28 @@ class TelegramBot:
                 else ""
             )
 
-            if cookie_env and cookie_configured:
+            fail_markup = None
+            if platform_code.lower() == "youtube":
+                yt_vid_fail = (
+                    (info.get("video_id") if isinstance(info, dict) else None)
+                    or _lazy("extract_youtube_video_id")(video_url)
+                )
+                yt_web_fail = (
+                    (info.get("web_downloader_url") if isinstance(info, dict) else None)
+                    or _lazy("get_youtube_web_downloader_url")(yt_vid_fail or video_url)
+                )
+                kb_fail = [[{"text": "⬇️ ទាញយកតាម Web Downloader (HD/SD)", "url": yt_web_fail}]]
+                if yt_vid_fail:
+                    kb_fail.append([{"text": "🎵 ទាញយកជា MP3", "callback_data": f"yt_mp3:{yt_vid_fail}"}])
+                fail_markup = {"inline_keyboard": kb_fail}
+
+            if is_yt_over:
+                err_msg = (
+                    "⚠️ <b>វីដេអូធំលើស 50MB (Telegram Bot កំណត់ផ្ញើអតិបរមា 50MB)</b>\n\n"
+                    "សូមចុចប៊ូតុងខាងក្រោមដើម្បីទាញយកតាម Web Downloader ឬទាញយកជា MP3៖"
+                    f"{reason_line}"
+                )
+            elif cookie_env and cookie_configured:
                 err_msg = (
                     f"❌ <b>មិនអាចទាញយកវីដេអូបានទេ ({cookie_env} អាចផុតកំណត់!)</b>\n\n"
                     f"🔑 ប្រព័ន្ធបានសាកល្បងទាញយកទាំង Public និង Authenticated Cookie (<code>{cookie_env}</code>) "
@@ -1291,6 +1329,7 @@ class TelegramBot:
                 chat_id,
                 err_msg,
                 reply_to_message_id=message_id,
+                reply_markup=fail_markup,
                 parse_mode="HTML"
             )
             return
@@ -1486,6 +1525,41 @@ class TelegramBot:
                         pass
             return False, measured
 
+        # Direct Verified Local MP4 File Path (e.g., YouTube yt-dlp / Cobalt downloaded to /tmp/yt_<uuid>.mp4)
+        # Uploaded via multipart/form-data with supports_streaming, width, height, duration & guaranteed /tmp cleanup
+        local_mp4_path = info.get("local_file_path")
+        if local_mp4_path:
+            try:
+                if os.path.isfile(local_mp4_path) and _lazy("is_valid_mp4_file")(local_mp4_path):
+                    self.send_chat_action(chat_id, "upload_video")
+                    send_local_kw: Dict[str, Any] = {
+                        "caption": caption,
+                        "reply_to_message_id": message_id,
+                        "supports_streaming": True,
+                        "parse_mode": "HTML",
+                        "filename": os.path.basename(local_mp4_path) or tmp_video_filename,
+                        "width": info.get("width"),
+                        "height": info.get("height"),
+                        "duration": info.get("duration"),
+                    }
+                    if yt_mp3_markup:
+                        send_local_kw["reply_markup"] = yt_mp3_markup
+                    with open(local_mp4_path, "rb") as vf:
+                        if self.send_video(chat_id, vf, **send_local_kw):
+                            return
+                    _send_fallback_card(
+                        info.get("size"),
+                        is_true_oversize=False,
+                        err_reason="Telegram sendVideo multipart upload failed",
+                    )
+                    return
+            finally:
+                try:
+                    if os.path.exists(local_mp4_path):
+                        os.remove(local_mp4_path)
+                except Exception:
+                    pass
+
         # Private Video Path: download directly to /tmp (or buffer) with Cookie, User-Agent & Referer -> sendVideo!
         if is_private:
             self.send_chat_action(chat_id, "upload_video")
@@ -1512,7 +1586,7 @@ class TelegramBot:
                 )
                 return
 
-            env_hint = {"facebook": "FB_COOKIE", "youtube": "YT_COOKIE", "tiktok": "TT_COOKIE"}.get(p_lower, "COOKIE")
+            env_hint = {"facebook": "FB_COOKIE", "youtube": "YT_COOKIES_B64", "tiktok": "TT_COOKIE"}.get(p_lower, "COOKIE")
             self.send_message(
                 chat_id,
                 f"❌ <b>មិនអាចទាញយក Stream វីដេអូ Private ចូល Memory បានទេ</b>\n\n"
