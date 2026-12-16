@@ -43,17 +43,28 @@ GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 MAX_RESTORE_PIECES = 10
 MAX_PIECE_DIM_PX = 1400
 PIECE_JPEG_QUALITY = 88
-GEMINI_25_THINKING_BUDGET = 2048
+PASS1_THINKING_BUDGET = 1024
+PASS2_THINKING_BUDGET = 2048
+TOTAL_PIPELINE_BUDGET_SECONDS = 45.0
 SESSION_TTL_SECONDS = 30 * 60
 
-# Working Gemini Vision model chain synced with `voice_reader_service.py` & `gemini_solver.py`
-# (`thinkingConfig` with `thinkingBudget=2048` ONLY on `gemini-2.5-flash`; NEVER on non-2.5 models)
+# Pass 1 (Pure Visual Fragment Extraction & Edge Clues):
+# `thinkingConfig` (`thinkingBudget=1024`) ONLY on `gemini-2.5-*`; NEVER on non-2.5 models
 VISION_RECONSTRUCT_MODELS: List[Tuple[str, float]] = [
-    ("gemini-2.5-flash", 28.0),
-    ("gemini-flash-latest", 16.0),
-    ("gemini-3.1-flash-lite", 14.0),
-    ("gemini-flash-lite-latest", 14.0),
-    ("gemini-2.0-flash", 14.0),
+    ("gemini-2.5-flash", 18.0),
+    ("gemini-flash-latest", 15.0),
+    ("gemini-3.1-flash-lite", 12.0),
+    ("gemini-flash-lite-latest", 12.0),
+    ("gemini-2.0-flash", 12.0),
+]
+
+# Pass 2 (Dedicated Text-Only Khmer & English Grammar & Semantic Reconstructor):
+# `thinkingConfig` (`thinkingBudget=2048`) ONLY on `gemini-2.5-*`; NEVER on `gemini-2.0-flash`
+GRAMMAR_SOLVER_MODELS: List[Tuple[str, float]] = [
+    ("gemini-2.5-pro", 18.0),
+    ("gemini-2.5-flash", 15.0),
+    ("gemini-2.0-flash", 12.0),
+    ("gemini-flash-latest", 10.0),
 ]
 
 IMAGE_EDIT_TIMEOUT_SECONDS = 12.0
@@ -72,33 +83,19 @@ _RESTORE_TRIGGER_RE = re.compile(
     re.IGNORECASE,
 )
 
-FORENSIC_SYSTEM_PROMPT = """You are an elite Forensic Document Jigsaw Puzzle Solver specializing in Khmer and English torn/shredded paper reconstruction.
+FORENSIC_SYSTEM_PROMPT = """You are Pass 1 (Pure Visual Fragment Extractor & Edge Analyst) in a two-pass torn-paper reconstruction pipeline.
+Your ONLY job is ultra-accurate visual extraction of EVERY torn paper fragment (Khmer, English, or mixed) — DO NOT skip any fragment and DO NOT invent text that is not visibly written on the paper.
 
-CRITICAL RULE:
-The torn paper fragments in the photograph(s) are SCRAMBLED, OUT OF ORDER, ROTATED, OR UPSIDE-DOWN!
-NEVER read the fragments in the photo's visual top-to-bottom or left-to-right order! You MUST physically solve the jigsaw puzzle first.
-
-Solve strictly in 3 reasoning stages inside the JSON output:
-STAGE 1 (`fragments`):
-- Detect EVERY individual torn paper fragment visible across the photo(s) and assign sequential IDs `F1`, `F2`, `F3`, ...
-- For each fragment record:
-  * `id`: "F1", "F2", ...
-  * `photo_index`: 1-based photo number where it appears
-  * `location`: its position inside the photo (e.g. "top-left", "center", "bottom-right")
-  * `rotation_needed`: clockwise rotation degrees (`0`, `90`, `180`, `270`, or exact angle) required to orient its writing upright
-  * `grid_row`, `grid_col`: target 0-based row and column AFTER solving the puzzle
-  * `text_after_rotation`: exact text & partial/cut-off letter strokes readable AFTER rotating it upright
-  * `edges`: describe each side (e.g. "top=straight original margin, right=jagged tear cutting across red ink/ruled lines")
-
-STAGE 2 (`stitching_logic`):
-- Match complementary jagged tear contours, split characters (both English letters and Khmer consonants/vowels/subscripts ជើងអក្សរ/ស្រៈ), notebook ruled/grid lines, ink color, and grammatical/semantic flow.
-- List explicit fragment joins in Khmer/English, e.g. `F3 (180°) + F1 (0°) -> តភ្ជាប់ពាក្យ "moon"`, `F4 នៅជួរលើ F2`.
-
-STAGE 3 (`reconstructed_text` & `confidence`):
-- Output the complete reassembled text in its TRUE original document reading order (top-to-bottom, left-to-right).
-- Preserve exact Khmer Unicode (never mix Thai script into Khmer) and English spelling.
-- Put `[...]` ONLY around words/characters that are genuinely missing due to a missing fragment (never bracket text that was recovered by stitching two fragments together).
-- Set `confidence` (integer 0-100).
+Rules for EVERY visible fragment across the photo(s):
+1. Assign sequential IDs `F1`, `F2`, `F3`, ... covering EVERY torn paper scrap visible (even tiny scraps with 1-2 letters or Khmer vowels/subscripts).
+2. Determine the clockwise `rotation_needed` (0, 90, 180, 270, or exact degrees) to orient the fragment's writing upright.
+3. After mentally rotating upright, transcribe EVERY visible character, syllable, word, Khmer consonant, Khmer subscript (ជើងអក្សរ), Khmer vowel (ស្រៈ), punctuation, and half-cut letter stroke into `text_after_rotation` EXACTLY as written (NEVER mix Thai characters into Khmer).
+4. Record physical edge clues so Pass 2 knows which words were torn in half:
+   - `left_edge_cut`: true if the left edge is a jagged tear cutting across/near text, false if it is a clean/blank margin
+   - `right_edge_cut`: true if the right edge is a jagged tear cutting across/near text, false if it is a clean/blank margin
+   - `line_style`: paper line & ink description (e.g. "blue ruled lines, black pen", "blank white, red ink")
+   - `edges`: concise physical edge note (e.g. "top=straight margin, left=torn mid-word, right=torn mid-syllable")
+5. Also provide an initial `reconstructed_text` fallback, `document_title`, `confidence` (0-100), and `visual_description`.
 
 Return ONLY valid JSON (no markdown fences):
 {
@@ -110,18 +107,48 @@ Return ONLY valid JSON (no markdown fences):
       "location": "top-left",
       "rotation_needed": 180,
       "grid_row": 0,
-      "grid_col": 1,
-      "text_after_rotation": "...oon light",
-      "edges": "left=torn edge cutting letter, top=straight margin"
+      "grid_col": 0,
+      "text_after_rotation": "...ញ៉ាំបាយ",
+      "left_edge_cut": true,
+      "right_edge_cut": false,
+      "line_style": "ruled notebook paper, blue pen",
+      "edges": "left=jagged tear cutting word, right=blank margin"
     }
   ],
-  "stitching_logic": [
-    "F3 (0°) + F1 (180°) -> តភ្ជាប់គែមរហែក និងពាក្យ 'moon'",
-    "F4 នៅជួរលើ F2 តាមបន្ទាត់ក្រឡាសៀវភៅ"
-  ],
-  "reconstructed_text": "Full properly ordered text with \\n paragraphs and [...] only for truly missing parts",
-  "confidence": 92,
+  "reconstructed_text": "Initial assembled text fallback",
+  "confidence": 85,
   "visual_description": "Concise English description of paper color, ruled lines, ink colors, and handwriting/print style"
+}"""
+
+GRAMMAR_SOLVER_SYSTEM_PROMPT = """You are Pass 2 — an elite Khmer & English Computational Linguist, Grammar Expert, and Scrambled Document Reconstructor.
+You receive ONLY a JSON list of torn paper fragments extracted from a photograph. The fragments were scattered, scrambled, rotated, and completely OUT OF ORDER.
+
+STRICT LINGUISTIC & FAITHFULNESS RULES:
+1. NEVER READ IN INPUT ORDER: Treat `F1, F2, F3...` as completely shuffled jigsaw tokens. Ignore their input array order and photo location order unless edge clues confirm adjacency.
+2. JOIN TORN SYLLABLES & SPLIT WORDS FIRST: Inspect `left_edge_cut`, `right_edge_cut`, `line_style`, and half-cut Khmer consonants/subscripts (ជើងអក្សរ)/vowels (ស្រៈ) or split English letters to fuse torn fragments into real dictionary words (e.g. `F3 + F1 -> "សាលារៀន"` or `"moon"`).
+3. STRICT GRAMMAR REORDERING (Khmer & English):
+   - Arrange all words and clauses into natural, grammatically valid **Khmer syntax** (ប្រធាន + កិរិយាសព្ទ + កម្មបទ + ពាក្យបន្ថែមន័យ; គុណនាម និងពាក្យបញ្ជាក់នៅក្រោយនាម; ឃ្លាភ្ជាប់ធម្មជាតិ) and natural **English syntax** so the final text reads smoothly with complete meaning.
+   - NEVER mix Thai characters into Khmer text.
+4. STRICT FAITHFULNESS (ZERO HALLUCINATION):
+   - You MUST use ONLY the words, syllables, and characters present in the Pass 1 `fragments`!
+   - Do NOT invent new ideas, sentences, or extra facts.
+   - If a small connector or torn character is genuinely missing at a tear gap, you may infer it ONLY inside square brackets `[...]` (e.g. `ខ្ញុំទៅ[សាលា]រៀន`).
+5. AMBIGUITY CHECK (`alternative_readings`):
+   - If the scrambled fragments can form MORE than one grammatically valid, meaningful sentence (e.g. `ឆ្កែខាំឆ្មា` vs `ឆ្មាខាំឆ្កែ`), put the most natural reading in `grammatical_text` and list the other valid reading(s) in `alternative_readings`.
+   - If only ONE clear meaning exists, return `"alternative_readings": []`.
+6. EXPLAIN REORDERING (`reordering_explanation`):
+   - Explain concisely in Khmer how fragments were fused and reordered (e.g. `F3 + F1 -> តភ្ជាប់ពាក្យ "..." រួចរៀបតាមលំដាប់ F3 -> F1 -> F4 -> F2`).
+
+Return ONLY valid JSON (no markdown fences):
+{
+  "document_title": "Clean short title or ឯកសារដែលបានផ្គុំឡើងវិញ",
+  "grammatical_text": "Best grammatically accurate reconstructed text with \\n paragraphs and [...] only for truly missing parts",
+  "alternative_readings": [],
+  "reordering_explanation": [
+    "F3 + F1 -> តភ្ជាប់ព្យាង្គដាច់ទៅជាពាក្យត្រឹមត្រូវ",
+    "រៀបលំដាប់ប្រយោគតាមវេយ្យាករណ៍៖ F3 -> F1 -> F2"
+  ],
+  "confidence": 93
 }"""
 
 # In-memory warm cache + `/tmp` fallback + Upstash Redis for Vercel stateless persistence
@@ -478,6 +505,9 @@ def _parse_forensic_json(raw_text: str, piece_count: int) -> Dict[str, Any]:
             "grid_row": g_row,
             "grid_col": g_col,
             "text_after_rotation": re.sub(r"[\u0E00-\u0E7F]+", "", str(f.get("text_after_rotation") or "")).strip(),
+            "left_edge_cut": bool(f.get("left_edge_cut")),
+            "right_edge_cut": bool(f.get("right_edge_cut")),
+            "line_style": str(f.get("line_style") or "").strip(),
             "edges": str(f.get("edges") or "").strip(),
         }
         fragments.append(frag_clean)
@@ -524,18 +554,249 @@ def _parse_forensic_json(raw_text: str, piece_count: int) -> Dict[str, Any]:
     }
 
 
+def _parse_grammar_json(raw_text: str, pass1_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Parses Pass 2 Text-Only Grammar Solver JSON output cleanly."""
+    txt = (raw_text or "").strip()
+    if txt.startswith("```"):
+        txt = re.sub(r"^```(?:json)?\s*", "", txt, flags=re.IGNORECASE)
+        txt = re.sub(r"\s*```$", "", txt)
+
+    parsed: Optional[Dict[str, Any]] = None
+    try:
+        obj = json.loads(txt)
+        if isinstance(obj, dict):
+            parsed = obj
+    except Exception:
+        m = re.search(r"\{[\s\S]*\}", txt)
+        if m:
+            try:
+                obj = json.loads(m.group(0))
+                if isinstance(obj, dict):
+                    parsed = obj
+            except Exception:
+                parsed = None
+
+    if not parsed:
+        return None
+
+    gram_text = re.sub(r"[\u0E00-\u0E7F]+", "", str(parsed.get("grammatical_text") or "")).strip()
+    if not gram_text:
+        return None
+
+    raw_conf = parsed.get("confidence", pass1_data.get("confidence", 80))
+    try:
+        conf = int(float(str(raw_conf).replace("%", "").strip()))
+    except Exception:
+        conf = int(pass1_data.get("confidence", 80))
+    conf = max(0, min(100, conf))
+
+    title = re.sub(r"[\u0E00-\u0E7F]+", "", str(parsed.get("document_title") or pass1_data.get("document_title") or "ឯកសារដែលបានផ្គុំឡើងវិញ")).strip()
+    if not title:
+        title = "ឯកសារដែលបានផ្គុំឡើងវិញ"
+
+    raw_alts = parsed.get("alternative_readings")
+    alt_readings: List[str] = []
+    if isinstance(raw_alts, list):
+        for item in raw_alts:
+            s = re.sub(r"[\u0E00-\u0E7F]+", "", str(item or "")).strip()
+            if s and s != gram_text and s not in alt_readings:
+                alt_readings.append(s)
+    elif isinstance(raw_alts, str) and raw_alts.strip():
+        s = re.sub(r"[\u0E00-\u0E7F]+", "", raw_alts).strip()
+        if s and s != gram_text:
+            alt_readings.append(s)
+
+    raw_exp = parsed.get("reordering_explanation")
+    exp_lines: List[str] = []
+    if isinstance(raw_exp, list):
+        for item in raw_exp:
+            s = re.sub(r"[\u0E00-\u0E7F]+", "", str(item or "")).strip()
+            if s:
+                exp_lines.append(s)
+    elif isinstance(raw_exp, str) and raw_exp.strip():
+        for line in raw_exp.replace("\r\n", "\n").split("\n"):
+            s = re.sub(r"[\u0E00-\u0E7F]+", "", line).strip(" -•*")
+            if s:
+                exp_lines.append(s)
+
+    return {
+        "document_title": title,
+        "grammatical_text": gram_text,
+        "alternative_readings": alt_readings[:4],
+        "reordering_explanation": exp_lines[:8],
+        "confidence": conf,
+    }
+
+
+def solve_grammar_reconstruction(
+    pass1_analysis: Dict[str, Any],
+    api_keys: List[str],
+    user_hint: str = "",
+    deadline_monotonic: Optional[float] = None,
+) -> Tuple[bool, Dict[str, Any], str]:
+    """
+    Pass 2 (Dedicated Text-Only Khmer & English Grammar Solver):
+    - Sends ONLY Pass 1 fragment JSON (NO image bytes -> zero scrambled-photo visual bias, ~3-6s speed).
+    - Model Chain:
+      1) `gemini-2.5-pro` (`thinkingBudget: 2048`, `temperature: 0.1`, Timeout `18s`)
+      2) `gemini-2.5-flash` (`thinkingBudget: 2048`, `temperature: 0.1`, Timeout `15s`)
+      3) `gemini-2.0-flash` (NO `thinkingConfig`, Timeout `12s`)
+      4) `gemini-flash-latest` (NO `thinkingConfig`, Timeout `10s`)
+    - Respects `deadline_monotonic` so total Vercel pipeline stays safely under 45s.
+    Returns `(ok, merged_analysis_dict, model_used_or_error)`.
+    """
+    fragments = pass1_analysis.get("fragments") or []
+    if not api_keys or not fragments:
+        return False, pass1_analysis, "Pass 2 skipped (no fragments or API key)"
+
+    compact_frags = []
+    for f in fragments:
+        if not isinstance(f, dict):
+            continue
+        compact_frags.append({
+            "id": f.get("id"),
+            "text_after_rotation": f.get("text_after_rotation"),
+            "left_edge_cut": f.get("left_edge_cut", False),
+            "right_edge_cut": f.get("right_edge_cut", False),
+            "line_style": f.get("line_style", ""),
+            "edges": f.get("edges", ""),
+        })
+
+    hint_clause = f"\nUser hint: {user_hint.strip()}" if (user_hint or "").strip() else ""
+    user_prompt = (
+        "Below is the JSON array of scrambled, out-of-order torn paper fragments extracted by Pass 1.\n"
+        "Remember: DO NOT follow the array order! Fuse cut syllables/words (`right_edge_cut` -> `left_edge_cut`), "
+        "reorder into natural, grammatically accurate Khmer/English sentences using ONLY the fragment text "
+        "(use [...] strictly for genuinely missing characters/connectors), provide `alternative_readings` if ambiguous, "
+        "and explain your joins in `reordering_explanation`."
+        f"{hint_clause}\n\n"
+        "FRAGMENTS_JSON:\n"
+        + json.dumps(compact_frags, ensure_ascii=False)
+    )
+
+    base_payload: Dict[str, Any] = {
+        "system_instruction": {"parts": [{"text": GRAMMAR_SOLVER_SYSTEM_PROMPT}]},
+        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+        "generationConfig": {
+            "temperature": 0.1,
+            "maxOutputTokens": 4096,
+            "responseMimeType": "application/json",
+        },
+        "safetySettings": [
+            {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_ONLY_HIGH"},
+            {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_ONLY_HIGH"},
+            {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_ONLY_HIGH"},
+            {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_ONLY_HIGH"},
+        ],
+    }
+
+    errors: List[str] = []
+    for model_name, base_timeout in GRAMMAR_SOLVER_MODELS:
+        if deadline_monotonic is not None:
+            remaining = deadline_monotonic - time.monotonic()
+            # Keep at least 6s reserve for A4 Pillow rendering & Telegram delivery
+            if remaining < 7.0:
+                errors.append("budget_limit")
+                break
+            req_timeout = min(base_timeout, max(5.0, remaining - 5.0))
+        else:
+            req_timeout = base_timeout
+
+        model_payload = dict(base_payload)
+        gen_cfg = dict(base_payload["generationConfig"])
+        # STRICT: Only attach `thinkingConfig` (`thinkingBudget: 2048`) to `gemini-2.5-*` models
+        if model_name.startswith("gemini-2.5-"):
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": PASS2_THINKING_BUDGET}
+        model_payload["generationConfig"] = gen_cfg
+
+        model_err = ""
+        for key in api_keys:
+            url = f"{GEMINI_API_BASE}/models/{model_name}:generateContent?key={key}"
+            headers = {
+                "Content-Type": "application/json; charset=utf-8",
+                "x-goog-api-key": key,
+            }
+            payload = dict(model_payload)
+            try:
+                resp = _post_json(url, headers=headers, payload=payload, timeout=req_timeout)
+                if resp.status_code == 400 and (
+                    "thinkingConfig" in payload.get("generationConfig", {})
+                    or "responseMimeType" in (resp.text or "")
+                ):
+                    p2 = dict(payload)
+                    gc = dict(payload["generationConfig"])
+                    gc.pop("thinkingConfig", None)
+                    if "responsemimetype" in (resp.text or "").lower():
+                        gc.pop("responseMimeType", None)
+                    p2["generationConfig"] = gc
+                    resp = _post_json(url, headers=headers, payload=p2, timeout=req_timeout)
+
+                if resp.status_code == 200:
+                    resp.encoding = "utf-8"
+                    cands = (resp.json() or {}).get("candidates") or []
+                    if cands:
+                        out_parts = (cands[0].get("content") or {}).get("parts") or []
+                        text_out = "".join(
+                            p.get("text", "")
+                            for p in out_parts
+                            if isinstance(p, dict) and p.get("text") and not p.get("thought")
+                        ).strip()
+                        if text_out:
+                            parsed_p2 = _parse_grammar_json(text_out, pass1_analysis)
+                            if parsed_p2:
+                                merged = dict(pass1_analysis)
+                                merged["document_title"] = parsed_p2["document_title"]
+                                merged["grammatical_text"] = parsed_p2["grammatical_text"]
+                                merged["reconstructed_text"] = parsed_p2["grammatical_text"]
+                                merged["alternative_readings"] = parsed_p2["alternative_readings"]
+                                merged["reordering_explanation"] = parsed_p2["reordering_explanation"]
+                                if parsed_p2["reordering_explanation"]:
+                                    merged["stitching_logic"] = parsed_p2["reordering_explanation"]
+                                merged["confidence"] = parsed_p2["confidence"]
+                                merged["confidence_score"] = parsed_p2["confidence"]
+                                return True, merged, model_name
+                    model_err = "empty response"
+                    break
+
+                if resp.status_code in (429, 503):
+                    _mark_key_cooldown(key)
+                    model_err = f"HTTP {resp.status_code}"
+                    continue
+                if resp.status_code in (401, 403):
+                    model_err = f"HTTP {resp.status_code}"
+                    continue
+                if resp.status_code == 404:
+                    model_err = "404"
+                    break
+                model_err = f"HTTP {resp.status_code}"
+                break
+            except requests.exceptions.Timeout:
+                model_err = f"Timeout ({int(req_timeout)}s)"
+                print(f"[TornPaper Pass2] {model_name} timed out ({req_timeout:.1f}s) -> fallback")
+                break
+            except Exception as e:
+                model_err = type(e).__name__
+                print(f"[TornPaper Pass2] {model_name} error: {e}")
+                break
+
+        if model_err:
+            errors.append(f"{model_name}: {model_err}")
+
+    return False, pass1_analysis, (" | ".join(errors) if errors else "Pass 2 unavailable")
+
+
 def analyze_and_reconstruct_text(
     piece_jpegs: List[bytes],
     api_keys: List[str],
     user_hint: str = "",
+    deadline_monotonic: Optional[float] = None,
 ) -> Tuple[bool, Dict[str, Any], str]:
     """
-    Stage 1 (Scrambled Jigsaw Puzzle Vision Solver):
-    - `gemini-2.5-flash` with controlled `thinkingBudget: 2048`, `temperature: 0.1`,
-      `maxOutputTokens: 4096`, Timeout `28s` so it solves unordered/rotated/upside-down fragments accurately.
+    Pass 1 (Pure Visual Fragment Extraction & Edge Clues):
+    - `gemini-2.5-flash` with `thinkingBudget: 1024`, `temperature: 0.1`, Timeout `18s`.
     - Fallbacks (`gemini-flash-latest`, `gemini-3.1-flash-lite`, `gemini-flash-lite-latest`, `gemini-2.0-flash`)
       strictly WITHOUT `thinkingConfig`.
-    Returns `(ok, parsed_result_dict, model_used_or_aggregated_errors)`.
+    Returns `(ok, parsed_pass1_dict, model_used_or_aggregated_errors)`.
     """
     if not api_keys:
         return False, {}, "មិនទាន់បានកំណត់ GEMINI_API_KEY ទេ។"
@@ -544,7 +805,7 @@ def analyze_and_reconstruct_text(
 
     parts: List[Dict[str, Any]] = []
     for idx, jpg in enumerate(piece_jpegs, start=1):
-        parts.append({"text": f"--- Photo #{idx} (contains scrambled/rotated torn paper fragment(s)) ---"})
+        parts.append({"text": f"--- Photo #{idx} (extract EVERY torn paper fragment individually) ---"})
         parts.append({
             "inline_data": {
                 "mime_type": "image/jpeg",
@@ -555,14 +816,11 @@ def analyze_and_reconstruct_text(
     hint_line = f"\nUser note: {user_hint.strip()}\n" if (user_hint or "").strip() else ""
     parts.append({
         "text": (
-            f"IMPORTANT: The torn paper fragments across the {len(piece_jpegs)} photograph(s) above are "
-            "SCRAMBLED, OUT OF ORDER, ROTATED, OR UPSIDE-DOWN. Do NOT read them in the photo's top-to-bottom order!"
-            f"{hint_line}\n"
-            "Step 1: List every fragment (F1, F2, ...) with its photo location, clockwise rotation_needed to make text upright, "
-            "text_after_rotation, and edges.\n"
-            "Step 2: Explain stitching_logic by matching jagged tear edges, split English/Khmer letters (ស្រៈ/ជើងអក្សរ), "
-            "notebook lines, and grammar (e.g. 'F3 + F1 -> ...').\n"
-            "Step 3: Output the properly reordered reconstructed_text (use [...] ONLY for truly missing parts) and confidence (0-100).\n"
+            f"Pass 1 Visual Extraction across the {len(piece_jpegs)} photograph(s) above:{hint_line}\n"
+            "1. Detect EVERY torn paper fragment (F1, F2, ...) — do NOT drop even tiny scraps.\n"
+            "2. Orient each fragment upright (`rotation_needed`: 0, 90, 180, 270) and transcribe ALL visible Khmer "
+            "(consonants, subscripts ជើងអក្សរ, vowels ស្រៈ) and English letters/syllables faithfully in `text_after_rotation`.\n"
+            "3. Record `left_edge_cut`, `right_edge_cut`, `line_style`, and `edges` so Pass 2 knows which words are cut in half.\n"
             "Return ONLY the JSON object."
         )
     })
@@ -584,12 +842,21 @@ def analyze_and_reconstruct_text(
     }
 
     errors: List[str] = []
-    for model_name, req_timeout in VISION_RECONSTRUCT_MODELS:
+    for model_name, base_timeout in VISION_RECONSTRUCT_MODELS:
+        if deadline_monotonic is not None:
+            remaining = deadline_monotonic - time.monotonic()
+            if remaining < 5.0:
+                errors.append("budget_limit")
+                break
+            req_timeout = min(base_timeout, max(5.0, remaining - 3.0))
+        else:
+            req_timeout = base_timeout
+
         model_payload = dict(base_payload)
         gen_cfg = dict(base_payload["generationConfig"])
-        # STRICT: Only attach controlled `thinkingConfig` (`thinkingBudget: 2048`) to `gemini-2.5-*` models
+        # STRICT: Only attach `thinkingConfig` (`thinkingBudget: 1024`) to `gemini-2.5-*` models
         if model_name.startswith("gemini-2.5-"):
-            gen_cfg["thinkingConfig"] = {"thinkingBudget": GEMINI_25_THINKING_BUDGET}
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": PASS1_THINKING_BUDGET}
         model_payload["generationConfig"] = gen_cfg
 
         model_err = ""
@@ -1146,6 +1413,7 @@ def run_torn_paper_reconstruction(
     )
 
     tmp_paths: List[str] = []
+    pipeline_deadline = time.monotonic() + TOTAL_PIPELINE_BUDGET_SECONDS
     try:
         piece_jpegs: List[bytes] = []
         for idx, fid in enumerate(file_ids[:MAX_RESTORE_PIECES], start=1):
@@ -1170,11 +1438,12 @@ def run_torn_paper_reconstruction(
         api_keys = _collect_gemini_keys(getattr(bot, "solver", None))
         bot.send_chat_action(chat_id, "typing")
 
-        # Stage 1: Forensic Vision Text & Layout Reconstruction
-        ok_vis, analysis, vision_model = analyze_and_reconstruct_text(
+        # Pass 1: Pure Visual Fragment Extraction & Edge Clues
+        ok_vis, pass1_analysis, vision_model = analyze_and_reconstruct_text(
             piece_jpegs,
             api_keys=api_keys,
             user_hint=user_hint,
+            deadline_monotonic=pipeline_deadline,
         )
         if not ok_vis:
             bot.send_message(
@@ -1186,14 +1455,34 @@ def run_torn_paper_reconstruction(
             )
             return True
 
-        # Stage 2: Generate BOTH Reconstructed Images (graceful fallback -> NEVER crash or abandon result)
+        # Pass 2: Dedicated Text-Only Khmer & English Grammar Solver (auto-falls back to Pass 1 on timeout/error)
+        bot.send_chat_action(chat_id, "typing")
+        ok_gram, analysis, grammar_model = solve_grammar_reconstruction(
+            pass1_analysis,
+            api_keys=api_keys,
+            user_hint=user_hint,
+            deadline_monotonic=pipeline_deadline,
+        )
+        if not ok_gram:
+            print(f"[TornPaper Pass2 Fallback to Pass1] {grammar_model}")
+            analysis = pass1_analysis
+            model_trace = vision_model
+        else:
+            model_trace = f"{vision_model} ➔ {grammar_model}"
+
+        # Stage 2: Generate BOTH Reconstructed Images (respecting 45s total budget -> fast Pillow fallback)
         bot.send_chat_action(chat_id, "upload_photo")
+        remaining_for_img = pipeline_deadline - time.monotonic()
         try:
-            stitched_path, stitched_bytes, stitch_engine = generate_photorealistic_stitched_image(
-                piece_jpegs,
-                analysis=analysis,
-                api_keys=api_keys,
-            )
+            if remaining_for_img >= 8.0:
+                stitched_path, stitched_bytes, stitch_engine = generate_photorealistic_stitched_image(
+                    piece_jpegs,
+                    analysis=analysis,
+                    api_keys=api_keys,
+                )
+            else:
+                stitched_path, stitched_bytes = stitch_pieces_with_pillow(piece_jpegs, analysis.get("pieces"))
+                stitch_engine = "Pillow Auto-Stitch"
         except Exception as e:
             print(f"[TornPaper Stage2 Fallback] {e}")
             stitched_path, stitched_bytes = stitch_pieces_with_pillow(piece_jpegs, analysis.get("pieces"))
@@ -1208,8 +1497,9 @@ def run_torn_paper_reconstruction(
 
         conf = int(analysis.get("confidence", analysis.get("confidence_score", 80)))
         doc_title = str(analysis.get("document_title") or "ឯកសារដែលបានផ្គុំឡើងវិញ")
-        recon_text = str(analysis.get("reconstructed_text") or "")
-        stitching_logic = analysis.get("stitching_logic") or []
+        gram_text = str(analysis.get("grammatical_text") or analysis.get("reconstructed_text") or "")
+        alt_readings = analysis.get("alternative_readings") or []
+        reorder_exp = analysis.get("reordering_explanation") or analysis.get("stitching_logic") or []
         fragments = analysis.get("fragments") or []
         forensic_notes = str(analysis.get("forensic_notes") or "")
 
@@ -1222,20 +1512,28 @@ def run_torn_paper_reconstruction(
         )
         bot.send_photo(chat_id, stitched_bytes, caption=cap_1, reply_to_message_id=message_id)
 
-        # Send Image #2: Clean Reconstructed A4 Document Sheet (.png)
+        # Send Image #2: Clean Reconstructed A4 Document Sheet (.png) using Pass 2 `grammatical_text`
         cap_2 = (
             f"📄 រូបទី ២/២ — សន្លឹកឯកសារស្អាត A4 ({doc_title})\n"
-            f"📌 ពាក្យក្នុង [...] = បំណែកបាត់ពិតប្រាកដដែលស្មានបំពេញ"
+            f"📌 អត្ថបទត្រូវតាមក្បួនវេយ្យាករណ៍ • [...] = ផ្នែកបាត់បំណែក"
         )
         bot.send_photo(chat_id, sheet_bytes, caption=cap_2)
 
-        # Build concise Fragment & Stitching Map section so user can verify every join (e.g. F3 + F1)
-        stitch_lines: List[str] = []
-        if isinstance(stitching_logic, list) and stitching_logic:
-            for s in stitching_logic[:8]:
-                stitch_lines.append(f"• {html.escape(str(s))}")
+        # Build Alternative Readings block (only when Pass 2 identifies valid alternate grammatical meanings)
+        alt_block = ""
+        if isinstance(alt_readings, list) and alt_readings:
+            alt_lines = [f"{i}. {html.escape(str(a))}" for i, a in enumerate(alt_readings[:4], start=1)]
+            alt_block = "\n\n🔄 <b>ជម្រើសន័យផ្សេងទៀត (បើមាន):</b>\n" + "\n".join(alt_lines)
+
+        # Build Fragment & Reordering Explanation block
+        exp_lines: List[str] = []
+        if isinstance(reorder_exp, list) and reorder_exp:
+            for s in reorder_exp[:8]:
+                exp_lines.append(f"• {html.escape(str(s))}")
+        elif isinstance(reorder_exp, str) and reorder_exp.strip():
+            exp_lines.append(f"• {html.escape(reorder_exp.strip())}")
         elif forensic_notes:
-            stitch_lines.append(f"• {html.escape(forensic_notes)}")
+            exp_lines.append(f"• {html.escape(forensic_notes)}")
 
         rot_tags: List[str] = []
         for f in fragments[:10]:
@@ -1245,21 +1543,21 @@ def run_torn_paper_reconstruction(
                 loc = html.escape(str(f.get("location") or ""))
                 rot_tags.append(f"<code>{fid}</code>({loc + ', ' if loc else ''}បង្វិល {rot}°)")
 
-        stitch_block = ""
-        if stitch_lines or rot_tags:
-            stitch_block = "\n\n🔗 <b>របៀបតភ្ជាប់បំណែកនីមួយៗ (Jigsaw Map):</b>\n"
+        analysis_block = ""
+        if exp_lines or rot_tags:
+            analysis_block = "\n\n🧩 <b>ការវិភាគការតភ្ជាប់បំណែក:</b>\n"
             if rot_tags:
-                stitch_block += "🧭 " + " | ".join(rot_tags) + "\n"
-            if stitch_lines:
-                stitch_block += "\n".join(stitch_lines)
+                analysis_block += "🧭 " + " | ".join(rot_tags) + "\n"
+            if exp_lines:
+                analysis_block += "\n".join(exp_lines)
 
         summary_msg = (
-            f"🧩 <b>លទ្ធផលផ្គុំ និងស្ដារក្រដាសរហែក</b>\n"
+            f"📖 <b>អត្ថបទដែលបានផ្គុំតាមក្បួនវេយ្យាករណ៍:</b>\n"
             f"📌 <b>ចំណងជើង:</b> {html.escape(doc_title)}\n"
-            f"📊 <b>កម្រិតភាពច្បាស់លាស់ (Confidence):</b> <b>{conf}%</b> ({frag_count_label} បំណែក • <code>{html.escape(vision_model)}</code>)\n\n"
-            f"📝 <b>ខ្លឹមសារដែលផ្គុំត្រូវលំដាប់:</b>\n"
-            f"<pre>{html.escape(recon_text[:2800])}</pre>"
-            f"{stitch_block}\n\n"
+            f"<pre>{html.escape(gram_text[:2700])}</pre>"
+            f"{alt_block}"
+            f"{analysis_block}\n\n"
+            f"📊 <b>កម្រិតភាពច្បាស់លាស់ (Confidence):</b> <b>{conf}%</b> ({frag_count_label} បំណែក • <code>{html.escape(model_trace)}</code>)\n"
             f"<i>💡 ចំណាំ៖ ពាក្យក្នុងសញ្ញា [...] គឺជាផ្នែកដែលបាត់បំណែកពិតប្រាកដហើយ AI ស្មានបំពេញតាមបរិបទ។</i>"
         )
         bot.send_message(chat_id, summary_msg, parse_mode="HTML")
