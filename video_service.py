@@ -1962,6 +1962,172 @@ def _cleanup_tmp_file(path: Optional[str]) -> None:
         pass
 
 
+def get_yt_proxy() -> str:
+    """Reads optional HTTP/HTTPS/SOCKS5 proxy URL from `YT_PROXY` environment variable."""
+    return (os.environ.get("YT_PROXY") or "").strip()
+
+
+def get_yt_rapidapi_config() -> Tuple[str, str]:
+    """Reads `RAPIDAPI_KEY` and `RAPIDAPI_YT_HOST` (default `yt-api.p.rapidapi.com`)."""
+    api_key = (os.environ.get("RAPIDAPI_KEY") or "").strip()
+    host = (os.environ.get("RAPIDAPI_YT_HOST") or "").strip() or "yt-api.p.rapidapi.com"
+    host = re.sub(r"^https?://", "", host, flags=re.IGNORECASE).strip("/")
+    return api_key, host
+
+
+def _try_rapidapi_download_youtube_mp4(
+    canonical_url: str,
+    video_id: str,
+    max_bytes: int = YT_MAX_DOWNLOAD_BYTES,
+) -> Tuple[Optional[Dict[str, Any]], str, bool]:
+    """
+    Priority #1 (RapidAPI YouTube Downloader — completely bypasses Vercel/AWS IP blocks):
+    - Calls `GET https://{RAPIDAPI_YT_HOST}/dl?id={video_id}` with `x-rapidapi-key` & `x-rapidapi-host` (timeout 15s).
+    - Selects progressive MP4 (video+audio combined, e.g. `itag == 18` or `mimeType` starting with `video/mp4` in `formats`) < 48MB.
+    - Downloads into `/tmp/yt_<uuid>.mp4` and validates via `is_valid_mp4_file()` (>100KB, <49.5MB, `ftyp`).
+    """
+    api_key, host = get_yt_rapidapi_config()
+    if not api_key:
+        return None, "", False
+
+    headers = {
+        "x-rapidapi-key": api_key,
+        "x-rapidapi-host": host,
+        "Accept": "application/json",
+        "User-Agent": DEFAULT_HEADERS["User-Agent"],
+    }
+    try:
+        resp = requests.get(
+            f"https://{host}/dl",
+            params={"id": video_id},
+            headers=headers,
+            timeout=15.0,
+        )
+        if resp.status_code != 200:
+            return None, f"rapidapi: HTTP {resp.status_code}", False
+        data = resp.json()
+        if not isinstance(data, dict):
+            return None, "rapidapi: invalid JSON", False
+        if str(data.get("status") or "").lower() in ("fail", "error"):
+            err_msg = _short_ytdlp_error(data.get("error") or data.get("msg") or "failed", max_len=48)
+            return None, f"rapidapi: {err_msg}", False
+    except requests.exceptions.Timeout:
+        return None, "rapidapi: timeout 15s", False
+    except Exception as e:
+        return None, f"rapidapi: {type(e).__name__}", False
+
+    raw_formats = data.get("formats") or []
+    if not isinstance(raw_formats, list):
+        raw_formats = []
+
+    max_prog_bytes = 48 * 1024 * 1024
+    oversized_seen = False
+    mp4_cands: List[Tuple[int, int, Dict[str, Any]]] = []
+
+    for fmt in raw_formats:
+        if not isinstance(fmt, dict):
+            continue
+        u = fmt.get("url")
+        if not u or not isinstance(u, str) or not u.startswith("http"):
+            continue
+        itag_val = 0
+        try:
+            itag_val = int(fmt.get("itag") or 0)
+        except Exception:
+            itag_val = 0
+        mtype = str(fmt.get("mimeType") or fmt.get("mime_type") or "").lower()
+        is_prog_mp4 = (itag_val == 18) or mtype.startswith("video/mp4")
+        if not is_prog_mp4:
+            continue
+
+        cl_raw = fmt.get("contentLength") or fmt.get("filesize") or fmt.get("size")
+        fsize = 0
+        try:
+            if cl_raw is not None and str(cl_raw).strip().isdigit():
+                fsize = int(str(cl_raw).strip())
+        except Exception:
+            fsize = 0
+
+        if fsize > max_prog_bytes:
+            oversized_seen = True
+            continue
+
+        h_val = 0
+        try:
+            h_val = int(fmt.get("height") or 0)
+        except Exception:
+            h_val = 0
+        if not h_val:
+            ql_m = re.search(r"(\d+)p", str(fmt.get("qualityLabel") or ""))
+            if ql_m:
+                h_val = int(ql_m.group(1))
+        if not h_val and itag_val == 18:
+            h_val = 360
+
+        prefer_720 = 1 if (0 < h_val <= 720) else 0
+        score_h = h_val if h_val <= 720 else -h_val
+        mp4_cands.append((prefer_720, score_h, fmt))
+
+    mp4_cands.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    if not mp4_cands:
+        if oversized_seen:
+            return None, "rapidapi: progressive MP4 > 48MB", True
+        return None, "rapidapi: no progressive MP4 in formats", False
+
+    title = clean_unwanted_thai(data.get("title") or "") or "YouTube Video"
+    author = clean_unwanted_thai(data.get("channelTitle") or data.get("author") or "") or "YouTube"
+    duration = None
+    try:
+        dur_raw = data.get("lengthSeconds") or data.get("duration")
+        if dur_raw is not None and str(dur_raw).strip().isdigit():
+            duration = int(str(dur_raw).strip()) or None
+    except Exception:
+        duration = None
+
+    last_err = "rapidapi: stream download failed"
+    for _, _, fmt in mp4_cands:
+        c_url = fmt["url"]
+        tmp_path = get_tmp_media_path(f"yt_{uuid.uuid4().hex[:12]}.mp4")
+        dl_path, measured = fetch_video_to_file(
+            c_url,
+            dest_path=tmp_path,
+            max_bytes=max_bytes,
+            min_bytes=YT_MIN_MP4_BYTES,
+            original_url=canonical_url,
+            referer="https://www.youtube.com/",
+            user_agent=DEFAULT_HEADERS["User-Agent"],
+        )
+        if dl_path and is_valid_mp4_file(dl_path):
+            width = int(fmt.get("width") or 0) or None
+            height = int(fmt.get("height") or 0) or None
+            q_lbl = str(fmt.get("qualityLabel") or (f"{height}p" if height else "360p"))
+            return _enrich_youtube_metadata({
+                "success": True,
+                "local_file_path": dl_path,
+                "direct_url": c_url,
+                "title": title,
+                "author": author,
+                "width": width,
+                "height": height,
+                "duration": duration,
+                "size": os.path.getsize(dl_path),
+                "platform": "YouTube",
+                "platform_code": "youtube",
+                "quality": f"{q_lbl} (MP4)",
+                "prefer_buffer": True,
+                "original_url": canonical_url,
+                "web_downloader_url": get_youtube_web_downloader_url(canonical_url),
+            }, canonical_url), "", False
+        _cleanup_tmp_file(dl_path or tmp_path)
+        if measured and measured > max_bytes:
+            oversized_seen = True
+            last_err = f"rapidapi: {measured / (1024 * 1024):.1f}MB > 49MB"
+        else:
+            last_err = "rapidapi: invalid MP4 stream"
+
+    return None, last_err, oversized_seen
+
+
 def _short_ytdlp_error(raw_err: Any, max_len: int = 62) -> str:
     txt = re.sub(r"\x1b\[[0-9;]*m", "", str(raw_err or "")).strip()
     txt = re.sub(r"^ERROR:\s*\[youtube\]\s*[A-Za-z0-9_-]{6,16}:\s*", "", txt, flags=re.IGNORECASE)
@@ -2000,6 +2166,7 @@ def _try_ytdlp_download_youtube_mp4(
 
     tmp_dir = _get_writable_tmp_dir()
     yt_header_cookie = get_platform_cookie("youtube")
+    yt_proxy = get_yt_proxy()
     if cookie_file:
         client_sequence: List[Tuple[str, List[str], Optional[str]]] = [
             ("tv", ["tv"], cookie_file),
@@ -2042,6 +2209,8 @@ def _try_ytdlp_download_youtube_mp4(
             "outtmpl": out_path,
             "extractor_args": {"youtube": {"player_client": player_clients}},
         }
+        if yt_proxy:
+            ydl_opts["proxy"] = yt_proxy
         if cfile and os.path.isfile(cfile):
             ydl_opts["cookiefile"] = cfile
         elif yt_header_cookie:
@@ -2151,6 +2320,8 @@ def _try_pytubefix_download_youtube_mp4(
         return None, f"pytubefix missing ({type(e).__name__})", False
 
     tmp_dir = _get_writable_tmp_dir()
+    yt_proxy = get_yt_proxy()
+    ptf_proxies = {"http": yt_proxy, "https": yt_proxy} if yt_proxy else None
     errs: List[str] = []
     oversized_seen = False
 
@@ -2159,7 +2330,7 @@ def _try_pytubefix_download_youtube_mp4(
         out_path = os.path.join(tmp_dir, fname)
         _cleanup_tmp_file(out_path)
         try:
-            yt = YouTube(canonical_url, client=client_name)
+            yt = YouTube(canonical_url, client=client_name, proxies=ptf_proxies) if ptf_proxies else YouTube(canonical_url, client=client_name)
             streams = yt.streams.filter(progressive=True, file_extension="mp4").order_by("resolution").desc()
             chosen = None
             for st in streams:
@@ -2297,6 +2468,7 @@ def _try_ytdlp_mobile_youtube(
 
     cookie_file, _cookie_status = prepare_yt_cookie_file()
     yt_cookie = get_platform_cookie("youtube")
+    yt_proxy = get_yt_proxy()
     tmp_dir = _get_writable_tmp_dir()
     player_clients = ["tv", "web_safari", "mweb", "web"] if cookie_file else ["tv", "web_safari", "android_vr"]
     ydl_opts: Dict[str, Any] = {
@@ -2317,6 +2489,8 @@ def _try_ytdlp_mobile_youtube(
             else YT_PROGRESSIVE_MP4_FMT
         ),
     }
+    if yt_proxy:
+        ydl_opts["proxy"] = yt_proxy
     if cookie_file and os.path.isfile(cookie_file):
         ydl_opts["cookiefile"] = cookie_file
     elif yt_cookie:
@@ -2445,15 +2619,21 @@ def _try_ytdlp_mobile_youtube(
 def extract_youtube_video(url: str) -> Optional[Dict[str, Any]]:
     """
     Direct-MP4 YouTube Downloader engineered for Vercel Serverless (zero `ffmpeg`, < 50MB Telegram limit):
-    1. Priority #1: `yt-dlp` Progressive MP4 Direct Download into `/tmp/yt_<uuid>.mp4`
-       with per-request `/tmp/yt_cookies_<uuid>.txt` (`YT_COOKIES_B64`), read-only-safe `/tmp` paths,
-       and single-client sequence `["tv"] -> ["web_safari"] -> ["mweb"] -> ["web"]`.
-    2. Priority #2: `pytubefix` (`TV` -> `WEB`) pure-Python progressive MP4 download into `/tmp/yt_<uuid>.mp4`.
-    3. Priority #3: Cobalt Tunnel API (`COBALT_API_URL` / `COBALT_API_KEY`) -> `/tmp/yt_<uuid>.mp4`.
-    4. Always surfaces `Cookies: OK (X.XKB) | tv: ... | web_safari: ...` or `Cookies: MISSING`
-       at the start of `technical_reason` on failure.
+    1. Priority #1: RapidAPI YouTube Downloader (`RAPIDAPI_KEY` + `RAPIDAPI_YT_HOST`, default `yt-api.p.rapidapi.com`)
+       -> direct `/tmp/yt_<uuid>.mp4` + `is_valid_mp4_file()` validation.
+    2. Priority #2: `yt-dlp` Progressive MP4 Direct Download into `/tmp/yt_<uuid>.mp4`
+       with optional `YT_PROXY` (HTTP/HTTPS/SOCKS5) & per-request `/tmp/yt_cookies_<uuid>.txt` (`YT_COOKIES_B64`),
+       read-only-safe `/tmp` paths, and single-client sequence `["tv"] -> ["web_safari"] -> ["mweb"] -> ["web"]`.
+    3. Priority #3: `pytubefix` (`TV` -> `WEB`, with optional `YT_PROXY`) progressive MP4 into `/tmp/yt_<uuid>.mp4`.
+    4. Priority #4: Cobalt Tunnel API (`COBALT_API_URL` / `COBALT_API_KEY`) -> `/tmp/yt_<uuid>.mp4`.
+    5. Always surfaces `RapidAPI: SET/OFF | Proxy: SET/OFF | Cookies: OK/MISSING` + real short errors on failure.
     """
     video_id = extract_youtube_video_id(url)
+    rapidapi_key, _rapidapi_host = get_yt_rapidapi_config()
+    yt_proxy = get_yt_proxy()
+    rapidapi_tag = "RapidAPI: SET" if rapidapi_key else "RapidAPI: OFF"
+    proxy_tag = "Proxy: SET" if yt_proxy else "Proxy: OFF"
+
     has_cookie_env = bool(
         (os.environ.get("YT_COOKIES_B64") or "").strip()
         or (os.environ.get("YT_COOKIES") or "").strip()
@@ -2472,41 +2652,53 @@ def extract_youtube_video(url: str) -> Optional[Dict[str, Any]]:
 
     canonical_url = f"https://www.youtube.com/watch?v={video_id}"
     yt_cookie = get_platform_cookie("youtube")
-    diag_parts: List[str] = []
+    err_details: List[str] = []
     oversized_seen = False
 
-    # Priority #1: yt-dlp with YT_COOKIES_B64 (tv -> web_safari -> mweb -> web) BEFORE any external APIs
+    # Priority #1: RapidAPI YouTube Downloader (if RAPIDAPI_KEY is configured)
+    if rapidapi_key:
+        res_rapid, reason_rapid, over_rapid = _try_rapidapi_download_youtube_mp4(canonical_url, video_id)
+        if res_rapid and res_rapid.get("local_file_path"):
+            return res_rapid
+        if over_rapid:
+            oversized_seen = True
+        if reason_rapid:
+            err_details.append(reason_rapid)
+
+    # Priority #2: yt-dlp with YT_PROXY & YT_COOKIES_B64 (tv -> web_safari -> mweb -> web)
     res_ydl_mp4, reason_ydl_mp4, over_ydl, cookie_status = _try_ytdlp_download_youtube_mp4(canonical_url, video_id)
     if res_ydl_mp4 and res_ydl_mp4.get("local_file_path"):
         return res_ydl_mp4
     if over_ydl:
         oversized_seen = True
-    diag_parts.append(cookie_status)
     if reason_ydl_mp4:
-        diag_parts.append(reason_ydl_mp4)
+        err_details.append(reason_ydl_mp4)
 
-    # Priority #2: pytubefix (pure-Python, TV -> WEB) direct progressive MP4 < 48MB
+    # Priority #3: pytubefix (pure-Python, TV -> WEB, with optional YT_PROXY) direct progressive MP4 < 48MB
     res_ptf_mp4, reason_ptf_mp4, over_ptf = _try_pytubefix_download_youtube_mp4(canonical_url, video_id)
     if res_ptf_mp4 and res_ptf_mp4.get("local_file_path"):
         return res_ptf_mp4
     if over_ptf:
         oversized_seen = True
     if reason_ptf_mp4:
-        diag_parts.append(reason_ptf_mp4)
+        err_details.append(reason_ptf_mp4)
 
-    # Priority #3: Cobalt Tunnel API -> direct /tmp/yt_<uuid>.mp4 download & ftyp validation
+    # Priority #4: Cobalt Tunnel API -> direct /tmp/yt_<uuid>.mp4 download & ftyp validation
     res_cob_mp4, reason_cob_mp4, over_cob = _try_cobalt_download_youtube_mp4(canonical_url, video_id)
     if res_cob_mp4 and res_cob_mp4.get("local_file_path"):
         return res_cob_mp4
     if over_cob:
         oversized_seen = True
     if reason_cob_mp4 and (os.environ.get("COBALT_API_URL") or "").strip():
-        diag_parts.append(reason_cob_mp4)
+        err_details.append(reason_cob_mp4)
 
-    # Priority #4: Legacy external proxy fallback ONLY if explicitly needed (never ahead of yt-dlp / pytubefix)
+    status_header = f"{rapidapi_tag} | {proxy_tag} | {cookie_status}"
+    diag_summary = f"{status_header} | {' | '.join(err_details)}" if err_details else status_header
+
+    # Priority #5: Legacy external proxy fallback ONLY if needed (preserving full status_header)
     res_inv, _reason_inv = _try_invidious_youtube(canonical_url, video_id, audio_only=False)
     if res_inv and res_inv.get("direct_url"):
-        res_inv["technical_reason"] = " | ".join(diag_parts)
+        res_inv["technical_reason"] = diag_summary
         return res_inv
 
     if yt_cookie:
@@ -2514,7 +2706,6 @@ def extract_youtube_video(url: str) -> Optional[Dict[str, Any]]:
         if priv:
             return priv
 
-    diag_summary = " | ".join(p for p in diag_parts if p).strip() or cookie_status
     cookie_ok = cookie_status.startswith("Cookies: OK")
 
     if oversized_seen:
@@ -2522,7 +2713,7 @@ def extract_youtube_video(url: str) -> Optional[Dict[str, Any]]:
         fail["oversized"] = True
         fail["video_id"] = video_id
         fail["web_downloader_url"] = get_youtube_web_downloader_url(canonical_url)
-        fail["technical_reason"] = f"{cookie_status} | វីដេអូធំលើស 50MB"
+        fail["technical_reason"] = f"{status_header} | វីដេអូធំលើស 50MB"
         return _enrich_youtube_metadata(fail, canonical_url)
 
     fail = _make_cookie_failure(

@@ -1662,7 +1662,7 @@ class TelegramBot:
         combined_err = "; ".join(dl_fail_notes[:2])
         if info.get("technical_reason"):
             tech_r = str(info["technical_reason"]).strip()
-            if tech_r.startswith("Cookies:"):
+            if tech_r.startswith(("Cookies:", "RapidAPI:")):
                 combined_err = f"{tech_r} | {combined_err}" if combined_err else tech_r
             else:
                 combined_err = f"{combined_err} | {tech_r}" if combined_err else tech_r
