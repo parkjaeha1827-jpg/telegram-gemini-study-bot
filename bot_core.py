@@ -3240,6 +3240,22 @@ class TelegramBot:
         message_id: Any,
     ) -> None:
 
+        if data.startswith("restore:"):
+            try:
+                import torn_paper_reconstructor as _tpr_mod
+                if _tpr_mod.handle_restore_callback(
+                    self,
+                    cq_id=cq_id,
+                    data=data,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                ):
+                    return
+            except Exception as e:
+                print(f"[TornPaper Callback Error] {e}")
+                self.answer_callback_query(cq_id, text="⚠️ មានបញ្ហាបណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត")
+                return
+
         if data.startswith("set_model:"):
             chosen_mode = data.split(":", 1)[1].strip().lower()
             if chosen_mode not in _lazy("VALID_MODEL_MODES"):
@@ -3507,6 +3523,27 @@ class TelegramBot:
                         reply_to_message_id=message_id,
                     )
                     return
+            if lower_cmd in ("/restore", "/stitch") or lower_cmd.startswith(("/restore@", "/stitch@")):
+                try:
+                    import torn_paper_reconstructor as _tpr_mod
+                    _tpr_mod.dispatch_restore_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=text,
+                        photo=photo,
+                        document=document,
+                        reply_to_msg=reply_to_msg,
+                    )
+                    return
+                except Exception as e:
+                    print(f"[TornPaper Command Error] {e}")
+                    self.send_message(
+                        chat_id,
+                        "⚠️ មុខងារផ្គុំក្រដាសរហែកកំពុងរវល់បណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀតនៅបន្តិចទៀត។",
+                        reply_to_message_id=message_id,
+                    )
+                    return
             if lower_cmd in ("/read", "/voice") or lower_cmd.startswith(("/read@", "/voice@")):
                 try:
                     import voice_reader_service as _vread_mod
@@ -3624,6 +3661,30 @@ class TelegramBot:
             audio=audio,
         ):
             return
+
+        # Handle Torn Paper Image Document (instant caption or active /restore session)
+        if document and str(document.get("mime_type") or "").startswith("image/"):
+            try:
+                import torn_paper_reconstructor as _tpr_mod
+                if caption and _tpr_mod.is_restore_request(caption):
+                    _tpr_mod.dispatch_restore_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=caption,
+                        document=document,
+                    )
+                    return
+                if not caption and _tpr_mod.is_restore_session_active(chat_id):
+                    if _tpr_mod.handle_restore_session_photo(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        file_id=str(document.get("file_id") or ""),
+                    ):
+                        return
+            except Exception as e:
+                print(f"[TornPaper Document Error] {e}")
 
         # Handle Read-Aloud Document (PDF / Word .docx / .doc / .txt / .md / Image Document with read caption)
         if document and caption:
@@ -3791,10 +3852,26 @@ class TelegramBot:
             self.solver.maybe_reflect_async(chat_id, caption or answer)
             return
 
-        # Handle Photo (Read-Aloud OCR-to-Voice, Image-to-Video, /health lab/BP analysis, OR Homework Image Solver)
+        # Handle Photo (Torn Paper Reconstructor, Read-Aloud OCR-to-Voice, Image-to-Video, /health, OR Homework Image Solver)
         if photo:
             best_photo = photo[-1]
             file_id = best_photo.get("file_id")
+
+            # Mode 1 (Instant 1-Photo Restore): photo attached with caption "ផ្គុំក្រដាស" / "/restore" / "/stitch"
+            if caption:
+                try:
+                    import torn_paper_reconstructor as _tpr_mod
+                    if _tpr_mod.is_restore_request(caption):
+                        _tpr_mod.dispatch_restore_command(
+                            self,
+                            chat_id=chat_id,
+                            message_id=message_id,
+                            raw_text=caption,
+                            photo=photo,
+                        )
+                        return
+                except Exception as e:
+                    print(f"[TornPaper Photo Caption Error] {e}")
 
             # Check if user attached a photo with a read-aloud caption ("អាន", "អានអត្ថបទ", "read", "/read", etc.)
             if caption:
@@ -3845,6 +3922,21 @@ class TelegramBot:
                 self._handle_ai_video_generation(chat_id, message_id, caption_video_prompt, image_bytes=image_bytes)
                 return
 
+            # Mode 2 (Multi-Photo / Album Restore Session): collect up to 10 torn paper photos
+            if not caption:
+                try:
+                    import torn_paper_reconstructor as _tpr_mod
+                    if _tpr_mod.is_restore_session_active(chat_id):
+                        if _tpr_mod.handle_restore_session_photo(
+                            self,
+                            chat_id=chat_id,
+                            message_id=message_id,
+                            file_id=str(file_id or ""),
+                        ):
+                            return
+                except Exception as e:
+                    print(f"[TornPaper Session Photo Error] {e}")
+
             self.send_chat_action(chat_id, "typing")
 
             self.send_message(
@@ -3886,6 +3978,22 @@ class TelegramBot:
 
         # Handle Text (Reply Read-Aloud / AI Image / AI Video / App Builder / Math / Science / Emotional Chat)
         if text:
+            # 0a. Reply Torn Paper Restore: user replied "ផ្គុំក្រដាស" / "/restore" to a Photo or Image Document
+            if reply_to_msg and (reply_to_msg.get("photo") or reply_to_msg.get("document")):
+                try:
+                    import torn_paper_reconstructor as _tpr_mod
+                    if _tpr_mod.is_restore_request(text):
+                        _tpr_mod.dispatch_restore_command(
+                            self,
+                            chat_id=chat_id,
+                            message_id=message_id,
+                            raw_text=text,
+                            reply_to_msg=reply_to_msg,
+                        )
+                        return
+                except Exception as e:
+                    print(f"[TornPaper Reply Error] {e}")
+
             # 0. Reply Read-Aloud: user replied "អាន" / "read" / "tts" to a Photo or readable Document (PDF/Word/TXT/Image)
             if reply_to_msg and (reply_to_msg.get("photo") or reply_to_msg.get("document")):
                 try:
@@ -4094,11 +4202,22 @@ class TelegramBot:
                 "• ✍️ *សរសេរសំណួរ ឬសមីការ* ផ្ទាល់ចូលក្នុងប្រអប់សារ\n"
                 "• 🎨 *Render ចម្លើយជារូបភាព HD (KaTeX):* ១ លំហាត់ = ១ រូបភាពពេញទំព័រធំច្បាស់ រូបមន្តគណិតវិទ្យាមានភាគយក របារប្រភាគ និងភាគបែងត្រឹមត្រូវ ១០០%\n"
                 "• 🔬 ដោះស្រាយគ្រប់មុខវិជ្ជា៖ គណិត, រូប, គីមី, ជីវៈ, អក្សរសាស្ត្រខ្មែរ, អង់គ្លេស, ប្រវត្តិ, ភូមិ...\n"
+                "• 🧩 *ផ្គុំ និងស្ដារក្រដាសរហែក (`/restore`):* ផ្ញើរូបបំណែកក្រដាសរហែក ១–១០ សន្លឹក ដើម្បីឱ្យ AI ផ្គុំអត្ថបទខ្មែរ/អង់គ្លេស និងបង្កើតរូបភាពឯកសារស្អាតឡើងវិញ!\n"
                 "• 💡 បង្ហាញរូបមន្ត គន្លឹះ និងជំហានដោះស្រាយច្បាស់ៗមួយជំហានម្តងៗ ព្រមទាំងចម្លើយចុងក្រោយពេញលេញ\n\n"
                 "🚀 *របៀបប្រើ៖* ផ្ញើ Link វីដេអូ, ផ្ញើសារសំឡេង, ថតរូបលំហាត់ ឬវាយអត្ថបទសំណួរផ្ញើមកទីនេះភ្លាមៗ!\n\n"
-                "បញ្ជាបន្ថែម៖ /subjects (មុខវិជ្ជា) | /clear (លុបប្រវត្តិ) | /help (ជំនួយ) | /about (ព័ត៌មាន Bot)"
+                "បញ្ជាបន្ថែម៖ /restore (ផ្គុំក្រដាសរហែក) | /subjects (មុខវិជ្ជា) | /clear (លុបប្រវត្តិ) | /help (ជំនួយ) | /about (ព័ត៌មាន Bot)"
             )
-            self.send_message(chat_id, welcome_msg, reply_to_message_id=message_id)
+            start_menu_markup = {
+                "inline_keyboard": [
+                    [{"text": "🧩 ផ្គុំក្រដាសរហែក", "callback_data": "restore:start"}],
+                ]
+            }
+            self.send_message(
+                chat_id,
+                welcome_msg,
+                reply_to_message_id=message_id,
+                reply_markup=start_menu_markup,
+            )
 
         elif cmd == "/help" or cmd.startswith("/help@"):
             help_msg = (
@@ -4121,6 +4240,9 @@ class TelegramBot:
                 "7️⃣ *អានអត្ថបទ / រូបភាព / PDF / Word ជាសម្លេង (`/read`):*\n"
                 "• ផ្ញើរូបភាព, PDF, Word (`.docx`), ឬ `.txt` ភ្ជាប់ Caption ពាក្យ `អាន` / `អានសង្ខេប` / `អាន ទំព័រទី ២` / `អាន ស្រី` (ឬ Reply ពាក្យ `អាន` លើឯកសារ)\n"
                 "• ឬវាយ `/read <អត្ថបទផ្ទាល់>` ដើម្បីបម្លែងជាសារសម្លេង!\n\n"
+                "8️⃣ *ផ្គុំ និងស្ដារក្រដាសរហែក (`/restore` ឬ `/stitch`):*\n"
+                "• ផ្ញើរូបបំណែកក្រដាស ១ សន្លឹកភ្ជាប់ Caption `ផ្គុំក្រដាស` ឬ `/restore` ដើម្បីផ្គុំភ្លាមៗ\n"
+                "• ឬវាយ `/restore` រួចផ្ញើរូបបំណែកក្រដាស ១–១០ សន្លឹក (Album) ហើយចុច «🧩 ផ្គុំក្រដាសឥឡូវនេះ»!\n\n"
                 "💡 *ចំណាំ:* Bot ត្រូវបានរចនាឡើងដើម្បីពន្យល់ឲ្យយល់ និងជួយសម្រួលដល់ការសិក្សាស្រាវជ្រាវ!"
             )
             self.send_message(chat_id, help_msg, reply_to_message_id=message_id)
@@ -4194,6 +4316,23 @@ class TelegramBot:
                 self.send_message(
                     chat_id,
                     f"⚠️ មុខងារចុះឈ្មោះ VPN មានបញ្ហាបណ្ដោះអាសន្ន៖ {e}",
+                    reply_to_message_id=message_id,
+                )
+
+        elif cmd in ("/restore", "/stitch") or cmd.startswith(("/restore@", "/stitch@")):
+            try:
+                import torn_paper_reconstructor as _tpr_mod
+                _tpr_mod.dispatch_restore_command(
+                    self,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    raw_text=command_text,
+                )
+            except Exception as e:
+                print(f"[TornPaper Command Error] {e}")
+                self.send_message(
+                    chat_id,
+                    "⚠️ មុខងារផ្គុំក្រដាសរហែកកំពុងរវល់បណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀតនៅបន្តិចទៀត។",
                     reply_to_message_id=message_id,
                 )
 
