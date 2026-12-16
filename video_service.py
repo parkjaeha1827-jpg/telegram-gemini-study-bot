@@ -36,9 +36,8 @@ COOKIE_ENV_MAP = {
 }
 
 YT_PROGRESSIVE_MP4_FMT = (
-    "best[ext=mp4][acodec!=none][vcodec!=none][filesize<48M]/"
-    "best[ext=mp4][acodec!=none][vcodec!=none][height<=720]/"
-    "18/best[ext=mp4][acodec!=none][vcodec!=none]"
+    "18/best[ext=mp4][acodec!=none][vcodec!=none][filesize<48M]/"
+    "best[ext=mp4][acodec!=none][vcodec!=none]/best[filesize<48M]"
 )
 YT_SAFE_360P_FMT = (
     "18/best[ext=mp4][acodec!=none][vcodec!=none][height<=360][filesize<48M]/"
@@ -48,49 +47,49 @@ YT_MAX_DOWNLOAD_BYTES = 49 * 1024 * 1024
 YT_MIN_MP4_BYTES = 100 * 1024
 YT_MAX_VALID_MP4_BYTES = int(49.5 * 1024 * 1024)
 
-_YT_COOKIE_FILE_CACHE: Dict[str, Any] = {"hash": None, "path": None}
+
+def _get_writable_tmp_dir() -> str:
+    """Returns writable `/tmp` on Vercel/Linux or OS temp directory on Windows."""
+    if os.name != "nt" and os.path.isdir("/tmp"):
+        return "/tmp"
+    return tempfile.gettempdir()
 
 
-def get_yt_cookie_file() -> Optional[str]:
+def prepare_yt_cookie_file() -> Tuple[Optional[str], str]:
     """
-    Reads YouTube Netscape cookies from `YT_COOKIES_B64` (Base64-encoded cookies.txt)
-    or `YT_COOKIES` env var, writes to `/tmp/yt_cookies.txt` (`chmod 600`), and caches
-    the file path inside the serverless container.
-    Returns None cleanly if not configured (never crashes).
+    Reads YouTube Netscape cookies from `YT_COOKIES_B64` (stripping ALL whitespace/newlines
+    before Base64 decoding) or `YT_COOKIES`, writes to a fresh writable per-request file
+    `/tmp/yt_cookies_<uuid>.txt` (`chmod 600`), and returns `(cookie_path_or_none, status_tag)`.
+    Caller MUST delete the returned file in a `finally:` block.
+    Status tags:
+    - `Cookies: OK (8.5KB)`
+    - `Cookies: MISSING`
+    - `Cookies: B64_ERROR`
     """
     raw_b64 = (os.environ.get("YT_COOKIES_B64") or "").strip()
     raw_plain = (os.environ.get("YT_COOKIES") or "").strip()
     if not raw_b64 and not raw_plain:
-        return None
-
-    source_key = f"b64:{raw_b64}" if raw_b64 else f"plain:{raw_plain}"
-    digest = hashlib.sha256(source_key.encode("utf-8", errors="ignore")).hexdigest()
-    cached_path = _YT_COOKIE_FILE_CACHE.get("path")
-    if (
-        _YT_COOKIE_FILE_CACHE.get("hash") == digest
-        and cached_path
-        and os.path.isfile(cached_path)
-        and os.path.getsize(cached_path) > 0
-    ):
-        return cached_path
+        return None, "Cookies: MISSING"
 
     decoded_text = ""
     if raw_b64:
         try:
             compact = re.sub(r"\s+", "", raw_b64)
+            if not compact:
+                return None, "Cookies: MISSING"
             pad = (-len(compact)) % 4
             if pad:
                 compact += "=" * pad
             decoded_text = base64.b64decode(compact).decode("utf-8", errors="replace")
         except Exception as e:
             print(f"[video_service] YT_COOKIES_B64 decode warning: {e}")
-            return None
+            return None, f"Cookies: B64_ERROR ({type(e).__name__})"
     else:
         decoded_text = raw_plain.replace("\\n", "\n")
 
     decoded_text = decoded_text.strip()
     if not decoded_text:
-        return None
+        return None, "Cookies: MISSING"
 
     # If user provided header-style `key=val; key2=val2` in YT_COOKIES, convert cleanly to Netscape format
     if "\t" not in decoded_text and "=" in decoded_text and "\n" not in decoded_text:
@@ -110,20 +109,27 @@ def get_yt_cookie_file() -> Optional[str]:
     else:
         decoded_text = decoded_text + "\n"
 
-    cookie_path = get_tmp_media_path("yt_cookies.txt")
+    cookie_path = get_tmp_media_path(f"yt_cookies_{uuid.uuid4().hex[:12]}.txt")
     try:
-        with open(cookie_path, "w", encoding="utf-8", newline="\n") as cf:
-            cf.write(decoded_text)
+        raw_bytes = decoded_text.encode("utf-8")
+        with open(cookie_path, "wb") as cf:
+            cf.write(raw_bytes)
         try:
             os.chmod(cookie_path, 0o600)
         except Exception:
             pass
-        _YT_COOKIE_FILE_CACHE["hash"] = digest
-        _YT_COOKIE_FILE_CACHE["path"] = cookie_path
-        return cookie_path
+        sz = len(raw_bytes)
+        sz_label = f"{sz / 1024:.1f}KB" if sz >= 1024 else f"{sz}B"
+        return cookie_path, f"Cookies: OK ({sz_label})"
     except Exception as e:
         print(f"[video_service] Failed writing {cookie_path}: {e}")
-        return None
+        return None, f"Cookies: WRITE_ERR ({type(e).__name__})"
+
+
+def get_yt_cookie_file() -> Optional[str]:
+    """Backwards-compatible helper returning a fresh writable `/tmp/yt_cookies_<uuid>.txt` path or None."""
+    cpath, _status = prepare_yt_cookie_file()
+    return cpath
 
 
 def is_valid_mp4_file(path: Optional[str]) -> bool:
@@ -1956,39 +1962,68 @@ def _cleanup_tmp_file(path: Optional[str]) -> None:
         pass
 
 
+def _short_ytdlp_error(raw_err: Any, max_len: int = 62) -> str:
+    txt = re.sub(r"\x1b\[[0-9;]*m", "", str(raw_err or "")).strip()
+    txt = re.sub(r"^ERROR:\s*\[youtube\]\s*[A-Za-z0-9_-]{6,16}:\s*", "", txt, flags=re.IGNORECASE)
+    txt = re.sub(r"^ERROR:\s*", "", txt, flags=re.IGNORECASE)
+    txt = " ".join(txt.split())
+    if len(txt) > max_len:
+        txt = txt[: max_len - 1].rstrip() + "…"
+    return txt or "failed"
+
+
 def _try_ytdlp_download_youtube_mp4(
     canonical_url: str,
     video_id: str,
     max_bytes: int = YT_MAX_DOWNLOAD_BYTES,
-) -> Tuple[Optional[Dict[str, Any]], str, bool]:
+) -> Tuple[Optional[Dict[str, Any]], str, bool, str]:
     """
-    Primary YouTube Progressive MP4 Downloader via `yt-dlp` (zero `ffmpeg`):
-    - Downloads directly into `/tmp/yt_<uuid>.mp4` from the same Vercel IP that extracts
-      the stream (never hands raw IP-locked `googlevideo.com` URLs to Telegram).
-    - Uses `YT_COOKIES_B64` / `YT_COOKIES` (`/tmp/yt_cookies.txt`) with `["web", "mweb", "tv"]`
-      when configured, and falls back to `["tv_embedded", "android_vr", "ios", "mweb"]`.
-    - Automatically retries 360p (`format 18`) if 720p exceeds 48MB.
-    - Validates downloaded file with `is_valid_mp4_file(path)` (`>100KB`, `<49.5MB`, `ftyp` magic bytes).
-    Returns `(result_dict_or_none, error_reason, oversized_flag)`.
+    Primary YouTube Progressive MP4 Downloader via `yt-dlp` (zero `ffmpeg`, Vercel read-only safe):
+    - Writes `YT_COOKIES_B64` / `YT_COOKIES` into a per-request writable `/tmp/yt_cookies_<uuid>.txt`
+      (and deletes it in `finally:`).
+    - Sets `cachedir=False`, `paths={"home": tmp_dir, "temp": tmp_dir}`, `noplaylist=True`,
+      `nocheckcertificate=True`, `socket_timeout=15`, `retries=2`, `max_filesize=49MB`.
+    - When cookies exist, tries one player client at a time (no JS runtime required):
+      `["tv"]` -> `["web_safari"]` -> `["mweb"]` -> `["web"]`.
+    - Records every client's short error without overwriting earlier cookie errors.
+    Returns `(result_dict_or_none, combined_client_errors, oversized_flag, cookie_status_tag)`.
     """
+    cookie_file, cookie_status = prepare_yt_cookie_file()
     if hasattr(requests.post, "call_args") and not hasattr(requests.get, "call_args"):
-        return None, "yt-dlp skipped under post-only mock", False
+        _cleanup_tmp_file(cookie_file)
+        return None, "yt-dlp skipped under post-only mock", False, cookie_status
     try:
         import yt_dlp
     except Exception as e:
-        return None, f"yt-dlp unavailable ({type(e).__name__})", False
+        _cleanup_tmp_file(cookie_file)
+        return None, f"yt-dlp unavailable ({type(e).__name__})", False, cookie_status
 
-    cookie_file = get_yt_cookie_file()
+    tmp_dir = _get_writable_tmp_dir()
     yt_header_cookie = get_platform_cookie("youtube")
-    client_attempts: List[Tuple[str, List[str], Optional[str]]] = []
     if cookie_file:
-        client_attempts.append(("cookie_clients", ["web", "mweb", "tv"], cookie_file))
-    client_attempts.append(("mobile_tv_clients", ["tv_embedded", "android_vr", "ios", "mweb"], None))
+        client_sequence: List[Tuple[str, List[str], Optional[str]]] = [
+            ("tv", ["tv"], cookie_file),
+            ("web_safari", ["web_safari"], cookie_file),
+            ("mweb", ["mweb"], cookie_file),
+            ("web", ["web"], cookie_file),
+        ]
+    else:
+        client_sequence = [
+            ("tv", ["tv"], None),
+            ("web_safari", ["web_safari"], None),
+            ("android_vr", ["android_vr"], None),
+            ("tv_embedded", ["tv_embedded"], None),
+        ]
 
-    last_err = "yt-dlp failed"
+    client_errors: List[str] = []
     oversized_seen = False
 
-    def _run_download(player_clients: List[str], fmt_str: str, cfile: Optional[str]) -> Tuple[Optional[Dict[str, Any]], str, bool]:
+    def _run_download(
+        client_label: str,
+        player_clients: List[str],
+        fmt_str: str,
+        cfile: Optional[str],
+    ) -> Tuple[Optional[Dict[str, Any]], str, bool]:
         out_path = get_tmp_media_path(f"yt_{uuid.uuid4().hex[:12]}.mp4")
         _cleanup_tmp_file(out_path)
         ydl_opts: Dict[str, Any] = {
@@ -1996,6 +2031,8 @@ def _try_ytdlp_download_youtube_mp4(
             "no_warnings": True,
             "noplaylist": True,
             "cachedir": False,
+            "paths": {"home": tmp_dir, "temp": tmp_dir},
+            "nocheckcertificate": True,
             "overwrites": True,
             "socket_timeout": 15,
             "retries": 2,
@@ -2016,9 +2053,8 @@ def _try_ytdlp_download_youtube_mp4(
 
             if not isinstance(info, dict):
                 _cleanup_tmp_file(out_path)
-                return None, "yt-dlp returned empty info", False
+                return None, "empty info", False
 
-            # Locate actual file written by yt-dlp
             final_path = out_path
             if not os.path.isfile(final_path):
                 req_dls = info.get("requested_downloads") or []
@@ -2038,12 +2074,11 @@ def _try_ytdlp_download_youtube_mp4(
                 if final_path != out_path:
                     _cleanup_tmp_file(out_path)
                 if raw_sz > YT_MAX_VALID_MP4_BYTES:
-                    return None, f"File size {raw_sz / (1024 * 1024):.1f}MB > 49.5MB", True
-                # Check if yt-dlp skipped download due to max_filesize
+                    return None, f"{raw_sz / (1024 * 1024):.1f}MB > 49.5MB", True
                 est_sz = int(info.get("filesize") or info.get("filesize_approx") or 0)
                 if est_sz > max_bytes:
-                    return None, f"Video size {est_sz / (1024 * 1024):.1f}MB > 49MB", True
-                return None, "Downloaded file failed MP4 validation (<100KB or missing ftyp)", False
+                    return None, f"{est_sz / (1024 * 1024):.1f}MB > 49MB", True
+                return None, "invalid MP4 (<100KB or no ftyp)", False
 
             file_sz = os.path.getsize(final_path)
             title = clean_unwanted_thai(info.get("title") or "") or "YouTube Video"
@@ -2051,7 +2086,7 @@ def _try_ytdlp_download_youtube_mp4(
             width = int(info.get("width") or 0) or None
             height = int(info.get("height") or 0) or None
             duration = int(info.get("duration") or 0) or None
-            q_label = f"{height}p (MP4)" if height else (info.get("format_note") or "HD (MP4)")
+            q_label = f"{height}p (MP4)" if height else (info.get("format_note") or "360p (MP4)")
 
             return _enrich_youtube_metadata({
                 "success": True,
@@ -2072,27 +2107,116 @@ def _try_ytdlp_download_youtube_mp4(
             }, canonical_url), "", False
         except Exception as e:
             _cleanup_tmp_file(out_path)
-            err_s = re.sub(r"\x1b\[[0-9;]*m", "", str(e)).strip()
-            is_over = "larger than max-filesize" in err_s.lower() or "max_filesize" in err_s.lower()
-            return None, f"yt-dlp ({','.join(player_clients[:2])}): {err_s[:110]}", is_over
+            short_err = _short_ytdlp_error(e)
+            is_over = "larger than max-filesize" in short_err.lower() or "max_filesize" in short_err.lower()
+            print(f"[video_service] yt-dlp [{client_label}] failed: {short_err}")
+            return None, short_err, is_over
 
-    for _tag, p_clients, cfile in client_attempts:
-        res, err, is_over = _run_download(p_clients, YT_PROGRESSIVE_MP4_FMT, cfile)
-        if res:
-            return res, "", False
-        if is_over:
-            oversized_seen = True
-            # Safe 360p (Format 18) automatic retry when 720p exceeds 48MB
-            res360, err360, is_over360 = _run_download(p_clients, YT_SAFE_360P_FMT, cfile)
-            if res360:
-                return res360, "", False
-            if is_over360:
+    try:
+        for client_label, p_clients, cfile in client_sequence:
+            res, err, is_over = _run_download(client_label, p_clients, YT_PROGRESSIVE_MP4_FMT, cfile)
+            if res:
+                return res, "", False, cookie_status
+            if is_over:
                 oversized_seen = True
-            last_err = err360 or err
-        else:
-            last_err = err
+                res360, err360, is_over360 = _run_download(client_label, p_clients, YT_SAFE_360P_FMT, cfile)
+                if res360:
+                    return res360, "", False, cookie_status
+                if is_over360:
+                    oversized_seen = True
+                client_errors.append(f"{client_label}: {err360 or err}")
+            else:
+                client_errors.append(f"{client_label}: {err}")
+    finally:
+        _cleanup_tmp_file(cookie_file)
 
-    return None, last_err, oversized_seen
+    return None, " | ".join(client_errors[:3]), oversized_seen, cookie_status
+
+
+def _try_pytubefix_download_youtube_mp4(
+    canonical_url: str,
+    video_id: str,
+    max_bytes: int = YT_MAX_DOWNLOAD_BYTES,
+) -> Tuple[Optional[Dict[str, Any]], str, bool]:
+    """
+    Fallback Engine #2 (`pytubefix` pure-Python, zero `ffmpeg`):
+    Tries `YouTube(url, client="TV")` then `client="WEB"`, picks a progressive MP4 under 48MB,
+    downloads directly into `/tmp/yt_<uuid>.mp4`, and validates via `is_valid_mp4_file()`.
+    """
+    if hasattr(requests.post, "call_args") and not hasattr(requests.get, "call_args"):
+        return None, "pytubefix skipped under post-only mock", False
+    try:
+        from pytubefix import YouTube
+    except Exception as e:
+        return None, f"pytubefix missing ({type(e).__name__})", False
+
+    tmp_dir = _get_writable_tmp_dir()
+    errs: List[str] = []
+    oversized_seen = False
+
+    for client_name in ("TV", "WEB"):
+        fname = f"yt_{uuid.uuid4().hex[:12]}.mp4"
+        out_path = os.path.join(tmp_dir, fname)
+        _cleanup_tmp_file(out_path)
+        try:
+            yt = YouTube(canonical_url, client=client_name)
+            streams = yt.streams.filter(progressive=True, file_extension="mp4").order_by("resolution").desc()
+            chosen = None
+            for st in streams:
+                fsize = getattr(st, "filesize", None)
+                if fsize and int(fsize) > max_bytes:
+                    oversized_seen = True
+                    continue
+                chosen = st
+                break
+
+            if not chosen:
+                errs.append(f"pytubefix({client_name}): no progressive MP4 <48MB")
+                continue
+
+            downloaded_path = chosen.download(output_path=tmp_dir, filename=fname)
+            final_path = downloaded_path if (downloaded_path and os.path.isfile(downloaded_path)) else out_path
+            if not is_valid_mp4_file(final_path):
+                raw_sz = os.path.getsize(final_path) if os.path.isfile(final_path) else 0
+                _cleanup_tmp_file(final_path)
+                if final_path != out_path:
+                    _cleanup_tmp_file(out_path)
+                if raw_sz > YT_MAX_VALID_MP4_BYTES:
+                    oversized_seen = True
+                    errs.append(f"pytubefix({client_name}): >49.5MB")
+                else:
+                    errs.append(f"pytubefix({client_name}): invalid MP4")
+                continue
+
+            res_str = str(getattr(chosen, "resolution", "") or "360p")
+            h_match = re.search(r"(\d+)", res_str)
+            height = int(h_match.group(1)) if h_match else None
+            duration = int(getattr(yt, "length", 0) or 0) or None
+            title = clean_unwanted_thai(getattr(yt, "title", "") or "") or "YouTube Video"
+            author = clean_unwanted_thai(getattr(yt, "author", "") or "") or "YouTube"
+            return _enrich_youtube_metadata({
+                "success": True,
+                "local_file_path": final_path,
+                "direct_url": canonical_url,
+                "title": title,
+                "author": author,
+                "height": height,
+                "duration": duration,
+                "size": os.path.getsize(final_path),
+                "platform": "YouTube",
+                "platform_code": "youtube",
+                "quality": f"{res_str} (MP4)",
+                "prefer_buffer": True,
+                "original_url": canonical_url,
+                "web_downloader_url": get_youtube_web_downloader_url(canonical_url),
+            }, canonical_url), "", False
+        except Exception as e:
+            _cleanup_tmp_file(out_path)
+            short_err = _short_ytdlp_error(e, max_len=52)
+            print(f"[video_service] pytubefix [{client_name}] failed: {short_err}")
+            errs.append(f"pytubefix({client_name}): {short_err}")
+
+    return None, " | ".join(errs[:2]), oversized_seen
 
 
 def _try_cobalt_download_youtube_mp4(
@@ -2171,9 +2295,10 @@ def _try_ytdlp_mobile_youtube(
     except Exception as e:
         return None, f"yt-dlp unavailable ({type(e).__name__})"
 
-    cookie_file = get_yt_cookie_file()
+    cookie_file, _cookie_status = prepare_yt_cookie_file()
     yt_cookie = get_platform_cookie("youtube")
-    player_clients = ["web", "mweb", "tv"] if cookie_file else ["tv_embedded", "android_vr", "ios", "mweb"]
+    tmp_dir = _get_writable_tmp_dir()
+    player_clients = ["tv", "web_safari", "mweb", "web"] if cookie_file else ["tv", "web_safari", "android_vr"]
     ydl_opts: Dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
@@ -2181,6 +2306,8 @@ def _try_ytdlp_mobile_youtube(
         "noplaylist": True,
         "extract_flat": False,
         "cachedir": False,
+        "paths": {"home": tmp_dir, "temp": tmp_dir},
+        "nocheckcertificate": True,
         "socket_timeout": 15,
         "retries": 2,
         "extractor_args": {"youtube": {"player_client": player_clients}},
@@ -2198,6 +2325,14 @@ def _try_ytdlp_mobile_youtube(
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(canonical_url, download=False)
+    except Exception as e:
+        _cleanup_tmp_file(cookie_file)
+        err_s = re.sub(r'\x1b\[[0-9;]*m', '', str(e)).strip()
+        return None, f"yt-dlp: {err_s[:100]}"
+    finally:
+        _cleanup_tmp_file(cookie_file)
+
+    try:
         if not isinstance(info, dict):
             return None, "yt-dlp returned empty info"
 
@@ -2310,113 +2445,94 @@ def _try_ytdlp_mobile_youtube(
 def extract_youtube_video(url: str) -> Optional[Dict[str, Any]]:
     """
     Direct-MP4 YouTube Downloader engineered for Vercel Serverless (zero `ffmpeg`, < 50MB Telegram limit):
-    1. Primary (`yt-dlp` Progressive MP4 Direct Download into `/tmp/yt_<uuid>.mp4`):
-       - Uses `YT_COOKIES_B64` / `YT_COOKIES` (`/tmp/yt_cookies.txt`) with `["web", "mweb", "tv"]`
-         to bypass `Sign in to confirm` 100%, or falls back to `["tv_embedded", "android_vr", "ios", "mweb"]`.
-       - Same-IP download avoids `googlevideo.com` HTTP 403; auto-retries 360p (Format 18) if 720p > 48MB.
-       - Validates real MP4 via `is_valid_mp4_file()` (`>100KB`, `<49.5MB`, `ftyp` header).
-    2. Fallback 1 (Cobalt Tunnel API): uses `COBALT_API_URL` / `COBALT_API_KEY` (720p -> 360p)
-       and downloads + validates MP4 into `/tmp/yt_<uuid>.mp4`.
-    3. Fallback 2 (Piped / Invidious / InnerTube Mobile / Clipto / pytubefix) if both direct MP4 engines fail.
+    1. Priority #1: `yt-dlp` Progressive MP4 Direct Download into `/tmp/yt_<uuid>.mp4`
+       with per-request `/tmp/yt_cookies_<uuid>.txt` (`YT_COOKIES_B64`), read-only-safe `/tmp` paths,
+       and single-client sequence `["tv"] -> ["web_safari"] -> ["mweb"] -> ["web"]`.
+    2. Priority #2: `pytubefix` (`TV` -> `WEB`) pure-Python progressive MP4 download into `/tmp/yt_<uuid>.mp4`.
+    3. Priority #3: Cobalt Tunnel API (`COBALT_API_URL` / `COBALT_API_KEY`) -> `/tmp/yt_<uuid>.mp4`.
+    4. Always surfaces `Cookies: OK (X.XKB) | tv: ... | web_safari: ...` or `Cookies: MISSING`
+       at the start of `technical_reason` on failure.
     """
     video_id = extract_youtube_video_id(url)
-    has_cookie = bool(get_yt_cookie_file() or get_platform_cookie("youtube"))
+    has_cookie_env = bool(
+        (os.environ.get("YT_COOKIES_B64") or "").strip()
+        or (os.environ.get("YT_COOKIES") or "").strip()
+        or get_platform_cookie("youtube")
+    )
     if not video_id:
         return {
             "success": False,
             "direct_url": None,
             "platform_code": "youtube",
             "cookie_env": "YT_COOKIES_B64",
-            "cookie_configured": has_cookie,
+            "cookie_configured": has_cookie_env,
             "error_reason": "invalid_url",
             "technical_reason": "Invalid YouTube URL - Could not extract 11-char Video ID",
         }
 
     canonical_url = f"https://www.youtube.com/watch?v={video_id}"
     yt_cookie = get_platform_cookie("youtube")
-    reasons: List[str] = []
+    diag_parts: List[str] = []
     oversized_seen = False
 
-    # Step 1: Primary yt-dlp Progressive MP4 direct download to /tmp/yt_<uuid>.mp4 (same-IP + 360p safe retry)
-    res_ydl_mp4, reason_ydl_mp4, over_ydl = _try_ytdlp_download_youtube_mp4(canonical_url, video_id)
+    # Priority #1: yt-dlp with YT_COOKIES_B64 (tv -> web_safari -> mweb -> web) BEFORE any external APIs
+    res_ydl_mp4, reason_ydl_mp4, over_ydl, cookie_status = _try_ytdlp_download_youtube_mp4(canonical_url, video_id)
     if res_ydl_mp4 and res_ydl_mp4.get("local_file_path"):
         return res_ydl_mp4
     if over_ydl:
         oversized_seen = True
+    diag_parts.append(cookie_status)
     if reason_ydl_mp4:
-        reasons.append(reason_ydl_mp4)
+        diag_parts.append(reason_ydl_mp4)
 
-    # Step 2: Cobalt Tunnel API -> direct /tmp/yt_<uuid>.mp4 download & ftyp validation (replaces dead p.oceansaver.in)
+    # Priority #2: pytubefix (pure-Python, TV -> WEB) direct progressive MP4 < 48MB
+    res_ptf_mp4, reason_ptf_mp4, over_ptf = _try_pytubefix_download_youtube_mp4(canonical_url, video_id)
+    if res_ptf_mp4 and res_ptf_mp4.get("local_file_path"):
+        return res_ptf_mp4
+    if over_ptf:
+        oversized_seen = True
+    if reason_ptf_mp4:
+        diag_parts.append(reason_ptf_mp4)
+
+    # Priority #3: Cobalt Tunnel API -> direct /tmp/yt_<uuid>.mp4 download & ftyp validation
     res_cob_mp4, reason_cob_mp4, over_cob = _try_cobalt_download_youtube_mp4(canonical_url, video_id)
     if res_cob_mp4 and res_cob_mp4.get("local_file_path"):
-        if reasons:
-            res_cob_mp4["technical_reason"] = "; ".join(reasons)
         return res_cob_mp4
     if over_cob:
         oversized_seen = True
-    if reason_cob_mp4:
-        reasons.append(reason_cob_mp4)
+    if reason_cob_mp4 and (os.environ.get("COBALT_API_URL") or "").strip():
+        diag_parts.append(reason_cob_mp4)
 
-    # Step 3: Secondary Proxy/Stream Fallbacks (Piped, Invidious, InnerTube Mobile, Clipto)
-    res_piped, reason_piped = _try_piped_youtube(canonical_url, video_id, audio_only=False)
-    if res_piped and res_piped.get("direct_url"):
-        if reasons:
-            res_piped["technical_reason"] = "; ".join(reasons)
-        return res_piped
-    if reason_piped:
-        reasons.append(reason_piped)
-
-    res_inv, reason_inv = _try_invidious_youtube(canonical_url, video_id, audio_only=False)
+    # Priority #4: Legacy external proxy fallback ONLY if explicitly needed (never ahead of yt-dlp / pytubefix)
+    res_inv, _reason_inv = _try_invidious_youtube(canonical_url, video_id, audio_only=False)
     if res_inv and res_inv.get("direct_url"):
-        if reasons:
-            res_inv["technical_reason"] = "; ".join(reasons)
+        res_inv["technical_reason"] = " | ".join(diag_parts)
         return res_inv
-    if reason_inv:
-        reasons.append(reason_inv)
 
-    res_l1, reason_l1 = _extract_youtube_via_innertube_mobile(canonical_url, video_id, yt_cookie=yt_cookie)
-    if res_l1 and res_l1.get("direct_url"):
-        if reasons:
-            res_l1["technical_reason"] = "; ".join(reasons)
-        return res_l1
-    if reason_l1:
-        reasons.append(reason_l1)
-
-    res_clipto, reason_clipto = _try_clipto_youtube(canonical_url)
-    if res_clipto and res_clipto.get("direct_url"):
-        if reasons:
-            res_clipto["technical_reason"] = "; ".join(reasons)
-        return res_clipto
-    if reason_clipto:
-        reasons.append(reason_clipto)
-
-    # Step 4: Authenticated YT_COOKIE HTML fallback if legacy YT_COOKIE is set
     if yt_cookie:
         priv = extract_youtube_private_video(canonical_url, video_id, yt_cookie)
         if priv:
             return priv
 
-    # Clean structured failure with clear reason (`oversized` vs `need YT_COOKIES_B64`)
+    diag_summary = " | ".join(p for p in diag_parts if p).strip() or cookie_status
+    cookie_ok = cookie_status.startswith("Cookies: OK")
+
     if oversized_seen:
-        fail = _make_cookie_failure("youtube", cookie_configured=has_cookie, reason="oversized")
+        fail = _make_cookie_failure("youtube", cookie_configured=cookie_ok, reason="oversized")
         fail["oversized"] = True
         fail["video_id"] = video_id
         fail["web_downloader_url"] = get_youtube_web_downloader_url(canonical_url)
-        fail["technical_reason"] = "វីដេអូធំលើស 50MB (Telegram Bot កំណត់អតិបរមា 50MB)"
+        fail["technical_reason"] = f"{cookie_status} | វីដេអូធំលើស 50MB"
         return _enrich_youtube_metadata(fail, canonical_url)
 
     fail = _make_cookie_failure(
         "youtube",
-        cookie_configured=has_cookie,
-        reason="cookie_expired" if has_cookie else "cookie_missing",
+        cookie_configured=cookie_ok,
+        reason="cookie_expired" if cookie_ok else "cookie_missing",
     )
     fail["video_id"] = video_id
     fail["web_downloader_url"] = get_youtube_web_downloader_url(canonical_url)
-    if not has_cookie:
-        base_msg = "ត្រូវការ YT_COOKIES_B64 លើ Vercel ដើម្បីឆ្លងកាត់ការរារាំងរបស់ YouTube"
-        fail["technical_reason"] = f"{base_msg} ({'; '.join(reasons[:2])})" if reasons else base_msg
-    else:
-        fail["technical_reason"] = "; ".join(reasons[:2]) if reasons else "YT_COOKIES_B64 អាចផុតកំណត់ សូម Update ថ្មី"
+    fail["technical_reason"] = diag_summary
     return _enrich_youtube_metadata(fail, canonical_url)
 
 

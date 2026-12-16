@@ -1417,7 +1417,7 @@ class TelegramBot:
 
             tech_detail = (err_reason or info.get("technical_reason") or "").strip()
             reason_suffix = (
-                f"\n🔎 <b>Reason:</b> <code>{html.escape(_clean_text(tech_detail)[:180])}</code>"
+                f"\n🔎 <b>Reason:</b> <code>{html.escape(_clean_text(tech_detail)[:260])}</code>"
                 if tech_detail
                 else ""
             )
@@ -1658,10 +1658,14 @@ class TelegramBot:
             if self.send_video(chat_id, direct_url, **send_url_kw):
                 return
 
-        # Step 3: Clean Fallback Card (ONLY report > 50MB when size genuinely > 49MB; never expose raw googlevideo.com!)
+        # Step 3: Clean Fallback Card (ALWAYS put Cookies diagnostic first when present!)
         combined_err = "; ".join(dl_fail_notes[:2])
         if info.get("technical_reason"):
-            combined_err = f"{combined_err} | {info['technical_reason']}" if combined_err else str(info["technical_reason"])
+            tech_r = str(info["technical_reason"]).strip()
+            if tech_r.startswith("Cookies:"):
+                combined_err = f"{tech_r} | {combined_err}" if combined_err else tech_r
+            else:
+                combined_err = f"{combined_err} | {tech_r}" if combined_err else tech_r
         _send_fallback_card(oversized_seen or total_size, is_true_oversize=bool(oversized_seen), err_reason=combined_err)
 
     def _handle_mp3_command(self, chat_id: int, message_id: Any, raw_text: str = "") -> None:
