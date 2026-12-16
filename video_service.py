@@ -1968,11 +1968,86 @@ def get_yt_proxy() -> str:
 
 
 def get_yt_rapidapi_config() -> Tuple[str, str]:
-    """Reads `RAPIDAPI_KEY` and `RAPIDAPI_YT_HOST` (default `yt-api.p.rapidapi.com`)."""
-    api_key = (os.environ.get("RAPIDAPI_KEY") or "").strip()
-    host = (os.environ.get("RAPIDAPI_YT_HOST") or "").strip() or "yt-api.p.rapidapi.com"
+    """Reads and sanitizes `RAPIDAPI_KEY` and `RAPIDAPI_YT_HOST` (default `yt-api.p.rapidapi.com`)."""
+    raw_key = os.environ.get("RAPIDAPI_KEY") or ""
+    api_key = re.sub(r"[\s'\"]+", "", raw_key)
+    raw_host = os.environ.get("RAPIDAPI_YT_HOST") or ""
+    host = re.sub(r"[\s'\"]+", "", raw_host) or "yt-api.p.rapidapi.com"
     host = re.sub(r"^https?://", "", host, flags=re.IGNORECASE).strip("/")
     return api_key, host
+
+
+def _download_rapidapi_stream_to_mp4(
+    mp4_url: str,
+    dest_path: str,
+    max_bytes: int = YT_MAX_DOWNLOAD_BYTES,
+) -> Tuple[Optional[str], Optional[int], str]:
+    """
+    Downloads a RapidAPI MP4 URL into `/tmp/yt_<uuid>.mp4` with Chrome browser headers,
+    verifies `is_valid_mp4_file()`, and returns `(valid_path_or_none, size_or_none, status_tag)`.
+    """
+    _cleanup_tmp_file(dest_path)
+    dl_headers = {
+        "User-Agent": DEFAULT_HEADERS["User-Agent"],
+        "Accept": "*/*",
+        "Referer": "https://www.youtube.com/",
+        "Origin": "https://www.youtube.com",
+    }
+    try:
+        resp = requests.get(
+            mp4_url,
+            headers=dl_headers,
+            stream=True,
+            allow_redirects=True,
+            timeout=(5.0, 22.0),
+        )
+        if resp.status_code != 200:
+            code = resp.status_code
+            try:
+                resp.close()
+            except Exception:
+                pass
+            return None, None, f"HTTP {code}"
+
+        ctype = str(resp.headers.get("Content-Type") or "").lower()
+        if any(bad in ctype for bad in ("text/html", "application/json", "text/plain", "application/xml")):
+            try:
+                resp.close()
+            except Exception:
+                pass
+            return None, None, f"bad_ctype({ctype.split(';')[0][:24]})"
+
+        cl_str = resp.headers.get("Content-Length")
+        total_size = int(cl_str) if cl_str and cl_str.isdigit() else None
+        if total_size and total_size > max_bytes:
+            try:
+                resp.close()
+            except Exception:
+                pass
+            return None, total_size, f"oversize({total_size / (1024 * 1024):.1f}MB)"
+
+        downloaded = 0
+        with open(dest_path, "wb") as fh:
+            for chunk in resp.iter_content(chunk_size=128 * 1024):
+                if not chunk:
+                    continue
+                downloaded += len(chunk)
+                if downloaded > max_bytes:
+                    fh.close()
+                    _cleanup_tmp_file(dest_path)
+                    return None, total_size or downloaded, f"oversize({downloaded / (1024 * 1024):.1f}MB)"
+                fh.write(chunk)
+
+        if not is_valid_mp4_file(dest_path):
+            _cleanup_tmp_file(dest_path)
+            return None, downloaded, "invalid_mp4(<100KB_or_no_ftyp)"
+        return dest_path, downloaded, "OK"
+    except requests.exceptions.Timeout:
+        _cleanup_tmp_file(dest_path)
+        return None, None, "Timeout"
+    except Exception as e:
+        _cleanup_tmp_file(dest_path)
+        return None, None, type(e).__name__
 
 
 def _try_rapidapi_download_youtube_mp4(
@@ -1981,10 +2056,15 @@ def _try_rapidapi_download_youtube_mp4(
     max_bytes: int = YT_MAX_DOWNLOAD_BYTES,
 ) -> Tuple[Optional[Dict[str, Any]], str, bool]:
     """
-    Priority #1 (RapidAPI YouTube Downloader — completely bypasses Vercel/AWS IP blocks):
-    - Calls `GET https://{RAPIDAPI_YT_HOST}/dl?id={video_id}` with `x-rapidapi-key` & `x-rapidapi-host` (timeout 15s).
-    - Selects progressive MP4 (video+audio combined, e.g. `itag == 18` or `mimeType` starting with `video/mp4` in `formats`) < 48MB.
-    - Downloads into `/tmp/yt_<uuid>.mp4` and validates via `is_valid_mp4_file()` (>100KB, <49.5MB, `ftyp`).
+    Priority #1 (RapidAPI YouTube Downloader — `yt-api.p.rapidapi.com/dl`):
+    1. Sanitizes `RAPIDAPI_KEY` (`re.sub(r"[\\s'\"]+", "", raw_key)`).
+    2. Calls `GET https://{RAPIDAPI_YT_HOST}/dl?id={video_id}&cgeo=US` with polling retry
+       (up to 4 attempts, sleeping 2.5s when `status == "processing"`, `processing is True`, or `code == "102"`).
+    3. Layer 1: Downloads progressive MP4 (`video/mp4`, `itag == 18` or `<= 720p`, `< 48MB`) into
+       `/tmp/yt_<uuid>.mp4` with Chrome headers & verifies `is_valid_mp4_file()`.
+    4. Layer 2: If Vercel IP gets `HTTP 403` downloading `mp4_url`, returns `rapidapi_tg_urls` so
+       `bot_core.py` tries Telegram direct `sendVideo(video=mp4_url)` before falling back.
+    5. Distinct diagnostics: `rapidapi_api: HTTP {status} (...)` vs `rapidapi_dl: HTTP {status}`.
     """
     api_key, host = get_yt_rapidapi_config()
     if not api_key:
@@ -1996,25 +2076,51 @@ def _try_rapidapi_download_youtube_mp4(
         "Accept": "application/json",
         "User-Agent": DEFAULT_HEADERS["User-Agent"],
     }
-    try:
-        resp = requests.get(
-            f"https://{host}/dl",
-            params={"id": video_id},
-            headers=headers,
-            timeout=15.0,
-        )
-        if resp.status_code != 200:
-            return None, f"rapidapi: HTTP {resp.status_code}", False
-        data = resp.json()
-        if not isinstance(data, dict):
-            return None, "rapidapi: invalid JSON", False
-        if str(data.get("status") or "").lower() in ("fail", "error"):
-            err_msg = _short_ytdlp_error(data.get("error") or data.get("msg") or "failed", max_len=48)
-            return None, f"rapidapi: {err_msg}", False
-    except requests.exceptions.Timeout:
-        return None, "rapidapi: timeout 15s", False
-    except Exception as e:
-        return None, f"rapidapi: {type(e).__name__}", False
+
+    data: Optional[Dict[str, Any]] = None
+    max_poll_attempts = 4
+    for attempt in range(max_poll_attempts):
+        try:
+            resp = requests.get(
+                f"https://{host}/dl",
+                params={"id": video_id, "cgeo": "US"},
+                headers=headers,
+                timeout=15.0,
+            )
+            if resp.status_code != 200:
+                snippet = " ".join((resp.text or "").split())[:80]
+                return None, f"rapidapi_api: HTTP {resp.status_code} ({snippet})", False
+
+            parsed = resp.json()
+            if not isinstance(parsed, dict):
+                return None, "rapidapi_api: HTTP 200 (invalid JSON)", False
+
+            status_low = str(parsed.get("status") or "").strip().lower()
+            code_str = str(parsed.get("code") or "").strip()
+            is_processing = (
+                status_low == "processing"
+                or parsed.get("processing") is True
+                or code_str == "102"
+            )
+            if is_processing:
+                if attempt < max_poll_attempts - 1:
+                    time.sleep(2.5)
+                    continue
+                return None, "rapidapi_api: HTTP 200 (processing timeout after 4 tries)", False
+
+            if status_low in ("fail", "error"):
+                err_txt = " ".join(str(parsed.get("error") or parsed.get("msg") or parsed.get("message") or resp.text or "failed").split())[:80]
+                return None, f"rapidapi_api: HTTP 200 ({err_txt})", False
+
+            data = parsed
+            break
+        except requests.exceptions.Timeout:
+            return None, "rapidapi_api: Timeout (15s)", False
+        except Exception as e:
+            return None, f"rapidapi_api: {type(e).__name__} ({str(e)[:60]})", False
+
+    if not data:
+        return None, "rapidapi_api: empty response", False
 
     raw_formats = data.get("formats") or []
     if not isinstance(raw_formats, list):
@@ -2022,7 +2128,7 @@ def _try_rapidapi_download_youtube_mp4(
 
     max_prog_bytes = 48 * 1024 * 1024
     oversized_seen = False
-    mp4_cands: List[Tuple[int, int, Dict[str, Any]]] = []
+    mp4_cands: List[Tuple[int, int, int, Dict[str, Any]]] = []
 
     for fmt in raw_formats:
         if not isinstance(fmt, dict):
@@ -2036,7 +2142,7 @@ def _try_rapidapi_download_youtube_mp4(
         except Exception:
             itag_val = 0
         mtype = str(fmt.get("mimeType") or fmt.get("mime_type") or "").lower()
-        is_prog_mp4 = (itag_val == 18) or mtype.startswith("video/mp4")
+        is_prog_mp4 = (itag_val == 18) or ("video/mp4" in mtype)
         if not is_prog_mp4:
             continue
 
@@ -2058,21 +2164,22 @@ def _try_rapidapi_download_youtube_mp4(
         except Exception:
             h_val = 0
         if not h_val:
-            ql_m = re.search(r"(\d+)p", str(fmt.get("qualityLabel") or ""))
+            ql_m = re.search(r"(\d+)p", str(fmt.get("qualityLabel") or fmt.get("quality") or ""))
             if ql_m:
                 h_val = int(ql_m.group(1))
         if not h_val and itag_val == 18:
             h_val = 360
 
-        prefer_720 = 1 if (0 < h_val <= 720) else 0
+        prefer_range = 1 if (itag_val == 18 or (0 < h_val <= 720)) else 0
         score_h = h_val if h_val <= 720 else -h_val
-        mp4_cands.append((prefer_720, score_h, fmt))
+        prefer_itag18 = 1 if itag_val == 18 else 0
+        mp4_cands.append((prefer_range, score_h, prefer_itag18, fmt))
 
-    mp4_cands.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    mp4_cands.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
     if not mp4_cands:
         if oversized_seen:
-            return None, "rapidapi: progressive MP4 > 48MB", True
-        return None, "rapidapi: no progressive MP4 in formats", False
+            return None, "rapidapi_api: progressive MP4 > 48MB", True
+        return None, "rapidapi_api: no progressive MP4 in formats", False
 
     title = clean_unwanted_thai(data.get("title") or "") or "YouTube Video"
     author = clean_unwanted_thai(data.get("channelTitle") or data.get("author") or "") or "YouTube"
@@ -2084,23 +2191,29 @@ def _try_rapidapi_download_youtube_mp4(
     except Exception:
         duration = None
 
-    last_err = "rapidapi: stream download failed"
-    for _, _, fmt in mp4_cands:
+    last_dl_status = "unknown"
+    tg_url_fallbacks: List[Dict[str, Any]] = []
+
+    for _, _, _, fmt in mp4_cands:
         c_url = fmt["url"]
+        width = int(fmt.get("width") or 0) or None
+        height = int(fmt.get("height") or 0) or None
+        q_lbl = str(fmt.get("qualityLabel") or (f"{height}p" if height else "360p"))
+        tg_url_fallbacks.append({
+            "url": c_url,
+            "quality": f"{q_lbl} (MP4)",
+            "width": width,
+            "height": height,
+        })
+
+        # Layer 1: Download MP4 on Vercel -> verify ftyp -> multipart sendVideo
         tmp_path = get_tmp_media_path(f"yt_{uuid.uuid4().hex[:12]}.mp4")
-        dl_path, measured = fetch_video_to_file(
+        dl_path, measured, dl_status = _download_rapidapi_stream_to_mp4(
             c_url,
             dest_path=tmp_path,
             max_bytes=max_bytes,
-            min_bytes=YT_MIN_MP4_BYTES,
-            original_url=canonical_url,
-            referer="https://www.youtube.com/",
-            user_agent=DEFAULT_HEADERS["User-Agent"],
         )
-        if dl_path and is_valid_mp4_file(dl_path):
-            width = int(fmt.get("width") or 0) or None
-            height = int(fmt.get("height") or 0) or None
-            q_lbl = str(fmt.get("qualityLabel") or (f"{height}p" if height else "360p"))
+        if dl_path:
             return _enrich_youtube_metadata({
                 "success": True,
                 "local_file_path": dl_path,
@@ -2118,14 +2231,34 @@ def _try_rapidapi_download_youtube_mp4(
                 "original_url": canonical_url,
                 "web_downloader_url": get_youtube_web_downloader_url(canonical_url),
             }, canonical_url), "", False
-        _cleanup_tmp_file(dl_path or tmp_path)
+
+        last_dl_status = dl_status
         if measured and measured > max_bytes:
             oversized_seen = True
-            last_err = f"rapidapi: {measured / (1024 * 1024):.1f}MB > 49MB"
-        else:
-            last_err = "rapidapi: invalid MP4 stream"
 
-    return None, last_err, oversized_seen
+    # Layer 2: If Vercel IP failed downloading `mp4_url` (e.g., HTTP 403), hand `rapidapi_tg_urls`
+    # to `bot_core.py` so Telegram's own servers attempt direct `sendVideo(video=mp4_url)`.
+    if tg_url_fallbacks and not oversized_seen:
+        best_fb = tg_url_fallbacks[0]
+        return _enrich_youtube_metadata({
+            "success": True,
+            "direct_url": best_fb["url"],
+            "rapidapi_tg_urls": tg_url_fallbacks,
+            "rapidapi_dl_err": f"rapidapi_dl: {last_dl_status}",
+            "title": title,
+            "author": author,
+            "width": best_fb.get("width"),
+            "height": best_fb.get("height"),
+            "duration": duration,
+            "platform": "YouTube",
+            "platform_code": "youtube",
+            "quality": best_fb["quality"],
+            "prefer_buffer": False,
+            "original_url": canonical_url,
+            "web_downloader_url": get_youtube_web_downloader_url(canonical_url),
+        }, canonical_url), f"rapidapi_dl: {last_dl_status}", False
+
+    return None, f"rapidapi_dl: {last_dl_status}", oversized_seen
 
 
 def _short_ytdlp_error(raw_err: Any, max_len: int = 62) -> str:
@@ -2659,6 +2792,12 @@ def extract_youtube_video(url: str) -> Optional[Dict[str, Any]]:
     if rapidapi_key:
         res_rapid, reason_rapid, over_rapid = _try_rapidapi_download_youtube_mp4(canonical_url, video_id)
         if res_rapid and res_rapid.get("local_file_path"):
+            return res_rapid
+        if res_rapid and res_rapid.get("rapidapi_tg_urls"):
+            # Layer 2: Vercel download hit HTTP 403/failed -> let Telegram server try direct sendVideo(mp4_url)
+            _ck_path, ck_stat = prepare_yt_cookie_file()
+            _cleanup_tmp_file(_ck_path)
+            res_rapid["rapidapi_status_prefix"] = f"{rapidapi_tag} | {proxy_tag} | {ck_stat}"
             return res_rapid
         if over_rapid:
             oversized_seen = True

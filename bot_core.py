@@ -1040,7 +1040,13 @@ class TelegramBot:
 
                 resp = http_post(f"{self.base_url}/sendVideo", headers=_JSON_UTF8_HEADERS, json=payload, timeout=30)
                 if resp.status_code == 200 and resp.json().get("ok"):
+                    self._last_send_video_error = ""
                     return True
+                try:
+                    tg_desc = str((resp.json() or {}).get("description") or "")[:80]
+                except Exception:
+                    tg_desc = " ".join((resp.text or "").split())[:80]
+                self._last_send_video_error = f"HTTP {resp.status_code} {tg_desc}".strip()
                 print(f"[send_video] Direct URL failed ({resp.status_code}): {resp.text}")
                 return False
             else:
@@ -1559,6 +1565,42 @@ class TelegramBot:
                         os.remove(local_mp4_path)
                 except Exception:
                     pass
+
+        # Layer 2 RapidAPI Direct Telegram URL sendVideo (when Vercel download got HTTP 403):
+        # Lets Telegram's own servers fetch `mp4_url` directly with supports_streaming=True
+        rapidapi_tg_urls = info.get("rapidapi_tg_urls")
+        if isinstance(rapidapi_tg_urls, list) and rapidapi_tg_urls:
+            self.send_chat_action(chat_id, "upload_video")
+            last_tg_err = "unknown"
+            for r_cand in rapidapi_tg_urls:
+                r_url = r_cand.get("url")
+                if not r_url:
+                    continue
+                r_cap = _build_caption(r_cand.get("quality") or quality_text)
+                send_tg_kw: Dict[str, Any] = {
+                    "caption": r_cap,
+                    "reply_to_message_id": message_id,
+                    "supports_streaming": True,
+                    "parse_mode": "HTML",
+                    "width": r_cand.get("width") or info.get("width"),
+                    "height": r_cand.get("height") or info.get("height"),
+                    "duration": info.get("duration"),
+                }
+                if yt_mp3_markup:
+                    send_tg_kw["reply_markup"] = yt_mp3_markup
+                self._last_send_video_error = ""
+                if self.send_video(chat_id, r_url, **send_tg_kw):
+                    return
+                last_tg_err = (getattr(self, "_last_send_video_error", "") or "sendVideo rejected URL")[:80]
+
+            r_dl_err = str(info.get("rapidapi_dl_err") or "rapidapi_dl: failed")
+            r_prefix = str(info.get("rapidapi_status_prefix") or "RapidAPI: SET")
+            _send_fallback_card(
+                info.get("size"),
+                is_true_oversize=False,
+                err_reason=f"{r_prefix} | {r_dl_err} | tg_url: {last_tg_err}",
+            )
+            return
 
         # Private Video Path: download directly to /tmp (or buffer) with Cookie, User-Agent & Referer -> sendVideo!
         if is_private:
