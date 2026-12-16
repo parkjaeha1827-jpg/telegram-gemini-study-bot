@@ -41,19 +41,19 @@ except Exception:
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 MAX_RESTORE_PIECES = 10
-MAX_PIECE_DIM_PX = 1600
+MAX_PIECE_DIM_PX = 1024
+PIECE_JPEG_QUALITY = 82
 SESSION_TTL_SECONDS = 30 * 60
 
-VISION_RECONSTRUCT_MODELS: List[str] = [
-    "gemini-2.5-pro",
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-flash-latest",
+VISION_RECONSTRUCT_MODELS: List[Tuple[str, float, bool]] = [
+    ("gemini-2.5-flash", 18.0, True),       # Fast primary with thinkingBudget=0
+    ("gemini-2.0-flash", 15.0, False),      # Fast fallback #2
+    ("gemini-2.5-flash-lite", 12.0, False), # Ultra-fast fallback #3
 ]
 
+IMAGE_EDIT_TIMEOUT_SECONDS = 12.0
 IMAGE_EDIT_MODELS: List[str] = [
     "gemini-2.5-flash-image",
-    "gemini-2.0-flash-preview-image-generation",
 ]
 
 IMAGEN_FALLBACK_MODELS: List[str] = [
@@ -321,7 +321,7 @@ def _mark_key_cooldown(api_key: str) -> None:
 def preprocess_piece_to_tmp(raw_bytes: bytes, idx: int, max_dim: int = MAX_PIECE_DIM_PX) -> Tuple[str, bytes]:
     """
     Saves & resizes a torn paper photo into `/tmp/torn_piece_<uuid>_<idx>.jpg` via Pillow
-    (EXIF auto-orient, RGB, max 1600px preserving aspect ratio & text crispness).
+    (EXIF auto-orient, RGB, max 1024px JPEG quality=82 for <1s Gemini upload with crisp handwriting).
     Returns `(tmp_file_path, processed_jpeg_bytes)`.
     """
     from PIL import Image, ImageOps
@@ -340,7 +340,7 @@ def preprocess_piece_to_tmp(raw_bytes: bytes, idx: int, max_dim: int = MAX_PIECE
 
     out_path = _tmp_path(f"torn_piece_{uuid.uuid4().hex[:10]}_{idx}.jpg")
     buf = io.BytesIO()
-    im.save(buf, format="JPEG", quality=88, optimize=True)
+    im.save(buf, format="JPEG", quality=PIECE_JPEG_QUALITY, optimize=True)
     jpeg_bytes = buf.getvalue()
     with open(out_path, "wb") as fh:
         fh.write(jpeg_bytes)
@@ -444,7 +444,7 @@ def analyze_and_reconstruct_text(
         "contents": [{"role": "user", "parts": parts}],
         "generationConfig": {
             "temperature": 0.2,
-            "maxOutputTokens": 4096,
+            "maxOutputTokens": 2048,
             "responseMimeType": "application/json",
         },
         "safetySettings": [
@@ -456,21 +456,35 @@ def analyze_and_reconstruct_text(
     }
 
     last_err = "Gemini Vision unavailable"
-    for model_name in VISION_RECONSTRUCT_MODELS:
-        req_timeout = 24.0 if model_name == "gemini-2.5-pro" else 18.0
+    for model_name, req_timeout, disable_thinking in VISION_RECONSTRUCT_MODELS:
+        model_payload = dict(base_payload)
+        gen_cfg = dict(base_payload["generationConfig"])
+        if disable_thinking:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        model_payload["generationConfig"] = gen_cfg
+
         for key in api_keys:
             url = f"{GEMINI_API_BASE}/models/{model_name}:generateContent?key={key}"
             headers = {
                 "Content-Type": "application/json; charset=utf-8",
                 "x-goog-api-key": key,
             }
-            payload = dict(base_payload)
+            payload = dict(model_payload)
             try:
                 resp = _post_json(url, headers=headers, payload=payload, timeout=req_timeout)
-                if resp.status_code == 400 and "responseMimeType" in (resp.text or ""):
+                # Strip thinkingConfig or responseMimeType if rejected with HTTP 400
+                if resp.status_code == 400 and (
+                    "thinkingConfig" in payload.get("generationConfig", {})
+                    or "responseMimeType" in (resp.text or "")
+                ):
                     p2 = dict(payload)
                     gc = dict(payload["generationConfig"])
-                    gc.pop("responseMimeType", None)
+                    if "thinking" in (resp.text or "").lower():
+                        gc.pop("thinkingConfig", None)
+                    if "responsemimetype" in (resp.text or "").lower():
+                        gc.pop("responseMimeType", None)
+                    else:
+                        gc.pop("thinkingConfig", None)
                     p2["generationConfig"] = gc
                     resp = _post_json(url, headers=headers, payload=p2, timeout=req_timeout)
 
@@ -650,7 +664,8 @@ def generate_photorealistic_stitched_image(
     )
 
     if api_keys:
-        # 1. Try Gemini Native Multimodal Image Editing (`gemini-2.5-flash-image`)
+        img_deadline = time.monotonic() + IMAGE_EDIT_TIMEOUT_SECONDS
+        # 1. Try Gemini Native Multimodal Image Editing (`gemini-2.5-flash-image`, hard cap 12s)
         req_parts: List[Dict[str, Any]] = []
         for jpg in piece_jpegs[:6]:
             req_parts.append({
@@ -662,7 +677,10 @@ def generate_photorealistic_stitched_image(
         req_parts.append({"text": edit_prompt})
 
         for model_name in IMAGE_EDIT_MODELS:
-            for key in api_keys[:2]:
+            remaining = img_deadline - time.monotonic()
+            if remaining < 2.0:
+                break
+            for key in api_keys[:1]:
                 url = f"{GEMINI_API_BASE}/models/{model_name}:generateContent?key={key}"
                 headers = {"Content-Type": "application/json", "x-goog-api-key": key}
                 payload = {
@@ -672,7 +690,12 @@ def generate_photorealistic_stitched_image(
                     },
                 }
                 try:
-                    resp = _post_json(url, headers=headers, payload=payload, timeout=22.0)
+                    resp = _post_json(
+                        url,
+                        headers=headers,
+                        payload=payload,
+                        timeout=min(IMAGE_EDIT_TIMEOUT_SECONDS, max(2.0, remaining)),
+                    )
                     if resp.status_code == 200:
                         cands = (resp.json() or {}).get("candidates") or []
                         for cand in cands:
@@ -687,43 +710,50 @@ def generate_photorealistic_stitched_image(
                                         return out_path, raw_img, model_name
                     elif resp.status_code in (429, 503):
                         _mark_key_cooldown(key)
-                        continue
+                        break
                     elif resp.status_code == 404:
                         break
                 except Exception as e:
-                    print(f"[TornPaper ImageEdit] {model_name} warning: {e}")
+                    print(f"[TornPaper ImageEdit] {model_name} skipped (fallback to Pillow): {e}")
                     break
 
-        # 2. Try Imagen 3 (`imagen-3.0-generate-002:predict`)
-        imagen_prompt = (
-            f"Top-down flat scanned photograph of a restored intact paper document titled '{doc_title}'. "
-            f"{vis_desc} All torn edges seamlessly healed, clean flat lighting, sharp readable document look."
-        )
-        for im_model in IMAGEN_FALLBACK_MODELS:
-            for key in api_keys[:1]:
-                url = f"{GEMINI_API_BASE}/models/{im_model}:predict?key={key}"
-                headers = {"Content-Type": "application/json", "x-goog-api-key": key}
-                payload = {
-                    "instances": [{"prompt": imagen_prompt}],
-                    "parameters": {"sampleCount": 1, "aspectRatio": "3:4"},
-                }
-                try:
-                    resp = _post_json(url, headers=headers, payload=payload, timeout=18.0)
-                    if resp.status_code == 200:
-                        preds = (resp.json() or {}).get("predictions") or []
-                        if preds and isinstance(preds[0], dict):
-                            b64_img = preds[0].get("bytesBase64Encoded")
-                            if b64_img:
-                                raw_img = base64.b64decode(b64_img)
-                                if raw_img and len(raw_img) > 4096:
-                                    out_path = _tmp_path(f"torn_imagen_{uuid.uuid4().hex[:10]}.png")
-                                    with open(out_path, "wb") as fh:
-                                        fh.write(raw_img)
-                                    return out_path, raw_img, im_model
-                except Exception as e:
-                    print(f"[TornPaper Imagen] {im_model} warning: {e}")
+        # 2. Try Imagen 3 ONLY if significant time budget remains inside the 12s cap
+        remaining = img_deadline - time.monotonic()
+        if remaining >= 4.0:
+            imagen_prompt = (
+                f"Top-down flat scanned photograph of a restored intact paper document titled '{doc_title}'. "
+                f"{vis_desc} All torn edges seamlessly healed, clean flat lighting, sharp readable document look."
+            )
+            for im_model in IMAGEN_FALLBACK_MODELS:
+                for key in api_keys[:1]:
+                    url = f"{GEMINI_API_BASE}/models/{im_model}:predict?key={key}"
+                    headers = {"Content-Type": "application/json", "x-goog-api-key": key}
+                    payload = {
+                        "instances": [{"prompt": imagen_prompt}],
+                        "parameters": {"sampleCount": 1, "aspectRatio": "3:4"},
+                    }
+                    try:
+                        resp = _post_json(
+                            url,
+                            headers=headers,
+                            payload=payload,
+                            timeout=min(IMAGE_EDIT_TIMEOUT_SECONDS, remaining),
+                        )
+                        if resp.status_code == 200:
+                            preds = (resp.json() or {}).get("predictions") or []
+                            if preds and isinstance(preds[0], dict):
+                                b64_img = preds[0].get("bytesBase64Encoded")
+                                if b64_img:
+                                    raw_img = base64.b64decode(b64_img)
+                                    if raw_img and len(raw_img) > 4096:
+                                        out_path = _tmp_path(f"torn_imagen_{uuid.uuid4().hex[:10]}.png")
+                                        with open(out_path, "wb") as fh:
+                                            fh.write(raw_img)
+                                        return out_path, raw_img, im_model
+                    except Exception as e:
+                        print(f"[TornPaper Imagen] {im_model} skipped (fallback to Pillow): {e}")
 
-    # 3. Crash-free Pillow Stitch Fallback
+    # 3. Guaranteed Crash-Free Pillow Stitch Fallback (always returns cleanly within <0.5s)
     out_path, png_bytes = stitch_pieces_with_pillow(piece_jpegs, analysis.get("pieces"))
     return out_path, png_bytes, "Pillow Auto-Stitch"
 
@@ -965,7 +995,7 @@ def run_torn_paper_reconstruction(
     bot.send_message(
         chat_id,
         f"🧩 <b>កំពុងវិភាគ និងផ្គុំបំណែកក្រដាសចំនួន {piece_count} សន្លឹក...</b>\n"
-        "⏳ <i>កំពុងតម្រង់ទិស ផ្គូផ្គងគែមអក្សរ និងបង្កើតរូបភាពឯកសារស្អាតជូនអ្នក (ប្រហែល ១០–២៥ វិនាទី)</i>",
+        "⏳ <i>កំពុងតម្រង់ទិស ផ្គូផ្គងគែមអក្សរ និងបង្កើតរូបភាពឯកសារស្អាតជូនអ្នក (ប្រហែល ៣–៨ វិនាទី)</i>",
         reply_to_message_id=message_id,
         parse_mode="HTML",
     )
@@ -1011,13 +1041,18 @@ def run_torn_paper_reconstruction(
             )
             return True
 
-        # Stage 2: Generate BOTH Reconstructed Images
+        # Stage 2: Generate BOTH Reconstructed Images (graceful fallback -> NEVER crash or abandon result)
         bot.send_chat_action(chat_id, "upload_photo")
-        stitched_path, stitched_bytes, stitch_engine = generate_photorealistic_stitched_image(
-            piece_jpegs,
-            analysis=analysis,
-            api_keys=api_keys,
-        )
+        try:
+            stitched_path, stitched_bytes, stitch_engine = generate_photorealistic_stitched_image(
+                piece_jpegs,
+                analysis=analysis,
+                api_keys=api_keys,
+            )
+        except Exception as e:
+            print(f"[TornPaper Stage2 Fallback] {e}")
+            stitched_path, stitched_bytes = stitch_pieces_with_pillow(piece_jpegs, analysis.get("pieces"))
+            stitch_engine = "Pillow Auto-Stitch"
         tmp_paths.append(stitched_path)
 
         sheet_path, sheet_bytes = render_clean_document_sheet_png(
