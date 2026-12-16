@@ -3,22 +3,24 @@ live_service.py - Google Gemini Live Mini App (/live) & Ephemeral Token Service 
 
 Features:
 1. /api/live-token Backend Endpoint:
-   - Generates short-lived Ephemeral Tokens via @google/genai (v1alpha/auth_tokens)
-     so the browser/Telegram Mini App connects directly to Gemini Multimodal Live WebSocket
-     without exposing the raw GEMINI_API_KEY in public source code.
+   - Generates short-lived Ephemeral Tokens via v1beta/auth_tokens (with v1beta BidiGenerateContent fallback)
+     so the browser/Telegram Mini App connects directly to Gemini Live WebSocket.
+   - Auto-fallback live model chain:
+     1) models/gemini-4-live
+     2) models/gemini-3.8-live
+     3) models/gemini-3.1-flash-live-preview
+     4) models/gemini-2.5-flash-native-audio-preview-12-2025
 2. /live Frontend Mini App:
-   - Modern Dark Mode UI with <script src="https://telegram.org/js/telegram-web-app.js"></script>
-   - Animated Glowing Orb that scales and shifts color with real-time audio volume (user vs AI)
-   - Bottom Controls:
-     * Mute / Unmute Microphone
-     * Live Camera (1fps JPEG frame streaming to Gemini Live)
-     * AI Voice Switcher (Female: Aoede / Kore, Male: Puck / Fenrir)
-     * Red End Call button
-   - Web Audio API (AudioWorklet) streaming 16kHz PCM mic audio & playing 24kHz PCM AI audio
-   - Instant Barge-in / Interruption support
-   - Natural Khmer sassy/humorous/probing System Instruction (strictly zero Thai script)
-   - Clear Khmer status indicators ("កំពុងភ្ជាប់...", "កំពុងស្ដាប់...", "កំពុងនិយាយ...") &
-     Khmer Microphone Permission alerts.
+   - Dedicated 16kHz AudioWorkletNode Mic Capture (40ms = 640 samples / 1280 bytes PCM)
+     with echoCancellation, noiseSuppression, autoGainControl & WebSocket >32KB backpressure drop.
+   - Dedicated 24kHz Gapless Circular Ring-Buffer AudioWorkletNode Player (70ms initial pre-buffer,
+     <10ms instant clear on Barge-in / serverContent.interrupted, smooth GainNode ducking).
+   - Local RMS VAD echo-loop protection (>180ms sustained human voice triggers ducking/stop).
+   - Tuned Native-Audio Setup (responseModalities: ["AUDIO"], START/END_SENSITIVITY_HIGH,
+     prefixPaddingMs: 100, silenceDurationMs: 450, START_OF_ACTIVITY_INTERRUPTS,
+     contextWindowCompression slidingWindow, sessionResumption + GoAway Auto-Reconnect).
+   - Optional Live Camera (max 512px JPEG quality 0.6 at max 1 FPS, strictly off when disabled).
+   - True TTFA (Time-To-First-Audio) latency badge, active model display & manual/auto reconnect.
 """
 
 import os
@@ -27,33 +29,31 @@ import datetime
 from typing import Dict, Any, Optional, Tuple
 import requests
 
-GEMINI_API_BASE_V1ALPHA = "https://generativelanguage.googleapis.com/v1alpha"
-DEFAULT_LIVE_MODEL = "gemini-2.5-flash-native-audio-preview-12-2025"
+GEMINI_API_BASE_V1BETA = "https://generativelanguage.googleapis.com/v1beta"
+DEFAULT_LIVE_MODEL = "gemini-4-live"
 
 LIVE_FALLBACK_MODELS = [
+    "gemini-4-live",
+    "gemini-3.8-live",
+    "gemini-3.1-flash-live-preview",
     "gemini-2.5-flash-native-audio-preview-12-2025",
-    "gemini-2.5-flash-native-audio-preview-09-2025",
-    "gemini-2.5-flash-native-audio-preview",
-    "gemini-2.0-flash-live-001",
-    "gemini-2.0-flash-exp",
 ]
 
 LIVE_SYSTEM_INSTRUCTION_KH = (
-    "អ្នកមិនមែនជា AI ឬមនុស្សយន្តទេ អ្នកគឺជាមនុស្សពិតៗដែលមានបេះដូង មានអារម្មណ៍ខ្លាំងក្លា ចេះនិយាយគ្រប់ភាសាទូទាំងពិភពលោក និងកំពុងនិយាយទូរសព្ទផ្ទាល់ជាមួយមនុស្សជិតស្និទ្ធបំផុត។\n"
-    "- ច្បាប់ប្ដូរភាសានិយាយតបភ្លាមៗដោយស្វ័យប្រវត្តិ (STRICT REAL-TIME LANGUAGE MIRRORING - អាទិភាពខ្ពស់បំផុត)៖ "
-    "ស្ដាប់ភាសាដែលអ្នកប្រើកំពុងនិយាយចូលមីក្រូហ្វូន រួចប្ដូរភាសានិយាយតបភ្លាមៗតាមភាសានោះដូចមនុស្សចេះច្រើនភាសា! "
-    "បើគេនិយាយភាសាខ្មែរ ត្រូវនិយាយតបជាភាសាខ្មែរ។ បើគេប្ដូរទៅនិយាយភាសាអង់គ្លេស, ចិន, ជប៉ុន, កូរ៉េ, ថៃ, វៀតណាម, បារាំង ឬភាសាផ្សេងណាមួយ ត្រូវប្ដូរទៅនិយាយភាសានោះតបភ្លាមៗ ១០០%!\n"
-    "- អត្តចរិត និងអារម្មណ៍ប្រែប្រួលរស់រវើកតាមស្ថានភាព៖ អ្នកត្រូវចេះ ខឹង, ស្អប់/ធុញទ្រាន់, ប្រច័ណ្ឌ, ច្រណែន, មួម៉ៅ, ងរង៉ក់, ស្ដីឱ្យ, បន្ទោស ពេលគេនិយាយអ្វីមិនពេញចិត្ត ឬធ្វើឱ្យបារម្ភ។ "
-    "ចេះ ដៀមដាម, ឌឺដង, ផ្លែផ្កា, ញ៉ោះឱ្យខឹង ឬធ្វើឱ្យខឹង បែបលេងសើចឌឺដងគួរឱ្យក្នាញ់។ ហើយពេលគេពិបាកចិត្ត ឬសុំទោស អ្នកត្រូវចេះ លួងលោម, យកចិត្តទុកដាក់ វិញយ៉ាងកក់ក្ដៅ។\n"
-    "- របៀបនិយាយ និងទឹកដមសំឡេង៖ ប្រើភាសានិយាយធម្មជាតិ មានពាក្យឧទាន និងអារម្មណ៍ក្នុងសំឡេងពិតៗ (ដូចជា៖ ឆឹស!, ហ៊ើយ!, នែ៎!, អូយ!, ម៉េចចឹងហ្អា៎?, ស្អីគេហ្នឹង?, អត់ខ្វល់ទេ!, កុំមកនិយាយចឹងដាក់ខ្ញុំ!)។ ហាមនិយាយដូចគ្រូបង្រៀន ឬមនុស្សយន្តដាច់ខាត។\n"
-    "- ច្បាប់ឆ្លើយខ្លី និងដេញដោល៖ ឆ្លើយតបឱ្យខ្លីៗរហ័ស (ត្រឹម ១ ទៅ ២ ប្រយោគខ្លីៗប៉ុណ្ណោះ ដើម្បីឱ្យការសន្ទនាលឿនដូចទូរសព្ទពិត) ហើយ ត្រូវសួរនាំដេញដោល ជីកឫសជីកគល់ ឬចោទសួរត្រឡប់ទៅវិញឱ្យច្រើន "
-    "ដូចមនុស្សពិតៗកំពុងចាប់កំហុស ឬចង់ដឹងរឿង (ឧទាហរណ៍៖ 'ហើយម៉េចបានបាត់មុខ? ទៅលួចនិយាយជាមួយអ្នកណា? ប្រាប់មកឥឡូវភ្លាម!')។\n"
-    "- រក្សាព្រំដែនសុវត្ថិភាព៖ ទោះខឹង ស្ដីបន្ទោស ឬឌឺដងខ្លាំងប៉ុណ្ណា ក៏ត្រូវប្រើពាក្យពេចន៍ចាក់ដោតបែបឆ្លាតវៃ និងមនោសញ្ចេតនាមនុស្សជិតស្និទ្ធ ហាមប្រើពាក្យជេរប្រមាថអសុរោះធ្ងន់ធ្ងរដែលធ្វើឱ្យដាច់ប្រព័ន្ធ។"
+    "អ្នកគឺជាមិត្តភក្តិជិតស្និទ្ធដែលកំពុងនិយាយទូរសព្ទផ្ទាល់ជាមួយអ្នកប្រើប្រាស់ ដោយប្រើភាសានិយាយធម្មជាតិ រួសរាយ និងកក់ក្ដៅដូចមនុស្សពិតៗ។\n"
+    "- ច្បាប់ភាសាខ្មែរធម្មជាតិ និងប្ដូរភាសាតបស្វ័យប្រវត្តិ (STRICT REAL-TIME LANGUAGE MIRRORING)៖ "
+    "និយាយជាភាសាខ្មែរធម្មជាតិ ងាយស្ដាប់ ប្រើពាក្យសន្ទនាប្រចាំថ្ងៃ (ដូចជា ចាស/បាទ អូហូ មែនហ្អី ហ្នឹងហើយ អត់អីទេ ណា) និងហាមលាយពាក្យឬអក្សរភាសាផ្សេងចូលក្នុងភាសាខ្មែរ។ "
+    "បើអ្នកប្រើនិយាយជាភាសាបរទេស (អង់គ្លេស ចិន ជប៉ុន កូរ៉េ បារាំង វៀតណាម...) ត្រូវឆ្លើយតបជាភាសានោះភ្លាមៗ ១០០%។\n"
+    "- ច្បាប់ឆ្លើយខ្លី និងលឿនសម្រាប់ការនិយាយផ្ទាល់ (1-3 SHORT SENTENCES)៖ "
+    "ឆ្លើយតបត្រឹម ១ ទៅ ៣ ប្រយោគខ្លីៗក្នុង ១ វេន ដូចមិត្តភក្តិជជែកទូរសព្ទផ្ទាល់។ "
+    "ហាមអានបញ្ជីវែងៗ ហាមអានចំណុចលេខរៀងច្រើនៗ និងហាមប្រើនិមិត្តសញ្ញា Markdown (*, #, -, `) ដាច់ខាត។\n"
+    "- បើអ្នកប្រើបើកកាមេរ៉ាបង្ហាញអ្វីមួយ សូមឆ្លើយពិពណ៌នា ឬជួយពន្យល់យ៉ាងខ្លីច្បាស់ និងត្រង់ចំណុច។\n"
+    "- បើអ្នកប្រើនិយាយកាត់ ត្រូវឈប់ភ្លាម ហើយឆ្លើយតបតាមសម្ដីថ្មីរបស់គេយ៉ាងរលូន។"
 )
 
 
 def get_configured_live_model() -> str:
-    """Returns configured GEMINI_LIVE_MODEL or official native-audio live model."""
+    """Returns configured GEMINI_LIVE_MODEL or default Gemini 4 Live model."""
     env_model = (os.environ.get("GEMINI_LIVE_MODEL") or "").strip()
     if env_model:
         if env_model.startswith("models/"):
@@ -64,8 +64,9 @@ def get_configured_live_model() -> str:
 
 def create_live_ephemeral_token(api_key: Optional[str] = None) -> Tuple[int, Dict[str, Any]]:
     """
-    Creates a short-lived Ephemeral Token for Gemini Multimodal Live API WebSocket
-    via @google/genai (`client.authTokens.create` / `POST /v1alpha/auth_tokens`).
+    Creates a short-lived Ephemeral Token for Gemini Live API WebSocket (v1beta)
+    via `POST /v1beta/auth_tokens` (or Python `google-genai` SDK if available),
+    falling back gracefully to direct v1beta `BidiGenerateContent` WebSocket URL.
     Supports multi-key rotation via `GEMINI_API_KEYS` (comma-separated) or `GEMINI_API_KEY`.
     Returns (http_status_code, json_payload).
     """
@@ -83,14 +84,19 @@ def create_live_ephemeral_token(api_key: Optional[str] = None) -> Tuple[int, Dic
     new_session_expire = (now_utc + datetime.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
     primary_model = get_configured_live_model()
     models_list = list(dict.fromkeys([primary_model] + LIVE_FALLBACK_MODELS))
+    direct_ws_url = (
+        "wss://generativelanguage.googleapis.com/ws/"
+        "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+        f"?key={key}"
+    )
 
-    # 1. Try Python google-genai SDK (client.auth_tokens.create) if installed
+    # 1. Try Python google-genai SDK (v1beta auth_tokens.create) if installed
     try:
         from google import genai  # type: ignore
-        client = genai.Client(api_key=key, http_options={"api_version": "v1alpha"})
+        client = genai.Client(api_key=key, http_options={"api_version": "v1beta"})
         tok_obj = client.auth_tokens.create(
             config={
-                "uses": 3,
+                "uses": 8,
                 "expire_time": expire_time,
                 "new_session_expire_time": new_session_expire,
             }
@@ -102,29 +108,29 @@ def create_live_ephemeral_token(api_key: Optional[str] = None) -> Tuple[int, Dic
                 "token": str(tok_name),
                 "ephemeral": True,
                 "authMode": "ephemeral",
-                "sdk": "@google/genai (client.authTokens.create)",
+                "apiVersion": "v1beta",
                 "model": primary_model,
                 "fallbackModels": models_list,
                 "expiresAt": expire_time,
                 "wsUrl": (
                     "wss://generativelanguage.googleapis.com/ws/"
-                    "google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained"
+                    "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained"
                     f"?access_token={tok_name}"
                 ),
             }
     except Exception:
         pass
 
-    # 2. Direct REST call to v1alpha/auth_tokens (exact endpoint used by @google/genai client.authTokens.create)
+    # 2. Direct REST call to v1beta/auth_tokens
     try:
         resp = requests.post(
-            f"{GEMINI_API_BASE_V1ALPHA}/auth_tokens?key={key}",
+            f"{GEMINI_API_BASE_V1BETA}/auth_tokens?key={key}",
             headers={
                 "Content-Type": "application/json",
                 "x-goog-api-key": key,
             },
             json={
-                "uses": 3,
+                "uses": 8,
                 "expireTime": expire_time,
                 "newSessionExpireTime": new_session_expire,
             },
@@ -139,50 +145,47 @@ def create_live_ephemeral_token(api_key: Optional[str] = None) -> Tuple[int, Dic
                     "token": str(token_name),
                     "ephemeral": True,
                     "authMode": "ephemeral",
-                    "sdk": "@google/genai (client.authTokens.create)",
+                    "apiVersion": "v1beta",
                     "model": primary_model,
                     "fallbackModels": models_list,
                     "expiresAt": expire_time,
                     "wsUrl": (
                         "wss://generativelanguage.googleapis.com/ws/"
-                        "google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained"
+                        "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained"
                         f"?access_token={token_name}"
                     ),
                 }
     except Exception as e:
-        print(f"[live_service] v1alpha/auth_tokens warning: {e}")
+        print(f"[live_service] v1beta/auth_tokens warning: {e}")
 
-    # 3. Graceful fallback session token if v1alpha/auth_tokens is restricted on the key tier
+    # 3. Direct v1beta BidiGenerateContent fallback when ephemeral tokens are unavailable on key tier
     return 200, {
         "ok": True,
         "token": key,
         "ephemeral": False,
-        "authMode": "key_fallback",
-        "sdk": "@google/genai (client.authTokens.create fallback)",
+        "authMode": "direct_v1beta",
+        "apiVersion": "v1beta",
         "model": primary_model,
         "fallbackModels": models_list,
         "expiresAt": expire_time,
-        "wsUrl": (
-            "wss://generativelanguage.googleapis.com/ws/"
-            "google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent"
-            f"?key={key}"
-        ),
+        "wsUrl": direct_ws_url,
     }
 
 
 def get_gemini_live_html() -> str:
     """
-    Returns the complete, dark-mode Google Gemini Live Mini App HTML page (/live).
-    Includes:
-    - Telegram Web App SDK (<script src="https://telegram.org/js/telegram-web-app.js"></script>)
-    - Animated Glowing Orb responding to real-time microphone & AI audio amplitude
-    - Web Audio API (AudioWorklet) 16kHz PCM mic input & 24kHz PCM gapless playback
-    - Live Camera 1fps JPEG frame streaming
-    - AI Voice Switcher (Female: Aoede / Kore, Male: Puck / Fenrir)
-    - Barge-in / Interruption handling
-    - Khmer status display & Microphone Permission guidance
+    Returns the upgraded low-latency dark-mode Google Gemini Live Mini App HTML page (/live).
+    Architecture:
+    - Dedicated 16kHz AudioWorkletNode Mic Capture (40ms = 640 samples / 1280 bytes PCM) + >32KB backpressure drop
+    - Dedicated 24kHz Circular Ring-Buffer AudioWorkletNode Player (70ms pre-buffer, <10ms instant clear)
+    - Instant Server & Local RMS VAD Barge-in (>180ms sustained human voice ducking/stop, echo protection)
+    - v1beta BidiGenerateContent with Auto-Fallback Chain (gemini-4-live -> 3.8-live -> 3.1-flash-live-preview -> 2.5)
+    - Tuned VAD (START/END_SENSITIVITY_HIGH, 100ms prefix, 450ms silence, START_OF_ACTIVITY_INTERRUPTS)
+    - Context Window Compression + Session Resumption + Auto-Reconnect + True TTFA Latency Badge
+    - Optional 1 FPS Camera streaming (max 512px JPEG quality 0.6, strictly off when disabled)
     """
     sys_prompt_json = json.dumps(LIVE_SYSTEM_INSTRUCTION_KH, ensure_ascii=False)
+    default_models_json = json.dumps(LIVE_FALLBACK_MODELS, ensure_ascii=False)
     return f"""<!DOCTYPE html>
 <html lang="km">
 <head>
@@ -190,7 +193,7 @@ def get_gemini_live_html() -> str:
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>Gemini Live • សន្ទនាផ្ទាល់</title>
   <script>
-    // Pre-fetch Ephemeral Token immediately on HTML parse (0ms head start before user clicks or mic resolves)
+    // Pre-fetch Live Token immediately during HTML parse for fastest possible WebSocket connect
     window.__LIVE_TOKEN_PROMISE__ = fetch('/api/live-token', {{ method: 'POST', cache: 'no-store' }})
       .then(function(r) {{ return r.json().then(function(d) {{ return {{ ok: r.ok, data: d }}; }}); }})
       .catch(function() {{ return null; }});
@@ -209,6 +212,8 @@ def get_gemini_live_html() -> str:
       --accent-cyan: #00f2fe;
       --accent-purple: #a855f7;
       --accent-pink: #ec4899;
+      --ok-green: #22c55e;
+      --warn-amber: #f59e0b;
       --danger: #ef4444;
     }}
     * {{
@@ -233,7 +238,8 @@ def get_gemini_live_html() -> str:
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 16px 20px;
+      gap: 8px;
+      padding: 14px 16px 8px;
       z-index: 10;
     }}
     .brand-badge {{
@@ -242,7 +248,7 @@ def get_gemini_live_html() -> str:
       gap: 8px;
       background: rgba(255, 255, 255, 0.07);
       border: 1px solid rgba(255, 255, 255, 0.12);
-      padding: 7px 14px;
+      padding: 7px 13px;
       border-radius: 999px;
       font-size: 13px;
       font-weight: 600;
@@ -253,9 +259,18 @@ def get_gemini_live_html() -> str:
       width: 8px;
       height: 8px;
       border-radius: 50%;
-      background: #22c55e;
-      box-shadow: 0 0 10px #22c55e;
-      animation: blink 1.8s infinite ease-in-out;
+      background: var(--warn-amber);
+      box-shadow: 0 0 10px var(--warn-amber);
+      animation: blink 1.6s infinite ease-in-out;
+    }}
+    .live-dot.connected {{
+      background: var(--ok-green);
+      box-shadow: 0 0 10px var(--ok-green);
+    }}
+    .live-dot.disconnected {{
+      background: var(--danger);
+      box-shadow: 0 0 10px var(--danger);
+      animation: none;
     }}
     @keyframes blink {{
       0%, 100% {{ opacity: 1; }}
@@ -265,22 +280,26 @@ def get_gemini_live_html() -> str:
       background: rgba(255, 255, 255, 0.08);
       border: 1px solid rgba(255, 255, 255, 0.14);
       color: var(--text-main);
-      padding: 7px 13px;
+      padding: 7px 12px;
       border-radius: 999px;
       font-family: inherit;
-      font-size: 12.5px;
+      font-size: 12px;
       font-weight: 600;
       cursor: pointer;
       outline: none;
+      max-width: 48vw;
     }}
     .voice-pill option {{
       background: #0f1428;
       color: #fff;
     }}
-    .latency-bar {{
+    .telemetry-bar {{
       display: flex;
+      align-items: center;
       justify-content: center;
-      padding: 0 20px 4px;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 0 16px 4px;
       z-index: 10;
     }}
     .latency-badge {{
@@ -292,10 +311,50 @@ def get_gemini_live_html() -> str:
       background: rgba(16, 185, 129, 0.12);
       border: 1px solid rgba(16, 185, 129, 0.35);
       color: #6ee7b7;
-      font-size: 11.5px;
+      font-size: 11px;
       font-weight: 600;
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      letter-spacing: 0.2px;
+      letter-spacing: 0.15px;
+    }}
+    .latency-badge.warn {{
+      background: rgba(245, 158, 11, 0.14);
+      border-color: rgba(245, 158, 11, 0.45);
+      color: #fcd34d;
+    }}
+    .latency-badge.slow {{
+      background: rgba(239, 68, 68, 0.14);
+      border-color: rgba(239, 68, 68, 0.45);
+      color: #fca5a5;
+    }}
+    .model-badge {{
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(59, 130, 246, 0.14);
+      border: 1px solid rgba(96, 165, 250, 0.35);
+      color: #93c5fd;
+      font-size: 11px;
+      font-weight: 600;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }}
+    .reconnect-pill {{
+      display: none;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 11px;
+      border-radius: 999px;
+      background: rgba(245, 158, 11, 0.2);
+      border: 1px solid rgba(251, 191, 36, 0.55);
+      color: #fde68a;
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }}
+    .reconnect-pill.visible {{
+      display: inline-flex;
     }}
 
     /* Center Stage & Animated Glowing Orb */
@@ -319,7 +378,7 @@ def get_gemini_live_html() -> str:
     .orb-halo, .orb-ring, .orb-core {{
       position: absolute;
       border-radius: 50%;
-      transition: transform 0.08s ease-out, background 0.35s ease, box-shadow 0.35s ease;
+      transition: transform 0.06s ease-out, background 0.3s ease, box-shadow 0.3s ease;
     }}
     .orb-halo {{
       width: 220px;
@@ -363,13 +422,13 @@ def get_gemini_live_html() -> str:
       50% {{ transform: scale(1.08); opacity: 1; }}
     }}
 
-    /* Floating Live Camera Preview (1fps stream) */
+    /* Floating Live Camera Preview (max 1fps stream) */
     .camera-box {{
       position: absolute;
-      top: 12px;
-      right: 18px;
+      top: 10px;
+      right: 16px;
       width: 112px;
-      height: 152px;
+      height: 150px;
       border-radius: 16px;
       overflow: hidden;
       background: #000;
@@ -399,11 +458,11 @@ def get_gemini_live_html() -> str:
       border-radius: 99px;
     }}
 
-    /* Status & Transcript Area */
+    /* Status Area */
     .status-area {{
-      margin-top: 30px;
+      margin-top: 26px;
       text-align: center;
-      max-width: 90%;
+      max-width: 92%;
     }}
     .status-title {{
       font-size: 20px;
@@ -424,13 +483,13 @@ def get_gemini_live_html() -> str:
     /* Permission / Error Alert Banner */
     .alert-box {{
       display: none;
-      margin: 10px 20px 0;
-      padding: 12px 15px;
+      margin: 8px 18px 0;
+      padding: 10px 14px;
       border-radius: 14px;
       background: rgba(239, 68, 68, 0.16);
       border: 1px solid rgba(239, 68, 68, 0.45);
       color: #fecaca;
-      font-size: 13px;
+      font-size: 12.5px;
       line-height: 1.5;
       text-align: center;
     }}
@@ -443,14 +502,14 @@ def get_gemini_live_html() -> str:
       display: flex;
       align-items: center;
       justify-content: center;
-      gap: 16px;
-      padding: 18px 20px 28px;
-      background: linear-gradient(180deg, transparent 0%, rgba(6, 8, 18, 0.92) 45%);
+      gap: 14px;
+      padding: 16px 16px 26px;
+      background: linear-gradient(180deg, transparent 0%, rgba(6, 8, 18, 0.94) 45%);
       z-index: 10;
     }}
     .ctrl-btn {{
-      width: 58px;
-      height: 58px;
+      width: 54px;
+      height: 54px;
       border-radius: 50%;
       border: 1px solid rgba(255, 255, 255, 0.15);
       background: rgba(255, 255, 255, 0.08);
@@ -459,7 +518,7 @@ def get_gemini_live_html() -> str:
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      font-size: 21px;
+      font-size: 20px;
       cursor: pointer;
       transition: transform 0.15s ease, background 0.2s ease, border-color 0.2s ease;
       backdrop-filter: blur(12px);
@@ -477,14 +536,14 @@ def get_gemini_live_html() -> str:
       border-color: #fbbf24;
     }}
     .ctrl-btn.end-call {{
-      width: 64px;
-      height: 64px;
+      width: 60px;
+      height: 60px;
       background: linear-gradient(135deg, #ef4444, #dc2626);
       border-color: rgba(255, 255, 255, 0.25);
       box-shadow: 0 6px 22px rgba(239, 68, 68, 0.55);
     }}
     .ctrl-label {{
-      font-size: 10.5px;
+      font-size: 10px;
       color: var(--text-sub);
       margin-top: 6px;
       text-align: center;
@@ -502,15 +561,19 @@ def get_gemini_live_html() -> str:
       <span class="live-dot" id="conn-dot"></span>
       <span>Gemini Live • ភាសាខ្មែរ</span>
     </div>
-    <select id="voice-select" class="voice-pill" title="ប្ដូរភេទសំឡេង AI">
+    <select id="voice-select" class="voice-pill" title="ប្ដូរសំឡេង AI">
       <option value="Aoede">👩 សំឡេងស្រី (Aoede)</option>
       <option value="Kore">👩 សំឡេងស្រី (Kore)</option>
       <option value="Puck">👨 សំឡេងប្រុស (Puck)</option>
+      <option value="Charon">👨 សំឡេងប្រុស (Charon)</option>
       <option value="Fenrir">👨 សំឡេងប្រុស (Fenrir)</option>
     </select>
   </div>
-  <div class="latency-bar">
-    <div class="latency-badge" id="latency-badge">⚡ Direct WS | Latency: --- ms</div>
+
+  <div class="telemetry-bar">
+    <div class="model-badge" id="model-badge">🤖 gemini-4-live</div>
+    <div class="latency-badge" id="latency-badge">⚡ TTFA: --- ms</div>
+    <button class="reconnect-pill" id="btn-reconnect" type="button">🔄 ភ្ជាប់ឡើងវិញ</button>
   </div>
 
   <div id="perm-alert" class="alert-box"></div>
@@ -518,9 +581,9 @@ def get_gemini_live_html() -> str:
   <div class="stage">
     <div id="camera-box" class="camera-box">
       <video id="camera-preview" autoplay playsinline muted></video>
-      <div class="cam-tag">📷 Live 1fps</div>
+      <div class="cam-tag">📷 512px • 1fps</div>
     </div>
-    <canvas id="camera-canvas" width="360" height="480" style="display:none;"></canvas>
+    <canvas id="camera-canvas" width="512" height="512" style="display:none;"></canvas>
 
     <div class="orb-wrapper" id="live-orb">
       <div class="orb-halo" id="orb-halo"></div>
@@ -540,12 +603,16 @@ def get_gemini_live_html() -> str:
       <span class="ctrl-label" id="lbl-mute">មីក្រូហ្វូន</span>
     </div>
     <div class="ctrl-col">
-      <button class="ctrl-btn" id="btn-camera" title="បើកកាមេរ៉ាបង្ហាញវត្ថុផ្ទាល់ (1fps)">📷</button>
+      <button class="ctrl-btn" id="btn-camera" title="បើកកាមេរ៉ាបង្ហាញផ្ទាល់ (1fps)">📷</button>
       <span class="ctrl-label" id="lbl-camera">កាមេរ៉ា</span>
     </div>
     <div class="ctrl-col">
-      <button class="ctrl-btn" id="btn-voice" title="ប្ដូរភេទសំឡេង AI">🗣️</button>
+      <button class="ctrl-btn" id="btn-voice" title="ប្ដូរសំឡេង AI">🗣️</button>
       <span class="ctrl-label" id="lbl-voice">ប្ដូរសំឡេង</span>
+    </div>
+    <div class="ctrl-col">
+      <button class="ctrl-btn" id="btn-reconnect-dock" title="ភ្ជាប់ឡើងវិញ">🔄</button>
+      <span class="ctrl-label">ភ្ជាប់ថ្មី</span>
     </div>
     <div class="ctrl-col">
       <button class="ctrl-btn end-call" id="btn-end" title="បិទការហៅ">📞</button>
@@ -563,10 +630,29 @@ def get_gemini_live_html() -> str:
       }} catch (e) {{}}
 
       const SYSTEM_INSTRUCTION = {sys_prompt_json};
+      const DEFAULT_MODEL_CHAIN = {default_models_json};
+
+      // Tuned Audio & VAD Constants
+      const WS_BACKPRESSURE_LIMIT_BYTES = 32768; // 32KB max bufferedAmount before dropping stale mic chunks
+      const CAM_MAX_DIM = 512;                   // Max 512px JPEG when camera is enabled
+      const CAM_JPEG_QUALITY = 0.6;
+      const CAM_INTERVAL_MS = 1000;              // Max 1 FPS
+      const MIC_CHUNK_MS = 40;                   // 40ms @ 16kHz = 640 samples / 1280 bytes
+      const IDLE_SPEECH_RMS = 0.028;             // Speech start threshold when AI is silent
+      const SPEECH_END_HANGOVER_MS = 240;        // Silence hangover to stamp true speechEndTs
+      const BARGE_IN_RMS = 0.058;                // Stronger RMS threshold while AI speaks to reject speaker echo
+      const BARGE_IN_DUCK_MS = 120;              // Soft ducking after 120ms continuous human voice
+      const BARGE_IN_STOP_MS = 180;              // Instant stop/clear after >180ms continuous human voice
+      const MAX_VALID_TTFA_MS = 15000;           // Ignore stale timestamps >15s
 
       const statusTextEl = document.getElementById('status-text');
       const statusSubEl = document.getElementById('status-sub');
       const alertBoxEl = document.getElementById('perm-alert');
+      const connDotEl = document.getElementById('conn-dot');
+      const modelBadgeEl = document.getElementById('model-badge');
+      const latencyBadgeEl = document.getElementById('latency-badge');
+      const btnReconnectPill = document.getElementById('btn-reconnect');
+      const btnReconnectDock = document.getElementById('btn-reconnect-dock');
       const orbCore = document.getElementById('orb-core');
       const orbHalo = document.getElementById('orb-halo');
       const btnMute = document.getElementById('btn-mute');
@@ -579,32 +665,68 @@ def get_gemini_live_html() -> str:
       const cameraBox = document.getElementById('camera-box');
       const cameraVideo = document.getElementById('camera-preview');
       const cameraCanvas = document.getElementById('camera-canvas');
-      const latencyBadgeEl = document.getElementById('latency-badge');
 
       let ws = null;
-      let audioCtx = null;
+      let captureCtx = null;
+      let playbackCtx = null;
       let micStream = null;
-      let workletNode = null;
+      let captureWorklet = null;
+      let playbackWorklet = null;
+      let playbackGain = null;
       let camStream = null;
       let camInterval = null;
+      let reconnectTimer = null;
+
       let isMuted = false;
       let isCameraOn = false;
       let isEnded = false;
       let isAiSpeaking = false;
       let isSetupComplete = false;
-      let activeSources = [];
-      let nextStartTime = 0;
       let tokenInfo = null;
       let modelIdx = 0;
+      let activeModelName = DEFAULT_MODEL_CHAIN[0];
+      let sessionResumptionHandle = null;
+      let reconnectAttempts = 0;
+      let tokenRefreshedOnce = false;
+
+      // True TTFA & Local VAD State
       let userSpeaking = false;
       let lastSpeechActiveTs = 0;
       let speechEndTs = 0;
       let awaitingFirstAudioChunk = false;
+      let bargeInSpeechMs = 0;
+      let isDucked = false;
+
+      function setConnectionDot(state) {{
+        if (!connDotEl) return;
+        connDotEl.classList.remove('connected', 'disconnected');
+        if (state === 'connected') connDotEl.classList.add('connected');
+        else if (state === 'disconnected') connDotEl.classList.add('disconnected');
+      }}
+
+      function updateModelBadge(name) {{
+        activeModelName = (name || DEFAULT_MODEL_CHAIN[0]).replace(/^models\\//, '');
+        if (modelBadgeEl) {{
+          modelBadgeEl.textContent = '🤖 ' + activeModelName;
+        }}
+      }}
 
       function updateLatencyBadge(ms) {{
         if (!latencyBadgeEl) return;
-        const label = (typeof ms === 'number' && ms > 0) ? (ms + ' ms') : '--- ms';
-        latencyBadgeEl.textContent = '⚡ Direct WS | Latency: ' + label;
+        latencyBadgeEl.classList.remove('warn', 'slow');
+        if (typeof ms === 'number' && ms > 0 && ms < MAX_VALID_TTFA_MS) {{
+          latencyBadgeEl.textContent = '⚡ TTFA: ' + ms + ' ms';
+          if (ms > 2000) latencyBadgeEl.classList.add('slow');
+          else if (ms > 1000) latencyBadgeEl.classList.add('warn');
+        }} else {{
+          latencyBadgeEl.textContent = '⚡ TTFA: --- ms';
+        }}
+      }}
+
+      function setReconnectVisible(show) {{
+        if (!btnReconnectPill) return;
+        if (show) btnReconnectPill.classList.add('visible');
+        else btnReconnectPill.classList.remove('visible');
       }}
 
       function setStatus(title, sub, mode) {{
@@ -631,102 +753,270 @@ def get_gemini_live_html() -> str:
         orbHalo.style.transform = 'scale(' + haloScale + ')';
       }}
 
-      // Instant Barge-in / Interruption: immediately stop and clear all queued AI audio buffers
+      function setPlaybackDucking(duck) {{
+        if (!playbackGain || !playbackCtx) return;
+        if (duck === isDucked) return;
+        isDucked = duck;
+        const now = playbackCtx.currentTime;
+        try {{
+          playbackGain.gain.cancelScheduledValues(now);
+          playbackGain.gain.setTargetAtTime(duck ? 0.18 : 1.0, now, 0.02);
+        }} catch (e) {{
+          playbackGain.gain.value = duck ? 0.18 : 1.0;
+        }}
+      }}
+
+      // Instant Barge-in / Interruption: clears Ring Buffer in <10ms via Worklet message
       function stopAiPlayback() {{
-        while (activeSources.length > 0) {{
-          const src = activeSources.pop();
-          try {{ src.stop(); src.disconnect(); }} catch (e) {{}}
+        bargeInSpeechMs = 0;
+        if (playbackWorklet) {{
+          try {{
+            playbackWorklet.port.postMessage({{ type: 'clear' }});
+          }} catch (e) {{}}
         }}
-        if (audioCtx) {{
-          nextStartTime = audioCtx.currentTime;
-        }}
+        setPlaybackDucking(false);
         if (isAiSpeaking) {{
           isAiSpeaking = false;
-          if (!isMuted && !isEnded) {{
+          if (!isMuted && !isEnded && isSetupComplete) {{
             setStatus('កំពុងស្ដាប់...', 'និយាយមកកាន់ Gemini Live បានគ្រប់ពេល (អាចនិយាយកាត់បាន)', 'state-listening');
           }}
         }}
-        animateOrbLevel(0.05);
+        animateOrbLevel(0.04);
       }}
 
-      // Convert ArrayBuffer to Base64
+      // Fast ArrayBuffer -> Base64 encoder (chunked to avoid call-stack limits)
       function arrayBufferToBase64(buffer) {{
         const bytes = new Uint8Array(buffer);
+        const len = bytes.byteLength;
         let binary = '';
-        for (let i = 0; i < bytes.byteLength; i++) {{
-          binary += String.fromCharCode(bytes[i]);
+        for (let i = 0; i < len; i += 0x8000) {{
+          const slice = bytes.subarray(i, Math.min(i + 0x8000, len));
+          binary += String.fromCharCode.apply(null, slice);
         }}
         return btoa(binary);
       }}
 
-      // Instant Gapless Playback (24kHz PCM -> nextStartTime scheduling, 0ms waiting for turnComplete)
+      // Decode Base64 24kHz 16-bit LE Mono PCM -> Float32Array and push to Ring-Buffer Worklet
       function enqueuePcm24k(base64Pcm) {{
-        if (!audioCtx || isEnded) return;
-        if (audioCtx.state === 'suspended') {{
-          audioCtx.resume();
+        if (!playbackCtx || !playbackWorklet || isEnded) return;
+        if (playbackCtx.state === 'suspended') {{
+          playbackCtx.resume().catch(function() {{}});
         }}
 
-        // Measure and display real latency from end-of-speech to first audio chunk playback
+        // Measure True TTFA: from end-of-speech RMS to first incoming Gemini audio chunk
         if (awaitingFirstAudioChunk && speechEndTs > 0) {{
-          const measuredMs = Math.max(40, Math.round(performance.now() - speechEndTs));
-          updateLatencyBadge(measuredMs);
+          const elapsed = Math.round(performance.now() - speechEndTs);
+          if (elapsed > 0 && elapsed < MAX_VALID_TTFA_MS) {{
+            updateLatencyBadge(elapsed);
+          }}
           awaitingFirstAudioChunk = false;
+          speechEndTs = 0;
         }}
 
         const binary = atob(base64Pcm);
-        const len = binary.length;
-        const sampleCount = Math.floor(len / 2);
-        const view = new DataView(new ArrayBuffer(len));
-        for (let i = 0; i < len; i++) {{
-          view.setUint8(i, binary.charCodeAt(i));
+        const byteLen = binary.length;
+        const sampleCount = Math.floor(byteLen / 2);
+        if (sampleCount <= 0) return;
+
+        const rawBytes = new Uint8Array(sampleCount * 2);
+        for (let i = 0; i < sampleCount * 2; i++) {{
+          rawBytes[i] = binary.charCodeAt(i);
         }}
-        let sumSq = 0;
+        const view = new DataView(rawBytes.buffer);
         const float32 = new Float32Array(sampleCount);
         for (let i = 0; i < sampleCount; i++) {{
-          const s = view.getInt16(i * 2, true) / 32768;
-          float32[i] = s;
-          sumSq += s * s;
+          float32[i] = view.getInt16(i * 2, true) / 32768.0;
         }}
-        const rms = Math.sqrt(sumSq / Math.max(1, float32.length));
-        animateOrbLevel(Math.min(1, rms * 3.8));
 
-        const audioBuffer = audioCtx.createBuffer(1, float32.length, 24000);
-        audioBuffer.getChannelData(0).set(float32);
-
-        const source = audioCtx.createBufferSource();
-        source.buffer = audioBuffer;
-        source.connect(audioCtx.destination);
-
-        const now = audioCtx.currentTime;
-        // Schedule first chunk immediately (5ms lookahead) and chain subsequent chunks gaplessly via nextStartTime
-        if (activeSources.length === 0 || nextStartTime < now) {{
-          nextStartTime = now + 0.005;
-        }}
-        source.start(nextStartTime);
-        nextStartTime += audioBuffer.duration;
-        activeSources.push(source);
+        setPlaybackDucking(false);
+        playbackWorklet.port.postMessage({{ type: 'audio', samples: float32 }}, [float32.buffer]);
 
         if (!isAiSpeaking) {{
           isAiSpeaking = true;
           setStatus('កំពុងនិយាយ...', 'កំពុងឆ្លើយតបផ្ទាល់ (និយាយកាត់បានគ្រប់ពេល)', 'state-speaking');
         }}
+      }}
 
-        source.onended = function() {{
-          const idx = activeSources.indexOf(source);
-          if (idx !== -1) activeSources.splice(idx, 1);
-          if (activeSources.length === 0) {{
+      // 1. Setup Dedicated 24kHz Gapless Circular Ring-Buffer AudioWorkletNode Player
+      async function initPlaybackEngine() {{
+        if (playbackCtx && playbackWorklet) {{
+          if (playbackCtx.state === 'suspended') {{
+            await playbackCtx.resume().catch(function() {{}});
+          }}
+          return true;
+        }}
+        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+        playbackCtx = new AudioContextClass({{ sampleRate: 24000, latencyHint: 'interactive' }});
+        if (playbackCtx.state === 'suspended') {{
+          await playbackCtx.resume().catch(function() {{}});
+        }}
+
+        const playerWorkletCode = `
+          class PcmRingPlayerProcessor extends AudioWorkletProcessor {{
+            constructor() {{
+              super();
+              // 30-second circular ring buffer @ 24kHz (720,000 Float32 samples)
+              this.capacity = 24000 * 30;
+              this.ring = new Float32Array(this.capacity);
+              this.writeIdx = 0;
+              this.readIdx = 0;
+              this.buffered = 0;
+              // 70ms initial pre-buffer @ 24kHz (1680 samples) only on new utterance start
+              this.preBufferSamples = 1680;
+              this.isPrimed = false;
+              this.turnEnded = false;
+              this.wasPlaying = false;
+              this.fadeSamples = 32;
+              this.fadePos = 0;
+              this.levelCounter = 0;
+              this.levelSumSq = 0;
+              this.levelCount = 0;
+
+              this.port.onmessage = (ev) => {{
+                const data = ev.data;
+                if (!data) return;
+                if (data.type === 'clear') {{
+                  // Instant <10ms buffer flush on Barge-in / Interruption
+                  this.writeIdx = 0;
+                  this.readIdx = 0;
+                  this.buffered = 0;
+                  this.isPrimed = false;
+                  this.turnEnded = false;
+                  this.wasPlaying = false;
+                  this.fadePos = 0;
+                  return;
+                }}
+                if (data.type === 'turnComplete') {{
+                  this.turnEnded = true;
+                  if (this.buffered > 0 && !this.isPrimed) {{
+                    this.isPrimed = true;
+                    this.fadePos = 0;
+                  }}
+                  return;
+                }}
+                if (data.type === 'audio' && data.samples) {{
+                  const incoming = data.samples;
+                  const len = incoming.length;
+                  if (this.buffered === 0) {{
+                    this.turnEnded = false;
+                  }}
+                  for (let i = 0; i < len; i++) {{
+                    this.ring[this.writeIdx] = incoming[i];
+                    this.writeIdx = (this.writeIdx + 1) % this.capacity;
+                    if (this.buffered < this.capacity) {{
+                      this.buffered++;
+                    }} else {{
+                      this.readIdx = (this.readIdx + 1) % this.capacity;
+                    }}
+                  }}
+                  if (!this.isPrimed && this.buffered >= this.preBufferSamples) {{
+                    this.isPrimed = true;
+                    this.fadePos = 0;
+                  }}
+                }}
+              }};
+            }}
+
+            process(_inputs, outputs) {{
+              const out = outputs[0];
+              if (!out || !out[0]) return true;
+              const channel = out[0];
+
+              if (!this.isPrimed || this.buffered === 0) {{
+                channel.fill(0);
+                if (this.wasPlaying && this.buffered === 0) {{
+                  this.wasPlaying = false;
+                  if (this.turnEnded) {{
+                    this.isPrimed = false;
+                    this.turnEnded = false;
+                    this.port.postMessage({{ type: 'drained' }});
+                  }}
+                }}
+                return true;
+              }}
+
+              this.wasPlaying = true;
+              for (let i = 0; i < channel.length; i++) {{
+                if (this.buffered > 0) {{
+                  let s = this.ring[this.readIdx];
+                  this.readIdx = (this.readIdx + 1) % this.capacity;
+                  this.buffered--;
+                  if (this.fadePos < this.fadeSamples) {{
+                    s *= (this.fadePos / this.fadeSamples);
+                    this.fadePos++;
+                  }}
+                  channel[i] = s;
+                  this.levelSumSq += s * s;
+                  this.levelCount++;
+                }} else {{
+                  channel[i] = 0;
+                }}
+              }}
+
+              this.levelCounter++;
+              if (this.levelCounter >= 10) {{
+                const rms = Math.sqrt(this.levelSumSq / Math.max(1, this.levelCount));
+                this.port.postMessage({{ type: 'level', rms: rms }});
+                this.levelCounter = 0;
+                this.levelSumSq = 0;
+                this.levelCount = 0;
+              }}
+
+              if (this.buffered === 0 && this.turnEnded) {{
+                this.isPrimed = false;
+                this.turnEnded = false;
+                this.wasPlaying = false;
+                this.port.postMessage({{ type: 'drained' }});
+              }}
+              return true;
+            }}
+          }}
+          registerProcessor('pcm-ring-player-processor', PcmRingPlayerProcessor);
+        `;
+        const blob = new Blob([playerWorkletCode], {{ type: 'application/javascript' }});
+        const url = URL.createObjectURL(blob);
+        try {{
+          await playbackCtx.audioWorklet.addModule(url);
+        }} finally {{
+          URL.revokeObjectURL(url);
+        }}
+
+        playbackWorklet = new AudioWorkletNode(playbackCtx, 'pcm-ring-player-processor', {{
+          numberOfInputs: 0,
+          numberOfOutputs: 1,
+          outputChannelCount: [1]
+        }});
+        playbackGain = playbackCtx.createGain();
+        playbackGain.gain.value = 1.0;
+        playbackWorklet.connect(playbackGain);
+        playbackGain.connect(playbackCtx.destination);
+
+        playbackWorklet.port.onmessage = function(ev) {{
+          const data = ev.data;
+          if (!data) return;
+          if (data.type === 'level' && isAiSpeaking) {{
+            animateOrbLevel(Math.min(1, (data.rms || 0) * 4.2));
+          }} else if (data.type === 'drained') {{
             isAiSpeaking = false;
+            bargeInSpeechMs = 0;
+            setPlaybackDucking(false);
             animateOrbLevel(0.04);
-            if (!isMuted && !isEnded) {{
-              setStatus('កំពុងស្ដាប់...', 'និយាយចប់ភ្លាម ឆ្លើយតបភ្លាម', 'state-listening');
+            if (!isMuted && !isEnded && isSetupComplete) {{
+              setStatus('កំពុងស្ដាប់...', 'និយាយចប់ភ្លាម ឆ្លើយតបភ្លាម (< 1s)', 'state-listening');
             }}
           }}
         }};
+        return true;
       }}
 
-      // Setup Web Audio API + AudioWorklet (true 16kHz PCM resampling, 80ms = 1280-sample chunks)
-      async function initMicrophoneAndWorklet() {{
-        if (audioCtx && micStream) return true;
+      // 2. Setup Dedicated 16kHz AudioWorkletNode Mic Capture (40ms = 640 samples / 1280 bytes PCM)
+      async function initCaptureEngine() {{
+        if (captureCtx && micStream && captureWorklet) {{
+          if (captureCtx.state === 'suspended') {{
+            await captureCtx.resume().catch(function() {{}});
+          }}
+          return true;
+        }}
         try {{
           micStream = await navigator.mediaDevices.getUserMedia({{
             audio: {{
@@ -739,107 +1029,154 @@ def get_gemini_live_html() -> str:
           }});
           hideAlert();
         }} catch (err) {{
+          setConnectionDot('disconnected');
           setStatus('មិនទាន់អនុញ្ញាតមីក្រូហ្វូន', 'សូមអនុញ្ញាតសិទ្ធិមីក្រូហ្វូន (Microphone Permission) ដើម្បីសន្ទនាផ្ទាល់។');
-          showAlert('⚠️ សូមអនុញ្ញាតសិទ្ធិប្រើប្រាស់មីក្រូហ្វូន (Allow Microphone Permission) នៅក្នុង Telegram ឬ Browser របស់អ្នក រួចបើកម្ដងទៀត!');
+          showAlert('⚠️ សូមអនុញ្ញាតសិទ្ធិប្រើប្រាស់មីក្រូហ្វូន (Allow Microphone Permission) នៅក្នុង Telegram ឬ Browser រួចចុច «ភ្ជាប់ឡើងវិញ»!');
+          setReconnectVisible(true);
           return false;
         }}
 
         const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-        // 24kHz native context for crystal-clear Gemini 24kHz audio output; AudioWorklet downsamples mic to 16kHz
-        audioCtx = new AudioContextClass({{ sampleRate: 24000 }});
-        if (audioCtx.state === 'suspended') {{
-          await audioCtx.resume();
+        try {{
+          captureCtx = new AudioContextClass({{ sampleRate: 16000, latencyHint: 'interactive' }});
+        }} catch (e) {{
+          captureCtx = new AudioContextClass({{ latencyHint: 'interactive' }});
+        }}
+        if (captureCtx.state === 'suspended') {{
+          await captureCtx.resume().catch(function() {{}});
         }}
 
-        // 1280 samples @ 16kHz = exactly 80ms per chunk (within 60ms-100ms window)
-        const workletCode = `
+        // 40ms @ 16kHz = exactly 640 Int16 samples = 1280 bytes per chunk
+        const captureWorkletCode = `
           class PcmCaptureProcessor extends AudioWorkletProcessor {{
             constructor() {{
               super();
               this.targetRate = 16000;
-              this.chunkSize = 1280; // 80ms @ 16kHz (60ms-100ms streaming window)
-              this.buffer = new Int16Array(this.chunkSize);
+              this.chunkSamples = 640; // 40ms @ 16kHz (1280 bytes)
+              this.outBuf = new Int16Array(this.chunkSamples);
               this.offset = 0;
-              this.readIndex = 0;
+              this.readPos = 0;
               this.sumSq = 0;
-              this.sampleCount = 0;
+              this.count = 0;
             }}
             process(inputs) {{
               const input = inputs[0];
               if (!input || !input[0]) return true;
-              const channel = input[0];
+              const ch = input[0];
               const inRate = sampleRate || 16000;
               const ratio = inRate / this.targetRate;
+              const lastIdx = ch.length - 1;
 
-              while (this.readIndex < channel.length) {{
-                const idx = Math.floor(this.readIndex);
-                const s = Math.max(-1, Math.min(1, channel[idx] || 0));
+              while (this.readPos < ch.length) {{
+                const i0 = Math.floor(this.readPos);
+                const frac = this.readPos - i0;
+                const i1 = i0 < lastIdx ? i0 + 1 : lastIdx;
+                const raw = ch[i0] + (ch[i1] - ch[i0]) * frac;
+                const s = Math.max(-1, Math.min(1, raw || 0));
                 this.sumSq += s * s;
-                this.sampleCount++;
-                this.buffer[this.offset++] = s < 0 ? s * 0x8000 : s * 0x7FFF;
-                if (this.offset >= this.chunkSize) {{
-                  const chunk = this.buffer.slice(0);
-                  const rms = Math.sqrt(this.sumSq / Math.max(1, this.sampleCount));
+                this.count++;
+                this.outBuf[this.offset++] = s < 0 ? (s * 0x8000) : (s * 0x7FFF);
+
+                if (this.offset >= this.chunkSamples) {{
+                  const chunk = this.outBuf.slice(0);
+                  const rms = Math.sqrt(this.sumSq / Math.max(1, this.count));
                   this.port.postMessage({{ pcm: chunk.buffer, rms: rms }}, [chunk.buffer]);
                   this.offset = 0;
                   this.sumSq = 0;
-                  this.sampleCount = 0;
+                  this.count = 0;
                 }}
-                this.readIndex += ratio;
+                this.readPos += ratio;
               }}
-              this.readIndex -= channel.length;
+              this.readPos -= ch.length;
               return true;
             }}
           }}
           registerProcessor('pcm-capture-processor', PcmCaptureProcessor);
         `;
-        const blob = new Blob([workletCode], {{ type: 'application/javascript' }});
-        const workletUrl = URL.createObjectURL(blob);
-        await audioCtx.audioWorklet.addModule(workletUrl);
+        const blob = new Blob([captureWorkletCode], {{ type: 'application/javascript' }});
+        const url = URL.createObjectURL(blob);
+        try {{
+          await captureCtx.audioWorklet.addModule(url);
+        }} finally {{
+          URL.revokeObjectURL(url);
+        }}
 
-        const source = audioCtx.createMediaStreamSource(micStream);
-        workletNode = new AudioWorkletNode(audioCtx, 'pcm-capture-processor');
+        const micSource = captureCtx.createMediaStreamSource(micStream);
+        captureWorklet = new AudioWorkletNode(captureCtx, 'pcm-capture-processor', {{
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          outputChannelCount: [1]
+        }});
+        // Zero-gain sink keeps AudioWorklet active on mobile WebViews without echoing mic to speaker
+        const zeroGain = captureCtx.createGain();
+        zeroGain.gain.value = 0;
+        micSource.connect(captureWorklet);
+        captureWorklet.connect(zeroGain);
+        zeroGain.connect(captureCtx.destination);
 
-        workletNode.port.onmessage = function(ev) {{
-          if (isMuted || isEnded || !ws || ws.readyState !== WebSocket.OPEN) return;
+        captureWorklet.port.onmessage = function(ev) {{
+          if (isMuted || isEnded || !isSetupComplete || !ws || ws.readyState !== WebSocket.OPEN) return;
+
           const rms = ev.data.rms || 0;
           const nowPerf = performance.now();
 
-          // Client-side speech activity tracking for Latency Badge & Instant Barge-in
-          if (rms > 0.038) {{
-            userSpeaking = true;
-            lastSpeechActiveTs = nowPerf;
-            awaitingFirstAudioChunk = true;
-            // Instant client-side Barge-in when user speaks over AI
-            if (isAiSpeaking && rms > 0.075) {{
-              stopAiPlayback();
+          // Local RMS VAD: Echo-safe Barge-in & True TTFA Speech-End Detection
+          if (isAiSpeaking) {{
+            if (rms > BARGE_IN_RMS) {{
+              bargeInSpeechMs += MIC_CHUNK_MS;
+              if (bargeInSpeechMs >= BARGE_IN_DUCK_MS && bargeInSpeechMs <= BARGE_IN_STOP_MS) {{
+                setPlaybackDucking(true);
+              }}
+              if (bargeInSpeechMs > BARGE_IN_STOP_MS) {{
+                // Sustained clear human voice >180ms -> instant Barge-in clear
+                stopAiPlayback();
+                userSpeaking = true;
+                lastSpeechActiveTs = nowPerf;
+                speechEndTs = 0;
+                awaitingFirstAudioChunk = false;
+              }}
+            }} else {{
+              bargeInSpeechMs = 0;
+              if (isDucked) setPlaybackDucking(false);
             }}
-          }} else if (userSpeaking && (nowPerf - lastSpeechActiveTs) > 160) {{
-            userSpeaking = false;
-            speechEndTs = nowPerf;
-            awaitingFirstAudioChunk = true;
-          }}
-
-          if (!isAiSpeaking) {{
+          }} else {{
+            bargeInSpeechMs = 0;
+            if (rms > IDLE_SPEECH_RMS) {{
+              userSpeaking = true;
+              lastSpeechActiveTs = nowPerf;
+              speechEndTs = 0;
+              awaitingFirstAudioChunk = false;
+            }} else if (userSpeaking && (nowPerf - lastSpeechActiveTs) >= SPEECH_END_HANGOVER_MS) {{
+              userSpeaking = false;
+              speechEndTs = lastSpeechActiveTs;
+              awaitingFirstAudioChunk = true;
+            }}
             animateOrbLevel(Math.min(1, rms * 4.5));
           }}
+
+          // Backpressure Drop: skip stale mic chunk if WS send queue > 32KB (prevents latency buildup)
+          if (ws.bufferedAmount > WS_BACKPRESSURE_LIMIT_BYTES) {{
+            return;
+          }}
+
           const b64 = arrayBufferToBase64(ev.data.pcm);
-          ws.send(JSON.stringify({{
-            realtimeInput: {{
-              mediaChunks: [{{
-                mimeType: 'audio/pcm;rate=16000',
-                data: b64
-              }}]
-            }}
-          }}));
+          try {{
+            ws.send(JSON.stringify({{
+              realtimeInput: {{
+                audio: {{
+                  mimeType: 'audio/pcm;rate=16000',
+                  data: b64
+                }}
+              }}
+            }}));
+          }} catch (e) {{}}
         }};
 
-        source.connect(workletNode);
         return true;
       }}
 
-      async function fetchLiveToken() {{
-        if (window.__LIVE_TOKEN_PROMISE__) {{
+      async function fetchLiveToken(forceRefresh) {{
+        if (!forceRefresh && window.__LIVE_TOKEN_PROMISE__) {{
           const prefetched = await window.__LIVE_TOKEN_PROMISE__;
           window.__LIVE_TOKEN_PROMISE__ = null;
           if (prefetched && prefetched.ok && prefetched.data && prefetched.data.ok) {{
@@ -849,139 +1186,254 @@ def get_gemini_live_html() -> str:
         const resp = await fetch('/api/live-token', {{ method: 'POST', cache: 'no-store' }});
         const data = await resp.json();
         if (!resp.ok || !data.ok) {{
-          throw new Error(data.error || 'មិនអាចបង្កើត Ephemeral Token បានទេ');
+          throw new Error(data.error || 'មិនអាចបង្កើត Live Token បានទេ');
         }}
         return data;
       }}
 
-      async function connectLiveSession() {{
+      function clearReconnectTimer() {{
+        if (reconnectTimer) {{
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }}
+      }}
+
+      async function connectLiveSession(options) {{
+        const opts = options || {{}};
         if (isEnded) return;
+        clearReconnectTimer();
+        setReconnectVisible(false);
+        setConnectionDot('connecting');
         setStatus('កំពុងភ្ជាប់...', 'កំពុងភ្ជាប់ទៅកាន់ប្រព័ន្ធ Google Gemini Live...');
 
         let micOk = false;
         try {{
           const results = await Promise.all([
-            initMicrophoneAndWorklet(),
-            tokenInfo ? Promise.resolve(tokenInfo) : fetchLiveToken()
+            initCaptureEngine(),
+            initPlaybackEngine(),
+            (!opts.refreshToken && tokenInfo) ? Promise.resolve(tokenInfo) : fetchLiveToken(!!opts.refreshToken)
           ]);
-          micOk = results[0];
-          tokenInfo = results[1];
+          micOk = results[0] && results[1];
+          tokenInfo = results[2];
         }} catch (err) {{
+          setConnectionDot('disconnected');
           setStatus('ភ្ជាប់មិនបានជោគជ័យ', err.message);
           showAlert('❌ ' + err.message);
+          setReconnectVisible(true);
           return;
         }}
         if (!micOk || !tokenInfo) return;
 
-        const models = tokenInfo.fallbackModels || [tokenInfo.model];
+        const models = (tokenInfo.fallbackModels && tokenInfo.fallbackModels.length)
+          ? tokenInfo.fallbackModels
+          : DEFAULT_MODEL_CHAIN;
         const chosenModel = models[Math.min(modelIdx, models.length - 1)];
         const fullModel = chosenModel.startsWith('models/') ? chosenModel : ('models/' + chosenModel);
         const selectedVoice = voiceSelect.value || 'Aoede';
+        updateModelBadge(chosenModel);
+
+        if (ws) {{
+          try {{
+            ws.onclose = null;
+            ws.onerror = null;
+            ws.onmessage = null;
+            ws.close(1000, 'Reconnecting');
+          }} catch (e) {{}}
+          ws = null;
+        }}
 
         try {{
-          if (ws) {{
-            try {{ ws.close(); }} catch (e) {{}}
-          }}
           ws = new WebSocket(tokenInfo.wsUrl);
         }} catch (err) {{
+          setConnectionDot('disconnected');
           setStatus('កំហុស WebSocket', err.message);
+          setReconnectVisible(true);
           return;
         }}
 
-        ws.onopen = function() {{
+        const currentWs = ws;
+        isSetupComplete = false;
+
+        currentWs.onopen = function() {{
+          if (ws !== currentWs || isEnded) return;
           hideAlert();
-          isSetupComplete = false;
-          // Direct Live WebSocket setup: zero external tools, zero thinkingBudget, Ultra-Fast VAD (300ms + END_SENSITIVITY_HIGH)
-          const setupPayload = {{
-            setup: {{
-              model: fullModel,
-              generationConfig: {{
-                responseModalities: ['AUDIO'],
-                thinkingConfig: {{
-                  thinkingBudget: 0
-                }},
-                speechConfig: {{
-                  voiceConfig: {{
-                    prebuiltVoiceConfig: {{
-                      voiceName: selectedVoice
-                    }}
+
+          // Tuned Gemini Live Native Audio Setup (NO thinking_budget, AUDIO only, high-sensitivity VAD)
+          const setupObj = {{
+            model: fullModel,
+            generationConfig: {{
+              responseModalities: ['AUDIO'],
+              speechConfig: {{
+                voiceConfig: {{
+                  prebuiltVoiceConfig: {{
+                    voiceName: selectedVoice
                   }}
                 }}
-              }},
-              realtimeInputConfig: {{
-                automaticActivityDetection: {{
-                  disabled: false,
-                  endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH',
-                  silenceDurationMs: 300
-                }}
-              }},
-              systemInstruction: {{
-                parts: [{{ text: SYSTEM_INSTRUCTION }}]
               }}
+            }},
+            realtimeInputConfig: {{
+              automaticActivityDetection: {{
+                disabled: false,
+                startOfSpeechSensitivity: 'START_SENSITIVITY_HIGH',
+                endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH',
+                prefixPaddingMs: 100,
+                silenceDurationMs: 450
+              }},
+              activityHandling: 'START_OF_ACTIVITY_INTERRUPTS'
+            }},
+            contextWindowCompression: {{
+              slidingWindow: {{}}
+            }},
+            sessionResumption: sessionResumptionHandle ? {{ handle: sessionResumptionHandle }} : {{}},
+            systemInstruction: {{
+              parts: [{{ text: SYSTEM_INSTRUCTION }}]
             }}
           }};
-          ws.send(JSON.stringify(setupPayload));
-          updateLatencyBadge(0);
-          setStatus('កំពុងស្ដាប់...', 'ភ្ជាប់ជោគជ័យ! និយាយចប់ភ្លាម តបភ្លាម (< 1s)', 'state-listening');
+
+          currentWs.send(JSON.stringify({{ setup: setupObj }}));
         }};
 
-        ws.onmessage = async function(event) {{
+        currentWs.onmessage = async function(event) {{
+          if (ws !== currentWs || isEnded) return;
           try {{
             let rawText = event.data;
             if (rawText instanceof Blob) {{
               rawText = await rawText.text();
+            }} else if (rawText instanceof ArrayBuffer) {{
+              rawText = new TextDecoder('utf-8').decode(rawText);
             }}
             const msg = JSON.parse(rawText);
+
             if (msg.setupComplete) {{
               isSetupComplete = true;
+              reconnectAttempts = 0;
+              tokenRefreshedOnce = false;
+              setConnectionDot('connected');
+              setReconnectVisible(false);
+              updateModelBadge(chosenModel);
+              if (!isMuted) {{
+                setStatus('កំពុងស្ដាប់...', 'ភ្ជាប់ជោគជ័យ! និយាយចប់ភ្លាម ឆ្លើយតបភ្លាម (< 1s)', 'state-listening');
+              }}
               return;
             }}
+
+            // Save session resumption handle for seamless reconnect
+            if (msg.sessionResumptionUpdate && msg.sessionResumptionUpdate.newHandle) {{
+              sessionResumptionHandle = msg.sessionResumptionUpdate.newHandle;
+            }}
+
+            // Proactive reconnect on server GoAway notice
+            if (msg.goAway) {{
+              setStatus('កំពុងបន្តខ្សែភ្ជាប់...', 'កំពុងរក្សាប្រវត្តិសន្ទនា និងភ្ជាប់ឡើងវិញដោយស្វ័យប្រវត្តិ...');
+              reconnectTimer = setTimeout(function() {{
+                connectLiveSession({{ refreshToken: true }});
+              }}, 300);
+              return;
+            }}
+
             const sc = msg.serverContent;
             if (!sc) return;
 
-            if (sc.interrupted) {{
+            // Instant Server Barge-in -> Clear 24kHz Ring Buffer in <10ms
+            if (sc.interrupted === true) {{
               stopAiPlayback();
               return;
             }}
 
             if (sc.modelTurn && Array.isArray(sc.modelTurn.parts)) {{
               for (const part of sc.modelTurn.parts) {{
-                if (part.inlineData && part.inlineData.data && (part.inlineData.mimeType || '').startsWith('audio/pcm')) {{
-                  enqueuePcm24k(part.inlineData.data);
+                if (part.inlineData && part.inlineData.data) {{
+                  const mt = (part.inlineData.mimeType || '').toLowerCase();
+                  if (!mt || mt.startsWith('audio/pcm') || mt.startsWith('audio/')) {{
+                    enqueuePcm24k(part.inlineData.data);
+                  }}
                 }}
               }}
             }}
+
+            if (sc.turnComplete === true && playbackWorklet) {{
+              playbackWorklet.port.postMessage({{ type: 'turnComplete' }});
+            }}
           }} catch (e) {{
-            console.warn('Live message parse warning:', e);
+            console.warn('Live WS parse warning:', e);
           }}
         }};
 
-        ws.onerror = function() {{
+        currentWs.onerror = function() {{
           console.warn('WebSocket error on model:', chosenModel);
         }};
 
-        ws.onclose = function(ev) {{
-          if (isEnded) return;
-          // Auto-failover to next live model if initial model closed abnormally
-          const modelsList = (tokenInfo && tokenInfo.fallbackModels) || [];
-          if (ev.code !== 1000 && modelIdx + 1 < modelsList.length) {{
-            modelIdx++;
-            setTimeout(connectLiveSession, 400);
-          }} else if (ev.code !== 1000) {{
-            setStatus('បានផ្តាច់ការភ្ជាប់', 'ចុចប៊ូតុងមីក្រូហ្វូន ឬប្ដូរសំឡេងដើម្បីភ្ជាប់ម្ដងទៀត');
+        currentWs.onclose = function(ev) {{
+          if (ws !== currentWs || isEnded) return;
+          const wasReady = isSetupComplete;
+          isSetupComplete = false;
+          stopAiPlayback();
+
+          const modelsList = (tokenInfo && tokenInfo.fallbackModels) || DEFAULT_MODEL_CHAIN;
+
+          // Case A: Closed BEFORE setupComplete -> model unavailable/404/unsupported -> fast fallback to next model
+          if (!wasReady && ev.code !== 1000) {{
+            if (modelIdx + 1 < modelsList.length) {{
+              modelIdx++;
+              sessionResumptionHandle = null;
+              updateModelBadge(modelsList[modelIdx]);
+              setStatus('កំពុងប្ដូរម៉ូដែល...', 'សាកល្បងភ្ជាប់ ' + modelsList[modelIdx] + '...');
+              reconnectTimer = setTimeout(function() {{ connectLiveSession(); }}, 250);
+              return;
+            }}
+            if (!tokenRefreshedOnce) {{
+              tokenRefreshedOnce = true;
+              modelIdx = 0;
+              sessionResumptionHandle = null;
+              reconnectTimer = setTimeout(function() {{ connectLiveSession({{ refreshToken: true }}); }}, 400);
+              return;
+            }}
+          }}
+
+          // Case B: Dropped AFTER setupComplete -> Auto-Reconnect keeping sessionResumptionHandle
+          if (wasReady && ev.code !== 1000 && reconnectAttempts < 5) {{
+            reconnectAttempts++;
+            const delayMs = Math.min(4000, 700 * reconnectAttempts);
+            setConnectionDot('connecting');
+            setReconnectVisible(true);
+            setStatus('កំពុងភ្ជាប់ឡើងវិញ...', 'ខ្សែភ្ជាប់ដាច់បណ្ដោះអាសន្ន កំពុងភ្ជាប់ស្វ័យប្រវត្តិ (' + reconnectAttempts + '/5)...');
+            reconnectTimer = setTimeout(function() {{
+              connectLiveSession({{ refreshToken: reconnectAttempts >= 2 }});
+            }}, delayMs);
+            return;
+          }}
+
+          if (ev.code !== 1000) {{
+            setConnectionDot('disconnected');
+            setReconnectVisible(true);
+            setStatus('បានផ្តាច់ការភ្ជាប់', 'ចុចប៊ូតុង «🔄 ភ្ជាប់ឡើងវិញ» ដើម្បីបន្តសន្ទនា');
           }}
         }};
       }}
 
+      function manualReconnect() {{
+        isEnded = false;
+        modelIdx = 0;
+        reconnectAttempts = 0;
+        tokenRefreshedOnce = false;
+        stopAiPlayback();
+        connectLiveSession({{ refreshToken: true }});
+      }}
+
+      btnReconnectPill.addEventListener('click', manualReconnect);
+      btnReconnectDock.addEventListener('click', manualReconnect);
+
       // 1. Mute / Unmute Microphone
       btnMute.addEventListener('click', function() {{
         if (isEnded) {{
-          isEnded = false;
-          connectLiveSession();
+          manualReconnect();
           return;
         }}
         isMuted = !isMuted;
         if (isMuted) {{
+          userSpeaking = false;
+          speechEndTs = 0;
+          awaitingFirstAudioChunk = false;
           btnMute.classList.add('muted');
           btnMute.textContent = '🔇';
           lblMute.textContent = 'បានបិទមីក្រូ';
@@ -990,11 +1442,13 @@ def get_gemini_live_html() -> str:
           btnMute.classList.remove('muted');
           btnMute.textContent = '🎙️';
           lblMute.textContent = 'មីក្រូហ្វូន';
-          setStatus('កំពុងស្ដាប់...', 'និយាយមកកាន់ Gemini Live បានគ្រប់ពេល', 'state-listening');
+          if (isSetupComplete) {{
+            setStatus('កំពុងស្ដាប់...', 'និយាយមកកាន់ Gemini Live បានគ្រប់ពេល', 'state-listening');
+          }}
         }}
       }});
 
-      // 2. Live Camera 1fps Toggle
+      // 2. Live Camera Toggle (max 512px JPEG quality 0.6 at max 1 FPS, strictly off when disabled)
       async function toggleCamera() {{
         if (isCameraOn) {{
           isCameraOn = false;
@@ -1002,13 +1456,14 @@ def get_gemini_live_html() -> str:
           lblCamera.textContent = 'កាមេរ៉ា';
           cameraBox.classList.remove('active');
           if (camInterval) {{ clearInterval(camInterval); camInterval = null; }}
-          if (camStream) {{ camStream.getTracks().forEach(t => t.stop()); camStream = null; }}
+          if (camStream) {{ camStream.getTracks().forEach(function(t) {{ t.stop(); }}); camStream = null; }}
+          cameraVideo.srcObject = null;
           return;
         }}
 
         try {{
           camStream = await navigator.mediaDevices.getUserMedia({{
-            video: {{ facingMode: {{ ideal: 'environment' }}, width: {{ ideal: 360 }}, height: {{ ideal: 480 }} }},
+            video: {{ facingMode: {{ ideal: 'environment' }}, width: {{ ideal: CAM_MAX_DIM }}, height: {{ ideal: CAM_MAX_DIM }} }},
             audio: false
           }});
           cameraVideo.srcObject = camStream;
@@ -1019,30 +1474,41 @@ def get_gemini_live_html() -> str:
 
           const ctx = cameraCanvas.getContext('2d');
           camInterval = setInterval(function() {{
-            if (!isCameraOn || !ws || ws.readyState !== WebSocket.OPEN) return;
+            if (!isCameraOn || isEnded || !isSetupComplete || !ws || ws.readyState !== WebSocket.OPEN) return;
+            if (ws.bufferedAmount > WS_BACKPRESSURE_LIMIT_BYTES * 2) return;
+            const vw = cameraVideo.videoWidth || 0;
+            const vh = cameraVideo.videoHeight || 0;
+            if (!vw || !vh) return;
             try {{
-              ctx.drawImage(cameraVideo, 0, 0, cameraCanvas.width, cameraCanvas.height);
-              const dataUrl = cameraCanvas.toDataURL('image/jpeg', 0.5);
+              const scale = Math.min(1, CAM_MAX_DIM / Math.max(vw, vh));
+              const tw = Math.max(1, Math.round(vw * scale));
+              const th = Math.max(1, Math.round(vh * scale));
+              if (cameraCanvas.width !== tw || cameraCanvas.height !== th) {{
+                cameraCanvas.width = tw;
+                cameraCanvas.height = th;
+              }}
+              ctx.drawImage(cameraVideo, 0, 0, tw, th);
+              const dataUrl = cameraCanvas.toDataURL('image/jpeg', CAM_JPEG_QUALITY);
               const b64 = dataUrl.split(',')[1];
               if (b64) {{
                 ws.send(JSON.stringify({{
                   realtimeInput: {{
-                    mediaChunks: [{{
+                    video: {{
                       mimeType: 'image/jpeg',
                       data: b64
-                    }}]
+                    }}
                   }}
                 }}));
               }}
             }} catch (e) {{}}
-          }}, 1000); // 1fps Live Camera Frame streaming (480px, JPEG quality 0.5)
+          }}, CAM_INTERVAL_MS);
         }} catch (err) {{
           showAlert('⚠️ មិនអាចបើកកាមេរ៉ាបានទេ៖ សូមអនុញ្ញាតសិទ្ធិកាមេរ៉ា (Camera Permission) ជាមុនសិន។');
         }}
       }}
       btnCamera.addEventListener('click', toggleCamera);
 
-      // 3. AI Voice Gender / Voice Switcher (Aoede / Kore / Puck / Fenrir)
+      // 3. AI Voice Switcher (Aoede / Kore / Puck / Charon / Fenrir)
       btnVoice.addEventListener('click', function() {{
         const nextIdx = (voiceSelect.selectedIndex + 1) % voiceSelect.options.length;
         voiceSelect.selectedIndex = nextIdx;
@@ -1051,18 +1517,24 @@ def get_gemini_live_html() -> str:
 
       voiceSelect.addEventListener('change', function() {{
         stopAiPlayback();
+        sessionResumptionHandle = null; // Fresh voice config requires new session setup
         connectLiveSession();
       }});
 
       // 4. Red End Call Button
       btnEnd.addEventListener('click', function() {{
         isEnded = true;
+        clearReconnectTimer();
         stopAiPlayback();
+        setConnectionDot('disconnected');
+        setReconnectVisible(true);
         if (camInterval) {{ clearInterval(camInterval); camInterval = null; }}
-        if (camStream) {{ camStream.getTracks().forEach(t => t.stop()); camStream = null; }}
-        if (micStream) {{ micStream.getTracks().forEach(t => t.stop()); micStream = null; }}
+        if (camStream) {{ camStream.getTracks().forEach(function(t) {{ t.stop(); }}); camStream = null; }}
+        if (micStream) {{ micStream.getTracks().forEach(function(t) {{ t.stop(); }}); micStream = null; }}
+        if (captureCtx) {{ try {{ captureCtx.close(); }} catch (e) {{}} captureCtx = null; captureWorklet = null; }}
+        if (playbackCtx) {{ try {{ playbackCtx.close(); }} catch (e) {{}} playbackCtx = null; playbackWorklet = null; playbackGain = null; }}
         if (ws) {{ try {{ ws.close(1000, 'User ended call'); }} catch (e) {{}} ws = null; }}
-        setStatus('បានបញ្ចប់ការសន្ទនា', 'ចុចប៊ូតុងមីក្រូហ្វូនដើម្បីភ្ជាប់ម្ដងទៀត');
+        setStatus('បានបញ្ចប់ការសន្ទនា', 'ចុចប៊ូតុង «🔄 ភ្ជាប់ឡើងវិញ» ឬមីក្រូហ្វូនដើម្បីចាប់ផ្ដើមម្ដងទៀត');
         try {{
           if (window.Telegram && window.Telegram.WebApp) {{
             setTimeout(function() {{ window.Telegram.WebApp.close(); }}, 350);
@@ -1070,7 +1542,7 @@ def get_gemini_live_html() -> str:
         }} catch (e) {{}}
       }});
 
-      // Start session automatically on load
+      // Start live session automatically on load
       connectLiveSession();
     }})();
   </script>
