@@ -96,7 +96,7 @@ def create_live_ephemeral_token(
                 break
         if matched_key:
             low_reason = (fail_reason or "").lower()
-            err_code = 403 if any(w in low_reason for w in ("403", "invalid", "permission", "1008")) else 429
+            err_code = 403 if any(w in low_reason for w in ("403", "invalid", "permission")) else 429
             _gkm.report_key_error(matched_key, status_code=err_code, error_text=fail_reason or "live_ws_quota")
 
     healthy_keys = [k for k in all_keys if not _gkm.is_key_in_cooldown(k)]
@@ -1014,8 +1014,12 @@ def get_gemini_live_html() -> str:
       const BARGE_IN_DUCK_MS = 100;                  // Soft ducking in Headset mode
       const BARGE_IN_STOP_MS = 200;                  // Instant stop/clear after >=200ms continuous human voice in Headset mode
       const MAX_VALID_TTFA_MS = 15000;               // Ignore stale timestamps >15s
-      const SOFT_REFRESH_INTERVAL_MS = 390000;       // 6.5 min (390s) proactive soft-reconnect for multi-hour sessions
-      const SOFT_RECONNECT_SILENCE_MS = 1200;        // Trigger soft-reconnect cleanly after >=1200ms silence
+      const SOFT_REFRESH_INTERVAL_MS = 360000;       // 6:00 min (360s) Make-Before-Break background handover before 8-10m server cutoff
+      const HANDOVER_SILENCE_MS = 600;               // Swap standbyWs -> activeWs cleanly when !isAiSpeaking >= 600ms
+      const HANDOVER_MAX_WAIT_MS = 45000;            // Hard 45s cap so ready standbyWs swaps well before 8-10m server cutoff
+      const HANDSHAKE_TIMEOUT_MS = 5000;             // 5s handshake timeout on every WS open so (1/8) can NEVER freeze
+      const SHORT_LIVED_SESSION_MS = 3000;           // Close <3s with 1007/1008/1011 -> clear poisoned resumptionHandle
+      const RECONNECT_BACKOFF_MS = [500, 1000, 1500, 2000, 3000, 5000, 5000, 5000];
       const HEALTH_CHECK_INTERVAL_MS = 15000;        // 15s AudioContext & WebSocket health watchdog
       const MAX_DIAG_LOG_LINES = 20;                 // Cap internal diagnostic log lines to prevent memory growth
 
@@ -1052,6 +1056,19 @@ def get_gemini_live_html() -> str:
       const volumeValueEl = document.getElementById('volume-value');
 
       let ws = null;
+      let wsGeneration = 0;
+      let standbyWs = null;
+      let standbyWsGen = 0;
+      let standbyReady = false;
+      let standbyTokenInfo = null;
+      let standbyModelName = '';
+      let standbyHandshakeTimer = null;
+      let standbyForceSwapTimer = null;
+      let swapOnPlaybackEnd = false;
+      let handshakeTimer = null;
+      let activeWsConnectedAtTs = 0;
+      let aiStoppedSpeakingAtTs = 0;
+      let consecutiveModelErrors = 0;
       let captureCtx = null;
       let playbackCtx = null;
       let micStream = null;
@@ -1132,6 +1149,43 @@ def get_gemini_live_html() -> str:
         }}
       }}
 
+      function clearHandshakeTimer() {{
+        if (handshakeTimer) {{
+          clearTimeout(handshakeTimer);
+          handshakeTimer = null;
+        }}
+      }}
+
+      function clearStandbyTimers() {{
+        if (standbyHandshakeTimer) {{
+          clearTimeout(standbyHandshakeTimer);
+          standbyHandshakeTimer = null;
+        }}
+        if (standbyForceSwapTimer) {{
+          clearTimeout(standbyForceSwapTimer);
+          standbyForceSwapTimer = null;
+        }}
+      }}
+
+      function abortStandbyWs() {{
+        clearStandbyTimers();
+        standbyWsGen++;
+        standbyReady = false;
+        standbyTokenInfo = null;
+        standbyModelName = '';
+        swapOnPlaybackEnd = false;
+        if (standbyWs) {{
+          try {{
+            standbyWs.onopen = null;
+            standbyWs.onmessage = null;
+            standbyWs.onerror = null;
+            standbyWs.onclose = null;
+            standbyWs.close(1000, 'StandbyAborted');
+          }} catch (e) {{}}
+          standbyWs = null;
+        }}
+      }}
+
       function clearSoftRefreshTimer() {{
         if (softRefreshTimer) {{
           clearTimeout(softRefreshTimer);
@@ -1145,8 +1199,8 @@ def get_gemini_live_html() -> str:
         softRefreshTimer = setTimeout(function() {{
           if (isEnded || allKeysExhausted) return;
           pendingSoftReconnect = true;
-          pushLiveDiag('Proactive 390s soft-refresh armed');
-          maybeTriggerSoftReconnect();
+          pushLiveDiag('Proactive 360s Make-Before-Break armed');
+          startStandbyHandover('proactive_360s', false);
         }}, SOFT_REFRESH_INTERVAL_MS);
       }}
 
@@ -1192,37 +1246,32 @@ def get_gemini_live_html() -> str:
         healthCheckInterval = setInterval(function() {{
           if (isEnded || allKeysExhausted) return;
           resumeAudioContexts();
-          if (pendingSoftReconnect) {{
-            maybeTriggerSoftReconnect();
+          if (standbyReady) {{
+            maybeCommitStandbySwap('watchdog');
+          }} else if (pendingSoftReconnect && !standbyWs) {{
+            startStandbyHandover('watchdog_retry', false);
           }}
-          if (!reconnectTimer && (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING)) {{
-            reconnectAttempts = Math.min(reconnectAttempts + 1, 6);
-            const backoffMs = Math.min(15000, 1000 * Math.pow(2, Math.min(reconnectAttempts - 1, 4)));
-            pushLiveDiag('HealthCheck WS closed -> reconnect in ' + backoffMs + 'ms');
-            reconnectTimer = setTimeout(function() {{
-              connectLiveSession({{ refreshToken: reconnectAttempts >= 2, soft: false }});
-            }}, backoffMs);
+          if (!reconnectTimer && !handshakeTimer && (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING)) {{
+            pushLiveDiag('HealthCheck WS closed -> smart reconnect');
+            scheduleSmartReconnect({{
+              code: 1006,
+              reason: 'watchdog_ws_closed',
+              wasReady: false,
+              durationMs: 0
+            }});
           }}
         }}, HEALTH_CHECK_INTERVAL_MS);
       }}
 
       function maybeTriggerSoftReconnect() {{
-        if (!pendingSoftReconnect || isSoftReconnecting || isEnded || allKeysExhausted) return;
-        if (isAiSpeaking || userSpeaking) return;
-        const nowPerf = performance.now();
-        const quietForMs = lastUserVoicePerfTs > 0 ? (nowPerf - lastUserVoicePerfTs) : SOFT_RECONNECT_SILENCE_MS;
-        if (quietForMs < SOFT_RECONNECT_SILENCE_MS) return;
-
-        pendingSoftReconnect = false;
-        isSoftReconnecting = true;
-        setSoftReconnectBadge(true);
-        // Flush playback buffer cleanly while keeping micStream, camStream & AudioContexts untouched
-        if (playbackWorklet) {{
-          try {{
-            playbackWorklet.port.postMessage({{ type: 'clear' }});
-          }} catch (e) {{}}
+        if (isEnded || allKeysExhausted) return;
+        if (standbyReady) {{
+          maybeCommitStandbySwap('silence');
+          return;
         }}
-        connectLiveSession({{ soft: true, refreshToken: true }});
+        if (pendingSoftReconnect && !standbyWs && !isSoftReconnecting) {{
+          startStandbyHandover('idle_arm', false);
+        }}
       }}
 
       let isMuted = false;
@@ -1431,8 +1480,11 @@ def get_gemini_live_html() -> str:
             'state-listening'
           );
         }}
-        if (pendingSoftReconnect) {{
-          setTimeout(maybeTriggerSoftReconnect, 250);
+        aiStoppedSpeakingAtTs = performance.now();
+        if (standbyReady && swapOnPlaybackEnd) {{
+          commitStandbySwap('turnComplete_drained');
+        }} else if (standbyReady || pendingSoftReconnect) {{
+          setTimeout(maybeTriggerSoftReconnect, HANDOVER_SILENCE_MS);
         }}
       }}
 
@@ -1480,6 +1532,7 @@ def get_gemini_live_html() -> str:
         }}
         if (isAiSpeaking || isManualInterrupt) {{
           isAiSpeaking = false;
+          aiStoppedSpeakingAtTs = performance.now();
           updateInterruptButtonUI();
           if (!isMuted && !isEnded && isSetupComplete) {{
             setStatus(
@@ -2013,8 +2066,8 @@ def get_gemini_live_html() -> str:
               if ((nowPerf - lastSpeechActiveTs) >= SPEECH_END_HANGOVER_MS) {{
                 userSpeaking = false;
               }}
-            }} else if (pendingSoftReconnect) {{
-              // Quiet idle moment -> execute seamless rolling soft-reconnect without interrupting user
+            }} else if (standbyReady || pendingSoftReconnect) {{
+              // Quiet idle moment -> commit Make-Before-Break standby swap cleanly without interrupting user
               maybeTriggerSoftReconnect();
             }}
             animateOrbLevel(Math.min(1, rms * 4.5));
@@ -2092,135 +2145,104 @@ def get_gemini_live_html() -> str:
         }}
       }}
 
-      async function connectLiveSession(options) {{
-        const opts = options || {{}};
-        const isSoft = !!opts.soft;
-        if (isEnded || allKeysExhausted) return;
-        clearReconnectTimer();
-        clearSoftRefreshTimer();
-        if (!isSoft) {{
-          setReconnectVisible(false);
-          setConnectionDot('connecting');
-          setStatus('កំពុងភ្ជាប់...', 'កំពុងភ្ជាប់ទៅកាន់ប្រព័ន្ធ Google Gemini Live...');
-        }} else {{
-          setSoftReconnectBadge(true);
-        }}
-
-        let micOk = false;
-        try {{
-          const needNewToken = !!opts.refreshToken || !!opts.failedKeyHash || !tokenInfo;
-          const results = await Promise.all([
-            initCaptureEngine(),
-            initPlaybackEngine(),
-            needNewToken ? fetchLiveToken(true, opts.failedKeyHash || '', opts.failReason || '') : Promise.resolve(tokenInfo)
-          ]);
-          micOk = results[0] && results[1];
-          tokenInfo = results[2];
-        }} catch (err) {{
-          isSoftReconnecting = false;
-          setSoftReconnectBadge(false);
-          if (err && err.exhausted) {{
-            allKeysExhausted = true;
-            clearReconnectTimer();
-            clearSoftRefreshTimer();
-            stopHealthWatchdog();
-            setConnectionDot('disconnected');
-            setReconnectVisible(true);
-            setStatus('អស់កូតា API Key បណ្ដោះអាសន្ន', 'សូមរង់ចាំ ១–២ នាទី រួចចុច «🔄 ភ្ជាប់ឡើងវិញ»');
-            showAlert('⚠️ ' + err.message);
-            return;
-          }}
-          setConnectionDot('disconnected');
-          setStatus('ភ្ជាប់មិនបានជោគជ័យ', err.message);
-          showAlert('❌ ' + err.message);
-          setReconnectVisible(true);
-          return;
-        }}
-        if (!micOk || !tokenInfo) return;
-
-        const models = (tokenInfo.fallbackModels && tokenInfo.fallbackModels.length)
-          ? tokenInfo.fallbackModels
-          : DEFAULT_MODEL_CHAIN;
-        const chosenModel = models[Math.min(modelIdx, models.length - 1)];
-        const fullModel = chosenModel.startsWith('models/') ? chosenModel : ('models/' + chosenModel);
-        const selectedVoice = voiceSelect.value || 'Aoede';
-        const selectedPersona = (personaSelect && personaSelect.value) ? personaSelect.value : 'auto';
-        const activeSystemInstruction = buildSystemInstruction(selectedPersona, selectedVoice);
-        updateModelBadge(chosenModel);
-
-        if (ws) {{
-          try {{
-            ws.onclose = null;
-            ws.onerror = null;
-            ws.onmessage = null;
-            ws.close(1000, isSoft ? 'SoftRollingReconnect' : 'Reconnecting');
-          }} catch (e) {{}}
-          ws = null;
-        }}
-
-        try {{
-          ws = new WebSocket(tokenInfo.wsUrl);
-        }} catch (err) {{
-          isSoftReconnecting = false;
-          setSoftReconnectBadge(false);
-          setConnectionDot('disconnected');
-          setStatus('កំហុស WebSocket', err.message);
-          setReconnectVisible(true);
-          return;
-        }}
-
-        const currentWs = ws;
-        isSetupComplete = false;
-
-        currentWs.onopen = function() {{
-          if (ws !== currentWs || isEnded) return;
-          hideAlert();
-
-          // Tuned Gemini Live Native Audio Setup (Multi-Hour: targetTokens=6000 compression + sessionResumption)
-          const setupObj = {{
-            model: fullModel,
-            generationConfig: {{
-              responseModalities: ['AUDIO'],
-              speechConfig: {{
-                voiceConfig: {{
-                  prebuiltVoiceConfig: {{
-                    voiceName: selectedVoice
-                  }}
+      function buildLiveSetupMessage(fullModel, selectedVoice, activeSystemInstruction, useHandle) {{
+        const setupObj = {{
+          model: fullModel,
+          generationConfig: {{
+            responseModalities: ['AUDIO'],
+            speechConfig: {{
+              voiceConfig: {{
+                prebuiltVoiceConfig: {{
+                  voiceName: selectedVoice
                 }}
               }}
-            }},
-            realtimeInputConfig: {{
-              automaticActivityDetection: {{
-                disabled: false,
-                startOfSpeechSensitivity: 'START_SENSITIVITY_HIGH',
-                endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH',
-                prefixPaddingMs: 100,
-                silenceDurationMs: 450
-              }},
-              activityHandling: 'START_OF_ACTIVITY_INTERRUPTS'
-            }},
-            systemInstruction: {{
-              parts: [{{ text: activeSystemInstruction }}]
             }}
-          }};
-          if (enableSessionResumption) {{
-            setupObj.sessionResumption = sessionResumptionHandle ? {{ handle: sessionResumptionHandle }} : {{}};
+          }},
+          realtimeInputConfig: {{
+            automaticActivityDetection: {{
+              disabled: false,
+              startOfSpeechSensitivity: 'START_SENSITIVITY_HIGH',
+              endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH',
+              prefixPaddingMs: 100,
+              silenceDurationMs: 450
+            }},
+            activityHandling: 'START_OF_ACTIVITY_INTERRUPTS'
+          }},
+          systemInstruction: {{
+            parts: [{{ text: activeSystemInstruction }}]
           }}
-          if (compressionMode === 'target') {{
-            setupObj.contextWindowCompression = {{
-              slidingWindow: {{ targetTokens: 6000 }}
-            }};
-          }} else if (compressionMode === 'bare') {{
-            setupObj.contextWindowCompression = {{
-              slidingWindow: {{}}
-            }};
-          }}
-
-          currentWs.send(JSON.stringify({{ setup: setupObj }}));
         }};
+        if (enableSessionResumption) {{
+          setupObj.sessionResumption = (useHandle && sessionResumptionHandle)
+            ? {{ handle: sessionResumptionHandle }}
+            : {{}};
+        }}
+        if (compressionMode === 'target') {{
+          setupObj.contextWindowCompression = {{
+            slidingWindow: {{ targetTokens: 6000 }}
+          }};
+        }} else if (compressionMode === 'bare') {{
+          setupObj.contextWindowCompression = {{
+            slidingWindow: {{}}
+          }};
+        }}
+        return JSON.stringify({{ setup: setupObj }});
+      }}
 
+      function handleLiveServerMessage(msg, chosenModel, isSoft) {{
+        // Save session resumption handle from top-level or serverContent for seamless multi-hour continuity
+        if (msg.sessionResumptionUpdate && msg.sessionResumptionUpdate.newHandle) {{
+          sessionResumptionHandle = msg.sessionResumptionUpdate.newHandle;
+        }}
+        if (msg.serverContent && msg.serverContent.sessionResumptionUpdate && msg.serverContent.sessionResumptionUpdate.newHandle) {{
+          sessionResumptionHandle = msg.serverContent.sessionResumptionUpdate.newHandle;
+        }}
+
+        // Graceful GoAway handling: start silent Make-Before-Break standbyWs immediately (keep activeWs live!)
+        if (msg.goAway) {{
+          pendingSoftReconnect = true;
+          pushLiveDiag('Received server goAway -> starting Make-Before-Break standbyWs');
+          startStandbyHandover('server_goAway', false);
+          return;
+        }}
+
+        const sc = msg.serverContent;
+        if (!sc) return;
+
+        // Instant Server Barge-in -> Clear 24kHz Ring Buffer in <10ms
+        if (sc.interrupted === true) {{
+          stopAiPlayback();
+          return;
+        }}
+
+        if (sc.modelTurn && Array.isArray(sc.modelTurn.parts)) {{
+          for (const part of sc.modelTurn.parts) {{
+            if (part.inlineData && part.inlineData.data) {{
+              const mt = (part.inlineData.mimeType || '').toLowerCase();
+              if (!mt || mt.startsWith('audio/pcm') || mt.startsWith('audio/')) {{
+                enqueuePcm24k(part.inlineData.data);
+              }}
+            }}
+          }}
+        }}
+
+        if (sc.turnComplete === true) {{
+          if (playbackWorklet) {{
+            playbackWorklet.port.postMessage({{ type: 'turnComplete' }});
+          }}
+          if (standbyReady) {{
+            if (!isAiSpeaking) {{
+              commitStandbySwap('turnComplete');
+            }} else {{
+              swapOnPlaybackEnd = true;
+            }}
+          }}
+        }}
+      }}
+
+      function attachActiveWsHandlers(currentWs, gen, chosenModel, isSoft) {{
         currentWs.onmessage = async function(event) {{
-          if (ws !== currentWs || isEnded) return;
+          if (ws !== currentWs || wsGeneration !== gen || isEnded) return;
           try {{
             let rawText = event.data;
             if (rawText instanceof Blob) {{
@@ -2231,10 +2253,13 @@ def get_gemini_live_html() -> str:
             const msg = JSON.parse(rawText);
 
             if (msg.setupComplete) {{
+              clearHandshakeTimer();
               isSetupComplete = true;
+              activeWsConnectedAtTs = performance.now();
               isSoftReconnecting = false;
               pendingSoftReconnect = false;
               reconnectAttempts = 0;
+              consecutiveModelErrors = 0;
               tokenRefreshedOnce = false;
               setSoftReconnectBadge(false);
               setConnectionDot('connected');
@@ -2259,171 +2284,513 @@ def get_gemini_live_html() -> str:
               return;
             }}
 
-            // Save session resumption handle from top-level or serverContent for seamless multi-hour continuity
-            if (msg.sessionResumptionUpdate && msg.sessionResumptionUpdate.newHandle) {{
-              sessionResumptionHandle = msg.sessionResumptionUpdate.newHandle;
-            }}
-            if (msg.serverContent && msg.serverContent.sessionResumptionUpdate && msg.serverContent.sessionResumptionUpdate.newHandle) {{
-              sessionResumptionHandle = msg.serverContent.sessionResumptionUpdate.newHandle;
-            }}
-
-            // Graceful GoAway handling: arm pendingSoftReconnect so we switch WS cleanly during silence
-            if (msg.goAway) {{
-              pendingSoftReconnect = true;
-              pushLiveDiag('Received server goAway -> armed soft reconnect');
-              maybeTriggerSoftReconnect();
-              return;
-            }}
-
-            const sc = msg.serverContent;
-            if (!sc) return;
-
-            // Instant Server Barge-in -> Clear 24kHz Ring Buffer in <10ms
-            if (sc.interrupted === true) {{
-              stopAiPlayback();
-              return;
-            }}
-
-            if (sc.modelTurn && Array.isArray(sc.modelTurn.parts)) {{
-              for (const part of sc.modelTurn.parts) {{
-                if (part.inlineData && part.inlineData.data) {{
-                  const mt = (part.inlineData.mimeType || '').toLowerCase();
-                  if (!mt || mt.startsWith('audio/pcm') || mt.startsWith('audio/')) {{
-                    enqueuePcm24k(part.inlineData.data);
-                  }}
-                }}
-              }}
-            }}
-
-            if (sc.turnComplete === true && playbackWorklet) {{
-              playbackWorklet.port.postMessage({{ type: 'turnComplete' }});
-            }}
+            handleLiveServerMessage(msg, chosenModel, isSoft);
           }} catch (e) {{
             pushLiveDiag('WS parse warn: ' + (e && e.message ? e.message : e));
           }}
         }};
 
         currentWs.onerror = function() {{
+          if (ws !== currentWs || wsGeneration !== gen || isEnded) return;
           pushLiveDiag('WS error on ' + chosenModel);
         }};
 
         currentWs.onclose = function(ev) {{
-          if (ws !== currentWs || isEnded) return;
+          if (ws !== currentWs || wsGeneration !== gen || isEnded) return;
+          clearHandshakeTimer();
           const wasReady = isSetupComplete;
+          const durationMs = activeWsConnectedAtTs > 0 ? (performance.now() - activeWsConnectedAtTs) : 0;
           isSetupComplete = false;
+          activeWsConnectedAtTs = 0;
           isSoftReconnecting = false;
+          ws = null;
           setSoftReconnectBadge(false);
           stopAiPlayback();
           if (isCameraOn) {{
             updateCameraBadgeUI(false);
           }}
 
+          const closeCode = (ev && typeof ev.code === 'number') ? ev.code : 1006;
           const closeReason = String((ev && ev.reason) || '');
-          const isQuotaOrKeyClose = (
-            ev.code === 1008 ||
-            ev.code === 1011 ||
-            /quota|resource_exhausted|429|rate.?limit|api.?key|permission/i.test(closeReason)
-          );
 
-          // Case 0: Quota / Key Failure (1008 / 1011 / quota / 429) -> report failed_key & handover to healthy key
-          if (isQuotaOrKeyClose && tokenInfo && tokenInfo.keyHash) {{
-            pushLiveDiag('Key failover triggered (code=' + ev.code + ')');
-            setSoftReconnectBadge(true);
-            reconnectTimer = setTimeout(function() {{
-              connectLiveSession({{
-                refreshToken: true,
-                failedKeyHash: tokenInfo.keyHash,
-                failReason: closeReason || ('WS ' + ev.code),
-                soft: wasReady
-              }});
-            }}, 350);
+          // If a ready standbyWs is already waiting in the background, swap to it INSTANTLY with zero downtime!
+          if (standbyReady && standbyWs && standbyWs.readyState === WebSocket.OPEN && closeCode !== 1000) {{
+            commitStandbySwap('active_closed_instant_failover');
             return;
           }}
 
-          const modelsList = (tokenInfo && tokenInfo.fallbackModels) || DEFAULT_MODEL_CHAIN;
+          if (closeCode === 1000) return;
 
-          // Case A0: Closed BEFORE setupComplete with 1007 -> smart step-down unsupported setup fields without crashing
-          if (!wasReady && ev.code === 1007) {{
-            if (compressionMode === 'target') {{
-              compressionMode = 'bare';
-              pushLiveDiag('1007 -> retry compression bare slidingWindow');
-              reconnectTimer = setTimeout(function() {{ connectLiveSession({{ soft: isSoft }}); }}, 150);
-              return;
-            }}
-            if (compressionMode === 'bare') {{
-              compressionMode = 'off';
-              pushLiveDiag('1007 -> retry without contextWindowCompression');
-              reconnectTimer = setTimeout(function() {{ connectLiveSession({{ soft: isSoft }}); }}, 150);
-              return;
-            }}
-            if (enableSessionResumption) {{
-              enableSessionResumption = false;
-              sessionResumptionHandle = null;
-              pushLiveDiag('1007 -> retry without sessionResumption');
-              reconnectTimer = setTimeout(function() {{ connectLiveSession({{ soft: isSoft }}); }}, 150);
-              return;
-            }}
+          scheduleSmartReconnect({{
+            code: closeCode,
+            reason: closeReason,
+            wasReady: wasReady,
+            durationMs: durationMs
+          }});
+        }};
+      }}
+
+      function maybeCommitStandbySwap(trigger) {{
+        if (!standbyReady || !standbyWs || standbyWs.readyState !== WebSocket.OPEN || isEnded) return;
+        if (trigger === 'max_wait_45s') {{
+          commitStandbySwap(trigger);
+          return;
+        }}
+        if (isAiSpeaking || userSpeaking) {{
+          if (trigger === 'turnComplete') {{
+            swapOnPlaybackEnd = true;
           }}
+          return;
+        }}
+        const nowPerf = performance.now();
+        const quietMs = aiStoppedSpeakingAtTs > 0 ? (nowPerf - aiStoppedSpeakingAtTs) : HANDOVER_SILENCE_MS;
+        if (trigger === 'turnComplete' || quietMs >= HANDOVER_SILENCE_MS) {{
+          commitStandbySwap(trigger);
+        }}
+      }}
 
-          // Case A: Closed BEFORE setupComplete -> model unavailable/404/unsupported -> fast fallback to next model
-          if (!wasReady && ev.code !== 1000) {{
-            if (modelIdx + 1 < modelsList.length) {{
-              modelIdx++;
-              compressionMode = 'target';
-              enableSessionResumption = true;
-              sessionResumptionHandle = null;
-              updateModelBadge(modelsList[modelIdx]);
-              setStatus('កំពុងប្ដូរម៉ូដែល...', 'សាកល្បងភ្ជាប់ ' + modelsList[modelIdx] + '...');
-              reconnectTimer = setTimeout(function() {{ connectLiveSession(); }}, 250);
-              return;
-            }}
-            if (!tokenRefreshedOnce) {{
-              tokenRefreshedOnce = true;
-              modelIdx = 0;
-              compressionMode = 'target';
-              enableSessionResumption = true;
-              sessionResumptionHandle = null;
-              reconnectTimer = setTimeout(function() {{ connectLiveSession({{ refreshToken: true }}); }}, 400);
-              return;
-            }}
-          }}
+      function commitStandbySwap(trigger) {{
+        if (!standbyWs || standbyWs.readyState !== WebSocket.OPEN || isEnded) {{
+          abortStandbyWs();
+          return;
+        }}
+        const oldWs = ws;
+        const newWs = standbyWs;
+        const newTok = standbyTokenInfo || tokenInfo;
+        const newModel = standbyModelName || activeModelName;
 
-          // Case B: Dropped AFTER setupComplete -> Auto-Reconnect with exponential backoff keeping mic/cam/resumptionHandle
-          if (wasReady && ev.code !== 1000 && reconnectAttempts < 8) {{
-            reconnectAttempts++;
-            const delayMs = Math.min(12000, 600 * Math.pow(2, Math.min(reconnectAttempts - 1, 4)));
-            setConnectionDot('connecting');
-            setReconnectVisible(true);
-            setSoftReconnectBadge(true);
-            setStatus('កំពុងភ្ជាប់ឡើងវិញ...', 'ខ្សែភ្ជាប់ដាច់បណ្ដោះអាសន្ន កំពុងភ្ជាប់ស្វ័យប្រវត្តិ (' + reconnectAttempts + '/8)...');
-            reconnectTimer = setTimeout(function() {{
-              connectLiveSession({{ refreshToken: reconnectAttempts >= 2, soft: true }});
-            }}, delayMs);
+        // Clear standby state BEFORE promoting so no stale callback can fire
+        clearStandbyTimers();
+        standbyWs = null;
+        standbyReady = false;
+        standbyTokenInfo = null;
+        standbyModelName = '';
+        swapOnPlaybackEnd = false;
+        pendingSoftReconnect = false;
+        isSoftReconnecting = false;
+        setSoftReconnectBadge(false);
+
+        // Detach ALL handlers from oldWs FIRST so oldWs.close() can NEVER trigger a Reconnect Loop!
+        if (oldWs) {{
+          try {{
+            oldWs.onopen = null;
+            oldWs.onmessage = null;
+            oldWs.onerror = null;
+            oldWs.onclose = null;
+          }} catch (e) {{}}
+        }}
+
+        // Atomic generation bump & promotion (micStream, camStream & AudioContexts stay 100% untouched!)
+        wsGeneration++;
+        const promotedGen = wsGeneration;
+        ws = newWs;
+        tokenInfo = newTok;
+        isSetupComplete = true;
+        activeWsConnectedAtTs = performance.now();
+        reconnectAttempts = 0;
+        consecutiveModelErrors = 0;
+        updateModelBadge(newModel);
+        setConnectionDot('connected');
+        setReconnectVisible(false);
+        attachActiveWsHandlers(newWs, promotedGen, newModel, true);
+
+        // Close oldWs silently in background after swap is complete
+        if (oldWs) {{
+          try {{
+            oldWs.close(1000, 'MakeBeforeBreakSwap');
+          }} catch (e) {{}}
+        }}
+
+        pushLiveDiag('Make-Before-Break swap complete (' + trigger + ')');
+        scheduleProactiveSoftRefresh();
+      }}
+
+      async function startStandbyHandover(reason, forceFreshHandle) {{
+        if (isEnded || allKeysExhausted || standbyWs) return;
+        const myStandbyGen = ++standbyWsGen;
+        standbyReady = false;
+        swapOnPlaybackEnd = false;
+        clearStandbyTimers();
+        pushLiveDiag('Opening standbyWs (' + reason + ', freshHandle=' + (!!forceFreshHandle) + ')');
+
+        let nextTok = tokenInfo;
+        try {{
+          nextTok = await fetchLiveToken(true, '', '');
+        }} catch (err) {{
+          if (err && err.exhausted) {{
+            // Keep activeWs alive as long as possible; do not abort current speech
+            pushLiveDiag('Standby token exhausted; keeping activeWs');
             return;
           }}
+          nextTok = tokenInfo;
+        }}
+        if (isEnded || myStandbyGen !== standbyWsGen || !nextTok || !nextTok.wsUrl) return;
 
-          if (ev.code !== 1000) {{
-            setConnectionDot('disconnected');
-            setReconnectVisible(true);
-            setStatus('បានផ្តាច់ការភ្ជាប់', 'ចុចប៊ូតុង «🔄 ភ្ជាប់ឡើងវិញ» ដើម្បីបន្តសន្ទនា');
+        const models = (nextTok.fallbackModels && nextTok.fallbackModels.length)
+          ? nextTok.fallbackModels
+          : DEFAULT_MODEL_CHAIN;
+        const chosenModel = models[Math.min(modelIdx, models.length - 1)];
+        const fullModel = chosenModel.startsWith('models/') ? chosenModel : ('models/' + chosenModel);
+        const selectedVoice = voiceSelect.value || 'Aoede';
+        const selectedPersona = (personaSelect && personaSelect.value) ? personaSelect.value : 'auto';
+        const activeSystemInstruction = buildSystemInstruction(selectedPersona, selectedVoice);
+
+        let bgWs = null;
+        try {{
+          bgWs = new WebSocket(nextTok.wsUrl);
+        }} catch (err) {{
+          pushLiveDiag('Standby WS create fail: ' + (err && err.message ? err.message : err));
+          return;
+        }}
+
+        standbyWs = bgWs;
+        standbyTokenInfo = nextTok;
+        standbyModelName = chosenModel;
+
+        // 5-second handshake timeout on standbyWs
+        standbyHandshakeTimer = setTimeout(function() {{
+          if (standbyWs !== bgWs || standbyWsGen !== myStandbyGen || standbyReady || isEnded) return;
+          pushLiveDiag('Standby WS 5s handshake timeout');
+          abortStandbyWs();
+          if (!forceFreshHandle) {{
+            // Retry standby once with fresh session (no poisoned resumptionHandle)
+            startStandbyHandover('standby_timeout_fresh', true);
+          }}
+        }}, HANDSHAKE_TIMEOUT_MS);
+
+        bgWs.onopen = function() {{
+          if (standbyWs !== bgWs || standbyWsGen !== myStandbyGen || isEnded) return;
+          try {{
+            bgWs.send(buildLiveSetupMessage(fullModel, selectedVoice, activeSystemInstruction, !forceFreshHandle));
+          }} catch (e) {{
+            abortStandbyWs();
+          }}
+        }};
+
+        bgWs.onmessage = async function(event) {{
+          if (standbyWs !== bgWs || standbyWsGen !== myStandbyGen || isEnded) return;
+          try {{
+            let rawText = event.data;
+            if (rawText instanceof Blob) {{
+              rawText = await rawText.text();
+            }} else if (rawText instanceof ArrayBuffer) {{
+              rawText = new TextDecoder('utf-8').decode(rawText);
+            }}
+            const msg = JSON.parse(rawText);
+            if (msg.setupComplete) {{
+              if (standbyHandshakeTimer) {{
+                clearTimeout(standbyHandshakeTimer);
+                standbyHandshakeTimer = null;
+              }}
+              standbyReady = true;
+              pushLiveDiag('standbyWs setupComplete -> awaiting quiet/turnComplete (max 45s)');
+              standbyForceSwapTimer = setTimeout(function() {{
+                if (standbyReady && standbyWs === bgWs && !isEnded) {{
+                  commitStandbySwap('max_wait_45s');
+                }}
+              }}, HANDOVER_MAX_WAIT_MS);
+              maybeCommitStandbySwap('ready');
+              return;
+            }}
+            if (msg.sessionResumptionUpdate && msg.sessionResumptionUpdate.newHandle) {{
+              sessionResumptionHandle = msg.sessionResumptionUpdate.newHandle;
+            }}
+          }} catch (e) {{}}
+        }};
+
+        bgWs.onerror = function() {{
+          if (standbyWs !== bgWs || standbyWsGen !== myStandbyGen) return;
+          pushLiveDiag('Standby WS error');
+        }};
+
+        bgWs.onclose = function(ev) {{
+          if (standbyWs !== bgWs || standbyWsGen !== myStandbyGen) return;
+          const wasStandbyReady = standbyReady;
+          abortStandbyWs();
+          if (!wasStandbyReady && !forceFreshHandle && !isEnded) {{
+            // Retry once cleanly without resumptionHandle in background
+            startStandbyHandover('standby_close_fresh', true);
           }}
         }};
       }}
 
+      function scheduleSmartReconnect(info) {{
+        if (isEnded || allKeysExhausted) return;
+        clearReconnectTimer();
+        clearHandshakeTimer();
+
+        const code = (info && typeof info.code === 'number') ? info.code : 1006;
+        const reason = String((info && info.reason) || '');
+        const wasReady = !!(info && info.wasReady);
+        const durationMs = (info && typeof info.durationMs === 'number') ? info.durationMs : 0;
+        const modelsList = (tokenInfo && tokenInfo.fallbackModels && tokenInfo.fallbackModels.length)
+          ? tokenInfo.fallbackModels
+          : DEFAULT_MODEL_CHAIN;
+
+        // Short-lived drop (<3s) with 1007/1008/1011 -> poisoned setup or expired resumptionHandle -> wipe handle immediately!
+        const isSetupOrHandleError = (code === 1007 || code === 1008 || code === 1011);
+        if ((!wasReady || durationMs < SHORT_LIVED_SESSION_MS) && isSetupOrHandleError) {{
+          sessionResumptionHandle = null;
+          pushLiveDiag('Short-lived ' + code + ' (' + Math.round(durationMs) + 'ms) -> cleared resumptionHandle');
+        }}
+
+        // Fast 1007 setup-field step-down BEFORE counting against 8 attempts
+        if (!wasReady && code === 1007) {{
+          if (compressionMode === 'target') {{
+            compressionMode = 'bare';
+            pushLiveDiag('1007 -> retry compression bare slidingWindow');
+            reconnectTimer = setTimeout(function() {{ connectLiveSession({{ soft: true }}); }}, 180);
+            return;
+          }}
+          if (compressionMode === 'bare') {{
+            compressionMode = 'off';
+            pushLiveDiag('1007 -> retry without contextWindowCompression');
+            reconnectTimer = setTimeout(function() {{ connectLiveSession({{ soft: true }}); }}, 180);
+            return;
+          }}
+          if (enableSessionResumption) {{
+            enableSessionResumption = false;
+            sessionResumptionHandle = null;
+            pushLiveDiag('1007 -> retry without sessionResumption');
+            reconnectTimer = setTimeout(function() {{ connectLiveSession({{ soft: true }}); }}, 180);
+            return;
+          }}
+        }}
+
+        const isModelOrQuotaErr = (
+          code === 1008 ||
+          code === 1011 ||
+          code === 4008 ||
+          /404|429|quota|resource_exhausted|rate.?limit|not.?found|unsupported|api.?key|permission/i.test(reason)
+        );
+        if (isModelOrQuotaErr) {{
+          consecutiveModelErrors++;
+        }}
+
+        if (reconnectAttempts >= 8) {{
+          setConnectionDot('disconnected');
+          setReconnectVisible(true);
+          setSoftReconnectBadge(false);
+          setStatus('បានផ្តាច់ការភ្ជាប់', 'ចុចប៊ូតុង «🔄 ភ្ជាប់ឡើងវិញ» ឬ «ភ្ជាប់ថ្មី» ដើម្បីបន្តសន្ទនា');
+          return;
+        }}
+
+        reconnectAttempts++;
+        const delayMs = RECONNECT_BACKOFF_MS[Math.min(reconnectAttempts - 1, RECONNECT_BACKOFF_MS.length - 1)];
+
+        // Smart Escalation:
+        // - Attempt 1 (500ms): try with resumptionHandle (if not cleared) & current key
+        // - Attempt 2 (1000ms): wipe resumptionHandle=null + report old key & pull fresh healthy key from /api/live-token
+        // - Attempt 3+ (1.5s->2s->3s->5s): fresh healthy key + fallback Live model if 2 consecutive model/quota errors
+        let shouldRefreshToken = false;
+        let failedKeyToReport = '';
+        if (reconnectAttempts >= 2) {{
+          sessionResumptionHandle = null;
+          shouldRefreshToken = true;
+          if (tokenInfo && tokenInfo.keyHash) {{
+            failedKeyToReport = tokenInfo.keyHash;
+          }}
+        }}
+        if (reconnectAttempts >= 3 && consecutiveModelErrors >= 2 && modelsList.length > 1) {{
+          modelIdx = (modelIdx + 1) % modelsList.length;
+          consecutiveModelErrors = 0;
+          compressionMode = 'target';
+          enableSessionResumption = true;
+          sessionResumptionHandle = null;
+          updateModelBadge(modelsList[modelIdx]);
+          pushLiveDiag('Escalation -> switched Live model to ' + modelsList[modelIdx]);
+        }}
+
+        setConnectionDot('connecting');
+        setReconnectVisible(true);
+        setSoftReconnectBadge(true);
+        setStatus(
+          'កំពុងភ្ជាប់ឡើងវិញ...',
+          'ខ្សែភ្ជាប់ដាច់បណ្ដោះអាសន្ន កំពុងភ្ជាប់ស្វ័យប្រវត្តិ (' + reconnectAttempts + '/8)...'
+        );
+
+        reconnectTimer = setTimeout(function() {{
+          reconnectTimer = null;
+          connectLiveSession({{
+            refreshToken: shouldRefreshToken,
+            failedKeyHash: failedKeyToReport,
+            failReason: reason || ('WS_' + code + '_attempt_' + reconnectAttempts),
+            soft: true
+          }});
+        }}, delayMs);
+      }}
+
+      async function connectLiveSession(options) {{
+        const opts = options || {{}};
+        const isSoft = !!opts.soft;
+        if (isEnded || allKeysExhausted) return;
+        clearReconnectTimer();
+        clearHandshakeTimer();
+        clearSoftRefreshTimer();
+        abortStandbyWs();
+
+        wsGeneration++;
+        const myGen = wsGeneration;
+
+        if (!isSoft) {{
+          setReconnectVisible(false);
+          setConnectionDot('connecting');
+          setStatus('កំពុងភ្ជាប់...', 'កំពុងភ្ជាប់ទៅកាន់ប្រព័ន្ធ Google Gemini Live...');
+        }} else {{
+          setSoftReconnectBadge(true);
+        }}
+
+        let micOk = false;
+        try {{
+          const needNewToken = !!opts.refreshToken || !!opts.failedKeyHash || !tokenInfo;
+          const results = await Promise.all([
+            initCaptureEngine(),
+            initPlaybackEngine(),
+            needNewToken ? fetchLiveToken(true, opts.failedKeyHash || '', opts.failReason || '') : Promise.resolve(tokenInfo)
+          ]);
+          micOk = results[0] && results[1];
+          tokenInfo = results[2];
+        }} catch (err) {{
+          if (myGen !== wsGeneration || isEnded) return;
+          isSoftReconnecting = false;
+          setSoftReconnectBadge(false);
+          if (err && err.exhausted) {{
+            allKeysExhausted = true;
+            clearReconnectTimer();
+            clearHandshakeTimer();
+            clearSoftRefreshTimer();
+            abortStandbyWs();
+            stopHealthWatchdog();
+            setConnectionDot('disconnected');
+            setReconnectVisible(true);
+            setStatus('អស់កូតា API Key បណ្ដោះអាសន្ន', 'សូមរង់ចាំ ១–២ នាទី រួចចុច «🔄 ភ្ជាប់ឡើងវិញ»');
+            showAlert('⚠️ ' + err.message);
+            return;
+          }}
+          if (reconnectAttempts > 0 && reconnectAttempts < 8) {{
+            scheduleSmartReconnect({{
+              code: 4001,
+              reason: (err && err.message) ? err.message : 'token_fetch_error',
+              wasReady: false,
+              durationMs: 0
+            }});
+            return;
+          }}
+          setConnectionDot('disconnected');
+          setStatus('ភ្ជាប់មិនបានជោគជ័យ', err.message);
+          showAlert('❌ ' + err.message);
+          setReconnectVisible(true);
+          return;
+        }}
+        if (myGen !== wsGeneration || isEnded || !micOk || !tokenInfo) return;
+
+        const models = (tokenInfo.fallbackModels && tokenInfo.fallbackModels.length)
+          ? tokenInfo.fallbackModels
+          : DEFAULT_MODEL_CHAIN;
+        const chosenModel = models[Math.min(modelIdx, models.length - 1)];
+        const fullModel = chosenModel.startsWith('models/') ? chosenModel : ('models/' + chosenModel);
+        const selectedVoice = voiceSelect.value || 'Aoede';
+        const selectedPersona = (personaSelect && personaSelect.value) ? personaSelect.value : 'auto';
+        const activeSystemInstruction = buildSystemInstruction(selectedPersona, selectedVoice);
+        updateModelBadge(chosenModel);
+
+        if (ws) {{
+          try {{
+            ws.onopen = null;
+            ws.onclose = null;
+            ws.onerror = null;
+            ws.onmessage = null;
+            ws.close(1000, isSoft ? 'SoftRollingReconnect' : 'Reconnecting');
+          }} catch (e) {{}}
+          ws = null;
+        }}
+
+        try {{
+          ws = new WebSocket(tokenInfo.wsUrl);
+        }} catch (err) {{
+          isSoftReconnecting = false;
+          setSoftReconnectBadge(false);
+          setConnectionDot('disconnected');
+          setStatus('កំហុស WebSocket', err.message);
+          setReconnectVisible(true);
+          return;
+        }}
+
+        const currentWs = ws;
+        isSetupComplete = false;
+        activeWsConnectedAtTs = 0;
+
+        // Mandatory 5,000 ms Handshake Timeout so (1/8)... can NEVER freeze indefinitely
+        handshakeTimer = setTimeout(function() {{
+          if (ws !== currentWs || wsGeneration !== myGen || isSetupComplete || isEnded) return;
+          pushLiveDiag('WS 5000ms handshake timeout on ' + chosenModel + ' -> closing & escalating');
+          try {{
+            currentWs.onopen = null;
+            currentWs.onmessage = null;
+            currentWs.onerror = null;
+            currentWs.onclose = null;
+            currentWs.close(4008, 'HandshakeTimeout5s');
+          }} catch (e) {{}}
+          ws = null;
+          scheduleSmartReconnect({{
+            code: 4008,
+            reason: 'handshake_timeout_5s',
+            wasReady: false,
+            durationMs: 0
+          }});
+        }}, HANDSHAKE_TIMEOUT_MS);
+
+        currentWs.onopen = function() {{
+          if (ws !== currentWs || wsGeneration !== myGen || isEnded) return;
+          hideAlert();
+          try {{
+            currentWs.send(buildLiveSetupMessage(fullModel, selectedVoice, activeSystemInstruction, true));
+          }} catch (e) {{
+            clearHandshakeTimer();
+            scheduleSmartReconnect({{
+              code: 1006,
+              reason: 'setup_send_failed',
+              wasReady: false,
+              durationMs: 0
+            }});
+          }}
+        }};
+
+        attachActiveWsHandlers(currentWs, myGen, chosenModel, isSoft);
+      }}
+
       function manualReconnect() {{
         resumeAudioContexts();
+        clearReconnectTimer();
+        clearHandshakeTimer();
+        clearSoftRefreshTimer();
+        abortStandbyWs();
         isEnded = false;
         allKeysExhausted = false;
         pendingSoftReconnect = false;
         isSoftReconnecting = false;
+        swapOnPlaybackEnd = false;
         modelIdx = 0;
+        consecutiveModelErrors = 0;
         compressionMode = 'target';
         enableSessionResumption = true;
+        sessionResumptionHandle = null;
         reconnectAttempts = 0;
         tokenRefreshedOnce = false;
         setSoftReconnectBadge(false);
-        stopAiPlayback();
-        connectLiveSession({{ refreshToken: true }});
+        stopAiPlayback(false);
+        if (playbackWorklet) {{
+          try {{
+            playbackWorklet.port.postMessage({{ type: 'clear' }});
+          }} catch (e) {{}}
+        }}
+        const prevKeyHash = (tokenInfo && tokenInfo.keyHash) ? tokenInfo.keyHash : '';
+        connectLiveSession({{
+          refreshToken: true,
+          failedKeyHash: prevKeyHash,
+          failReason: 'manual_reconnect_fresh_key',
+          soft: false
+        }});
       }}
 
       btnReconnectPill.addEventListener('click', manualReconnect);
@@ -2766,7 +3133,9 @@ def get_gemini_live_html() -> str:
         pendingSoftReconnect = false;
         isSoftReconnecting = false;
         clearReconnectTimer();
+        clearHandshakeTimer();
         clearSoftRefreshTimer();
+        abortStandbyWs();
         stopHealthWatchdog();
         stopSessionDurationTimer(true);
         stopSpeakerWatchdog();
