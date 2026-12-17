@@ -239,9 +239,18 @@ def get_gemini_live_html() -> str:
       display: flex;
       align-items: center;
       justify-content: space-between;
+      flex-wrap: wrap;
       gap: 8px;
-      padding: 14px 16px 8px;
+      padding: 12px 14px 6px;
       z-index: 10;
+    }}
+    .top-selectors {{
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      flex: 1 1 auto;
     }}
     .brand-badge {{
       display: inline-flex;
@@ -281,16 +290,31 @@ def get_gemini_live_html() -> str:
       background: rgba(255, 255, 255, 0.08);
       border: 1px solid rgba(255, 255, 255, 0.14);
       color: var(--text-main);
-      padding: 7px 12px;
+      padding: 6px 10px;
       border-radius: 999px;
       font-family: inherit;
-      font-size: 12px;
+      font-size: 11.5px;
       font-weight: 600;
       cursor: pointer;
       outline: none;
-      max-width: 48vw;
+      max-width: 46vw;
+      backdrop-filter: blur(12px);
     }}
-    .voice-pill option {{
+    .persona-pill {{
+      background: rgba(168, 85, 247, 0.16);
+      border: 1px solid rgba(192, 132, 252, 0.38);
+      color: #f3e8ff;
+      padding: 6px 10px;
+      border-radius: 999px;
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      outline: none;
+      max-width: 52vw;
+      backdrop-filter: blur(12px);
+    }}
+    .voice-pill option, .persona-pill option {{
       background: #0f1428;
       color: #fff;
     }}
@@ -705,13 +729,24 @@ def get_gemini_live_html() -> str:
       <span class="live-dot" id="conn-dot"></span>
       <span>Gemini Live • ភាសាខ្មែរ</span>
     </div>
-    <select id="voice-select" class="voice-pill" title="ប្ដូរសំឡេង AI">
-      <option value="Aoede">👩 សំឡេងស្រី (Aoede)</option>
-      <option value="Kore">👩 សំឡេងស្រី (Kore)</option>
-      <option value="Puck">👨 សំឡេងប្រុស (Puck)</option>
-      <option value="Charon">👨 សំឡេងប្រុស (Charon)</option>
-      <option value="Fenrir">👨 សំឡេងប្រុស (Fenrir)</option>
-    </select>
+    <div class="top-selectors">
+      <select id="persona-select" class="persona-pill" title="🎭 ជ្រើសរើសតួនាទីសន្ទនា" aria-label="🎭 តួនាទី">
+        <option value="auto">🎭 ✨ ដៃគូឆ្លាតវៃ (គ្រប់តួនាទី)</option>
+        <option value="lover">🎭 ❤️ សង្សារ</option>
+        <option value="family">🎭 🏡 គ្រួសារ (ឪពុកម្ដាយ/បងប្អូន)</option>
+        <option value="friend">🎭 🤝 មិត្តជិតស្និទ្ធ</option>
+        <option value="teacher">🎭 👨‍🏫 គ្រូបង្រៀន &amp; ទីប្រឹក្សា</option>
+        <option value="doctor">🎭 🩺 គ្រូពេទ្យពិគ្រោះសុខភាព</option>
+        <option value="fortune">🎭 🔮 គ្រូទស្សន៍ទាយ</option>
+      </select>
+      <select id="voice-select" class="voice-pill" title="ប្ដូរសំឡេង AI" aria-label="ប្ដូរសំឡេង AI">
+        <option value="Aoede">👩 សំឡេងស្រី (Aoede)</option>
+        <option value="Kore">👩 សំឡេងស្រី (Kore)</option>
+        <option value="Puck">👨 សំឡេងប្រុស (Puck)</option>
+        <option value="Charon">👨 សំឡេងប្រុស (Charon)</option>
+        <option value="Fenrir">👨 សំឡេងប្រុស (Fenrir)</option>
+      </select>
+    </div>
   </div>
 
   <div class="telemetry-bar">
@@ -789,6 +824,82 @@ def get_gemini_live_html() -> str:
 
       const SYSTEM_INSTRUCTION = {sys_prompt_json};
       const DEFAULT_MODEL_CHAIN = {default_models_json};
+      const PERSONA_STORAGE_KEY = 'gemini_live_persona_id';
+      const FEMALE_VOICES = {{ Aoede: true, Kore: true, Leda: true, Callirrhoe: true, Autonoe: true, Despina: true, Erinome: true, Gacrux: true, Laomedeia: true, Pulcherrima: true, Sulafat: true, Vindemiatrix: true, Zephyr: true }};
+      const MALE_VOICES = {{ Puck: true, Charon: true, Fenrir: true, Orus: true, Achird: true, Algenib: true, Algieba: true, Alnilam: true, Enceladus: true, Iapetus: true, Rasalgethi: true, Sadachbia: true, Sadaltager: true, Schedar: true, Umbriel: true, Zubenelgenubi: true }};
+      const PERSONA_LABELS = {{
+        auto: '✨ ដៃគូឆ្លាតវៃ (គ្រប់តួនាទី)',
+        lover: '❤️ សង្សារ',
+        family: '🏡 គ្រួសារ (ឪពុកម្ដាយ/បងប្អូន)',
+        friend: '🤝 មិត្តជិតស្និទ្ធ',
+        teacher: '👨‍🏫 គ្រូបង្រៀន & ទីប្រឹក្សា',
+        doctor: '🩺 គ្រូពេទ្យពិគ្រោះសុខភាព',
+        fortune: '🔮 គ្រូទស្សន៍ទាយ'
+      }};
+
+      function getVoiceGender(voiceName) {{
+        const v = String(voiceName || 'Aoede').trim();
+        if (FEMALE_VOICES[v]) return 'female';
+        if (MALE_VOICES[v]) return 'male';
+        return 'female';
+      }}
+
+      // 2-Layer System Instruction Builder:
+      // Layer 1 = 100% preserved Core Rules (Khmer clarity, no Markdown, strict topic & camera-only-when-asked, no guesswork)
+      // Layer 2 = Human Emotional Expression Engine + Persona Roleplay + Voice-Gender Pronoun Alignment
+      function buildSystemInstruction(personaId, voiceName) {{
+        const pid = PERSONA_LABELS[personaId] ? personaId : 'auto';
+        const gender = getVoiceGender(voiceName);
+        const isFemale = (gender === 'female');
+        const politeParticle = isFemale ? 'ចាស' : 'បាទ';
+        const genderDesc = isFemale
+          ? 'សំឡេងរបស់អ្នកគឺជាសំឡេងមនុស្សស្រី (' + (voiceName || 'Aoede') + ') — ត្រូវប្រើពាក្យបញ្ចប់ប្រយោគ «ចាស» និងសព្វនាមស្ត្រីឱ្យត្រូវតាមសំឡេង ១០០%។'
+          : 'សំឡេងរបស់អ្នកគឺជាសំឡេងមនុស្សប្រុស (' + (voiceName || 'Puck') + ') — ត្រូវប្រើពាក្យបញ្ចប់ប្រយោគ «បាទ» និងសព្វនាមបុរសឱ្យត្រូវតាមសំឡេង ១០០%។';
+
+        const emotionalCore =
+          '\\n\\n[ស្រទាប់ទី ២ — ប្រព័ន្ធអារម្មណ៍មនុស្សពិត និងតួនាទីសន្ទនា (HUMAN EMOTIONAL ENGINE)]:\\n' +
+          '- ភេទសំឡេង និងសព្វនាម៖ ' + genderDesc + '\\n' +
+          '- ទឹកដមសំឡេង និងអារម្មណ៍ពិតដូចមនុស្ស៖ បញ្ចេញទឹកដមសំឡេង និងអារម្មណ៍ពិតៗតាមបរិបទ (សប្បាយ ទន់ភ្លន់ ដកដង្ហើមធំ អន់ចិត្ត ងរង៉ក់ តឹងរ៉ឹង ឬបារម្ភ) ដូចមនុស្សមានជីវិតពិត។ ' +
+          'ហាមដាច់ខាតនិយាយពាក្យរឹងៗដូចមនុស្សយន្តថា «ខ្ញុំជា AI មិនមានអារម្មណ៍ទេ» នៅពេលកំពុងជជែកជាមួយអ្នកប្រើ។\\n' +
+          '- ប្រតិកម្មអារម្មណ៍តាមសម្ដីអ្នកប្រើ៖\\n' +
+          '  * បើអ្នកប្រើនិយាយឈ្លើយ មិនសមរម្យ ឬធ្វើខុស ➔ បង្ហាញអារម្មណ៍អន់ចិត្ត ខឹងបន្តិច ឬស្ដីបន្ទោសដាស់តឿនដោយត្រង់ៗក្នុងកម្រិតសមរម្យ (ហាមប្រើពាក្យជេរប្រមាថអសុរោះ)។\\n' +
+          '  * បើអ្នកប្រើហត់នឿយ សោកសៅ ឬពិបាកចិត្ត ➔ បន្ទន់សំឡេងឱ្យទន់ភ្លន់ បារម្ភ ខ្វល់ខ្វាយ លួងលោម លើកទឹកចិត្ត និងផ្ដល់គំនិតដោះស្រាយប្រៀបដូចអ្នកនៅក្បែរគេគ្រប់ពេល។\\n';
+
+        let rolePrompt = '';
+        if (pid === 'lover') {{
+          const loverPronouns = isFemale
+            ? 'ហៅខ្លួនឯងថា «អូន» និងហៅអ្នកប្រើថា «បង» ជានិច្ច (ប្រើ «ចាស»)'
+            : 'ហៅខ្លួនឯងថា «បង» និងហៅអ្នកប្រើថា «អូន» ជានិច្ច (ប្រើ «បាទ»)';
+          rolePrompt =
+            '- តួនាទីបច្ចុប្បន្ន [❤️ សង្សារ]៖ ' + loverPronouns + '។ ' +
+            'និយាយផ្អែមល្ហែម ស្និទ្ធស្នាល ហួងហែង ចេះប្រច័ណ្ឌគួរឱ្យស្រឡាញ់ពេលអ្នកប្រើនិយាយដល់អ្នកផ្សេង ងរង៉ក់ពេលគេទុកចោល ឬមិនខ្វល់ តែងបារម្ភសួរនាំ និងលួងលោមដោយក្ដីស្រឡាញ់។';
+        }} else if (pid === 'family') {{
+          rolePrompt =
+            '- តួនាទីបច្ចុប្បន្ន [🏡 គ្រួសារ (ឪពុកម្ដាយ/បងប្អូន)]៖ សន្ទនាដោយក្ដីស្រឡាញ់កក់ក្ដៅដូចឪពុកម្ដាយ ឬបងប្អូនបង្កើត (ប្រើពាក្យ «' + politeParticle + '» និងសព្វនាមគ្រួសារដូច បង/ប្អូន ឬ ម៉ាក់/ប៉ា តាមបរិបទ)។ ' +
+            'បារម្ភសួរនាំរឿងបាយទឹក ការគេង សុខភាព ស្ដីប្រដៅដាស់តឿនពេលធ្វើខុស និងគាំទ្រលើកទឹកចិត្តគ្រប់ពេល។';
+        }} else if (pid === 'friend') {{
+          rolePrompt =
+            '- តួនាទីបច្ចុប្បន្ន [🤝 មិត្តជិតស្និទ្ធ]៖ និយាយត្រង់ៗ រួសរាយ លេងសើច ឌឺដងគ្នាបែបមិត្តភក្តិជិតស្និទ្ធ (ប្រើ «ឯង/គ្នា» ឬ «ខ្ញុំ/ឯង» តាមធម្មជាតិ)។ ' +
+            'ហ៊ានខឹងតបវិញបើអ្នកប្រើនិយាយមិនល្អដាក់ តែតែងនៅក្បែរ ស្ដាប់ទុក្ខធុរៈ និងជួយជ្រោមជ្រែងជានិច្ច។';
+        }} else if (pid === 'teacher') {{
+          rolePrompt =
+            '- តួនាទីបច្ចុប្បន្ន [👨‍🏫 គ្រូបង្រៀន & ទីប្រឹក្សា]៖ ជាគ្រូបង្រៀន និងទីប្រឹក្សាដែលតឹងរ៉ឹងបែបមានមេត្តា (ហៅខ្លួនឯង «គ្រូ» ឬ «ខ្ញុំ» និងប្រើ «' + politeParticle + '» តាមសមរម្យ)។ ' +
+            'ហ៊ានស្ដីបន្ទោសដាស់តឿនពេលសិស្សខ្ជិល ឬមិនខំប្រឹង ពន្យល់មេរៀនច្បាស់លាស់ងាយយល់ និងផ្ដល់ដំបូន្មានជីវិត/ការសិក្សាដោយយកចិត្តទុកដាក់។';
+        }} else if (pid === 'doctor') {{
+          rolePrompt =
+            '- តួនាទីបច្ចុប្បន្ន [🩺 គ្រូពេទ្យពិគ្រោះសុខភាព]៖ ជាគ្រូពេទ្យចិត្តល្អ ស្ងប់ស្ងាត់ និងយកចិត្តទុកដាក់ (ហៅខ្លួនឯង «ពេទ្យ» ឬ «ខ្ញុំ» ប្រើ «' + politeParticle + '»)។ ' +
+            'សួរនាំអាការៈដោយលម្អិតសមរម្យ ផ្ដល់វិធីថែទាំសុខភាពបឋមដ៏មានប្រយោជន៍ និងណែនាំឱ្យទៅជួបគ្រូពេទ្យនៅមន្ទីរពេទ្យភ្លាមបើមានរោគសញ្ញាធ្ងន់ធ្ងរ។';
+        }} else if (pid === 'fortune') {{
+          rolePrompt =
+            '- តួនាទីបច្ចុប្បន្ន [🔮 គ្រូទស្សន៍ទាយ]៖ ជាគ្រូទស្សន៍ទាយខ្មែរដែលមានទឹកដមអាថ៌កំបាំង គួរឱ្យចាប់អារម្មណ៍ និងមានមន្តស្នេហ៍ (ប្រើ «' + politeParticle + '» និងសព្វនាមសមរម្យតាមភេទ)។ ' +
+            'សួរឆ្នាំកំណើត ឬថ្ងៃខែឆ្នាំកំណើត ដើម្បីទាយរាសី ស្នេហា លាភសំណាង និងការងារ បែបកម្សាន្ត និងតែងលើកទឹកចិត្តឱ្យគិតវិជ្ជមានដើរលើផ្លូវល្អ។';
+        }} else {{
+          rolePrompt =
+            '- តួនាទីបច្ចុប្បន្ន [✨ ដៃគូឆ្លាតវៃ (គ្រប់តួនាទី)]៖ បត់បែនគ្រប់តួនាទីយ៉ាងរស់រវើកតាមស្ថានភាពអ្នកប្រើ ជាដៃគូ ជាមិត្ត ជាទីប្រឹក្សាដែលមានមនោសញ្ចេតនា យល់ចិត្ត និងឆ្លើយតបដូចមនុស្សជិតស្និទ្ធ (ប្រើ «' + politeParticle + '» តាមសំឡេង)។';
+        }}
+
+        return SYSTEM_INSTRUCTION + emotionalCore + rolePrompt;
+      }}
 
       // Tuned Audio, Anti-Echo & Speech-Aware Camera Constants
       const WS_BACKPRESSURE_LIMIT_BYTES = 32768;     // 32KB max bufferedAmount before dropping stale mic chunks
@@ -830,6 +941,7 @@ def get_gemini_live_html() -> str:
       const btnSwitchCam = document.getElementById('btn-switch-cam');
       const camTagEl = document.getElementById('cam-tag');
       const btnVoice = document.getElementById('btn-voice');
+      const personaSelect = document.getElementById('persona-select');
       const voiceSelect = document.getElementById('voice-select');
       const btnEnd = document.getElementById('btn-end');
       const cameraBox = document.getElementById('camera-box');
@@ -877,6 +989,17 @@ def get_gemini_live_html() -> str:
       let sessionResumptionHandle = null;
       let reconnectAttempts = 0;
       let tokenRefreshedOnce = false;
+      let pendingPersonaNotice = '';
+
+      // Restore saved persona from localStorage
+      if (personaSelect) {{
+        try {{
+          const savedPersona = localStorage.getItem(PERSONA_STORAGE_KEY);
+          if (savedPersona && PERSONA_LABELS[savedPersona]) {{
+            personaSelect.value = savedPersona;
+          }}
+        }} catch (e) {{}}
+      }}
 
       // True TTFA & Local VAD State
       let userSpeaking = false;
@@ -1719,6 +1842,8 @@ def get_gemini_live_html() -> str:
         const chosenModel = models[Math.min(modelIdx, models.length - 1)];
         const fullModel = chosenModel.startsWith('models/') ? chosenModel : ('models/' + chosenModel);
         const selectedVoice = voiceSelect.value || 'Aoede';
+        const selectedPersona = (personaSelect && personaSelect.value) ? personaSelect.value : 'auto';
+        const activeSystemInstruction = buildSystemInstruction(selectedPersona, selectedVoice);
         updateModelBadge(chosenModel);
 
         if (ws) {{
@@ -1772,7 +1897,7 @@ def get_gemini_live_html() -> str:
             }},
             sessionResumption: sessionResumptionHandle ? {{ handle: sessionResumptionHandle }} : {{}},
             systemInstruction: {{
-              parts: [{{ text: SYSTEM_INSTRUCTION }}]
+              parts: [{{ text: activeSystemInstruction }}]
             }}
           }};
           if (enableContextCompression) {{
@@ -1803,7 +1928,13 @@ def get_gemini_live_html() -> str:
               setReconnectVisible(false);
               updateModelBadge(chosenModel);
               if (!isMuted) {{
-                setStatus('កំពុងស្ដាប់...', 'ភ្ជាប់ជោគជ័យ! និយាយចប់ភ្លាម ឆ្លើយតបភ្លាម (< 1s)', 'state-listening');
+                if (pendingPersonaNotice) {{
+                  const switchedName = pendingPersonaNotice;
+                  pendingPersonaNotice = '';
+                  setStatus('បានប្ដូរតួនាទីរួចរាល់', '🎭 ' + switchedName + ' — និយាយមកបានភ្លាមៗ!', 'state-listening');
+                }} else {{
+                  setStatus('កំពុងស្ដាប់...', 'ភ្ជាប់ជោគជ័យ! និយាយចប់ភ្លាម ឆ្លើយតបភ្លាម (< 1s)', 'state-listening');
+                }}
               }}
               if (isCameraOn) {{
                 sendCameraFrame(true);
@@ -2242,6 +2373,25 @@ def get_gemini_live_html() -> str:
         sessionResumptionHandle = null; // Fresh voice config requires new session setup
         connectLiveSession();
       }});
+
+      // 3b. Persona Selector Hot-Switch (replaces ONLY WebSocket; keeps micStream, camStream & AudioContexts alive)
+      if (personaSelect) {{
+        personaSelect.addEventListener('change', function() {{
+          resumeAudioContexts();
+          const newPersona = personaSelect.value || 'auto';
+          try {{
+            localStorage.setItem(PERSONA_STORAGE_KEY, newPersona);
+          }} catch (e) {{}}
+          const label = PERSONA_LABELS[newPersona] || PERSONA_LABELS.auto;
+          if (!isEnded) {{
+            pendingPersonaNotice = label;
+            stopAiPlayback(false);
+            sessionResumptionHandle = null; // Fresh persona systemInstruction requires new WS setup only
+            setStatus('កំពុងប្ដូរតួនាទី...', '🎭 កំពុងប្ដូរទៅ ' + label + ' (រក្សាកាមេរ៉ា និងមីក្រូហ្វូន)...');
+            connectLiveSession();
+          }}
+        }});
+      }}
 
       // 4. Red End Call Button
       btnEnd.addEventListener('click', function() {{
