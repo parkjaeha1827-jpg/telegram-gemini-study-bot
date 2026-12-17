@@ -727,9 +727,9 @@ def get_gemini_live_html() -> str:
     <div id="camera-box" class="camera-box">
       <video id="camera-preview" autoplay playsinline webkit-playsinline muted></video>
       <button type="button" id="btn-switch-cam" class="cam-switch-btn" title="ប្ដូរកាមេរ៉ាមុខ/ក្រោយ">🔄</button>
-      <div class="cam-tag" id="cam-tag">📷 កាមេរ៉ាក្រោយ • 384px</div>
+      <div class="cam-tag" id="cam-tag">📷 កាមេរ៉ាក្រោយ • 320px</div>
     </div>
-    <canvas id="camera-canvas" width="384" height="384" style="display:none;"></canvas>
+    <canvas id="camera-canvas" width="320" height="320" style="display:none;"></canvas>
 
     <div class="orb-wrapper" id="live-orb">
       <div class="orb-halo" id="orb-halo"></div>
@@ -790,24 +790,27 @@ def get_gemini_live_html() -> str:
       const SYSTEM_INSTRUCTION = {sys_prompt_json};
       const DEFAULT_MODEL_CHAIN = {default_models_json};
 
-      // Tuned Audio, Anti-Echo & VAD Constants
-      const WS_BACKPRESSURE_LIMIT_BYTES = 32768; // 32KB max bufferedAmount before dropping stale mic chunks
-      const CAM_MAX_DIM = 384;                   // Lightweight 384px JPEG to prevent mobile main-thread stutter
-      const CAM_JPEG_QUALITY = 0.55;             // Fast mobile JPEG compression (0.55)
-      const CAM_INTERVAL_MS = 1500;              // 1 frame every 1500ms
-      const DEFAULT_PLAYBACK_GAIN = 1.8;         // 180% clear loudness without excessive speaker echo
-      const MIN_PLAYBACK_GAIN = 1.0;             // 100%
-      const MAX_PLAYBACK_GAIN = 3.0;             // 300%
-      const MIC_CHUNK_MS = 100;                  // 100ms @ 16kHz = 1600 samples / 3200 bytes Int16 LE PCM
-      const MIC_NOISE_GATE_RMS = 0.012;          // Mild RMS noise gate to block quiet fan/wind noise
-      const NOISE_GATE_HANGOVER_MS = 600;        // Send 600ms trailing quiet audio after speech for clean server VAD end-of-speech
-      const SPEAKER_POST_COOLDOWN_MS = 350;      // 350ms post-utterance mic pause in Speaker mode to kill room echo
-      const IDLE_SPEECH_RMS = 0.025;             // Speech start threshold when AI is silent
-      const SPEECH_END_HANGOVER_MS = 260;        // Silence hangover to stamp true speechEndTs
-      const BARGE_IN_RMS = 0.058;                // Stronger RMS threshold while AI speaks in Headset mode
-      const BARGE_IN_DUCK_MS = 100;              // Soft ducking in Headset mode
-      const BARGE_IN_STOP_MS = 200;              // Instant stop/clear after >=200ms continuous human voice in Headset mode
-      const MAX_VALID_TTFA_MS = 15000;           // Ignore stale timestamps >15s
+      // Tuned Audio, Anti-Echo & Speech-Aware Camera Constants
+      const WS_BACKPRESSURE_LIMIT_BYTES = 32768;     // 32KB max bufferedAmount before dropping stale mic chunks
+      const CAM_WS_BACKPRESSURE_LIMIT_BYTES = 8192;  // 8KB strict guard so Audio PCM always beats video frames
+      const CAM_MAX_DIM = 320;                       // Ultra-light 320px JPEG (~6-12KB/frame)
+      const CAM_JPEG_QUALITY = 0.45;                 // Fast async toBlob JPEG quality (0.45)
+      const CAM_SPEECH_INTERVAL_MS = 3500;           // Max 1 frame per 3500ms ONLY while user is speaking
+      const DEFAULT_PLAYBACK_GAIN = 1.8;             // 180% clear loudness without excessive speaker echo
+      const MIN_PLAYBACK_GAIN = 1.0;                 // 100%
+      const MAX_PLAYBACK_GAIN = 3.0;                 // 300%
+      const MIC_CHUNK_MS = 100;                      // 100ms @ 16kHz = 1600 samples / 3200 bytes Int16 LE PCM
+      const MIC_NOISE_GATE_RMS = 0.012;              // Mild RMS noise gate -> replaces quiet noise with pure zero PCM
+      const NOISE_GATE_HANGOVER_MS = 300;            // Keep trailing consonants intact before switching to zero PCM
+      const SPEAKER_POST_COOLDOWN_MS = 350;          // 350ms post-utterance mic pause in Speaker mode to kill room echo
+      const WATCHDOG_EMPTY_MS = 300;                 // Force unlock mic if playback ring buffer stays empty >=300ms
+      const WATCHDOG_NO_RX_MS = 1500;                // Force unlock mic if no new server audio chunk arrives >1500ms
+      const IDLE_SPEECH_RMS = 0.018;                 // Responsive speech threshold (just above noise gate) for TTFA & camera
+      const SPEECH_END_HANGOVER_MS = 260;            // Silence hangover to confirm End of Speech
+      const BARGE_IN_RMS = 0.058;                    // Stronger RMS threshold while AI speaks in Headset mode
+      const BARGE_IN_DUCK_MS = 100;                  // Soft ducking in Headset mode
+      const BARGE_IN_STOP_MS = 200;                  // Instant stop/clear after >=200ms continuous human voice in Headset mode
+      const MAX_VALID_TTFA_MS = 15000;               // Ignore stale timestamps >15s
 
       const statusTextEl = document.getElementById('status-text');
       const statusSubEl = document.getElementById('status-sub');
@@ -854,8 +857,14 @@ def get_gemini_live_html() -> str:
       let camInterval = null;
       let currentFacing = 'environment';
       let isCameraBusy = false;
+      let isEncodingCamFrame = false;
+      let lastCamFrameSentTs = 0;
       let camFramesSent = 0;
       let reconnectTimer = null;
+      let enableContextCompression = true;
+      let lastServerAudioRxTs = 0;
+      let playbackEmptySinceTs = 0;
+      let speakerWatchdogInterval = null;
 
       let isMuted = false;
       let isCameraOn = false;
@@ -1029,9 +1038,62 @@ def get_gemini_live_html() -> str:
         document.addEventListener(evtName, resumeAudioContexts, {{ passive: true }});
       }});
 
+      function finishAiSpeaking(applyCooldown) {{
+        isAiSpeaking = false;
+        bargeInSpeechMs = 0;
+        lastServerAudioRxTs = 0;
+        playbackEmptySinceTs = 0;
+        updateInterruptButtonUI();
+        if (applyCooldown && listeningMode === 'speaker') {{
+          // Pause mic transmission for 350ms after AI finishes to reject trailing room echo
+          speakerCooldownUntilTs = performance.now() + SPEAKER_POST_COOLDOWN_MS;
+        }} else {{
+          speakerCooldownUntilTs = 0;
+        }}
+        setPlaybackDucking(false);
+        animateOrbLevel(0.04);
+        if (!isMuted && !isEnded && isSetupComplete) {{
+          setStatus(
+            'កំពុងស្ដាប់...',
+            listeningMode === 'speaker'
+              ? '🔊 របៀប Speaker (ការពារបន្ទរ) — សូមនិយាយជាភាសាខ្មែរច្បាស់ៗ'
+              : '🎧 របៀបកាស — និយាយចប់ភ្លាម ឆ្លើយតបភ្លាម',
+            'state-listening'
+          );
+        }}
+      }}
+
+      // Auto-Unlock Watchdog: prevents Speaker mode mic lock if turnComplete is late or buffer drains
+      function startSpeakerWatchdog() {{
+        if (speakerWatchdogInterval) return;
+        speakerWatchdogInterval = setInterval(function() {{
+          if (!isAiSpeaking || isEnded) return;
+          const nowPerf = performance.now();
+          const bufferEmptyTooLong = playbackEmptySinceTs > 0 && (nowPerf - playbackEmptySinceTs) >= WATCHDOG_EMPTY_MS;
+          const noServerAudioTooLong = lastServerAudioRxTs > 0 && (nowPerf - lastServerAudioRxTs) > WATCHDOG_NO_RX_MS;
+          if (bufferEmptyTooLong || noServerAudioTooLong) {{
+            if (playbackWorklet) {{
+              try {{
+                playbackWorklet.port.postMessage({{ type: 'turnComplete' }});
+              }} catch (e) {{}}
+            }}
+            finishAiSpeaking(true);
+          }}
+        }}, 150);
+      }}
+
+      function stopSpeakerWatchdog() {{
+        if (speakerWatchdogInterval) {{
+          clearInterval(speakerWatchdogInterval);
+          speakerWatchdogInterval = null;
+        }}
+      }}
+
       // Instant Barge-in / Interruption: clears Ring Buffer in <10ms via Worklet message
       function stopAiPlayback(isManualInterrupt) {{
         bargeInSpeechMs = 0;
+        lastServerAudioRxTs = 0;
+        playbackEmptySinceTs = 0;
         if (playbackWorklet) {{
           try {{
             playbackWorklet.port.postMessage({{ type: 'clear' }});
@@ -1071,6 +1133,10 @@ def get_gemini_live_html() -> str:
         return btoa(binary);
       }}
 
+      // Pre-encoded 100ms pure zero Int16 PCM silence (1600 samples = 3200 zero bytes @ 16kHz)
+      // Sent continuously under Noise Gate so Gemini Live Server VAD cleanly detects End of Speech
+      const SILENCE_PCM_100MS_B64 = arrayBufferToBase64(new Int16Array(1600).buffer);
+
       // Decode Base64 24kHz 16-bit LE Mono PCM -> Float32Array and push to Ring-Buffer Worklet
       function enqueuePcm24k(base64Pcm) {{
         if (!playbackCtx || !playbackWorklet || isEnded) return;
@@ -1078,14 +1144,25 @@ def get_gemini_live_html() -> str:
           playbackCtx.resume().catch(function() {{}});
         }}
 
-        // Measure True TTFA: from end-of-speech RMS to first incoming Gemini audio chunk
-        if (awaitingFirstAudioChunk && speechEndTs > 0) {{
-          const elapsed = Math.round(performance.now() - speechEndTs);
-          if (elapsed > 0 && elapsed < MAX_VALID_TTFA_MS) {{
-            updateLatencyBadge(elapsed);
+        const nowPerf = performance.now();
+        lastServerAudioRxTs = nowPerf;
+        playbackEmptySinceTs = 0;
+
+        // Measure True TTFA: strictly from User End-of-Speech to First Incoming AI Audio Chunk
+        if (!isAiSpeaking) {{
+          const refEndTs = (awaitingFirstAudioChunk && speechEndTs > 0)
+            ? speechEndTs
+            : (lastSpeechActiveTs > 0 ? lastSpeechActiveTs : 0);
+          if (refEndTs > 0) {{
+            const elapsed = Math.round(nowPerf - refEndTs);
+            if (elapsed > 0 && elapsed < MAX_VALID_TTFA_MS) {{
+              updateLatencyBadge(elapsed);
+            }}
           }}
           awaitingFirstAudioChunk = false;
           speechEndTs = 0;
+          lastSpeechActiveTs = 0;
+          userSpeaking = false;
         }}
 
         const binary = atob(base64Pcm);
@@ -1230,6 +1307,9 @@ def get_gemini_live_html() -> str:
                   if (Math.abs(this.lastSample) < 1e-5) this.lastSample = 0;
                   channel[i] = this.lastSample;
                 }}
+                if (!this.inUnderrun && this.wasPlaying) {{
+                  this.port.postMessage({{ type: 'bufferEmpty' }});
+                }}
                 this.inUnderrun = true;
                 if (this.wasPlaying && this.turnEnded) {{
                   this.wasPlaying = false;
@@ -1245,6 +1325,7 @@ def get_gemini_live_html() -> str:
               if (this.inUnderrun) {{
                 this.inUnderrun = false;
                 this.fadePos = 0;
+                this.port.postMessage({{ type: 'bufferActive' }});
               }}
               this.wasPlaying = true;
 
@@ -1349,28 +1430,19 @@ def get_gemini_live_html() -> str:
           const data = ev.data;
           if (!data) return;
           if (data.type === 'level' && isAiSpeaking) {{
+            playbackEmptySinceTs = 0;
             animateOrbLevel(Math.min(1, (data.rms || 0) * 4.2));
+          }} else if (data.type === 'bufferEmpty') {{
+            if (isAiSpeaking && playbackEmptySinceTs === 0) {{
+              playbackEmptySinceTs = performance.now();
+            }}
+          }} else if (data.type === 'bufferActive') {{
+            playbackEmptySinceTs = 0;
           }} else if (data.type === 'drained') {{
-            isAiSpeaking = false;
-            bargeInSpeechMs = 0;
-            updateInterruptButtonUI();
-            if (listeningMode === 'speaker') {{
-              // Pause mic transmission for 350ms after AI finishes to reject trailing room echo
-              speakerCooldownUntilTs = performance.now() + SPEAKER_POST_COOLDOWN_MS;
-            }}
-            setPlaybackDucking(false);
-            animateOrbLevel(0.04);
-            if (!isMuted && !isEnded && isSetupComplete) {{
-              setStatus(
-                'កំពុងស្ដាប់...',
-                listeningMode === 'speaker'
-                  ? '🔊 របៀប Speaker (ការពារបន្ទរ) — សូមនិយាយជាភាសាខ្មែរច្បាស់ៗ'
-                  : '🎧 របៀបកាស — និយាយចប់ភ្លាម ឆ្លើយតបភ្លាម',
-                'state-listening'
-              );
-            }}
+            finishAiSpeaking(true);
           }}
         }};
+        startSpeakerWatchdog();
         return true;
       }}
 
@@ -1510,7 +1582,7 @@ def get_gemini_live_html() -> str:
             }}
           }}
 
-          // 2. Local RMS VAD: Headset Full-Duplex Barge-in & True TTFA Speech-End Detection
+          // 2. Local RMS VAD: Headset Full-Duplex Barge-in, Speech-Aware Camera Trigger & True TTFA End-of-Speech
           if (isAiSpeaking) {{
             if (rms > BARGE_IN_RMS) {{
               bargeInSpeechMs += MIC_CHUNK_MS;
@@ -1525,6 +1597,9 @@ def get_gemini_live_html() -> str:
                 speechEndTs = 0;
                 awaitingFirstAudioChunk = false;
                 noiseGateOpenUntilTs = nowPerf + NOISE_GATE_HANGOVER_MS;
+                if (isCameraOn) {{
+                  sendCameraFrame(false);
+                }}
               }}
             }} else {{
               bargeInSpeechMs = 0;
@@ -1532,23 +1607,40 @@ def get_gemini_live_html() -> str:
             }}
           }} else {{
             bargeInSpeechMs = 0;
-            if (rms > IDLE_SPEECH_RMS) {{
+            if (rms >= IDLE_SPEECH_RMS) {{
+              const justStartedSpeaking = !userSpeaking;
               userSpeaking = true;
               lastSpeechActiveTs = nowPerf;
               speechEndTs = 0;
               awaitingFirstAudioChunk = false;
-            }} else if (userSpeaking && (nowPerf - lastSpeechActiveTs) >= SPEECH_END_HANGOVER_MS) {{
-              userSpeaking = false;
-              speechEndTs = lastSpeechActiveTs;
-              awaitingFirstAudioChunk = true;
+              // Speech-Aware Camera: 1 frame on speech start, then at most every 3500ms while speaking
+              if (isCameraOn && (justStartedSpeaking || (nowPerf - lastCamFrameSentTs) >= CAM_SPEECH_INTERVAL_MS)) {{
+                sendCameraFrame(justStartedSpeaking);
+              }}
+            }} else if (userSpeaking) {{
+              // Stamp exact End-of-Speech immediately when voice drops below threshold
+              if (speechEndTs === 0) {{
+                speechEndTs = nowPerf;
+                awaitingFirstAudioChunk = true;
+              }}
+              if ((nowPerf - lastSpeechActiveTs) >= SPEECH_END_HANGOVER_MS) {{
+                userSpeaking = false;
+              }}
             }}
             animateOrbLevel(Math.min(1, rms * 4.5));
           }}
 
-          // 3. Mild RMS Noise Gate: block continuous quiet fan/wind noise when idle while keeping 600ms speech hangover
+          // 3. Clean Zero-PCM Noise Gate: NEVER drop silence chunks when idle (isAiSpeaking === false)
+          // Replacing low-level fan/wind noise with pure zero Int16 PCM keeps Server VAD fast & accurate
+          let audioB64 = null;
           if (rms >= MIC_NOISE_GATE_RMS) {{
             noiseGateOpenUntilTs = nowPerf + NOISE_GATE_HANGOVER_MS;
-          }} else if (nowPerf > noiseGateOpenUntilTs) {{
+            audioB64 = arrayBufferToBase64(ev.data.pcm);
+          }} else if (nowPerf <= noiseGateOpenUntilTs) {{
+            audioB64 = arrayBufferToBase64(ev.data.pcm);
+          }} else if (!isAiSpeaking) {{
+            audioB64 = SILENCE_PCM_100MS_B64;
+          }} else {{
             return;
           }}
 
@@ -1557,13 +1649,12 @@ def get_gemini_live_html() -> str:
             return;
           }}
 
-          const b64 = arrayBufferToBase64(ev.data.pcm);
           try {{
             ws.send(JSON.stringify({{
               realtimeInput: {{
                 audio: {{
                   mimeType: 'audio/pcm;rate=16000',
-                  data: b64
+                  data: audioB64
                 }}
               }}
             }}));
@@ -1679,14 +1770,16 @@ def get_gemini_live_html() -> str:
               }},
               activityHandling: 'START_OF_ACTIVITY_INTERRUPTS'
             }},
-            contextWindowCompression: {{
-              slidingWindow: {{}}
-            }},
             sessionResumption: sessionResumptionHandle ? {{ handle: sessionResumptionHandle }} : {{}},
             systemInstruction: {{
               parts: [{{ text: SYSTEM_INSTRUCTION }}]
             }}
           }};
+          if (enableContextCompression) {{
+            setupObj.contextWindowCompression = {{
+              slidingWindow: {{}}
+            }};
+          }}
 
           currentWs.send(JSON.stringify({{ setup: setupObj }}));
         }};
@@ -1713,7 +1806,7 @@ def get_gemini_live_html() -> str:
                 setStatus('កំពុងស្ដាប់...', 'ភ្ជាប់ជោគជ័យ! និយាយចប់ភ្លាម ឆ្លើយតបភ្លាម (< 1s)', 'state-listening');
               }}
               if (isCameraOn) {{
-                sendCameraFrame();
+                sendCameraFrame(true);
               }}
               return;
             }}
@@ -1775,10 +1868,19 @@ def get_gemini_live_html() -> str:
 
           const modelsList = (tokenInfo && tokenInfo.fallbackModels) || DEFAULT_MODEL_CHAIN;
 
+          // Case A0: Closed BEFORE setupComplete with 1007 -> retry same model without contextWindowCompression
+          if (!wasReady && ev.code === 1007 && enableContextCompression) {{
+            enableContextCompression = false;
+            console.warn('Setup rejected with 1007; retrying without contextWindowCompression');
+            reconnectTimer = setTimeout(function() {{ connectLiveSession(); }}, 150);
+            return;
+          }}
+
           // Case A: Closed BEFORE setupComplete -> model unavailable/404/unsupported -> fast fallback to next model
           if (!wasReady && ev.code !== 1000) {{
             if (modelIdx + 1 < modelsList.length) {{
               modelIdx++;
+              enableContextCompression = true;
               sessionResumptionHandle = null;
               updateModelBadge(modelsList[modelIdx]);
               setStatus('កំពុងប្ដូរម៉ូដែល...', 'សាកល្បងភ្ជាប់ ' + modelsList[modelIdx] + '...');
@@ -1819,6 +1921,7 @@ def get_gemini_live_html() -> str:
         resumeAudioContexts();
         isEnded = false;
         modelIdx = 0;
+        enableContextCompression = true;
         reconnectAttempts = 0;
         tokenRefreshedOnce = false;
         stopAiPlayback();
@@ -1895,6 +1998,8 @@ def get_gemini_live_html() -> str:
 
       function turnOffCamera() {{
         isCameraOn = false;
+        isEncodingCamFrame = false;
+        lastCamFrameSentTs = 0;
         camFramesSent = 0;
         stopCameraFrameLoop();
         stopCameraTracks();
@@ -1922,13 +2027,37 @@ def get_gemini_live_html() -> str:
         return '⚠️ មិនអាចបើកកាមេរ៉ាបានទេ (' + (name || 'CameraError') + ')៖ សូមពិនិត្យសិទ្ធិកាមេរ៉ាលើទូរសព្ទ រួចសាកម្ដងទៀត។';
       }}
 
-      function sendCameraFrame() {{
-        if (!isCameraOn || isEnded) return;
+      function blobToBase64(blob) {{
+        if (blob && typeof blob.arrayBuffer === 'function') {{
+          return blob.arrayBuffer().then(function(buf) {{
+            return arrayBufferToBase64(buf);
+          }});
+        }}
+        return new Promise(function(resolve, reject) {{
+          const reader = new FileReader();
+          reader.onloadend = function() {{
+            const res = String(reader.result || '');
+            resolve(res.replace(/^data:image\\/jpeg;base64,/, ''));
+          }};
+          reader.onerror = reject;
+          reader.readAsDataURL(blob);
+        }});
+      }}
+
+      // Speech-Aware & Audio-First Camera Frame Sender:
+      // - Async canvas.toBlob (320px, JPEG 0.45 -> ~6-12KB, non-blocking)
+      // - Strict ws.bufferedAmount <= 8192 guard (audio always has priority)
+      // - NEVER sends while AI is speaking (isAiSpeaking === true)
+      // - Sends ONLY on: (1) camera open/switch, (2) speech start & <= 1 frame / 3500ms while speaking
+      function sendCameraFrame(forceImmediate) {{
+        if (!isCameraOn || isEnded || isAiSpeaking || isEncodingCamFrame) return;
         if (!isSetupComplete || !ws || ws.readyState !== WebSocket.OPEN) {{
           updateCameraBadgeUI(false);
           return;
         }}
-        if (ws.bufferedAmount > WS_BACKPRESSURE_LIMIT_BYTES * 2) return;
+        if (ws.bufferedAmount > CAM_WS_BACKPRESSURE_LIMIT_BYTES) return;
+        const nowPerf = performance.now();
+        if (!forceImmediate && (nowPerf - lastCamFrameSentTs) < CAM_SPEECH_INTERVAL_MS) return;
         if (cameraVideo.readyState < 2 || !cameraVideo.videoWidth || !cameraVideo.videoHeight) return;
 
         try {{
@@ -1944,21 +2073,44 @@ def get_gemini_live_html() -> str:
           const ctx = cameraCanvas.getContext('2d');
           if (!ctx) return;
           ctx.drawImage(cameraVideo, 0, 0, tw, th);
-          const dataUrl = cameraCanvas.toDataURL('image/jpeg', CAM_JPEG_QUALITY);
-          const b64 = dataUrl.replace(/^data:image\\/jpeg;base64,/, '');
-          if (b64 && b64.length > 32) {{
-            ws.send(JSON.stringify({{
-              realtimeInput: {{
-                video: {{
-                  mimeType: 'image/jpeg',
-                  data: b64
+
+          isEncodingCamFrame = true;
+          const finalizeSend = function(b64) {{
+            isEncodingCamFrame = false;
+            if (!b64 || b64.length <= 32) return;
+            if (!isCameraOn || isEnded || isAiSpeaking || !isSetupComplete || !ws || ws.readyState !== WebSocket.OPEN) return;
+            if (ws.bufferedAmount > CAM_WS_BACKPRESSURE_LIMIT_BYTES) return;
+            try {{
+              ws.send(JSON.stringify({{
+                realtimeInput: {{
+                  video: {{
+                    mimeType: 'image/jpeg',
+                    data: b64
+                  }}
                 }}
+              }}));
+              lastCamFrameSentTs = performance.now();
+              camFramesSent++;
+              updateCameraBadgeUI(true);
+            }} catch (e) {{}}
+          }};
+
+          if (typeof cameraCanvas.toBlob === 'function') {{
+            cameraCanvas.toBlob(function(blob) {{
+              if (!blob) {{
+                isEncodingCamFrame = false;
+                return;
               }}
-            }}));
-            camFramesSent++;
-            updateCameraBadgeUI(true);
+              blobToBase64(blob)
+                .then(finalizeSend)
+                .catch(function() {{ isEncodingCamFrame = false; }});
+            }}, 'image/jpeg', CAM_JPEG_QUALITY);
+          }} else {{
+            const dataUrl = cameraCanvas.toDataURL('image/jpeg', CAM_JPEG_QUALITY);
+            finalizeSend(dataUrl.replace(/^data:image\\/jpeg;base64,/, ''));
           }}
         }} catch (e) {{
+          isEncodingCamFrame = false;
           console.warn('Camera frame capture warning:', e);
         }}
       }}
@@ -2024,13 +2176,13 @@ def get_gemini_live_html() -> str:
         btnCamera.classList.add('active-toggle');
         lblCamera.textContent = 'បិទកាមេរ៉ា';
         if (camTagEl) {{
-          camTagEl.textContent = (facingMode === 'user' ? '📷 កាមេរ៉ាមុខ' : '📷 កាមេរ៉ាក្រោយ') + ' • 384px';
+          camTagEl.textContent = (facingMode === 'user' ? '📷 កាមេរ៉ាមុខ' : '📷 កាមេរ៉ាក្រោយ') + ' • 320px';
         }}
         updateCameraBadgeUI(isSetupComplete && ws && ws.readyState === WebSocket.OPEN);
 
-        // Send an initial frame once metadata/frame is ready, then stream at 1 FPS (1000ms)
-        setTimeout(sendCameraFrame, 300);
-        camInterval = setInterval(sendCameraFrame, CAM_INTERVAL_MS);
+        // Speech-Aware Camera: send ONE initial snapshot immediately upon open/switch (no continuous silent polling)
+        lastCamFrameSentTs = 0;
+        setTimeout(function() {{ sendCameraFrame(true); }}, 300);
         return true;
       }}
 
@@ -2095,6 +2247,7 @@ def get_gemini_live_html() -> str:
       btnEnd.addEventListener('click', function() {{
         isEnded = true;
         clearReconnectTimer();
+        stopSpeakerWatchdog();
         stopAiPlayback();
         setConnectionDot('disconnected');
         setReconnectVisible(true);
