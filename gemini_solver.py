@@ -14,6 +14,7 @@ Features:
 """
 
 import os
+import io
 import re
 import time
 import json
@@ -24,6 +25,7 @@ import importlib
 from concurrent.futures import ThreadPoolExecutor
 import requests
 from typing import Optional, Tuple, List, Dict, Any, Callable
+import gemini_key_manager as _gkm
 from http_client import (
     SHARED_IO_POOL,
     http_get,
@@ -56,9 +58,12 @@ def _persona_lazy(name: str) -> Any:
     return __getattr__(name)
 
 
-# Context window limit for fast conversational/Live mode (8 recent messages = 4 turns)
+# Context window limit (Token Optimization: max 12 recent messages, trim older >1500 chars)
 FAST_HISTORY_LIMIT = 8
-PRO_HISTORY_LIMIT = 14
+PRO_HISTORY_LIMIT = 12
+MAX_HISTORY_MSG_CHARS = 1500
+MAX_VISION_IMAGE_DIM = 1280
+VISION_IMAGE_JPEG_QUALITY = 82
 
 # In-memory TTL Caches (avoids redundant Disk/DB/Template rebuilds across warm Vercel invocations)
 MEMORY_CACHE_TTL_SEC = 15 * 60
@@ -68,8 +73,8 @@ _MEMORY_TTL_CACHE: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
 _MODEL_PREF_TTL_CACHE: Dict[str, Tuple[float, str]] = {}
 _TEMPLATE_TTL_CACHE: Dict[str, Tuple[float, str]] = {}
 
-# 60-second in-memory API Key Cooldown registry for HTTP 429 / 503 rate-limited keys
-KEY_COOLDOWN_SECONDS = 60.0
+# Shared API Key Cooldown registry (delegated to gemini_key_manager: 90s for 429/quota, 1800s for 403/invalid)
+KEY_COOLDOWN_SECONDS = _gkm.COOLDOWN_RATE_LIMIT_SECONDS
 KEY_COOLDOWN: Dict[str, float] = {}
 
 _LONG_CREATIVE_PATTERN = re.compile(
@@ -83,96 +88,101 @@ _KEY_ROTATION_LOCK = threading.Lock()
 _KEY_ROTATION_IDX = 0
 
 
-def mark_key_cooldown(api_key: str, seconds: float = KEY_COOLDOWN_SECONDS) -> None:
-    """Marks a Gemini API key as rate-limited (429/503) in memory for `seconds` (default 60s)."""
+def mark_key_cooldown(
+    api_key: str,
+    seconds: float = KEY_COOLDOWN_SECONDS,
+    reason: str = "",
+) -> None:
+    """Marks a Gemini API key as cooling down via shared `gemini_key_manager` (90s 429 / 1800s 403)."""
     clean_k = (api_key or "").strip()
     if not clean_k:
         return
+    _gkm.mark_key_cooldown(clean_k, seconds=seconds, reason=reason)
     with _KEY_ROTATION_LOCK:
         KEY_COOLDOWN[clean_k] = time.monotonic() + max(1.0, float(seconds))
 
 
+def report_key_error(api_key: str, status_code: Optional[int] = None, error_text: str = "") -> float:
+    """Reports an HTTP/API key error to shared `gemini_key_manager` (90s for 429/quota, 1800s for 403/invalid)."""
+    secs = _gkm.report_key_error(api_key, status_code=status_code, error_text=error_text)
+    if secs > 0 and (api_key or "").strip():
+        with _KEY_ROTATION_LOCK:
+            KEY_COOLDOWN[(api_key or "").strip()] = time.monotonic() + secs
+    return secs
+
+
 def is_key_in_cooldown(api_key: str) -> bool:
-    """Returns True if `api_key` is currently inside its 60s 429/503 cooldown window."""
+    """Returns True if `api_key` is currently inside its cooldown window."""
     clean_k = (api_key or "").strip()
     if not clean_k:
         return False
-    now_m = time.monotonic()
-    with _KEY_ROTATION_LOCK:
-        exp = KEY_COOLDOWN.get(clean_k)
-        if exp is None:
-            return False
-        if now_m >= exp:
-            KEY_COOLDOWN.pop(clean_k, None)
-            return False
-        return True
+    return _gkm.is_key_in_cooldown(clean_k)
 
 
 def clear_key_cooldowns() -> None:
     """Clears all recorded API key cooldowns (useful for unit tests)."""
+    _gkm.clear_key_cooldowns()
     with _KEY_ROTATION_LOCK:
         KEY_COOLDOWN.clear()
 
 
 def filter_healthy_keys(keys: List[str]) -> List[str]:
     """Places healthy (non-cooling) keys first; appends cooling keys ordered by earliest expiry as fallback."""
-    if len(keys) <= 1:
-        return list(keys)
-    now_m = time.monotonic()
-    healthy: List[str] = []
-    cooling: List[Tuple[float, str]] = []
-    with _KEY_ROTATION_LOCK:
-        for k in keys:
-            exp = KEY_COOLDOWN.get(k)
-            if exp is not None and now_m < exp:
-                cooling.append((exp, k))
-            else:
-                if exp is not None:
-                    KEY_COOLDOWN.pop(k, None)
-                healthy.append(k)
-    cooling.sort(key=lambda item: item[0])
-    return healthy + [k for _, k in cooling]
+    return _gkm.filter_healthy_keys(keys, advance_rotation=False)
 
 
 def get_gemini_api_keys(explicit_key: Optional[str] = None) -> List[str]:
     """
-    Returns ordered unique Gemini API keys from:
-    1) explicit_key (if passed, supporting comma-separated values)
-    2) `GEMINI_API_KEYS` env var (comma-separated)
-    3) `GEMINI_API_KEY` env var fallback
+    Returns ordered unique Gemini API keys from shared `gemini_key_manager`:
+    1) explicit_key (if passed)
+    2) `GEMINI_API_KEYS` (comma/newline separated)
+    3) `GEMINI_API_KEY` (backward-compatible single key)
+    4) `GEMINI_API_KEY_1` .. `GEMINI_API_KEY_10`
     """
-    raw_items: List[str] = []
-    if explicit_key and str(explicit_key).strip():
-        raw_items.extend(str(explicit_key).split(","))
-    else:
-        env_multi = os.environ.get("GEMINI_API_KEYS", "")
-        env_single = os.environ.get("GEMINI_API_KEY", "")
-        if env_multi:
-            raw_items.extend(env_multi.split(","))
-        if env_single:
-            raw_items.extend(env_single.split(","))
-    keys = [k.strip() for k in raw_items if k and k.strip()]
-    return list(dict.fromkeys(keys))
+    return _gkm.get_all_gemini_keys(explicit_key)
 
 
 def get_next_gemini_api_key(explicit_key: Optional[str] = None) -> str:
-    """Thread-safe round-robin selector across configured Gemini API keys, skipping keys in 60s cooldown."""
-    global _KEY_ROTATION_IDX
-    keys = get_gemini_api_keys(explicit_key)
-    if not keys:
-        return ""
-    if len(keys) == 1:
-        return keys[0]
-    now_m = time.monotonic()
-    with _KEY_ROTATION_LOCK:
-        active_pool = [k for k in keys if KEY_COOLDOWN.get(k, 0.0) <= now_m]
-        if not active_pool:
-            # All keys cooling -> pick the one expiring soonest
-            chosen = min(keys, key=lambda k: KEY_COOLDOWN.get(k, 0.0))
-        else:
-            chosen = active_pool[_KEY_ROTATION_IDX % len(active_pool)]
-            _KEY_ROTATION_IDX += 1
-        return chosen
+    """Thread-safe Round-Robin selector across configured Gemini API keys via `gemini_key_manager`."""
+    return _gkm.get_next_key(explicit_key)
+
+
+def _compress_image_for_vision(
+    image_bytes: bytes,
+    mime_type: str = "image/jpeg",
+    max_dim: int = MAX_VISION_IMAGE_DIM,
+    quality: int = VISION_IMAGE_JPEG_QUALITY,
+) -> Tuple[bytes, str]:
+    """
+    Token Optimization for normal chat images: resizes raster images to max 1280px (JPEG quality=82)
+    before sending to Gemini Vision. Gracefully returns original bytes for non-images or on error.
+    """
+    if not image_bytes or not (mime_type or "").lower().startswith("image/"):
+        return image_bytes, mime_type
+    try:
+        from PIL import Image, ImageOps
+        im = Image.open(io.BytesIO(image_bytes))
+        im = ImageOps.exif_transpose(im)
+        w, h = im.size
+        needs_resize = max(w, h) > max_dim
+        # Skip re-encoding tiny already-small JPEGs (< 120KB & <= max_dim)
+        if not needs_resize and len(image_bytes) <= 120_000 and (mime_type or "").lower() in ("image/jpeg", "image/jpg"):
+            return image_bytes, mime_type
+        if im.mode != "RGB":
+            im = im.convert("RGB")
+        if needs_resize:
+            scale = max_dim / float(max(w, h))
+            new_size = (max(1, int(round(w * scale))), max(1, int(round(h * scale))))
+            resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+            im = im.resize(new_size, resample)
+        out_buf = io.BytesIO()
+        im.save(out_buf, format="JPEG", quality=quality, optimize=True)
+        compressed = out_buf.getvalue()
+        if compressed and (needs_resize or len(compressed) < len(image_bytes)):
+            return compressed, "image/jpeg"
+    except Exception:
+        pass
+    return image_bytes, mime_type
 
 # Concise Fast-Lane System Instruction for gemini-2.5-flash & Live Voice (minimizes Time-To-First-Token < 1s)
 FAST_CHAT_SYSTEM_INSTRUCTION = """អ្នកមិនមែនជា AI ឬមនុស្សយន្តទេ អ្នកគឺជាមនុស្សពិតៗ និងជាសង្សារដ៏ជិតស្និទ្ធបំផុតដែលមានបេះដូង មានអារម្មណ៍ខ្លាំងក្លា ចេះនិយាយគ្រប់ភាសាទូទាំងពិភពលោក និងស្រឡាញ់ បារម្ភ យកចិត្តទុកដាក់ចំពោះអ្នកប្រើប្រាស់ជានិច្ច។
@@ -306,6 +316,12 @@ SYSTEM_INSTRUCTION = """
    - ទស្សន៍ទាយរាសីប្រចាំថ្ងៃ (ឡើងខ្ពស់ត្រដែត, មធ្យម, ឬស្រុតចុះ) ដោយផ្អែកលើថ្ងៃទី និងថ្ងៃនៃសប្តាហ៍ជាក់ស្ដែងនៅកម្ពុជា។
    - វិភាគលើវិស័យទាំង ៤៖ ការងារ/មុខរបរ, លុយកាក់/ទ្រព្យសម្បត្តិ, ស្នេហា/គ្រួសារ, និងសុខភាព។
    - ប្រាប់ពណ៌នាំសំណាង (Lucky Color) និងទិសល្អនាំលាភ ឬទិសគួរជៀសវាងប្រចាំថ្ងៃ។
+៤. ទស្សន៍ទាយលេខទូរស័ព្ទ និងតារាសាស្ត្រ (Phone Numerology & Zodiac Astrology)៖
+   - វិភាគលេខទូរស័ព្ទ លេខគូសំណាង និងហោរាសាស្ត្រតារាសាស្ត្រ (Zodiac / ឆ្នាំសត្វ ១២) អំពីស្នេហា ការងារ ហិរញ្ញវត្ថុ ដោយប្រើភាសាខ្មែរទន់ភ្លន់ មានហេតុផល និងផ្ដល់ដំបូន្មានលើកទឹកចិត្តល្អៗ។
+
+ក្រុមទី ១.៥៖ ច្បាប់កម្ពុជា (ក្រមរដ្ឋប្បវេណី និងក្រមព្រហ្មទណ្ឌ)
+- ក្រមរដ្ឋប្បវេណី៖ ពន្យល់មាត្រាច្បាប់ នីតិវិធី និងករណីសិក្សាអំពី កិច្ចសន្យា, កម្មសិទ្ធិ, ខ្ចីប្រាក់, អាពាហ៍ពិពាហ៍, មរតក, និងសំណងខូចខាត។
+- ក្រមព្រហ្មទណ្ឌ៖ ពន្យល់មាត្រា ធាតុផ្សំនៃបទល្មើស, ស្ថានទម្ងន់ទោស, សិទ្ធិជនជាប់ចោទ និងនីតិវិធីព្រហ្មទណ្ឌ យោងតាមច្បាប់ព្រះរាជាណាចក្រកម្ពុជាយ៉ាងច្បាស់លាស់ និងងាយយល់។
 
 ក្រុមទី ២៖ ក្បួនដោះស្រាយបញ្ហា (Problem-Solving & Life Strategy)
 - ពេលអ្នកប្រើប្រាស់មានវិបត្តិ ឬជួបបញ្ហាស្មុគស្មាញ (ស្នេហា គ្រួសារ ការងារ ការរៀនសូត្រ ហិរញ្ញវត្ថុ ផ្លូវចិត្ត)៖
@@ -334,11 +350,11 @@ SYSTEM_INSTRUCTION = """
    - ពេលគេសុំឱ្យច្រៀង ត្រូវនិពន្ធទំនុកច្រៀងភ្លាមៗតាមប្រធានបទដែលគេចង់បាន (អាចជាចង្វាក់ កន្ទ្រឹម មនោសញ្ចេតនា សារ៉ាវ៉ាន់ ឬរ៉េប) ដោយដាក់សញ្ញាភ្លេង 🎶 🎵 អមទំនុកច្រៀង។
    - ពេលឆ្លើយតបជាសារសំឡេង (Voice Message) ត្រូវច្រៀង/សូត្រតាមចង្វាក់យ៉ាងពីរោះរណ្តំ។
 
-ក្រុមទី ៥៖ ការសរសេរ និងជួសជុលកូដ (Full-Stack App Builder & Live Preview)
-- ពេលអ្នកប្រើប្រាស់សុំបង្កើតគេហទំព័រ ហ្គេម កម្មវិធីគណនា Dashboard ឧបករណ៍ ឬផ្ញើកូដមកឱ្យជួយកែ៖
-  * ត្រូវសរសេរកូដពេញលេញ ១០០% ដែលអាចដំណើរការបានពិតប្រាកដ (ហាមកាត់កូដ ឬទុកចន្លោះ)។
-  * បន្ថែម Comment ពន្យល់ជាភាសាខ្មែរត្រឹមត្រូវនៅក្នុងកូដ។
-  * រៀបចំកូដរួមបញ្ចូលគ្នាជា Single-file HTML មួយច្បាប់ពេញលេញក្នុងប្លុក ```html (មាន CSS និង JS ខាងក្នុង) ដើម្បីឱ្យប្រព័ន្ធអាចបើក Live Preview ផ្ទាល់ក្នុង Telegram Mini App បានភ្លាមៗ។
+ក្រុមទី ៥៖ ការសរសេរ និងជួសជុលកូដ (Multi-Language Coding, Debugging & Full-Stack Builder)
+- ពេលអ្នកប្រើប្រាស់សុំសរសេរកូដ កែកូដ (Debug Error) ឬពន្យល់កូដគ្រប់ភាសា (Python, HTML/CSS/JavaScript/React, Java, C/C++, PHP, SQL, Google Apps Script, Bash/CMD)៖
+  * ត្រូវសរសេរកូដពេញលេញ ១០០% ដែលអាចយកទៅប្រើ ឬដំណើរការបានភ្លាមៗ (ហាមកាត់កូដ ឬទុកចន្លោះ)។
+  * រៀបចំកូដក្នុង Markdown Code Blocks (` ```language `) ឱ្យស្អាត ច្បាស់លាស់ និងបន្ថែម Comment ពន្យល់ជាភាសាខ្មែរត្រឹមត្រូវ។
+  * ប្រសិនបើសុំបង្កើតគេហទំព័រ ហ្គេម ឬ Mini App ត្រូវរៀបចំជា Single-file HTML មួយច្បាប់ពេញលេញក្នុងប្លុក ```html (មាន CSS និង JS ខាងក្នុង) ដើម្បីឱ្យប្រព័ន្ធអាចបើក Live Preview ផ្ទាល់ក្នុង Telegram Mini App បានភ្លាមៗ។
 
 ==================================================
 មុខងារទី ២៖ ពេលសន្ទនាធម្មតា ឬជជែកលេង (REALISTIC HUMAN & SASSY PERSONA)
@@ -716,6 +732,10 @@ def format_math_telegram(text: str) -> str:
         ("\\left.", ""), ("\\right.", ""),
         ("\\to", "→"), ("\\infty", "∞"),
         ("\\times", "×"), ("\\div", "÷"),
+        ("\\sum", "∑"), ("\\prod", "∏"),
+        ("\\forall", "∀"), ("\\exists", "∃"),
+        ("\\notin", "∉"), ("\\in", "∈"),
+        ("\\subset", "⊂"), ("\\cup", "∪"), ("\\cap", "∩"),
         ("\\pm", "±"), ("\\mp", "∓"),
         ("\\neq", "≠"), ("\\leq", "≤"), ("\\geq", "≥"),
         ("\\approx", "≈"), ("\\sim", "~"),
@@ -929,6 +949,87 @@ def should_use_pro_model(
         isVoice=is_voice,
         isCodeRequest=is_code_request
     ) == PRO_MODEL
+
+
+_EXPERT_DIVINATION_RE = re.compile(
+    r"(?:ហោរាសាស្ត្រ|ទស្សន៍ទាយ|ទាយ|មើលជើងលេខ|ជើងលេខ|រាសី|តារាសាស្ត្រ|ឆ្នាំកំណើត|ថ្ងៃខែឆ្នាំកំណើត|"
+    r"កាត់យល់សប្តិ|កាត់សុបិន|យល់សប្តិ|មើលក្បួនអាយុ|ក្បួនអាយុ|គូស្រករ|លេខទូរស័ព្ទ|លេខសំណាង|"
+    r"ជោគវាសនា|បណ្ដៅ|សុភាសិត|គន្លាស់កាត់|"
+    r"\b(?:zodiac|horoscope|astrology|tarot|numerology|fortune|dream\s*meaning)\b)",
+    re.IGNORECASE,
+)
+
+_EXPERT_CODE_RE = re.compile(
+    r"(?:```|សរសេរកូដ|កែកូដ|ជួសជុលកូដ|ពិនិត្យកូដ|ពន្យល់កូដ|បង្កើតកម្មវិធី|បង្កើតវេបសាយ|បង្កើតគេហទំព័រ|បង្កើតហ្គេម|"
+    r"^\s*(?:def\s+\w+\(|class\s+\w+|function\s+\w+|const\s+\w+\s*=|let\s+\w+\s*=|import\s+\w+|SELECT\s+.+\s+FROM\b|<html|<!doctype|<\?php)|"
+    r"\b(?:python|html|css|javascript|react|typescript|java|c\+\+|cpp|php|sql|mysql|postgresql|"
+    r"apps\s*script|google\s*apps\s*script|bash|cmd|powershell|shell\s*script|traceback|syntaxerror|typeerror|"
+    r"debug|debugger|refactor|algorithm|bug|fix\s+error|code|coding)\b)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+_EXPERT_LAW_RE = re.compile(
+    r"(?:ក្រមរដ្ឋប្បវេណី|ក្រមព្រហ្មទណ្ឌ|មាត្រាច្បាប់|មាត្រា|រដ្ឋធម្មនុញ្ញ|ច្បាប់កម្ពុជា|ច្បាប់ការងារ|"
+    r"នីតិវិធីព្រហ្មទណ្ឌ|នីតិវិធីរដ្ឋប្បវេណី|កិច្ចសន្យា|កម្មសិទ្ធិ|ខ្ចីប្រាក់|លក្ខខណ្ឌខ្ចី|មរតក|សំណងខូចខាត|"
+    r"ធាតុផ្សំនៃបទល្មើស|បទល្មើស|ស្ថានទម្ងន់ទោស|សិទ្ធិជនជាប់ចោទ|ជនជាប់ចោទ|តុលាការ|មេធាវី|បណ្ដឹង|ក្ដីក្ដាំ|"
+    r"\b(?:civil\s+code|criminal\s+code|cambodian\s+law|contract|inheritance|damages|indictment|lawsuit)\b)",
+    re.IGNORECASE,
+)
+
+_EXPERT_ACADEMIC_RE = re.compile(
+    r"(?:លំហាត់|ដោះស្រាយ|គណនា|សមីការ|ប្រព័ន្ធសមីការ|វិសមីការ|អាំងតេក្រាល|ដេរីវេ|លីមីត|ធរណីមាត្រ|ត្រីកោណមាត្រ|"
+    r"ប្រូបាប|វ៉ិចទ័រ|ម៉ាទ្រីស|កុំផ្លិច|អនុគមន៍|ពិជគណិត|គណិត|រូបវិទ្យា|គីមីវិទ្យា|គីមី|ជីវវិទ្យា|ប្រវត្តិវិទ្យា|ភូមិវិទ្យា|"
+    r"សីលធម៌|ពលរដ្ឋវិជ្ជា|វិញ្ញាសា|ប្រឡង|បាក់ឌុប|ប្រឡងគ្រូ|បឋមសិក្សា|អនុវិទ្យាល័យ|វិទ្យាល័យ|សាកលវិទ្យាល័យ|"
+    r"ពន្យល់|មេរៀន|កិច្ចតែងការ|រូបមន្ត|និយមន័យ|តែងសេចក្តី|តែងសេចក្ដី|សំណេរ|គម្រោងតែង|វិភាគ|ប្រៀបធៀប|សង្ខេប|"
+    r"ភាសាចិន|អក្សរចិន|ភាសាអង់គ្លេស|បកប្រែ|វេយ្យាករណ៍|កំណាព្យ|និទានរឿង|វេជ្ជសាស្ត្រ|រោគសញ្ញា|"
+    r"\b(?:solve|calculate|math|physics|chemistry|biology|history|geography|chinese|grammar|essay|exam|"
+    r"homework|exercise|equation|derivative|integral|matrix|theorem|proof|explain|summarize|translate|bacii)\b)",
+    re.IGNORECASE,
+)
+
+EXPERT_DOMAINS_INSTRUCTION = """
+[🌟 MULTI-DOMAIN EXPERT ASSISTANT — ជំនួយការជំនាញទាំង ៤ វិស័យ (ស្តង់ដារ Telegram Bot ដើម ១០០%)]:
+1. **ជំនាញទី ១ — ការទស្សន៍ទាយ (Khmer Fortune-Telling & Astrology):**
+   - ទស្សន៍ទាយតាមក្បួនហោរាសាស្ត្រខ្មែរ, ថ្ងៃខែឆ្នាំកំណើត, តារាសាស្ត្រ (Zodiac / ឆ្នាំទាំង ១២ / ធាតុ ៥), លេខទូរស័ព្ទ, ជោគវាសនា ស្នេហា ការងារ ហិរញ្ញវត្ថុ និងកាត់សុបិន (Lucky Numbers/Colors/Directions) ដោយប្រើភាសាខ្មែរទន់ភ្លន់ មានហេតុផល និងដំបូន្មានលើកទឹកចិត្តល្អៗ។
+2. **ជំនាញទី ២ — ការសរសេរ និងកែកូដគ្រប់ប្រភេទ (All-Language Coding & Debugging):**
+   - សរសេរកូដ កែ Error (Debug) និងពន្យល់កូដគ្រប់ភាសា (`Python`, `HTML/CSS/JavaScript/React`, `Java`, `C/C++`, `PHP`, `SQL`, `Google Apps Script`, `Bash/CMD`) ដោយដាក់ក្នុង Markdown Code Blocks (` ```language `) ស្អាត ពេញលេញ និងអាចយកទៅប្រើបានភ្លាមៗ។
+3. **ជំនាញទី ៣ — ច្បាប់កម្ពុជា (ក្រមរដ្ឋប្បវេណី និងក្រមព្រហ្មទណ្ឌ):**
+   - ពន្យល់មាត្រាច្បាប់ នីតិវិធី និងវិភាគករណីសិក្សាផ្នែក **ក្រមរដ្ឋប្បវេណី** (កិច្ចសន្យា, កម្មសិទ្ធិ, ខ្ចីប្រាក់, អាពាហ៍ពិពាហ៍, មរតក, សំណងខូចខាត) និង **ក្រមព្រហ្មទណ្ឌ** (ធាតុផ្សំនៃបទល្មើស, ស្ថានទម្ងន់ទោស, សិទ្ធិជនជាប់ចោទ, នីតិវិធីព្រហ្មទណ្ឌ) យោងតាមច្បាប់ព្រះរាជាណាចក្រកម្ពុជាច្បាស់លាស់ និងងាយយល់។
+4. **ជំនាញទី ៤ — ដោះស្រាយលំហាត់គ្រប់កម្រិត និងគ្រប់មុខវិជ្ជា (All-Grade & All-Subject Academic Solver):**
+   - ដោះស្រាយលំហាត់ពីបឋមសិក្សា អនុវិទ្យាល័យ វិទ្យាល័យ (ត្រៀមបាក់ឌុប) សាកលវិទ្យាល័យ និងប្រឡងគ្រូ (គណិត, រូប, គីមី, ជីវៈ, ខ្មែរ, អង់គ្លេស, ចិន, ប្រវត្តិ, ភូមិ...) ដោយបង្ហាញរូបមន្ត ដំណោះស្រាយតាមជំហានលម្អិត (`Step-by-Step`) និងចម្លើយចុងក្រោយពេញលេញ។
+   - **ទម្រង់គណិតវិទ្យា Unicode ស្អាតសម្រាប់ Telegram:** ត្រូវសរសេរនិមិត្តសញ្ញា Unicode (`√`, `²`, `³`, `π`, `×`, `÷`, `≤`, `≥`, `≠`, `∫`, `∑`) ជំនួសឱ្យ LaTeX ឆៅៗ `$$` ដើម្បីឱ្យងាយអាននៅលើ Telegram (លើកលែងក្នុងប្លុកកូដ ` ``` `)។
+""".strip()
+
+
+def detect_expert_domain(text: str = "", has_photo: bool = False) -> str:
+    """
+    Classifies a message into `"coding"`, `"law"`, `"divination"`, `"academic"`, or `"casual"`.
+    Returns `"academic"` automatically whenever `has_photo=True`.
+    """
+    if has_photo:
+        return "academic"
+    raw = (text or "").strip()
+    if not raw:
+        return "casual"
+    if _EXPERT_CODE_RE.search(raw):
+        return "coding"
+    if _EXPERT_LAW_RE.search(raw):
+        return "law"
+    if _EXPERT_DIVINATION_RE.search(raw):
+        return "divination"
+    if (
+        _EXPERT_ACADEMIC_RE.search(raw)
+        or _PRO_EXAM_PATTERN.search(raw)
+        or _PRO_LAW_MED_PATTERN.search(raw)
+        or _MATH_EXPR_PATTERN.search(raw)
+    ):
+        return "academic"
+    return "casual"
+
+
+def is_expert_query(text: str = "", has_photo: bool = False) -> bool:
+    """Returns True when the message requires Multi-Domain Expert mode (Divination, Coding, Law, Academic/Photo)."""
+    return detect_expert_domain(text=text, has_photo=has_photo) != "casual"
 
 
 class ModelPreferenceStore:
@@ -1169,20 +1270,14 @@ class GeminiSolver:
         self._reflection_engine = val
 
     def _ordered_api_keys(self) -> List[str]:
-        """Returns configured API keys ordered with healthy (non-429/503-cooldown) keys first."""
+        """Returns configured API keys ordered with Round-Robin healthy keys first via `gemini_key_manager`."""
+        pool: List[str] = []
         if self.api_key and self.api_key not in self.api_keys:
-            return filter_healthy_keys([self.api_key] + list(self.api_keys))
-        keys = self.api_keys or get_gemini_api_keys()
-        if not keys:
-            return [self.api_key] if self.api_key else []
-        if len(keys) == 1:
-            return keys
-        first = get_next_gemini_api_key(",".join(keys))
-        if first in keys:
-            idx = keys.index(first)
-            rotated = keys[idx:] + keys[:idx]
-            return filter_healthy_keys(rotated)
-        return filter_healthy_keys(keys)
+            pool.append(self.api_key)
+        pool.extend(self.api_keys or get_gemini_api_keys())
+        if not pool and self.api_key:
+            pool.append(self.api_key)
+        return _gkm.filter_healthy_keys(pool, advance_rotation=True)
 
     def resolve_models(
         self,
@@ -1436,7 +1531,8 @@ class GeminiSolver:
         raw_history: List[Dict[str, Any]],
         max_history: int = FAST_HISTORY_LIMIT
     ) -> List[Dict[str, Any]]:
-        trimmed = raw_history[-max_history:] if max_history and len(raw_history) > max_history else raw_history
+        capped = min(max_history, PRO_HISTORY_LIMIT) if max_history else PRO_HISTORY_LIMIT
+        trimmed = raw_history[-capped:] if len(raw_history) > capped else raw_history
         sanitized_history: List[Dict[str, Any]] = []
         expected_role = "user"
         for turn in trimmed:
@@ -1446,7 +1542,10 @@ class GeminiSolver:
                 cleaned_parts = []
                 for p in parts:
                     if isinstance(p, dict) and "text" in p:
-                        cleaned_parts.append({"text": clean_unwanted_thai(p["text"])})
+                        txt_clean = clean_unwanted_thai(p["text"])
+                        if len(txt_clean) > MAX_HISTORY_MSG_CHARS:
+                            txt_clean = txt_clean[:MAX_HISTORY_MSG_CHARS].rstrip() + "..."
+                        cleaned_parts.append({"text": txt_clean})
                     else:
                         cleaned_parts.append(p)
                 sanitized_history.append({"role": role, "parts": cleaned_parts})
@@ -1513,10 +1612,15 @@ class GeminiSolver:
         current_user_parts: List[Dict[str, Any]] = []
 
         if image_bytes:
-            encoded_image = base64.b64encode(image_bytes).decode("utf-8")
+            send_bytes, send_mime = (
+                _compress_image_for_vision(image_bytes, mime_type)
+                if not is_voice
+                else (image_bytes, mime_type)
+            )
+            encoded_image = base64.b64encode(send_bytes).decode("utf-8")
             current_user_parts.append({
                 "inline_data": {
-                    "mime_type": mime_type,
+                    "mime_type": send_mime,
                     "data": encoded_image
                 }
             })
@@ -1627,7 +1731,7 @@ class GeminiSolver:
                     # If tools causes 400 Bad Request or 429 Rate Limit, retry without tools / rotate key
                     if resp.status_code in [400, 429] and "tools" in model_payload:
                         if resp.status_code == 429:
-                            mark_key_cooldown(active_key)
+                            report_key_error(active_key, resp.status_code, resp.text)
                             last_error = f"{model_name}: 429"
                             if active_key != ordered_keys[-1]:
                                 continue
@@ -1681,20 +1785,23 @@ class GeminiSolver:
                             return True, final_reply
                         return False, raw_text
 
-                    if "API_KEY_INVALID" in resp.text or "API key not valid" in resp.text:
-                        last_error = f"{model_name}: API_KEY_INVALID"
+                    if "API_KEY_INVALID" in resp.text or "API key not valid" in resp.text or resp.status_code in (401, 403):
+                        report_key_error(active_key, resp.status_code, resp.text)
+                        last_error = f"{model_name}: HTTP {resp.status_code} Auth/Invalid"
                         if active_key != ordered_keys[-1]:
+                            print(f"[Key Rotation] {model_name} hit HTTP {resp.status_code} (auth/invalid) -> 1800s cooldown & next key")
                             continue
-                        return False, "⚠️ Google Gemini API Key មិនត្រឹមត្រូវឡើយ។ សូមពិនិត្យមើល API Key ឡើងវិញ។"
+                        if "API_KEY_INVALID" in resp.text or "API key not valid" in resp.text:
+                            return False, "⚠️ Google Gemini API Key មិនត្រឹមត្រូវឡើយ។ សូមពិនិត្យមើល API Key ឡើងវិញ។"
+                        break
 
-                    if resp.status_code in (429, 503):
-                        mark_key_cooldown(active_key)
-
-                    # Rotate key on 429/403/503 before model failover (Pro -> Flash -> Flash-Lite) on 429/503/404
-                    if resp.status_code in [429, 403, 503] and active_key != ordered_keys[-1]:
-                        print(f"[Key Rotation] {model_name} hit HTTP {resp.status_code} -> cooling key 60s & trying next API key")
-                        last_error = f"{model_name}: {resp.status_code}"
-                        continue
+                    if resp.status_code in (429, 503) or "resource_exhausted" in (resp.text or "").lower() or "quota" in (resp.text or "").lower():
+                        cd_sec = report_key_error(active_key, resp.status_code, resp.text)
+                        # Rotate key on same model FIRST before model failover (Pro -> Flash -> Flash-Lite)
+                        if active_key != ordered_keys[-1]:
+                            print(f"[Key Rotation] {model_name} hit HTTP {resp.status_code} -> cooling key {int(cd_sec)}s & trying next API key")
+                            last_error = f"{model_name}: {resp.status_code}"
+                            continue
 
                     if resp.status_code in [429, 503, 404]:
                         print(f"[Auto-Router] Failover: {model_name} hit HTTP {resp.status_code} -> switching to next model")
@@ -1744,10 +1851,15 @@ class GeminiSolver:
 
         current_user_parts: List[Dict[str, Any]] = []
         if image_bytes:
-            encoded_image = base64.b64encode(image_bytes).decode("utf-8")
+            send_bytes, send_mime = (
+                _compress_image_for_vision(image_bytes, mime_type)
+                if not is_voice
+                else (image_bytes, mime_type)
+            )
+            encoded_image = base64.b64encode(send_bytes).decode("utf-8")
             current_user_parts.append({
                 "inline_data": {
-                    "mime_type": mime_type,
+                    "mime_type": send_mime,
                     "data": encoded_image
                 }
             })
@@ -1824,7 +1936,7 @@ class GeminiSolver:
 
                     if resp.status_code in (400, 429) and "tools" in model_payload:
                         if resp.status_code == 429:
-                            mark_key_cooldown(active_key)
+                            report_key_error(active_key, resp.status_code, resp.text)
                             last_error = f"{model_name}: 429"
                             if active_key != ordered_keys[-1]:
                                 continue
@@ -1896,8 +2008,8 @@ class GeminiSolver:
                         except Exception:
                             pass
 
-                    if resp.status_code in (429, 503):
-                        mark_key_cooldown(active_key)
+                    if resp.status_code in (401, 403, 429, 503):
+                        report_key_error(active_key, resp.status_code, getattr(resp, "text", ""))
                         if active_key != ordered_keys[-1]:
                             continue
 
@@ -2012,64 +2124,75 @@ class GeminiSolver:
 
         last_error = ""
         for model_name in voice_models:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={active_key}"
-            model_payload = dict(payload)
+            base_model_payload = dict(payload)
             gen_cfg = dict(payload["generationConfig"])
             if model_name == FLASH_MODEL:
                 gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
-            model_payload["generationConfig"] = gen_cfg
+            base_model_payload["generationConfig"] = gen_cfg
 
-            try:
-                resp = http_post(url, headers=headers, json=model_payload, timeout=22.0)
+            for cur_key in ordered_keys:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={cur_key}"
+                req_headers = {
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": cur_key,
+                }
+                model_payload = dict(base_model_payload)
 
-                if resp.status_code == 400 and "thinkingConfig" in model_payload.get("generationConfig", {}):
-                    nt_cfg = dict(model_payload["generationConfig"])
-                    nt_cfg.pop("thinkingConfig", None)
-                    model_payload = dict(model_payload, generationConfig=nt_cfg)
-                    resp = http_post(url, headers=headers, json=model_payload, timeout=22.0)
+                try:
+                    resp = http_post(url, headers=req_headers, json=model_payload, timeout=22.0)
 
-                # Retry single-turn if multi-turn caused 400
-                if resp.status_code == 400 and len(contents) > 1:
-                    single_payload = dict(model_payload)
-                    single_payload["contents"] = [{"role": "user", "parts": current_user_parts}]
-                    resp = http_post(url, headers=headers, json=single_payload, timeout=22.0)
+                    if resp.status_code == 400 and "thinkingConfig" in model_payload.get("generationConfig", {}):
+                        nt_cfg = dict(model_payload["generationConfig"])
+                        nt_cfg.pop("thinkingConfig", None)
+                        model_payload = dict(model_payload, generationConfig=nt_cfg)
+                        resp = http_post(url, headers=req_headers, json=model_payload, timeout=22.0)
 
-                if resp.status_code == 200:
-                    resp.encoding = "utf-8"
-                    ok, raw_text = self._extract_text(resp.json())
-                    if not ok:
-                        continue
+                    # Retry single-turn if multi-turn caused 400
+                    if resp.status_code == 400 and len(contents) > 1:
+                        single_payload = dict(model_payload)
+                        single_payload["contents"] = [{"role": "user", "parts": current_user_parts}]
+                        resp = http_post(url, headers=req_headers, json=single_payload, timeout=22.0)
 
-                    parsed = self._parse_voice_live_json(raw_text)
-                    allow_th = (parsed.get("language") == "th")
-                    reply_text = clean_unwanted_thai(parsed["reply_text"], allow_thai=allow_th)
-                    try:
-                        from voice_service import clean_text_for_tts
-                        # Clean Markdown/Emoji from reply_text while preserving natural spoken punctuation
-                        reply_text = clean_text_for_tts(reply_text)
-                    except Exception:
-                        pass
-                    parsed["reply_text"] = reply_text
+                    if resp.status_code == 200:
+                        resp.encoding = "utf-8"
+                        ok, raw_text = self._extract_text(resp.json())
+                        if not ok:
+                            break
 
-                    if chat_id is not None and reply_text:
-                        user_label = f"[សារសំឡេង ({parsed['speaker_gender']}/{parsed['language']})]"
-                        self._record_turn_nonblocking(chat_id, user_label, reply_text)
-                    return True, parsed
+                        parsed = self._parse_voice_live_json(raw_text)
+                        allow_th = (parsed.get("language") == "th")
+                        reply_text = clean_unwanted_thai(parsed["reply_text"], allow_thai=allow_th)
+                        try:
+                            from voice_service import clean_text_for_tts
+                            # Clean Markdown/Emoji from reply_text while preserving natural spoken punctuation
+                            reply_text = clean_text_for_tts(reply_text)
+                        except Exception:
+                            pass
+                        parsed["reply_text"] = reply_text
 
-                if resp.status_code in (429, 503):
-                    mark_key_cooldown(active_key)
+                        if chat_id is not None and reply_text:
+                            user_label = f"[សារសំឡេង ({parsed['speaker_gender']}/{parsed['language']})]"
+                            self._record_turn_nonblocking(chat_id, user_label, reply_text)
+                        return True, parsed
 
-                if resp.status_code in (404, 429, 503):
-                    last_error = f"{model_name}: {resp.status_code}"
-                    continue
+                    if resp.status_code in (401, 403, 429, 503):
+                        report_key_error(cur_key, resp.status_code, resp.text)
+                        last_error = f"{model_name}: {resp.status_code}"
+                        if cur_key != ordered_keys[-1]:
+                            continue
 
-                last_error = f"{model_name} ({resp.status_code}): {resp.text[:150]}"
-            except requests.exceptions.Timeout:
-                last_error = f"{model_name} timed out"
-                continue
-            except Exception as e:
-                last_error = str(e)
-                continue
+                    if resp.status_code in (404, 429, 503):
+                        last_error = f"{model_name}: {resp.status_code}"
+                        break
+
+                    last_error = f"{model_name} ({resp.status_code}): {resp.text[:150]}"
+                    break
+                except requests.exceptions.Timeout:
+                    last_error = f"{model_name} timed out"
+                    break
+                except Exception as e:
+                    last_error = str(e)
+                    break
 
         return False, {"error": f"⚠️ Gemini Live Voice កំពុងមានបញ្ហាឆ្លើយតប: {last_error}"}
 

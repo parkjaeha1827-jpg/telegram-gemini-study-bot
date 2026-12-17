@@ -3505,6 +3505,21 @@ class TelegramBot:
             if lower_cmd.startswith("/mp3"):
                 self._handle_mp3_command(chat_id, message_id, raw_text=text)
                 return
+            if lower_cmd == "/keystatus" or lower_cmd.startswith("/keystatus@"):
+                try:
+                    import gemini_key_manager as _gkm
+                    self.send_message(
+                        chat_id,
+                        _gkm.get_masked_key_status(),
+                        reply_to_message_id=message_id,
+                    )
+                except Exception as e:
+                    self.send_message(
+                        chat_id,
+                        f"⚠️ មិនអាចពិនិត្យស្ថានភាព API Keys បានទេ៖ {e}",
+                        reply_to_message_id=message_id,
+                    )
+                return
             if lower_cmd == "/vpn" or lower_cmd.startswith("/vpn@"):
                 try:
                     import vpn_registrar as _vpn_mod
@@ -4301,6 +4316,21 @@ class TelegramBot:
                 f"📔 <b>កំណត់ត្រាវិវត្តន៍ប្រចាំថ្ងៃ:</b>\n{html.escape(notes)}"
             )
             self.send_message(chat_id, persona_msg, reply_to_message_id=message_id, parse_mode="HTML")
+
+        elif cmd == "/keystatus" or cmd.startswith("/keystatus@"):
+            try:
+                import gemini_key_manager as _gkm
+                self.send_message(
+                    chat_id,
+                    _gkm.get_masked_key_status(),
+                    reply_to_message_id=message_id,
+                )
+            except Exception as e:
+                self.send_message(
+                    chat_id,
+                    f"⚠️ មិនអាចពិនិត្យស្ថានភាព API Keys បានទេ៖ {e}",
+                    reply_to_message_id=message_id,
+                )
 
         elif cmd == "/vpn" or cmd.startswith("/vpn@"):
             try:

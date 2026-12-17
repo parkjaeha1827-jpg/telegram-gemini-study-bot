@@ -356,6 +356,14 @@ def _collect_gemini_keys(solver: Optional[Any] = None) -> List[str]:
             _add(str(solver.api_key))
 
     try:
+        import gemini_key_manager as _gkm
+        for k in _gkm.get_all_gemini_keys() or []:
+            _add(k)
+        return _gkm.filter_healthy_keys(keys, advance_rotation=True)
+    except Exception:
+        pass
+
+    try:
         from gemini_solver import get_gemini_api_keys, filter_healthy_keys
         for k in get_gemini_api_keys() or []:
             _add(k)
@@ -371,7 +379,15 @@ def _collect_gemini_keys(solver: Optional[Any] = None) -> List[str]:
     return keys
 
 
-def _mark_key_cooldown(api_key: str) -> None:
+def _mark_key_cooldown(api_key: str, status_code: Optional[int] = 429, error_text: str = "") -> None:
+    try:
+        import gemini_key_manager as _gkm
+        secs = _gkm.report_key_error(api_key, status_code=status_code, error_text=error_text)
+        if secs <= 0:
+            _gkm.mark_key_cooldown(api_key)
+        return
+    except Exception:
+        pass
     try:
         from gemini_solver import mark_key_cooldown
         mark_key_cooldown(api_key)
@@ -759,10 +775,11 @@ def solve_grammar_reconstruction(
                     break
 
                 if resp.status_code in (429, 503):
-                    _mark_key_cooldown(key)
+                    _mark_key_cooldown(key, status_code=resp.status_code, error_text=resp.text)
                     model_err = f"HTTP {resp.status_code}"
                     continue
                 if resp.status_code in (401, 403):
+                    _mark_key_cooldown(key, status_code=resp.status_code, error_text=resp.text)
                     model_err = f"HTTP {resp.status_code}"
                     continue
                 if resp.status_code == 404:
@@ -899,10 +916,11 @@ def analyze_and_reconstruct_text(
                     break
 
                 if resp.status_code in (429, 503):
-                    _mark_key_cooldown(key)
+                    _mark_key_cooldown(key, status_code=resp.status_code, error_text=resp.text)
                     model_err = f"HTTP {resp.status_code}"
                     continue
                 if resp.status_code in (401, 403):
+                    _mark_key_cooldown(key, status_code=resp.status_code, error_text=resp.text)
                     model_err = f"HTTP {resp.status_code}"
                     continue
                 if resp.status_code == 404:

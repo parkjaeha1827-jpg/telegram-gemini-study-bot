@@ -244,7 +244,15 @@ def _post_json(url: str, headers: Dict[str, str], payload: Dict[str, Any], timeo
     return requests.post(url, headers=headers, json=payload, timeout=timeout)
 
 
-def _mark_solver_key_cooldown(api_key: str) -> None:
+def _mark_solver_key_cooldown(api_key: str, status_code: Optional[int] = 429, error_text: str = "") -> None:
+    try:
+        import gemini_key_manager as _gkm
+        secs = _gkm.report_key_error(api_key, status_code=status_code, error_text=error_text)
+        if secs <= 0:
+            _gkm.mark_key_cooldown(api_key)
+        return
+    except Exception:
+        pass
     try:
         from gemini_solver import mark_key_cooldown
         mark_key_cooldown(api_key)
@@ -306,7 +314,15 @@ def _collect_gemini_api_keys(
         if val:
             _add(val)
 
-    # Apply shared 60s cooldown ordering from `gemini_solver` so healthy keys go first
+    # Apply shared Round-Robin + Cooldown ordering from `gemini_key_manager` so healthy keys go first
+    try:
+        import gemini_key_manager as _gkm
+        for k in _gkm.get_all_gemini_keys() or []:
+            _add(k)
+        return _gkm.filter_healthy_keys(keys, advance_rotation=True)
+    except Exception:
+        pass
+
     try:
         from gemini_solver import filter_healthy_keys
         return filter_healthy_keys(keys)
@@ -486,6 +502,7 @@ def call_gemini_with_fallback(
                 print(f"[VoiceReader Gemini] {model_name} (key #{k_idx + 1}) HTTP {status}: {snippet}")
 
                 if "API_KEY_INVALID" in (resp.text or "") or "API key not valid" in (resp.text or ""):
+                    _mark_solver_key_cooldown(active_key, status_code=403, error_text=resp.text or "")
                     model_last_code = "INVALID_KEY"
                     if k_idx < len(ordered_keys) - 1:
                         continue
@@ -497,7 +514,7 @@ def call_gemini_with_fallback(
                     break
 
                 if status in (429, 503):
-                    _mark_solver_key_cooldown(active_key)
+                    _mark_solver_key_cooldown(active_key, status_code=status, error_text=resp.text or "")
                     model_last_code = str(status)
                     # Rotate to next API key immediately before switching model
                     if k_idx < len(ordered_keys) - 1:
@@ -505,6 +522,7 @@ def call_gemini_with_fallback(
                     break
 
                 if status in (401, 403):
+                    _mark_solver_key_cooldown(active_key, status_code=status, error_text=resp.text or "")
                     model_last_code = str(status)
                     if k_idx < len(ordered_keys) - 1:
                         continue

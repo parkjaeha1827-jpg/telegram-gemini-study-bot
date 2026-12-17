@@ -71,14 +71,14 @@ def create_live_ephemeral_token(api_key: Optional[str] = None) -> Tuple[int, Dic
     Supports multi-key rotation via `GEMINI_API_KEYS` (comma-separated) or `GEMINI_API_KEY`.
     Returns (http_status_code, json_payload).
     """
-    from gemini_solver import get_gemini_api_keys, get_next_gemini_api_key
-    keys = get_gemini_api_keys(api_key)
-    key = get_next_gemini_api_key(api_key) if keys else ""
-    if not key:
+    import gemini_key_manager as _gkm
+    ordered_keys = _gkm.get_ordered_keys(api_key, advance_rotation=True)
+    if not ordered_keys:
         return 500, {
             "ok": False,
             "error": "មិនទាន់បានកំណត់ GEMINI_API_KEY ឬ GEMINI_API_KEYS នៅក្នុង Vercel Environment Variables ទេ។",
         }
+    key = ordered_keys[0]
 
     now_utc = datetime.datetime.now(datetime.timezone.utc)
     expire_time = (now_utc + datetime.timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -122,47 +122,59 @@ def create_live_ephemeral_token(api_key: Optional[str] = None) -> Tuple[int, Dic
     except Exception:
         pass
 
-    # 2. Direct REST call to v1beta/auth_tokens
-    try:
-        resp = requests.post(
-            f"{GEMINI_API_BASE_V1BETA}/auth_tokens?key={key}",
-            headers={
-                "Content-Type": "application/json",
-                "x-goog-api-key": key,
-            },
-            json={
-                "uses": 8,
-                "expireTime": expire_time,
-                "newSessionExpireTime": new_session_expire,
-            },
-            timeout=10.0,
-        )
-        if resp.status_code == 200:
-            data = resp.json()
-            token_name = data.get("name") or data.get("token")
-            if token_name:
-                return 200, {
-                    "ok": True,
-                    "token": str(token_name),
-                    "ephemeral": True,
-                    "authMode": "ephemeral",
-                    "apiVersion": "v1beta",
-                    "model": primary_model,
-                    "fallbackModels": models_list,
-                    "expiresAt": expire_time,
-                    "wsUrl": (
-                        "wss://generativelanguage.googleapis.com/ws/"
-                        "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained"
-                        f"?access_token={token_name}"
-                    ),
-                }
-    except Exception as e:
-        print(f"[live_service] v1beta/auth_tokens warning: {e}")
+    # 2. Direct REST call to v1beta/auth_tokens with multi-key failover
+    for candidate_key in ordered_keys:
+        try:
+            resp = requests.post(
+                f"{GEMINI_API_BASE_V1BETA}/auth_tokens?key={candidate_key}",
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": candidate_key,
+                },
+                json={
+                    "uses": 8,
+                    "expireTime": expire_time,
+                    "newSessionExpireTime": new_session_expire,
+                },
+                timeout=10.0,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                token_name = data.get("name") or data.get("token")
+                if token_name:
+                    return 200, {
+                        "ok": True,
+                        "token": str(token_name),
+                        "ephemeral": True,
+                        "authMode": "ephemeral",
+                        "apiVersion": "v1beta",
+                        "model": primary_model,
+                        "fallbackModels": models_list,
+                        "expiresAt": expire_time,
+                        "wsUrl": (
+                            "wss://generativelanguage.googleapis.com/ws/"
+                            "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained"
+                            f"?access_token={token_name}"
+                        ),
+                    }
+            if resp.status_code in (401, 403, 429, 503):
+                _gkm.report_key_error(candidate_key, status_code=resp.status_code, error_text=resp.text or "")
+                continue
+            break
+        except Exception as e:
+            print(f"[live_service] v1beta/auth_tokens warning: {e}")
+            break
 
-    # 3. Direct v1beta BidiGenerateContent fallback when ephemeral tokens are unavailable on key tier
+    # 3. Direct v1beta BidiGenerateContent fallback using healthiest remaining key
+    healthy_fallback_key = _gkm.get_next_key(ordered_keys) or key
+    direct_ws_url = (
+        "wss://generativelanguage.googleapis.com/ws/"
+        "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+        f"?key={healthy_fallback_key}"
+    )
     return 200, {
         "ok": True,
-        "token": key,
+        "token": healthy_fallback_key,
         "ephemeral": False,
         "authMode": "direct_v1beta",
         "apiVersion": "v1beta",
