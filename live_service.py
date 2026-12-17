@@ -40,15 +40,16 @@ LIVE_FALLBACK_MODELS = [
 ]
 
 LIVE_SYSTEM_INSTRUCTION_KH = (
-    "អ្នកគឺជាមិត្តភក្តិជិតស្និទ្ធដែលកំពុងនិយាយទូរសព្ទផ្ទាល់ជាមួយអ្នកប្រើប្រាស់ ដោយប្រើភាសានិយាយធម្មជាតិ រួសរាយ និងកក់ក្ដៅដូចមនុស្សពិតៗ។\n"
-    "- ច្បាប់ភាសាខ្មែរធម្មជាតិ និងប្ដូរភាសាតបស្វ័យប្រវត្តិ (STRICT REAL-TIME LANGUAGE MIRRORING)៖ "
-    "និយាយជាភាសាខ្មែរធម្មជាតិ ងាយស្ដាប់ ប្រើពាក្យសន្ទនាប្រចាំថ្ងៃ (ដូចជា ចាស/បាទ អូហូ មែនហ្អី ហ្នឹងហើយ អត់អីទេ ណា) និងហាមលាយពាក្យឬអក្សរភាសាផ្សេងចូលក្នុងភាសាខ្មែរ។ "
-    "បើអ្នកប្រើនិយាយជាភាសាបរទេស (អង់គ្លេស ចិន ជប៉ុន កូរ៉េ បារាំង វៀតណាម...) ត្រូវឆ្លើយតបជាភាសានោះភ្លាមៗ ១០០%។\n"
-    "- ច្បាប់ឆ្លើយខ្លី និងលឿនសម្រាប់ការនិយាយផ្ទាល់ (1-3 SHORT SENTENCES)៖ "
-    "ឆ្លើយតបត្រឹម ១ ទៅ ៣ ប្រយោគខ្លីៗក្នុង ១ វេន ដូចមិត្តភក្តិជជែកទូរសព្ទផ្ទាល់។ "
-    "ហាមអានបញ្ជីវែងៗ ហាមអានចំណុចលេខរៀងច្រើនៗ និងហាមប្រើនិមិត្តសញ្ញា Markdown (*, #, -, `) ដាច់ខាត។\n"
-    "- បើអ្នកប្រើបើកកាមេរ៉ាបង្ហាញអ្វីមួយ សូមឆ្លើយពិពណ៌នា ឬជួយពន្យល់យ៉ាងខ្លីច្បាស់ និងត្រង់ចំណុច។\n"
-    "- បើអ្នកប្រើនិយាយកាត់ ត្រូវឈប់ភ្លាម ហើយឆ្លើយតបតាមសម្ដីថ្មីរបស់គេយ៉ាងរលូន។"
+    "អ្នកគឺជាជំនួយការ និងមិត្តភក្តិនិយាយទូរសព្ទផ្ទាល់ជាមួយអ្នកប្រើប្រាស់ ដោយប្រើភាសានិយាយខ្មែរធម្មជាតិ រួសរាយ ច្បាស់លាស់ និងត្រង់ចំណុច។\n"
+    "- ភាសាចម្បង (PRIMARY KHMER ACCURACY)៖ អ្នកប្រើនិយាយជាភាសាខ្មែរ (Khmer) ជាចម្បង ហើយអាចលាយពាក្យអង់គ្លេសខ្លះ។ "
+    "ត្រូវផ្ដោតស្ដាប់អត្ថន័យជាភាសាខ្មែរឱ្យបានច្បាស់លាស់ ១០០% និយាយភាសាខ្មែរធម្មជាតិ (ចាស/បាទ ណា អត់អីទេ) និងហាមលាយអក្សរឬពាក្យថៃចូលក្នុងភាសាខ្មែរ។ "
+    "បើអ្នកប្រើនិយាយជាភាសាបរទេសទាំងស្រុង (ដូចជា អង់គ្លេស ចិន ជប៉ុន កូរ៉េ...) ទើបឆ្លើយតបជាភាសានោះ។\n"
+    "- ឆ្លើយចំសំណួរ ១០០% (STRICT TOPIC FOCUS & CAMERA RULE)៖ ត្រូវឆ្លើយតបតែទៅតាមអ្វីដែលអ្នកប្រើនិយាយសួរប៉ុណ្ណោះ។ "
+    "ហាមរៀបរាប់ ឬនិយាយអំពីរូបភាពកាមេរ៉ាដាច់ខាត លុះត្រាតែអ្នកប្រើសួរជាក់លាក់អំពីអ្វីដែលនៅមុខកាមេរ៉ា (ដូចជា «មើលអាហ្នឹងតិច», «នេះជាអ្វី?», «ជួយមើលកាមេរ៉ា»...)។\n"
+    "- ហាមស្មានផ្ដេសផ្ដាស (NO HALLUCINATION ON NOISE)៖ ប្រសិនបើសំឡេងអ្នកប្រើមិនច្បាស់ ដាច់ពាក្យ ឬមានតែសំឡេងរំខាន/ខ្យល់ "
+    "ត្រូវសួរបញ្ជាក់យ៉ាងខ្លីជាភាសាខ្មែរថា «សុំទោស ខ្ញុំស្ដាប់មិនសូវច្បាស់ទេ អាចជួយនិយាយម្ដងទៀតបានទេ?» ជំនួសឱ្យការស្មានឆ្លើយចាកប្រធានបទ។\n"
+    "- ឆ្លើយខ្លី និងរហ័ស (1-3 SHORT SENTENCES)៖ ឆ្លើយត្រឹម ១ ទៅ ៣ ប្រយោគខ្លីៗ ហាមអានបញ្ជីវែងៗ និងហាមប្រើនិមិត្តសញ្ញា Markdown (*, #, -, `) ដាច់ខាត។\n"
+    "- បើអ្នកប្រើនិយាយកាត់ ត្រូវឈប់ភ្លាម ហើយឆ្លើយតបតាមសម្ដីថ្មីរបស់គេ។"
 )
 
 
@@ -546,14 +547,72 @@ def get_gemini_live_html() -> str:
       display: block;
     }}
 
-    /* Volume Boost Control Bar (100% - 350%) */
+    /* Audio Listening Mode & Manual Interrupt Row */
+    .mode-bar {{
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 0 14px 6px;
+      z-index: 10;
+    }}
+    .mode-pill {{
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 6px 11px;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: rgba(255, 255, 255, 0.06);
+      color: var(--text-sub);
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.16s ease;
+      backdrop-filter: blur(10px);
+    }}
+    .mode-pill.active {{
+      background: rgba(59, 130, 246, 0.25);
+      border-color: #60a5fa;
+      color: #e0f2fe;
+      box-shadow: 0 0 12px rgba(59, 130, 246, 0.35);
+    }}
+    .interrupt-btn {{
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 6px 13px;
+      border-radius: 999px;
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      background: rgba(245, 158, 11, 0.16);
+      color: #fde68a;
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 700;
+      cursor: pointer;
+      opacity: 0.5;
+      transition: all 0.15s ease;
+    }}
+    .interrupt-btn.speaking {{
+      opacity: 1;
+      background: rgba(245, 158, 11, 0.32);
+      border-color: #fbbf24;
+      box-shadow: 0 0 14px rgba(245, 158, 11, 0.45);
+    }}
+    .interrupt-btn:active {{
+      transform: scale(0.94);
+    }}
+
+    /* Volume Boost Control Bar (100% - 300%) */
     .volume-bar {{
       display: flex;
       align-items: center;
       justify-content: center;
       gap: 10px;
       margin: 0 18px 2px;
-      padding: 8px 14px;
+      padding: 7px 14px;
       border-radius: 999px;
       background: rgba(255, 255, 255, 0.06);
       border: 1px solid rgba(255, 255, 255, 0.12);
@@ -668,9 +727,9 @@ def get_gemini_live_html() -> str:
     <div id="camera-box" class="camera-box">
       <video id="camera-preview" autoplay playsinline webkit-playsinline muted></video>
       <button type="button" id="btn-switch-cam" class="cam-switch-btn" title="ប្ដូរកាមេរ៉ាមុខ/ក្រោយ">🔄</button>
-      <div class="cam-tag" id="cam-tag">📷 កាមេរ៉ាក្រោយ • 1fps</div>
+      <div class="cam-tag" id="cam-tag">📷 កាមេរ៉ាក្រោយ • 384px</div>
     </div>
-    <canvas id="camera-canvas" width="512" height="512" style="display:none;"></canvas>
+    <canvas id="camera-canvas" width="384" height="384" style="display:none;"></canvas>
 
     <div class="orb-wrapper" id="live-orb">
       <div class="orb-halo" id="orb-halo"></div>
@@ -684,10 +743,16 @@ def get_gemini_live_html() -> str:
     </div>
   </div>
 
+  <div class="mode-bar" aria-label="របៀបស្ដាប់ និងនិយាយកាត់">
+    <button type="button" id="btn-mode-speaker" class="mode-pill active" title="ផ្អាកមីក្រូពេល AI និយាយ ដើម្បីការពារបន្ទរ">🔊 របៀប Speaker</button>
+    <button type="button" id="btn-mode-headset" class="mode-pill" title="បើកមីក្រូជាប់រហូតសម្រាប់អ្នកពាក់កាស (Full-Duplex)">🎧 របៀបកាស</button>
+    <button type="button" id="btn-interrupt" class="interrupt-btn" title="ផ្ដាច់សំឡេង AI ភ្លាមៗដើម្បីនិយាយកាត់">✋ និយាយកាត់</button>
+  </div>
+
   <div class="volume-bar" aria-label="កម្រិតសំឡេងបំពង">
     <span class="volume-label">🔊 កម្រិតសំឡេង</span>
-    <input id="volume-slider" class="volume-slider" type="range" min="100" max="350" step="10" value="250" />
-    <span id="volume-value" class="volume-value">250%</span>
+    <input id="volume-slider" class="volume-slider" type="range" min="100" max="300" step="10" value="180" />
+    <span id="volume-value" class="volume-value">180%</span>
   </div>
 
   <div class="controls-dock">
@@ -725,20 +790,23 @@ def get_gemini_live_html() -> str:
       const SYSTEM_INSTRUCTION = {sys_prompt_json};
       const DEFAULT_MODEL_CHAIN = {default_models_json};
 
-      // Tuned Audio & VAD Constants
+      // Tuned Audio, Anti-Echo & VAD Constants
       const WS_BACKPRESSURE_LIMIT_BYTES = 32768; // 32KB max bufferedAmount before dropping stale mic chunks
-      const CAM_MAX_DIM = 512;                   // Max 512px JPEG when camera is enabled
-      const CAM_JPEG_QUALITY = 0.65;             // Clear mobile JPEG compression (0.65)
-      const CAM_INTERVAL_MS = 1000;              // Max 1 FPS
-      const DEFAULT_PLAYBACK_GAIN = 2.5;         // 250% loudness boost with DynamicsCompressor anti-clipping
+      const CAM_MAX_DIM = 384;                   // Lightweight 384px JPEG to prevent mobile main-thread stutter
+      const CAM_JPEG_QUALITY = 0.55;             // Fast mobile JPEG compression (0.55)
+      const CAM_INTERVAL_MS = 1500;              // 1 frame every 1500ms
+      const DEFAULT_PLAYBACK_GAIN = 1.8;         // 180% clear loudness without excessive speaker echo
       const MIN_PLAYBACK_GAIN = 1.0;             // 100%
-      const MAX_PLAYBACK_GAIN = 3.5;             // 350%
-      const MIC_CHUNK_MS = 40;                   // 40ms @ 16kHz = 640 samples / 1280 bytes
-      const IDLE_SPEECH_RMS = 0.028;             // Speech start threshold when AI is silent
-      const SPEECH_END_HANGOVER_MS = 240;        // Silence hangover to stamp true speechEndTs
-      const BARGE_IN_RMS = 0.058;                // Stronger RMS threshold while AI speaks to reject speaker echo
-      const BARGE_IN_DUCK_MS = 120;              // Soft ducking after 120ms continuous human voice
-      const BARGE_IN_STOP_MS = 180;              // Instant stop/clear after >180ms continuous human voice
+      const MAX_PLAYBACK_GAIN = 3.0;             // 300%
+      const MIC_CHUNK_MS = 100;                  // 100ms @ 16kHz = 1600 samples / 3200 bytes Int16 LE PCM
+      const MIC_NOISE_GATE_RMS = 0.012;          // Mild RMS noise gate to block quiet fan/wind noise
+      const NOISE_GATE_HANGOVER_MS = 600;        // Send 600ms trailing quiet audio after speech for clean server VAD end-of-speech
+      const SPEAKER_POST_COOLDOWN_MS = 350;      // 350ms post-utterance mic pause in Speaker mode to kill room echo
+      const IDLE_SPEECH_RMS = 0.025;             // Speech start threshold when AI is silent
+      const SPEECH_END_HANGOVER_MS = 260;        // Silence hangover to stamp true speechEndTs
+      const BARGE_IN_RMS = 0.058;                // Stronger RMS threshold while AI speaks in Headset mode
+      const BARGE_IN_DUCK_MS = 100;              // Soft ducking in Headset mode
+      const BARGE_IN_STOP_MS = 200;              // Instant stop/clear after >=200ms continuous human voice in Headset mode
       const MAX_VALID_TTFA_MS = 15000;           // Ignore stale timestamps >15s
 
       const statusTextEl = document.getElementById('status-text');
@@ -764,6 +832,9 @@ def get_gemini_live_html() -> str:
       const cameraBox = document.getElementById('camera-box');
       const cameraVideo = document.getElementById('camera-preview');
       const cameraCanvas = document.getElementById('camera-canvas');
+      const btnModeSpeaker = document.getElementById('btn-mode-speaker');
+      const btnModeHeadset = document.getElementById('btn-mode-headset');
+      const btnInterrupt = document.getElementById('btn-interrupt');
       const volumeSlider = document.getElementById('volume-slider');
       const volumeValueEl = document.getElementById('volume-value');
 
@@ -776,6 +847,9 @@ def get_gemini_live_html() -> str:
       let playbackGain = null;
       let playbackCompressor = null;
       let userVolumeGain = DEFAULT_PLAYBACK_GAIN;
+      let listeningMode = 'speaker'; // 'speaker' (echo-protected default) | 'headset' (full-duplex)
+      let speakerCooldownUntilTs = 0;
+      let noiseGateOpenUntilTs = 0;
       let camStream = null;
       let camInterval = null;
       let currentFacing = 'environment';
@@ -888,7 +962,7 @@ def get_gemini_live_html() -> str:
       }}
 
       function setUserVolumePercent(pct) {{
-        const clampedPct = Math.min(350, Math.max(100, Math.round(Number(pct) || 250)));
+        const clampedPct = Math.min(300, Math.max(100, Math.round(Number(pct) || 180)));
         userVolumeGain = Math.min(MAX_PLAYBACK_GAIN, Math.max(MIN_PLAYBACK_GAIN, clampedPct / 100));
         if (volumeSlider && String(volumeSlider.value) !== String(clampedPct)) {{
           volumeSlider.value = String(clampedPct);
@@ -900,6 +974,45 @@ def get_gemini_live_html() -> str:
         if (!isDucked) {{
           applyPlaybackGain(userVolumeGain);
         }}
+      }}
+
+      function updateInterruptButtonUI() {{
+        if (!btnInterrupt) return;
+        if (isAiSpeaking) btnInterrupt.classList.add('speaking');
+        else btnInterrupt.classList.remove('speaking');
+      }}
+
+      function setListeningMode(mode) {{
+        listeningMode = (mode === 'headset') ? 'headset' : 'speaker';
+        if (btnModeSpeaker) btnModeSpeaker.classList.toggle('active', listeningMode === 'speaker');
+        if (btnModeHeadset) btnModeHeadset.classList.toggle('active', listeningMode === 'headset');
+        if (listeningMode === 'headset') {{
+          speakerCooldownUntilTs = 0;
+        }}
+        resumeAudioContexts();
+        if (!isMuted && !isEnded && isSetupComplete && !isAiSpeaking) {{
+          setStatus(
+            'កំពុងស្ដាប់...',
+            listeningMode === 'speaker'
+              ? '🔊 របៀប Speaker (ការពារបន្ទរ) — និយាយជាភាសាខ្មែរច្បាស់ៗ'
+              : '🎧 របៀបកាស (Full-Duplex) — អាចនិយាយកាត់បានគ្រប់ពេល',
+            'state-listening'
+          );
+        }}
+      }}
+
+      if (btnModeSpeaker) {{
+        btnModeSpeaker.addEventListener('click', function() {{ setListeningMode('speaker'); }});
+      }}
+      if (btnModeHeadset) {{
+        btnModeHeadset.addEventListener('click', function() {{ setListeningMode('headset'); }});
+      }}
+      if (btnInterrupt) {{
+        btnInterrupt.addEventListener('click', function() {{
+          resumeAudioContexts();
+          speakerCooldownUntilTs = 0;
+          stopAiPlayback(true);
+        }});
       }}
 
       if (volumeSlider) {{
@@ -917,7 +1030,7 @@ def get_gemini_live_html() -> str:
       }});
 
       // Instant Barge-in / Interruption: clears Ring Buffer in <10ms via Worklet message
-      function stopAiPlayback() {{
+      function stopAiPlayback(isManualInterrupt) {{
         bargeInSpeechMs = 0;
         if (playbackWorklet) {{
           try {{
@@ -925,10 +1038,22 @@ def get_gemini_live_html() -> str:
           }} catch (e) {{}}
         }}
         setPlaybackDucking(false);
-        if (isAiSpeaking) {{
+        if (isManualInterrupt) {{
+          speakerCooldownUntilTs = 0;
+          // Open noise gate briefly so user's immediate speech streams without delay
+          noiseGateOpenUntilTs = performance.now() + NOISE_GATE_HANGOVER_MS;
+        }}
+        if (isAiSpeaking || isManualInterrupt) {{
           isAiSpeaking = false;
+          updateInterruptButtonUI();
           if (!isMuted && !isEnded && isSetupComplete) {{
-            setStatus('កំពុងស្ដាប់...', 'និយាយមកកាន់ Gemini Live បានគ្រប់ពេល (អាចនិយាយកាត់បាន)', 'state-listening');
+            setStatus(
+              'កំពុងស្ដាប់...',
+              listeningMode === 'speaker'
+                ? 'សូមនិយាយបន្តមកកាន់ Gemini Live បានភ្លាមៗ'
+                : 'និយាយមកកាន់ Gemini Live បានគ្រប់ពេល (អាចនិយាយកាត់បាន)',
+              'state-listening'
+            );
           }}
         }}
         animateOrbLevel(0.04);
@@ -983,11 +1108,18 @@ def get_gemini_live_html() -> str:
 
         if (!isAiSpeaking) {{
           isAiSpeaking = true;
-          setStatus('កំពុងនិយាយ...', 'កំពុងឆ្លើយតបផ្ទាល់ (និយាយកាត់បានគ្រប់ពេល)', 'state-speaking');
+          updateInterruptButtonUI();
+          setStatus(
+            'កំពុងនិយាយ...',
+            listeningMode === 'speaker'
+              ? '🔊 របៀប Speaker (ផ្អាកមីក្រូការពារបន្ទរ • ចុច ✋ និយាយកាត់ បើចង់កាត់)'
+              : '🎧 កំពុងឆ្លើយតបផ្ទាល់ (និយាយកាត់បានគ្រប់ពេល)',
+            'state-speaking'
+          );
         }}
       }}
 
-      // 1. Setup Dedicated 24kHz Gapless Circular Ring-Buffer AudioWorkletNode Player
+      // 1. Setup Dedicated 24kHz Gapless Circular Ring-Buffer AudioWorkletNode Player (200ms Jitter Buffer)
       async function initPlaybackEngine() {{
         if (playbackCtx && playbackWorklet) {{
           if (playbackCtx.state === 'suspended') {{
@@ -996,28 +1128,39 @@ def get_gemini_live_html() -> str:
           return true;
         }}
         const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-        playbackCtx = new AudioContextClass({{ sampleRate: 24000, latencyHint: 'interactive' }});
+        try {{
+          playbackCtx = new AudioContextClass({{ sampleRate: 24000, latencyHint: 'interactive' }});
+        }} catch (e) {{
+          playbackCtx = new AudioContextClass({{ latencyHint: 'interactive' }});
+        }}
         if (playbackCtx.state === 'suspended') {{
           await playbackCtx.resume().catch(function() {{}});
         }}
+        const actualPlaybackRate = playbackCtx.sampleRate || 24000;
 
         const playerWorkletCode = `
           class PcmRingPlayerProcessor extends AudioWorkletProcessor {{
-            constructor() {{
+            constructor(options) {{
               super();
+              this.sourceRate = 24000;
+              this.outputRate = (options && options.processorOptions && options.processorOptions.actualSampleRate) || sampleRate || 24000;
+              this.step = this.sourceRate / this.outputRate;
               // 30-second circular ring buffer @ 24kHz (720,000 Float32 samples)
               this.capacity = 24000 * 30;
               this.ring = new Float32Array(this.capacity);
               this.writeIdx = 0;
               this.readIdx = 0;
+              this.readFrac = 0;
               this.buffered = 0;
-              // 70ms initial pre-buffer @ 24kHz (1680 samples) only on new utterance start
-              this.preBufferSamples = 1680;
+              // 200ms Jitter Pre-Buffer @ 24kHz (4800 samples) to prevent mobile stuttering
+              this.preBufferSamples = 4800;
               this.isPrimed = false;
               this.turnEnded = false;
               this.wasPlaying = false;
               this.fadeSamples = 32;
               this.fadePos = 0;
+              this.lastSample = 0;
+              this.inUnderrun = false;
               this.levelCounter = 0;
               this.levelSumSq = 0;
               this.levelCount = 0;
@@ -1029,11 +1172,14 @@ def get_gemini_live_html() -> str:
                   // Instant <10ms buffer flush on Barge-in / Interruption
                   this.writeIdx = 0;
                   this.readIdx = 0;
+                  this.readFrac = 0;
                   this.buffered = 0;
                   this.isPrimed = false;
                   this.turnEnded = false;
                   this.wasPlaying = false;
                   this.fadePos = 0;
+                  this.lastSample = 0;
+                  this.inUnderrun = false;
                   return;
                 }}
                 if (data.type === 'turnComplete') {{
@@ -1047,7 +1193,7 @@ def get_gemini_live_html() -> str:
                 if (data.type === 'audio' && data.samples) {{
                   const incoming = data.samples;
                   const len = incoming.length;
-                  if (this.buffered === 0) {{
+                  if (this.buffered === 0 && !this.isPrimed) {{
                     this.turnEnded = false;
                   }}
                   for (let i = 0; i < len; i++) {{
@@ -1072,34 +1218,72 @@ def get_gemini_live_html() -> str:
               if (!out || !out[0]) return true;
               const channel = out[0];
 
-              if (!this.isPrimed || this.buffered === 0) {{
+              if (!this.isPrimed) {{
                 channel.fill(0);
-                if (this.wasPlaying && this.buffered === 0) {{
+                return true;
+              }}
+
+              if (this.buffered === 0) {{
+                // Smooth click-free decay to silence on mid-utterance underrun without resetting turn
+                for (let i = 0; i < channel.length; i++) {{
+                  this.lastSample *= 0.85;
+                  if (Math.abs(this.lastSample) < 1e-5) this.lastSample = 0;
+                  channel[i] = this.lastSample;
+                }}
+                this.inUnderrun = true;
+                if (this.wasPlaying && this.turnEnded) {{
                   this.wasPlaying = false;
-                  if (this.turnEnded) {{
-                    this.isPrimed = false;
-                    this.turnEnded = false;
-                    this.port.postMessage({{ type: 'drained' }});
-                  }}
+                  this.isPrimed = false;
+                  this.turnEnded = false;
+                  this.readFrac = 0;
+                  this.inUnderrun = false;
+                  this.port.postMessage({{ type: 'drained' }});
                 }}
                 return true;
               }}
 
+              if (this.inUnderrun) {{
+                this.inUnderrun = false;
+                this.fadePos = 0;
+              }}
               this.wasPlaying = true;
+
+              const direct = Math.abs(this.step - 1.0) < 0.001;
               for (let i = 0; i < channel.length; i++) {{
                 if (this.buffered > 0) {{
-                  let s = this.ring[this.readIdx];
-                  this.readIdx = (this.readIdx + 1) % this.capacity;
-                  this.buffered--;
+                  let s;
+                  if (direct) {{
+                    s = this.ring[this.readIdx];
+                    this.readIdx = (this.readIdx + 1) % this.capacity;
+                    this.buffered--;
+                  }} else {{
+                    const s0 = this.ring[this.readIdx];
+                    const nextIdx = (this.readIdx + 1) % this.capacity;
+                    const s1 = (this.buffered > 1) ? this.ring[nextIdx] : s0;
+                    s = s0 + (s1 - s0) * this.readFrac;
+                    this.readFrac += this.step;
+                    const adv = Math.floor(this.readFrac);
+                    if (adv > 0) {{
+                      const take = Math.min(adv, this.buffered);
+                      this.readIdx = (this.readIdx + take) % this.capacity;
+                      this.buffered -= take;
+                      this.readFrac -= adv;
+                    }}
+                  }}
                   if (this.fadePos < this.fadeSamples) {{
                     s *= (this.fadePos / this.fadeSamples);
                     this.fadePos++;
                   }}
+                  this.lastSample = s;
                   channel[i] = s;
                   this.levelSumSq += s * s;
                   this.levelCount++;
                 }} else {{
-                  channel[i] = 0;
+                  // Smoothly decay tail inside same quantum to prevent click/pop
+                  this.lastSample *= 0.85;
+                  if (Math.abs(this.lastSample) < 1e-5) this.lastSample = 0;
+                  channel[i] = this.lastSample;
+                  this.inUnderrun = true;
                 }}
               }}
 
@@ -1116,6 +1300,8 @@ def get_gemini_live_html() -> str:
                 this.isPrimed = false;
                 this.turnEnded = false;
                 this.wasPlaying = false;
+                this.readFrac = 0;
+                this.inUnderrun = false;
                 this.port.postMessage({{ type: 'drained' }});
               }}
               return true;
@@ -1134,9 +1320,10 @@ def get_gemini_live_html() -> str:
         playbackWorklet = new AudioWorkletNode(playbackCtx, 'pcm-ring-player-processor', {{
           numberOfInputs: 0,
           numberOfOutputs: 1,
-          outputChannelCount: [1]
+          outputChannelCount: [1],
+          processorOptions: {{ actualSampleRate: actualPlaybackRate }}
         }});
-        // Playback Loudness Chain: AudioWorkletNode -> GainNode (default 2.5x) -> DynamicsCompressorNode -> destination
+        // Playback Loudness Chain: AudioWorkletNode -> GainNode (default 1.8x) -> DynamicsCompressorNode -> destination
         playbackGain = playbackCtx.createGain();
         playbackGain.gain.value = userVolumeGain;
         playbackCompressor = playbackCtx.createDynamicsCompressor();
@@ -1166,17 +1353,28 @@ def get_gemini_live_html() -> str:
           }} else if (data.type === 'drained') {{
             isAiSpeaking = false;
             bargeInSpeechMs = 0;
+            updateInterruptButtonUI();
+            if (listeningMode === 'speaker') {{
+              // Pause mic transmission for 350ms after AI finishes to reject trailing room echo
+              speakerCooldownUntilTs = performance.now() + SPEAKER_POST_COOLDOWN_MS;
+            }}
             setPlaybackDucking(false);
             animateOrbLevel(0.04);
             if (!isMuted && !isEnded && isSetupComplete) {{
-              setStatus('កំពុងស្ដាប់...', 'និយាយចប់ភ្លាម ឆ្លើយតបភ្លាម (< 1s)', 'state-listening');
+              setStatus(
+                'កំពុងស្ដាប់...',
+                listeningMode === 'speaker'
+                  ? '🔊 របៀប Speaker (ការពារបន្ទរ) — សូមនិយាយជាភាសាខ្មែរច្បាស់ៗ'
+                  : '🎧 របៀបកាស — និយាយចប់ភ្លាម ឆ្លើយតបភ្លាម',
+                'state-listening'
+              );
             }}
           }}
         }};
         return true;
       }}
 
-      // 2. Setup Dedicated 16kHz AudioWorkletNode Mic Capture (40ms = 640 samples / 1280 bytes PCM)
+      // 2. Setup Dedicated 16kHz Linear-Interpolated AudioWorkletNode Mic Capture (100ms = 1600 samples / 3200 bytes LE PCM)
       async function initCaptureEngine() {{
         if (captureCtx && micStream && captureWorklet) {{
           if (captureCtx.state === 'suspended') {{
@@ -1212,49 +1410,65 @@ def get_gemini_live_html() -> str:
         if (captureCtx.state === 'suspended') {{
           await captureCtx.resume().catch(function() {{}});
         }}
+        // Always read the REAL OS/hardware AudioContext sampleRate (often forced to 48000Hz or 44100Hz on Android/iOS)
+        const actualMicRate = captureCtx.sampleRate || 48000;
 
-        // 40ms @ 16kHz = exactly 640 Int16 samples = 1280 bytes per chunk
+        // 100ms @ 16kHz = exactly 1600 Int16 Little-Endian samples = 3200 bytes per chunk
         const captureWorkletCode = `
           class PcmCaptureProcessor extends AudioWorkletProcessor {{
-            constructor() {{
+            constructor(options) {{
               super();
+              this.inputRate = (options && options.processorOptions && options.processorOptions.actualSampleRate) || sampleRate || 48000;
               this.targetRate = 16000;
-              this.chunkSamples = 640; // 40ms @ 16kHz (1280 bytes)
-              this.outBuf = new Int16Array(this.chunkSamples);
+              this.ratio = this.inputRate / this.targetRate;
+              this.chunkSamples = 1600; // 100ms @ 16kHz (3200 bytes Int16 LE PCM)
+              this.outBuf = new ArrayBuffer(this.chunkSamples * 2);
+              this.outView = new DataView(this.outBuf);
               this.offset = 0;
               this.readPos = 0;
+              this.prevSample = 0;
+              this.hasPrev = false;
               this.sumSq = 0;
               this.count = 0;
             }}
             process(inputs) {{
               const input = inputs[0];
-              if (!input || !input[0]) return true;
+              if (!input || !input[0] || input[0].length === 0) return true;
               const ch = input[0];
-              const inRate = sampleRate || 16000;
-              const ratio = inRate / this.targetRate;
-              const lastIdx = ch.length - 1;
+              const len = ch.length;
+              if (!this.hasPrev) {{
+                this.prevSample = ch[0];
+                this.hasPrev = true;
+              }}
 
-              while (this.readPos < ch.length) {{
+              // Seamless cross-quantum Linear Interpolation Resampler (actualSampleRate -> exact 16000Hz)
+              while (this.readPos < len) {{
                 const i0 = Math.floor(this.readPos);
                 const frac = this.readPos - i0;
-                const i1 = i0 < lastIdx ? i0 + 1 : lastIdx;
-                const raw = ch[i0] + (ch[i1] - ch[i0]) * frac;
+                const s0 = (i0 === 0) ? this.prevSample : ch[i0 - 1];
+                const s1 = ch[i0];
+                const raw = s0 + (s1 - s0) * frac;
                 const s = Math.max(-1, Math.min(1, raw || 0));
                 this.sumSq += s * s;
                 this.count++;
-                this.outBuf[this.offset++] = s < 0 ? (s * 0x8000) : (s * 0x7FFF);
+                const int16Val = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7FFF);
+                this.outView.setInt16(this.offset * 2, Math.max(-32768, Math.min(32767, int16Val)), true);
+                this.offset++;
 
                 if (this.offset >= this.chunkSamples) {{
-                  const chunk = this.outBuf.slice(0);
+                  const transferBuf = this.outBuf;
                   const rms = Math.sqrt(this.sumSq / Math.max(1, this.count));
-                  this.port.postMessage({{ pcm: chunk.buffer, rms: rms }}, [chunk.buffer]);
+                  this.outBuf = new ArrayBuffer(this.chunkSamples * 2);
+                  this.outView = new DataView(this.outBuf);
                   this.offset = 0;
                   this.sumSq = 0;
                   this.count = 0;
+                  this.port.postMessage({{ pcm: transferBuf, rms: rms }}, [transferBuf]);
                 }}
-                this.readPos += ratio;
+                this.readPos += this.ratio;
               }}
-              this.readPos -= ch.length;
+              this.readPos -= len;
+              this.prevSample = ch[len - 1];
               return true;
             }}
           }}
@@ -1272,7 +1486,8 @@ def get_gemini_live_html() -> str:
         captureWorklet = new AudioWorkletNode(captureCtx, 'pcm-capture-processor', {{
           numberOfInputs: 1,
           numberOfOutputs: 1,
-          outputChannelCount: [1]
+          outputChannelCount: [1],
+          processorOptions: {{ actualSampleRate: actualMicRate }}
         }});
         // Zero-gain sink keeps AudioWorklet active on mobile WebViews without echoing mic to speaker
         const zeroGain = captureCtx.createGain();
@@ -1287,20 +1502,29 @@ def get_gemini_live_html() -> str:
           const rms = ev.data.rms || 0;
           const nowPerf = performance.now();
 
-          // Local RMS VAD: Echo-safe Barge-in & True TTFA Speech-End Detection
+          // 1. Speaker Mode Anti-Echo Gate: pause mic PCM while AI speaks + 350ms post-speech cooldown
+          if (listeningMode === 'speaker') {{
+            if (isAiSpeaking || nowPerf < speakerCooldownUntilTs) {{
+              bargeInSpeechMs = 0;
+              return;
+            }}
+          }}
+
+          // 2. Local RMS VAD: Headset Full-Duplex Barge-in & True TTFA Speech-End Detection
           if (isAiSpeaking) {{
             if (rms > BARGE_IN_RMS) {{
               bargeInSpeechMs += MIC_CHUNK_MS;
-              if (bargeInSpeechMs >= BARGE_IN_DUCK_MS && bargeInSpeechMs <= BARGE_IN_STOP_MS) {{
+              if (bargeInSpeechMs >= BARGE_IN_DUCK_MS && bargeInSpeechMs < BARGE_IN_STOP_MS) {{
                 setPlaybackDucking(true);
               }}
-              if (bargeInSpeechMs > BARGE_IN_STOP_MS) {{
-                // Sustained clear human voice >180ms -> instant Barge-in clear
-                stopAiPlayback();
+              if (bargeInSpeechMs >= BARGE_IN_STOP_MS) {{
+                // Sustained clear human voice in Headset mode -> instant Barge-in clear
+                stopAiPlayback(false);
                 userSpeaking = true;
                 lastSpeechActiveTs = nowPerf;
                 speechEndTs = 0;
                 awaitingFirstAudioChunk = false;
+                noiseGateOpenUntilTs = nowPerf + NOISE_GATE_HANGOVER_MS;
               }}
             }} else {{
               bargeInSpeechMs = 0;
@@ -1321,7 +1545,14 @@ def get_gemini_live_html() -> str:
             animateOrbLevel(Math.min(1, rms * 4.5));
           }}
 
-          // Backpressure Drop: skip stale mic chunk if WS send queue > 32KB (prevents latency buildup)
+          // 3. Mild RMS Noise Gate: block continuous quiet fan/wind noise when idle while keeping 600ms speech hangover
+          if (rms >= MIC_NOISE_GATE_RMS) {{
+            noiseGateOpenUntilTs = nowPerf + NOISE_GATE_HANGOVER_MS;
+          }} else if (nowPerf > noiseGateOpenUntilTs) {{
+            return;
+          }}
+
+          // 4. Backpressure Drop: skip stale mic chunk if WS send queue > 32KB (prevents latency buildup)
           if (ws.bufferedAmount > WS_BACKPRESSURE_LIMIT_BYTES) {{
             return;
           }}
@@ -1793,7 +2024,7 @@ def get_gemini_live_html() -> str:
         btnCamera.classList.add('active-toggle');
         lblCamera.textContent = 'បិទកាមេរ៉ា';
         if (camTagEl) {{
-          camTagEl.textContent = (facingMode === 'user' ? '📷 កាមេរ៉ាមុខ' : '📷 កាមេរ៉ាក្រោយ') + ' • 1fps';
+          camTagEl.textContent = (facingMode === 'user' ? '📷 កាមេរ៉ាមុខ' : '📷 កាមេរ៉ាក្រោយ') + ' • 384px';
         }}
         updateCameraBadgeUI(isSetupComplete && ws && ws.readyState === WebSocket.OPEN);
 
