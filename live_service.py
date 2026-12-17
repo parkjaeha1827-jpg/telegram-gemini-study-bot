@@ -356,6 +356,26 @@ def get_gemini_live_html() -> str:
     .reconnect-pill.visible {{
       display: inline-flex;
     }}
+    .cam-stream-badge {{
+      display: none;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 11px;
+      border-radius: 999px;
+      background: rgba(14, 165, 233, 0.16);
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      color: #7dd3fc;
+      font-size: 11px;
+      font-weight: 600;
+    }}
+    .cam-stream-badge.visible {{
+      display: inline-flex;
+    }}
+    .cam-stream-badge.streaming {{
+      background: rgba(34, 197, 94, 0.16);
+      border-color: rgba(74, 222, 128, 0.5);
+      color: #86efac;
+    }}
 
     /* Center Stage & Animated Glowing Orb */
     .stage {{
@@ -427,15 +447,15 @@ def get_gemini_live_html() -> str:
       position: absolute;
       top: 10px;
       right: 16px;
-      width: 112px;
-      height: 150px;
+      width: 124px;
+      height: 166px;
       border-radius: 16px;
       overflow: hidden;
       background: #000;
-      border: 1.5px solid rgba(255, 255, 255, 0.22);
-      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+      border: 1.5px solid rgba(56, 189, 248, 0.45);
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.6);
       display: none;
-      z-index: 15;
+      z-index: 20;
     }}
     .camera-box.active {{
       display: block;
@@ -443,7 +463,33 @@ def get_gemini_live_html() -> str:
     .camera-box video {{
       width: 100%;
       height: 100%;
+      display: block;
       object-fit: cover;
+      background: #000;
+    }}
+    .camera-box video.mirrored {{
+      transform: scaleX(-1);
+    }}
+    .cam-switch-btn {{
+      position: absolute;
+      top: 6px;
+      right: 6px;
+      width: 30px;
+      height: 30px;
+      border-radius: 50%;
+      border: 1px solid rgba(255, 255, 255, 0.28);
+      background: rgba(15, 23, 42, 0.72);
+      color: #fff;
+      font-size: 14px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      z-index: 25;
+      backdrop-filter: blur(8px);
+    }}
+    .cam-switch-btn:active {{
+      transform: scale(0.9);
     }}
     .cam-tag {{
       position: absolute;
@@ -451,11 +497,14 @@ def get_gemini_live_html() -> str:
       left: 6px;
       right: 6px;
       text-align: center;
-      font-size: 10px;
-      background: rgba(0, 0, 0, 0.65);
-      color: #38bdf8;
-      padding: 2px 6px;
+      font-size: 9.5px;
+      background: rgba(0, 0, 0, 0.72);
+      color: #7dd3fc;
+      padding: 3px 6px;
       border-radius: 99px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }}
 
     /* Status Area */
@@ -497,13 +546,49 @@ def get_gemini_live_html() -> str:
       display: block;
     }}
 
+    /* Volume Boost Control Bar (100% - 350%) */
+    .volume-bar {{
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      margin: 0 18px 2px;
+      padding: 8px 14px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      backdrop-filter: blur(12px);
+      z-index: 10;
+    }}
+    .volume-label {{
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-main);
+      white-space: nowrap;
+    }}
+    .volume-slider {{
+      flex: 1;
+      max-width: 190px;
+      accent-color: var(--accent-blue);
+      cursor: pointer;
+      height: 6px;
+    }}
+    .volume-value {{
+      min-width: 44px;
+      text-align: right;
+      font-size: 12px;
+      font-weight: 700;
+      color: #7dd3fc;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }}
+
     /* Bottom Control Dock */
     .controls-dock {{
       display: flex;
       align-items: center;
       justify-content: center;
       gap: 14px;
-      padding: 16px 16px 26px;
+      padding: 12px 16px 24px;
       background: linear-gradient(180deg, transparent 0%, rgba(6, 8, 18, 0.94) 45%);
       z-index: 10;
     }}
@@ -573,6 +658,7 @@ def get_gemini_live_html() -> str:
   <div class="telemetry-bar">
     <div class="model-badge" id="model-badge">🤖 gemini-4-live</div>
     <div class="latency-badge" id="latency-badge">⚡ TTFA: --- ms</div>
+    <div class="cam-stream-badge" id="cam-stream-badge">📷 កំពុងបញ្ជូនរូបភាពទៅ AI</div>
     <button class="reconnect-pill" id="btn-reconnect" type="button">🔄 ភ្ជាប់ឡើងវិញ</button>
   </div>
 
@@ -580,8 +666,9 @@ def get_gemini_live_html() -> str:
 
   <div class="stage">
     <div id="camera-box" class="camera-box">
-      <video id="camera-preview" autoplay playsinline muted></video>
-      <div class="cam-tag">📷 512px • 1fps</div>
+      <video id="camera-preview" autoplay playsinline webkit-playsinline muted></video>
+      <button type="button" id="btn-switch-cam" class="cam-switch-btn" title="ប្ដូរកាមេរ៉ាមុខ/ក្រោយ">🔄</button>
+      <div class="cam-tag" id="cam-tag">📷 កាមេរ៉ាក្រោយ • 1fps</div>
     </div>
     <canvas id="camera-canvas" width="512" height="512" style="display:none;"></canvas>
 
@@ -595,6 +682,12 @@ def get_gemini_live_html() -> str:
       <div class="status-title" id="status-text">កំពុងភ្ជាប់...</div>
       <div class="status-sub" id="status-sub">កំពុងស្នើសុំសិទ្ធិមីក្រូហ្វូន និងភ្ជាប់ទៅ Gemini Live...</div>
     </div>
+  </div>
+
+  <div class="volume-bar" aria-label="កម្រិតសំឡេងបំពង">
+    <span class="volume-label">🔊 កម្រិតសំឡេង</span>
+    <input id="volume-slider" class="volume-slider" type="range" min="100" max="350" step="10" value="250" />
+    <span id="volume-value" class="volume-value">250%</span>
   </div>
 
   <div class="controls-dock">
@@ -635,8 +728,11 @@ def get_gemini_live_html() -> str:
       // Tuned Audio & VAD Constants
       const WS_BACKPRESSURE_LIMIT_BYTES = 32768; // 32KB max bufferedAmount before dropping stale mic chunks
       const CAM_MAX_DIM = 512;                   // Max 512px JPEG when camera is enabled
-      const CAM_JPEG_QUALITY = 0.6;
+      const CAM_JPEG_QUALITY = 0.65;             // Clear mobile JPEG compression (0.65)
       const CAM_INTERVAL_MS = 1000;              // Max 1 FPS
+      const DEFAULT_PLAYBACK_GAIN = 2.5;         // 250% loudness boost with DynamicsCompressor anti-clipping
+      const MIN_PLAYBACK_GAIN = 1.0;             // 100%
+      const MAX_PLAYBACK_GAIN = 3.5;             // 350%
       const MIC_CHUNK_MS = 40;                   // 40ms @ 16kHz = 640 samples / 1280 bytes
       const IDLE_SPEECH_RMS = 0.028;             // Speech start threshold when AI is silent
       const SPEECH_END_HANGOVER_MS = 240;        // Silence hangover to stamp true speechEndTs
@@ -651,6 +747,7 @@ def get_gemini_live_html() -> str:
       const connDotEl = document.getElementById('conn-dot');
       const modelBadgeEl = document.getElementById('model-badge');
       const latencyBadgeEl = document.getElementById('latency-badge');
+      const camStreamBadgeEl = document.getElementById('cam-stream-badge');
       const btnReconnectPill = document.getElementById('btn-reconnect');
       const btnReconnectDock = document.getElementById('btn-reconnect-dock');
       const orbCore = document.getElementById('orb-core');
@@ -659,12 +756,16 @@ def get_gemini_live_html() -> str:
       const lblMute = document.getElementById('lbl-mute');
       const btnCamera = document.getElementById('btn-camera');
       const lblCamera = document.getElementById('lbl-camera');
+      const btnSwitchCam = document.getElementById('btn-switch-cam');
+      const camTagEl = document.getElementById('cam-tag');
       const btnVoice = document.getElementById('btn-voice');
       const voiceSelect = document.getElementById('voice-select');
       const btnEnd = document.getElementById('btn-end');
       const cameraBox = document.getElementById('camera-box');
       const cameraVideo = document.getElementById('camera-preview');
       const cameraCanvas = document.getElementById('camera-canvas');
+      const volumeSlider = document.getElementById('volume-slider');
+      const volumeValueEl = document.getElementById('volume-value');
 
       let ws = null;
       let captureCtx = null;
@@ -673,8 +774,13 @@ def get_gemini_live_html() -> str:
       let captureWorklet = null;
       let playbackWorklet = null;
       let playbackGain = null;
+      let playbackCompressor = null;
+      let userVolumeGain = DEFAULT_PLAYBACK_GAIN;
       let camStream = null;
       let camInterval = null;
+      let currentFacing = 'environment';
+      let isCameraBusy = false;
+      let camFramesSent = 0;
       let reconnectTimer = null;
 
       let isMuted = false;
@@ -753,18 +859,62 @@ def get_gemini_live_html() -> str:
         orbHalo.style.transform = 'scale(' + haloScale + ')';
       }}
 
+      function resumeAudioContexts() {{
+        if (playbackCtx && playbackCtx.state === 'suspended') {{
+          playbackCtx.resume().catch(function() {{}});
+        }}
+        if (captureCtx && captureCtx.state === 'suspended') {{
+          captureCtx.resume().catch(function() {{}});
+        }}
+      }}
+
+      function applyPlaybackGain(targetVal) {{
+        if (!playbackGain || !playbackCtx) return;
+        const now = playbackCtx.currentTime;
+        try {{
+          playbackGain.gain.cancelScheduledValues(now);
+          playbackGain.gain.setTargetAtTime(targetVal, now, 0.02);
+        }} catch (e) {{
+          playbackGain.gain.value = targetVal;
+        }}
+      }}
+
       function setPlaybackDucking(duck) {{
         if (!playbackGain || !playbackCtx) return;
         if (duck === isDucked) return;
         isDucked = duck;
-        const now = playbackCtx.currentTime;
-        try {{
-          playbackGain.gain.cancelScheduledValues(now);
-          playbackGain.gain.setTargetAtTime(duck ? 0.18 : 1.0, now, 0.02);
-        }} catch (e) {{
-          playbackGain.gain.value = duck ? 0.18 : 1.0;
+        const target = duck ? Math.min(0.25, userVolumeGain * 0.12) : userVolumeGain;
+        applyPlaybackGain(target);
+      }}
+
+      function setUserVolumePercent(pct) {{
+        const clampedPct = Math.min(350, Math.max(100, Math.round(Number(pct) || 250)));
+        userVolumeGain = Math.min(MAX_PLAYBACK_GAIN, Math.max(MIN_PLAYBACK_GAIN, clampedPct / 100));
+        if (volumeSlider && String(volumeSlider.value) !== String(clampedPct)) {{
+          volumeSlider.value = String(clampedPct);
+        }}
+        if (volumeValueEl) {{
+          volumeValueEl.textContent = clampedPct + '%';
+        }}
+        resumeAudioContexts();
+        if (!isDucked) {{
+          applyPlaybackGain(userVolumeGain);
         }}
       }}
+
+      if (volumeSlider) {{
+        volumeSlider.addEventListener('input', function() {{
+          setUserVolumePercent(volumeSlider.value);
+        }});
+        volumeSlider.addEventListener('change', function() {{
+          setUserVolumePercent(volumeSlider.value);
+        }});
+      }}
+
+      // Unlock mobile WebView AudioContext on first user interaction
+      ['touchstart', 'pointerdown', 'click'].forEach(function(evtName) {{
+        document.addEventListener(evtName, resumeAudioContexts, {{ passive: true }});
+      }});
 
       // Instant Barge-in / Interruption: clears Ring Buffer in <10ms via Worklet message
       function stopAiPlayback() {{
@@ -986,10 +1136,27 @@ def get_gemini_live_html() -> str:
           numberOfOutputs: 1,
           outputChannelCount: [1]
         }});
+        // Playback Loudness Chain: AudioWorkletNode -> GainNode (default 2.5x) -> DynamicsCompressorNode -> destination
         playbackGain = playbackCtx.createGain();
-        playbackGain.gain.value = 1.0;
+        playbackGain.gain.value = userVolumeGain;
+        playbackCompressor = playbackCtx.createDynamicsCompressor();
+        try {{
+          const t0 = playbackCtx.currentTime;
+          playbackCompressor.threshold.setValueAtTime(-6, t0);
+          playbackCompressor.knee.setValueAtTime(12, t0);
+          playbackCompressor.ratio.setValueAtTime(12, t0);
+          playbackCompressor.attack.setValueAtTime(0.003, t0);
+          playbackCompressor.release.setValueAtTime(0.15, t0);
+        }} catch (e) {{
+          playbackCompressor.threshold.value = -6;
+          playbackCompressor.knee.value = 12;
+          playbackCompressor.ratio.value = 12;
+          playbackCompressor.attack.value = 0.003;
+          playbackCompressor.release.value = 0.15;
+        }}
         playbackWorklet.connect(playbackGain);
-        playbackGain.connect(playbackCtx.destination);
+        playbackGain.connect(playbackCompressor);
+        playbackCompressor.connect(playbackCtx.destination);
 
         playbackWorklet.port.onmessage = function(ev) {{
           const data = ev.data;
@@ -1314,6 +1481,9 @@ def get_gemini_live_html() -> str:
               if (!isMuted) {{
                 setStatus('កំពុងស្ដាប់...', 'ភ្ជាប់ជោគជ័យ! និយាយចប់ភ្លាម ឆ្លើយតបភ្លាម (< 1s)', 'state-listening');
               }}
+              if (isCameraOn) {{
+                sendCameraFrame();
+              }}
               return;
             }}
 
@@ -1368,6 +1538,9 @@ def get_gemini_live_html() -> str:
           const wasReady = isSetupComplete;
           isSetupComplete = false;
           stopAiPlayback();
+          if (isCameraOn) {{
+            updateCameraBadgeUI(false);
+          }}
 
           const modelsList = (tokenInfo && tokenInfo.fallbackModels) || DEFAULT_MODEL_CHAIN;
 
@@ -1412,6 +1585,7 @@ def get_gemini_live_html() -> str:
       }}
 
       function manualReconnect() {{
+        resumeAudioContexts();
         isEnded = false;
         modelIdx = 0;
         reconnectAttempts = 0;
@@ -1425,6 +1599,7 @@ def get_gemini_live_html() -> str:
 
       // 1. Mute / Unmute Microphone
       btnMute.addEventListener('click', function() {{
+        resumeAudioContexts();
         if (isEnded) {{
           manualReconnect();
           return;
@@ -1448,74 +1623,238 @@ def get_gemini_live_html() -> str:
         }}
       }});
 
-      // 2. Live Camera Toggle (max 512px JPEG quality 0.6 at max 1 FPS, strictly off when disabled)
-      async function toggleCamera() {{
-        if (isCameraOn) {{
-          isCameraOn = false;
-          btnCamera.classList.remove('active-toggle');
-          lblCamera.textContent = 'កាមេរ៉ា';
-          cameraBox.classList.remove('active');
-          if (camInterval) {{ clearInterval(camInterval); camInterval = null; }}
-          if (camStream) {{ camStream.getTracks().forEach(function(t) {{ t.stop(); }}); camStream = null; }}
-          cameraVideo.srcObject = null;
+      // 2. Live Camera (iOS/Android Telegram WebView safe, separate stream from Mic, 1 FPS JPEG -> Gemini Live)
+      function updateCameraBadgeUI(streamingNow) {{
+        if (!camStreamBadgeEl) return;
+        if (!isCameraOn) {{
+          camStreamBadgeEl.classList.remove('visible', 'streaming');
           return;
         }}
-
-        try {{
-          camStream = await navigator.mediaDevices.getUserMedia({{
-            video: {{ facingMode: {{ ideal: 'environment' }}, width: {{ ideal: CAM_MAX_DIM }}, height: {{ ideal: CAM_MAX_DIM }} }},
-            audio: false
-          }});
-          cameraVideo.srcObject = camStream;
-          isCameraOn = true;
-          btnCamera.classList.add('active-toggle');
-          lblCamera.textContent = 'កំពុងបើក';
-          cameraBox.classList.add('active');
-
-          const ctx = cameraCanvas.getContext('2d');
-          camInterval = setInterval(function() {{
-            if (!isCameraOn || isEnded || !isSetupComplete || !ws || ws.readyState !== WebSocket.OPEN) return;
-            if (ws.bufferedAmount > WS_BACKPRESSURE_LIMIT_BYTES * 2) return;
-            const vw = cameraVideo.videoWidth || 0;
-            const vh = cameraVideo.videoHeight || 0;
-            if (!vw || !vh) return;
-            try {{
-              const scale = Math.min(1, CAM_MAX_DIM / Math.max(vw, vh));
-              const tw = Math.max(1, Math.round(vw * scale));
-              const th = Math.max(1, Math.round(vh * scale));
-              if (cameraCanvas.width !== tw || cameraCanvas.height !== th) {{
-                cameraCanvas.width = tw;
-                cameraCanvas.height = th;
-              }}
-              ctx.drawImage(cameraVideo, 0, 0, tw, th);
-              const dataUrl = cameraCanvas.toDataURL('image/jpeg', CAM_JPEG_QUALITY);
-              const b64 = dataUrl.split(',')[1];
-              if (b64) {{
-                ws.send(JSON.stringify({{
-                  realtimeInput: {{
-                    video: {{
-                      mimeType: 'image/jpeg',
-                      data: b64
-                    }}
-                  }}
-                }}));
-              }}
-            }} catch (e) {{}}
-          }}, CAM_INTERVAL_MS);
-        }} catch (err) {{
-          showAlert('⚠️ មិនអាចបើកកាមេរ៉ាបានទេ៖ សូមអនុញ្ញាតសិទ្ធិកាមេរ៉ា (Camera Permission) ជាមុនសិន។');
+        camStreamBadgeEl.classList.add('visible');
+        if (streamingNow) {{
+          camStreamBadgeEl.classList.add('streaming');
+          camStreamBadgeEl.textContent = '📷 កំពុងបញ្ជូនរូបភាពទៅ AI';
+        }} else {{
+          camStreamBadgeEl.classList.remove('streaming');
+          camStreamBadgeEl.textContent = '📷 កាមេរ៉ាបើក (កំពុងភ្ជាប់ AI...)';
         }}
       }}
+
+      function stopCameraFrameLoop() {{
+        if (camInterval) {{
+          clearInterval(camInterval);
+          camInterval = null;
+        }}
+      }}
+
+      function stopCameraTracks() {{
+        if (camStream) {{
+          try {{
+            camStream.getTracks().forEach(function(t) {{
+              try {{ t.stop(); }} catch (e) {{}}
+            }});
+          }} catch (e) {{}}
+          camStream = null;
+        }}
+        try {{
+          cameraVideo.pause();
+        }} catch (e) {{}}
+        cameraVideo.srcObject = null;
+      }}
+
+      function turnOffCamera() {{
+        isCameraOn = false;
+        camFramesSent = 0;
+        stopCameraFrameLoop();
+        stopCameraTracks();
+        btnCamera.classList.remove('active-toggle');
+        lblCamera.textContent = 'កាមេរ៉ា';
+        cameraBox.classList.remove('active');
+        cameraVideo.classList.remove('mirrored');
+        updateCameraBadgeUI(false);
+      }}
+
+      function formatCameraErrorKhmer(err) {{
+        const name = (err && err.name) ? String(err.name) : '';
+        if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {{
+          return '⚠️ ទូរសព្ទបានបដិសេធសិទ្ធិកាមេរ៉ា (NotAllowedError)៖ សូមអនុញ្ញាត Camera Permission ឱ្យ Telegram ក្នុង Settings ទូរសព្ទ រួចសាកម្ដងទៀត។';
+        }}
+        if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {{
+          return '⚠️ រកមិនឃើញកាមេរ៉ាលើឧបករណ៍នេះទេ (NotFoundError)។';
+        }}
+        if (name === 'NotReadableError' || name === 'TrackStartError') {{
+          return '⚠️ កាមេរ៉ាកំពុងជាប់ប្រើដោយកម្មវិធីផ្សេង ឬជាប់ Lock (NotReadableError) — សូមបិទកម្មវិធីផ្សេង រួចសាកម្ដងទៀត។';
+        }}
+        if (name === 'OverconstrainedError' || name === 'ConstraintNotSatisfiedError') {{
+          return '⚠️ កាមេរ៉ាទូរសព្ទមិនគាំទ្រទំហំដែលបានស្នើសុំ (OverconstrainedError)។';
+        }}
+        return '⚠️ មិនអាចបើកកាមេរ៉ាបានទេ (' + (name || 'CameraError') + ')៖ សូមពិនិត្យសិទ្ធិកាមេរ៉ាលើទូរសព្ទ រួចសាកម្ដងទៀត។';
+      }}
+
+      function sendCameraFrame() {{
+        if (!isCameraOn || isEnded) return;
+        if (!isSetupComplete || !ws || ws.readyState !== WebSocket.OPEN) {{
+          updateCameraBadgeUI(false);
+          return;
+        }}
+        if (ws.bufferedAmount > WS_BACKPRESSURE_LIMIT_BYTES * 2) return;
+        if (cameraVideo.readyState < 2 || !cameraVideo.videoWidth || !cameraVideo.videoHeight) return;
+
+        try {{
+          const vw = cameraVideo.videoWidth;
+          const vh = cameraVideo.videoHeight;
+          const scale = Math.min(1, CAM_MAX_DIM / Math.max(vw, vh));
+          const tw = Math.max(1, Math.round(vw * scale));
+          const th = Math.max(1, Math.round(vh * scale));
+          if (cameraCanvas.width !== tw || cameraCanvas.height !== th) {{
+            cameraCanvas.width = tw;
+            cameraCanvas.height = th;
+          }}
+          const ctx = cameraCanvas.getContext('2d');
+          if (!ctx) return;
+          ctx.drawImage(cameraVideo, 0, 0, tw, th);
+          const dataUrl = cameraCanvas.toDataURL('image/jpeg', CAM_JPEG_QUALITY);
+          const b64 = dataUrl.replace(/^data:image\\/jpeg;base64,/, '');
+          if (b64 && b64.length > 32) {{
+            ws.send(JSON.stringify({{
+              realtimeInput: {{
+                video: {{
+                  mimeType: 'image/jpeg',
+                  data: b64
+                }}
+              }}
+            }}));
+            camFramesSent++;
+            updateCameraBadgeUI(true);
+          }}
+        }} catch (e) {{
+          console.warn('Camera frame capture warning:', e);
+        }}
+      }}
+
+      async function openCameraWithFacing(facingMode, isSwitching) {{
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {{
+          showAlert('⚠️ កម្មវិធី WebView/Browser នេះមិនគាំទ្រការបើកកាមេរ៉ាផ្ទាល់ (getUserMedia) ទេ។');
+          return false;
+        }}
+
+        // ALWAYS stop any existing video tracks first to prevent Android WebView hardware lock
+        stopCameraFrameLoop();
+        stopCameraTracks();
+        if (isSwitching) {{
+          await new Promise(function(resolve) {{ setTimeout(resolve, 120); }});
+        }}
+
+        let stream = null;
+        try {{
+          stream = await navigator.mediaDevices.getUserMedia({{
+            video: {{
+              facingMode: {{ ideal: facingMode }},
+              width: {{ ideal: 640 }},
+              height: {{ ideal: 480 }}
+            }},
+            audio: false
+          }});
+        }} catch (primaryErr) {{
+          if (primaryErr && (primaryErr.name === 'NotAllowedError' || primaryErr.name === 'PermissionDeniedError')) {{
+            throw primaryErr;
+          }}
+          // Fallback constraint if ideal facingMode/640x480 is rejected on mobile device
+          stream = await navigator.mediaDevices.getUserMedia({{
+            video: true,
+            audio: false
+          }});
+        }}
+
+        camStream = stream;
+        isCameraOn = true;
+        camFramesSent = 0;
+        hideAlert();
+
+        // Make preview visible BEFORE play() so iOS/Android WebView starts decoding frames immediately
+        cameraBox.classList.add('active');
+        cameraVideo.muted = true;
+        cameraVideo.playsInline = true;
+        cameraVideo.setAttribute('autoplay', '');
+        cameraVideo.setAttribute('playsinline', '');
+        cameraVideo.setAttribute('webkit-playsinline', '');
+        cameraVideo.setAttribute('muted', '');
+        cameraVideo.classList.toggle('mirrored', facingMode === 'user');
+        cameraVideo.srcObject = camStream;
+
+        try {{
+          await cameraVideo.play();
+        }} catch (playErr) {{
+          cameraVideo.onloadedmetadata = function() {{
+            cameraVideo.play().catch(function() {{}});
+          }};
+        }}
+
+        btnCamera.classList.add('active-toggle');
+        lblCamera.textContent = 'បិទកាមេរ៉ា';
+        if (camTagEl) {{
+          camTagEl.textContent = (facingMode === 'user' ? '📷 កាមេរ៉ាមុខ' : '📷 កាមេរ៉ាក្រោយ') + ' • 1fps';
+        }}
+        updateCameraBadgeUI(isSetupComplete && ws && ws.readyState === WebSocket.OPEN);
+
+        // Send an initial frame once metadata/frame is ready, then stream at 1 FPS (1000ms)
+        setTimeout(sendCameraFrame, 300);
+        camInterval = setInterval(sendCameraFrame, CAM_INTERVAL_MS);
+        return true;
+      }}
+
+      async function toggleCamera() {{
+        resumeAudioContexts();
+        if (isCameraBusy) return;
+        if (isCameraOn) {{
+          turnOffCamera();
+          return;
+        }}
+        isCameraBusy = true;
+        try {{
+          await openCameraWithFacing(currentFacing, false);
+        }} catch (err) {{
+          turnOffCamera();
+          showAlert(formatCameraErrorKhmer(err));
+        }} finally {{
+          isCameraBusy = false;
+        }}
+      }}
+
+      async function switchCameraFacing(ev) {{
+        if (ev) ev.stopPropagation();
+        resumeAudioContexts();
+        if (isCameraBusy || !isCameraOn) return;
+        isCameraBusy = true;
+        const nextFacing = (currentFacing === 'environment') ? 'user' : 'environment';
+        try {{
+          currentFacing = nextFacing;
+          await openCameraWithFacing(currentFacing, true);
+        }} catch (err) {{
+          // Revert facing mode if switching failed
+          currentFacing = (nextFacing === 'environment') ? 'user' : 'environment';
+          turnOffCamera();
+          showAlert(formatCameraErrorKhmer(err));
+        }} finally {{
+          isCameraBusy = false;
+        }}
+      }}
+
       btnCamera.addEventListener('click', toggleCamera);
+      if (btnSwitchCam) {{
+        btnSwitchCam.addEventListener('click', switchCameraFacing);
+      }}
 
       // 3. AI Voice Switcher (Aoede / Kore / Puck / Charon / Fenrir)
       btnVoice.addEventListener('click', function() {{
+        resumeAudioContexts();
         const nextIdx = (voiceSelect.selectedIndex + 1) % voiceSelect.options.length;
         voiceSelect.selectedIndex = nextIdx;
         voiceSelect.dispatchEvent(new Event('change'));
       }});
 
       voiceSelect.addEventListener('change', function() {{
+        resumeAudioContexts();
         stopAiPlayback();
         sessionResumptionHandle = null; // Fresh voice config requires new session setup
         connectLiveSession();
@@ -1528,11 +1867,10 @@ def get_gemini_live_html() -> str:
         stopAiPlayback();
         setConnectionDot('disconnected');
         setReconnectVisible(true);
-        if (camInterval) {{ clearInterval(camInterval); camInterval = null; }}
-        if (camStream) {{ camStream.getTracks().forEach(function(t) {{ t.stop(); }}); camStream = null; }}
+        turnOffCamera();
         if (micStream) {{ micStream.getTracks().forEach(function(t) {{ t.stop(); }}); micStream = null; }}
         if (captureCtx) {{ try {{ captureCtx.close(); }} catch (e) {{}} captureCtx = null; captureWorklet = null; }}
-        if (playbackCtx) {{ try {{ playbackCtx.close(); }} catch (e) {{}} playbackCtx = null; playbackWorklet = null; playbackGain = null; }}
+        if (playbackCtx) {{ try {{ playbackCtx.close(); }} catch (e) {{}} playbackCtx = null; playbackWorklet = null; playbackGain = null; playbackCompressor = null; }}
         if (ws) {{ try {{ ws.close(1000, 'User ended call'); }} catch (e) {{}} ws = null; }}
         setStatus('បានបញ្ចប់ការសន្ទនា', 'ចុចប៊ូតុង «🔄 ភ្ជាប់ឡើងវិញ» ឬមីក្រូហ្វូនដើម្បីចាប់ផ្ដើមម្ដងទៀត');
         try {{
