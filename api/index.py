@@ -81,7 +81,25 @@ class handler(BaseHTTPRequestHandler):
         return False
 
     def _serve_live_token(self):
-        status_code, payload = _lazy("create_live_ephemeral_token")()
+        failed_key = None
+        fail_reason = ""
+        try:
+            content_length = int(self.headers.get("Content-Length", 0) or 0)
+            if content_length > 0 and content_length <= 8192:
+                raw_body = self.rfile.read(content_length)
+                req_json = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                if isinstance(req_json, dict):
+                    failed_key = str(req_json.get("failed_key") or "").strip() or None
+                    fail_reason = str(req_json.get("reason") or "").strip()[:160]
+        except Exception:
+            failed_key = None
+            fail_reason = ""
+
+        token_fn = _lazy("create_live_ephemeral_token")
+        try:
+            status_code, payload = token_fn(failed_key=failed_key, fail_reason=fail_reason)
+        except TypeError:
+            status_code, payload = token_fn()
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")

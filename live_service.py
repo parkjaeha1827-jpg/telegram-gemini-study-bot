@@ -63,21 +63,53 @@ def get_configured_live_model() -> str:
     return DEFAULT_LIVE_MODEL
 
 
-def create_live_ephemeral_token(api_key: Optional[str] = None) -> Tuple[int, Dict[str, Any]]:
+def create_live_ephemeral_token(
+    api_key: Optional[str] = None,
+    failed_key: Optional[str] = None,
+    fail_reason: str = "",
+) -> Tuple[int, Dict[str, Any]]:
     """
     Creates a short-lived Ephemeral Token for Gemini Live API WebSocket (v1beta)
     via `POST /v1beta/auth_tokens` (or Python `google-genai` SDK if available),
     falling back gracefully to direct v1beta `BidiGenerateContent` WebSocket URL.
-    Supports multi-key rotation via `GEMINI_API_KEYS` (comma-separated) or `GEMINI_API_KEY`.
-    Returns (http_status_code, json_payload).
+    Supports multi-key rotation & quota handover via `gemini_key_manager`:
+    - Accepts optional `failed_key` (key hash or raw key) + `fail_reason` to mark an
+      exhausted/failed key into cooldown before issuing the next healthy key.
+    - Returns HTTP 429 with `exhausted: true` if every configured key is cooling down.
     """
     import gemini_key_manager as _gkm
-    ordered_keys = _gkm.get_ordered_keys(api_key, advance_rotation=True)
-    if not ordered_keys:
+
+    all_keys = _gkm.get_all_gemini_keys(api_key)
+    if not all_keys:
         return 500, {
             "ok": False,
             "error": "មិនទាន់បានកំណត់ GEMINI_API_KEY ឬ GEMINI_API_KEYS នៅក្នុង Vercel Environment Variables ទេ។",
         }
+
+    # If Frontend reported a key failure (WS 1008 / 1011 / quota / 429), put matching key into cooldown first
+    if failed_key:
+        fk_clean = str(failed_key).strip()
+        matched_key = None
+        for k in all_keys:
+            if k == fk_clean or _gkm._key_hash(k) == fk_clean:
+                matched_key = k
+                break
+        if matched_key:
+            low_reason = (fail_reason or "").lower()
+            err_code = 403 if any(w in low_reason for w in ("403", "invalid", "permission", "1008")) else 429
+            _gkm.report_key_error(matched_key, status_code=err_code, error_text=fail_reason or "live_ws_quota")
+
+    healthy_keys = [k for k in all_keys if not _gkm.is_key_in_cooldown(k)]
+    if failed_key and not healthy_keys:
+        return 429, {
+            "ok": False,
+            "exhausted": True,
+            "healthyCount": 0,
+            "totalKeys": len(all_keys),
+            "error": "គ្រប់ Gemini API Keys ទាំងអស់បានអស់កូតាបណ្ដោះអាសន្នហើយ! សូមរង់ចាំ ១–២ នាទី រួចចុច «🔄 ភ្ជាប់ឡើងវិញ»។",
+        }
+
+    ordered_keys = _gkm.filter_healthy_keys(all_keys, advance_rotation=True)
     key = ordered_keys[0]
 
     now_utc = datetime.datetime.now(datetime.timezone.utc)
@@ -85,11 +117,6 @@ def create_live_ephemeral_token(api_key: Optional[str] = None) -> Tuple[int, Dic
     new_session_expire = (now_utc + datetime.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
     primary_model = get_configured_live_model()
     models_list = list(dict.fromkeys([primary_model] + LIVE_FALLBACK_MODELS))
-    direct_ws_url = (
-        "wss://generativelanguage.googleapis.com/ws/"
-        "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
-        f"?key={key}"
-    )
 
     # 1. Try Python google-genai SDK (v1beta auth_tokens.create) if installed
     try:
@@ -113,6 +140,10 @@ def create_live_ephemeral_token(api_key: Optional[str] = None) -> Tuple[int, Dic
                 "model": primary_model,
                 "fallbackModels": models_list,
                 "expiresAt": expire_time,
+                "keyHash": _gkm._key_hash(key),
+                "keyMasked": _gkm.mask_api_key(key),
+                "healthyCount": len(healthy_keys),
+                "totalKeys": len(all_keys),
                 "wsUrl": (
                     "wss://generativelanguage.googleapis.com/ws/"
                     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained"
@@ -142,6 +173,7 @@ def create_live_ephemeral_token(api_key: Optional[str] = None) -> Tuple[int, Dic
                 data = resp.json()
                 token_name = data.get("name") or data.get("token")
                 if token_name:
+                    rem_healthy = sum(1 for k in all_keys if not _gkm.is_key_in_cooldown(k))
                     return 200, {
                         "ok": True,
                         "token": str(token_name),
@@ -151,6 +183,10 @@ def create_live_ephemeral_token(api_key: Optional[str] = None) -> Tuple[int, Dic
                         "model": primary_model,
                         "fallbackModels": models_list,
                         "expiresAt": expire_time,
+                        "keyHash": _gkm._key_hash(candidate_key),
+                        "keyMasked": _gkm.mask_api_key(candidate_key),
+                        "healthyCount": rem_healthy,
+                        "totalKeys": len(all_keys),
                         "wsUrl": (
                             "wss://generativelanguage.googleapis.com/ws/"
                             "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained"
@@ -166,7 +202,17 @@ def create_live_ephemeral_token(api_key: Optional[str] = None) -> Tuple[int, Dic
             break
 
     # 3. Direct v1beta BidiGenerateContent fallback using healthiest remaining key
-    healthy_fallback_key = _gkm.get_next_key(ordered_keys) or key
+    rem_healthy_list = [k for k in all_keys if not _gkm.is_key_in_cooldown(k)]
+    if failed_key and not rem_healthy_list:
+        return 429, {
+            "ok": False,
+            "exhausted": True,
+            "healthyCount": 0,
+            "totalKeys": len(all_keys),
+            "error": "គ្រប់ Gemini API Keys ទាំងអស់បានអស់កូតាបណ្ដោះអាសន្នហើយ! សូមរង់ចាំ ១–២ នាទី រួចចុច «🔄 ភ្ជាប់ឡើងវិញ»។",
+        }
+
+    healthy_fallback_key = _gkm.filter_healthy_keys(all_keys, advance_rotation=True)[0]
     direct_ws_url = (
         "wss://generativelanguage.googleapis.com/ws/"
         "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
@@ -181,6 +227,10 @@ def create_live_ephemeral_token(api_key: Optional[str] = None) -> Tuple[int, Dic
         "model": primary_model,
         "fallbackModels": models_list,
         "expiresAt": expire_time,
+        "keyHash": _gkm._key_hash(healthy_fallback_key),
+        "keyMasked": _gkm.mask_api_key(healthy_fallback_key),
+        "healthyCount": len(rem_healthy_list),
+        "totalKeys": len(all_keys),
         "wsUrl": direct_ws_url,
     }
 
@@ -412,6 +462,34 @@ def get_gemini_live_html() -> str:
       background: rgba(34, 197, 94, 0.16);
       border-color: rgba(74, 222, 128, 0.5);
       color: #86efac;
+    }}
+    .timer-badge {{
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(148, 163, 184, 0.14);
+      border: 1px solid rgba(148, 163, 184, 0.35);
+      color: #e2e8f0;
+      font-size: 11px;
+      font-weight: 600;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }}
+    .soft-reconnect-badge {{
+      display: none;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 11px;
+      border-radius: 999px;
+      background: rgba(99, 102, 241, 0.2);
+      border: 1px solid rgba(129, 140, 248, 0.5);
+      color: #c7d2fe;
+      font-size: 11px;
+      font-weight: 600;
+    }}
+    .soft-reconnect-badge.visible {{
+      display: inline-flex;
     }}
 
     /* Center Stage & Animated Glowing Orb */
@@ -763,8 +841,10 @@ def get_gemini_live_html() -> str:
 
   <div class="telemetry-bar">
     <div class="model-badge" id="model-badge">🤖 gemini-4-live</div>
+    <div class="timer-badge" id="session-timer-badge">⏱ 00:00:00</div>
     <div class="latency-badge" id="latency-badge">⚡ TTFA: --- ms</div>
     <div class="cam-stream-badge" id="cam-stream-badge">📷 កំពុងបញ្ជូនរូបភាពទៅ AI</div>
+    <div class="soft-reconnect-badge" id="soft-reconnect-badge">🔄 កំពុងធ្វើឱ្យការតភ្ជាប់ស្រស់ស្អាត...</div>
     <button class="reconnect-pill" id="btn-reconnect" type="button">🔄 ភ្ជាប់ឡើងវិញ</button>
   </div>
 
@@ -934,14 +1014,20 @@ def get_gemini_live_html() -> str:
       const BARGE_IN_DUCK_MS = 100;                  // Soft ducking in Headset mode
       const BARGE_IN_STOP_MS = 200;                  // Instant stop/clear after >=200ms continuous human voice in Headset mode
       const MAX_VALID_TTFA_MS = 15000;               // Ignore stale timestamps >15s
+      const SOFT_REFRESH_INTERVAL_MS = 390000;       // 6.5 min (390s) proactive soft-reconnect for multi-hour sessions
+      const SOFT_RECONNECT_SILENCE_MS = 1200;        // Trigger soft-reconnect cleanly after >=1200ms silence
+      const HEALTH_CHECK_INTERVAL_MS = 15000;        // 15s AudioContext & WebSocket health watchdog
+      const MAX_DIAG_LOG_LINES = 20;                 // Cap internal diagnostic log lines to prevent memory growth
 
       const statusTextEl = document.getElementById('status-text');
       const statusSubEl = document.getElementById('status-sub');
       const alertBoxEl = document.getElementById('perm-alert');
       const connDotEl = document.getElementById('conn-dot');
       const modelBadgeEl = document.getElementById('model-badge');
+      const sessionTimerBadgeEl = document.getElementById('session-timer-badge');
       const latencyBadgeEl = document.getElementById('latency-badge');
       const camStreamBadgeEl = document.getElementById('cam-stream-badge');
+      const softReconnectBadgeEl = document.getElementById('soft-reconnect-badge');
       const btnReconnectPill = document.getElementById('btn-reconnect');
       const btnReconnectDock = document.getElementById('btn-reconnect-dock');
       const orbCore = document.getElementById('orb-core');
@@ -985,10 +1071,159 @@ def get_gemini_live_html() -> str:
       let lastCamFrameSentTs = 0;
       let camFramesSent = 0;
       let reconnectTimer = null;
-      let enableContextCompression = true;
+      let softRefreshTimer = null;
+      let healthCheckInterval = null;
+      let sessionTimerInterval = null;
+      let sessionStartEpochMs = 0;
+      let wakeLockSentinel = null;
+      let compressionMode = 'target'; // 'target' (targetTokens=6000) -> 'bare' (empty slidingWindow) -> 'off'
+      let enableSessionResumption = true;
+      let pendingSoftReconnect = false;
+      let isSoftReconnecting = false;
+      let allKeysExhausted = false;
+      let lastUserVoicePerfTs = 0;
       let lastServerAudioRxTs = 0;
       let playbackEmptySinceTs = 0;
       let speakerWatchdogInterval = null;
+      const liveLogRing = [];
+
+      function pushLiveDiag(msg) {{
+        if (!msg) return;
+        liveLogRing.push(String(msg).slice(0, 120));
+        while (liveLogRing.length > MAX_DIAG_LOG_LINES) {{
+          liveLogRing.shift();
+        }}
+      }}
+
+      function setSoftReconnectBadge(visible) {{
+        if (!softReconnectBadgeEl) return;
+        if (visible) softReconnectBadgeEl.classList.add('visible');
+        else softReconnectBadgeEl.classList.remove('visible');
+      }}
+
+      function formatDurationHMS(totalSec) {{
+        const s = Math.max(0, Math.floor(totalSec));
+        const h = Math.floor(s / 3600);
+        const m = Math.floor((s % 3600) / 60);
+        const rem = s % 60;
+        const pad = function(n) {{ return n < 10 ? ('0' + n) : String(n); }};
+        return pad(h) + ':' + pad(m) + ':' + pad(rem);
+      }}
+
+      function startSessionDurationTimer() {{
+        if (!sessionStartEpochMs) {{
+          sessionStartEpochMs = Date.now();
+        }}
+        if (sessionTimerInterval) return;
+        sessionTimerInterval = setInterval(function() {{
+          if (isEnded || !sessionStartEpochMs || !sessionTimerBadgeEl) return;
+          sessionTimerBadgeEl.textContent = '⏱ ' + formatDurationHMS((Date.now() - sessionStartEpochMs) / 1000);
+        }}, 1000);
+      }}
+
+      function stopSessionDurationTimer(resetDisplay) {{
+        if (sessionTimerInterval) {{
+          clearInterval(sessionTimerInterval);
+          sessionTimerInterval = null;
+        }}
+        if (resetDisplay) {{
+          sessionStartEpochMs = 0;
+          if (sessionTimerBadgeEl) sessionTimerBadgeEl.textContent = '⏱ 00:00:00';
+        }}
+      }}
+
+      function clearSoftRefreshTimer() {{
+        if (softRefreshTimer) {{
+          clearTimeout(softRefreshTimer);
+          softRefreshTimer = null;
+        }}
+      }}
+
+      function scheduleProactiveSoftRefresh() {{
+        clearSoftRefreshTimer();
+        if (isEnded || allKeysExhausted) return;
+        softRefreshTimer = setTimeout(function() {{
+          if (isEnded || allKeysExhausted) return;
+          pendingSoftReconnect = true;
+          pushLiveDiag('Proactive 390s soft-refresh armed');
+          maybeTriggerSoftReconnect();
+        }}, SOFT_REFRESH_INTERVAL_MS);
+      }}
+
+      // Screen Wake Lock API: keeps mobile screen awake & prevents WebView background throttling
+      async function acquireWakeLock() {{
+        if (isEnded) return;
+        try {{
+          if (navigator.wakeLock && typeof navigator.wakeLock.request === 'function') {{
+            if (wakeLockSentinel && !wakeLockSentinel.released) return;
+            wakeLockSentinel = await navigator.wakeLock.request('screen');
+            wakeLockSentinel.addEventListener('release', function() {{
+              wakeLockSentinel = null;
+            }});
+          }}
+        }} catch (e) {{}}
+      }}
+
+      async function releaseWakeLock() {{
+        try {{
+          if (wakeLockSentinel) {{
+            await wakeLockSentinel.release();
+          }}
+        }} catch (e) {{}}
+        wakeLockSentinel = null;
+      }}
+
+      document.addEventListener('visibilitychange', function() {{
+        if (document.visibilityState === 'visible' && !isEnded) {{
+          acquireWakeLock();
+          resumeAudioContexts();
+        }}
+      }});
+
+      function stopHealthWatchdog() {{
+        if (healthCheckInterval) {{
+          clearInterval(healthCheckInterval);
+          healthCheckInterval = null;
+        }}
+      }}
+
+      function startHealthWatchdog() {{
+        stopHealthWatchdog();
+        healthCheckInterval = setInterval(function() {{
+          if (isEnded || allKeysExhausted) return;
+          resumeAudioContexts();
+          if (pendingSoftReconnect) {{
+            maybeTriggerSoftReconnect();
+          }}
+          if (!reconnectTimer && (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING)) {{
+            reconnectAttempts = Math.min(reconnectAttempts + 1, 6);
+            const backoffMs = Math.min(15000, 1000 * Math.pow(2, Math.min(reconnectAttempts - 1, 4)));
+            pushLiveDiag('HealthCheck WS closed -> reconnect in ' + backoffMs + 'ms');
+            reconnectTimer = setTimeout(function() {{
+              connectLiveSession({{ refreshToken: reconnectAttempts >= 2, soft: false }});
+            }}, backoffMs);
+          }}
+        }}, HEALTH_CHECK_INTERVAL_MS);
+      }}
+
+      function maybeTriggerSoftReconnect() {{
+        if (!pendingSoftReconnect || isSoftReconnecting || isEnded || allKeysExhausted) return;
+        if (isAiSpeaking || userSpeaking) return;
+        const nowPerf = performance.now();
+        const quietForMs = lastUserVoicePerfTs > 0 ? (nowPerf - lastUserVoicePerfTs) : SOFT_RECONNECT_SILENCE_MS;
+        if (quietForMs < SOFT_RECONNECT_SILENCE_MS) return;
+
+        pendingSoftReconnect = false;
+        isSoftReconnecting = true;
+        setSoftReconnectBadge(true);
+        // Flush playback buffer cleanly while keeping micStream, camStream & AudioContexts untouched
+        if (playbackWorklet) {{
+          try {{
+            playbackWorklet.port.postMessage({{ type: 'clear' }});
+          }} catch (e) {{}}
+        }}
+        connectLiveSession({{ soft: true, refreshToken: true }});
+      }}
 
       let isMuted = false;
       let isCameraOn = false;
@@ -1196,6 +1431,9 @@ def get_gemini_live_html() -> str:
             'state-listening'
           );
         }}
+        if (pendingSoftReconnect) {{
+          setTimeout(maybeTriggerSoftReconnect, 250);
+        }}
       }}
 
       // Auto-Unlock Watchdog: prevents Speaker mode mic lock if turnComplete is late or buffer drains
@@ -1357,8 +1595,10 @@ def get_gemini_live_html() -> str:
               this.sourceRate = 24000;
               this.outputRate = (options && options.processorOptions && options.processorOptions.actualSampleRate) || sampleRate || 24000;
               this.step = this.sourceRate / this.outputRate;
-              // 30-second circular ring buffer @ 24kHz (720,000 Float32 samples)
-              this.capacity = 24000 * 30;
+              // Zero-allocation fixed-size 6-second circular ring buffer @ 24kHz (144,000 Float32 samples)
+              this.capacity = 24000 * 6;
+              // Overflow & Drift Guard: shed stale audio if buffer exceeds 4 seconds (96,000 samples)
+              this.maxBufferedSamples = 24000 * 4;
               this.ring = new Float32Array(this.capacity);
               this.writeIdx = 0;
               this.readIdx = 0;
@@ -1376,12 +1616,17 @@ def get_gemini_live_html() -> str:
               this.levelCounter = 0;
               this.levelSumSq = 0;
               this.levelCount = 0;
+              // Pre-allocated message objects -> ZERO object allocations inside process()
+              this._levelMsg = {{ type: 'level', rms: 0 }};
+              this._drainedMsg = {{ type: 'drained' }};
+              this._emptyMsg = {{ type: 'bufferEmpty' }};
+              this._activeMsg = {{ type: 'bufferActive' }};
 
               this.port.onmessage = (ev) => {{
                 const data = ev.data;
                 if (!data) return;
                 if (data.type === 'clear') {{
-                  // Instant <10ms buffer flush on Barge-in / Interruption
+                  // Instant <10ms buffer flush on Barge-in / Interruption / Soft-Reconnect
                   this.writeIdx = 0;
                   this.readIdx = 0;
                   this.readFrac = 0;
@@ -1417,6 +1662,13 @@ def get_gemini_live_html() -> str:
                       this.readIdx = (this.readIdx + 1) % this.capacity;
                     }}
                   }}
+                  // Overflow & Drift Protection: if >4s buffered, advance readIdx to trim stale lag
+                  if (this.buffered > this.maxBufferedSamples) {{
+                    const excess = this.buffered - this.maxBufferedSamples;
+                    this.readIdx = (this.readIdx + excess) % this.capacity;
+                    this.buffered -= excess;
+                    this.fadePos = 0;
+                  }}
                   if (!this.isPrimed && this.buffered >= this.preBufferSamples) {{
                     this.isPrimed = true;
                     this.fadePos = 0;
@@ -1443,7 +1695,7 @@ def get_gemini_live_html() -> str:
                   channel[i] = this.lastSample;
                 }}
                 if (!this.inUnderrun && this.wasPlaying) {{
-                  this.port.postMessage({{ type: 'bufferEmpty' }});
+                  this.port.postMessage(this._emptyMsg);
                 }}
                 this.inUnderrun = true;
                 if (this.wasPlaying && this.turnEnded) {{
@@ -1452,7 +1704,7 @@ def get_gemini_live_html() -> str:
                   this.turnEnded = false;
                   this.readFrac = 0;
                   this.inUnderrun = false;
-                  this.port.postMessage({{ type: 'drained' }});
+                  this.port.postMessage(this._drainedMsg);
                 }}
                 return true;
               }}
@@ -1460,7 +1712,7 @@ def get_gemini_live_html() -> str:
               if (this.inUnderrun) {{
                 this.inUnderrun = false;
                 this.fadePos = 0;
-                this.port.postMessage({{ type: 'bufferActive' }});
+                this.port.postMessage(this._activeMsg);
               }}
               this.wasPlaying = true;
 
@@ -1505,8 +1757,8 @@ def get_gemini_live_html() -> str:
 
               this.levelCounter++;
               if (this.levelCounter >= 10) {{
-                const rms = Math.sqrt(this.levelSumSq / Math.max(1, this.levelCount));
-                this.port.postMessage({{ type: 'level', rms: rms }});
+                this._levelMsg.rms = Math.sqrt(this.levelSumSq / Math.max(1, this.levelCount));
+                this.port.postMessage(this._levelMsg);
                 this.levelCounter = 0;
                 this.levelSumSq = 0;
                 this.levelCount = 0;
@@ -1518,7 +1770,7 @@ def get_gemini_live_html() -> str:
                 this.wasPlaying = false;
                 this.readFrac = 0;
                 this.inUnderrun = false;
-                this.port.postMessage({{ type: 'drained' }});
+                this.port.postMessage(this._drainedMsg);
               }}
               return true;
             }}
@@ -1620,7 +1872,7 @@ def get_gemini_live_html() -> str:
         // Always read the REAL OS/hardware AudioContext sampleRate (often forced to 48000Hz or 44100Hz on Android/iOS)
         const actualMicRate = captureCtx.sampleRate || 48000;
 
-        // 100ms @ 16kHz = exactly 1600 Int16 Little-Endian samples = 3200 bytes per chunk
+        // Zero-allocation 100ms @ 16kHz = exactly 1600 Int16 Little-Endian samples = 3200 bytes per chunk
         const captureWorkletCode = `
           class PcmCaptureProcessor extends AudioWorkletProcessor {{
             constructor(options) {{
@@ -1629,8 +1881,10 @@ def get_gemini_live_html() -> str:
               this.targetRate = 16000;
               this.ratio = this.inputRate / this.targetRate;
               this.chunkSamples = 1600; // 100ms @ 16kHz (3200 bytes Int16 LE PCM)
+              // Permanently pre-allocated ArrayBuffer + DataView + message shell -> ZERO GC allocations in process()
               this.outBuf = new ArrayBuffer(this.chunkSamples * 2);
               this.outView = new DataView(this.outBuf);
+              this._outMsg = {{ pcm: this.outBuf, rms: 0 }};
               this.offset = 0;
               this.readPos = 0;
               this.prevSample = 0;
@@ -1663,14 +1917,11 @@ def get_gemini_live_html() -> str:
                 this.offset++;
 
                 if (this.offset >= this.chunkSamples) {{
-                  const transferBuf = this.outBuf;
-                  const rms = Math.sqrt(this.sumSq / Math.max(1, this.count));
-                  this.outBuf = new ArrayBuffer(this.chunkSamples * 2);
-                  this.outView = new DataView(this.outBuf);
+                  this._outMsg.rms = Math.sqrt(this.sumSq / Math.max(1, this.count));
+                  this.port.postMessage(this._outMsg);
                   this.offset = 0;
                   this.sumSq = 0;
                   this.count = 0;
-                  this.port.postMessage({{ pcm: transferBuf, rms: rms }}, [transferBuf]);
                 }}
                 this.readPos += this.ratio;
               }}
@@ -1746,6 +1997,7 @@ def get_gemini_live_html() -> str:
               const justStartedSpeaking = !userSpeaking;
               userSpeaking = true;
               lastSpeechActiveTs = nowPerf;
+              lastUserVoicePerfTs = nowPerf;
               speechEndTs = 0;
               awaitingFirstAudioChunk = false;
               // Speech-Aware Camera: 1 frame on speech start, then at most every 3500ms while speaking
@@ -1761,6 +2013,9 @@ def get_gemini_live_html() -> str:
               if ((nowPerf - lastSpeechActiveTs) >= SPEECH_END_HANGOVER_MS) {{
                 userSpeaking = false;
               }}
+            }} else if (pendingSoftReconnect) {{
+              // Quiet idle moment -> execute seamless rolling soft-reconnect without interrupting user
+              maybeTriggerSoftReconnect();
             }}
             animateOrbLevel(Math.min(1, rms * 4.5));
           }}
@@ -1799,18 +2054,33 @@ def get_gemini_live_html() -> str:
         return true;
       }}
 
-      async function fetchLiveToken(forceRefresh) {{
-        if (!forceRefresh && window.__LIVE_TOKEN_PROMISE__) {{
+      async function fetchLiveToken(forceRefresh, failedKeyHash, failReason) {{
+        if (!forceRefresh && !failedKeyHash && window.__LIVE_TOKEN_PROMISE__) {{
           const prefetched = await window.__LIVE_TOKEN_PROMISE__;
           window.__LIVE_TOKEN_PROMISE__ = null;
           if (prefetched && prefetched.ok && prefetched.data && prefetched.data.ok) {{
             return prefetched.data;
           }}
         }}
-        const resp = await fetch('/api/live-token', {{ method: 'POST', cache: 'no-store' }});
+        const fetchOpts = {{
+          method: 'POST',
+          cache: 'no-store',
+          headers: {{ 'Content-Type': 'application/json' }}
+        }};
+        if (failedKeyHash) {{
+          fetchOpts.body = JSON.stringify({{
+            failed_key: failedKeyHash,
+            reason: failReason || 'ws_quota_or_error'
+          }});
+        }}
+        const resp = await fetch('/api/live-token', fetchOpts);
         const data = await resp.json();
         if (!resp.ok || !data.ok) {{
-          throw new Error(data.error || 'មិនអាចបង្កើត Live Token បានទេ');
+          const err = new Error(data.error || 'មិនអាចបង្កើត Live Token បានទេ');
+          if (data && data.exhausted) {{
+            err.exhausted = true;
+          }}
+          throw err;
         }}
         return data;
       }}
@@ -1824,22 +2094,42 @@ def get_gemini_live_html() -> str:
 
       async function connectLiveSession(options) {{
         const opts = options || {{}};
-        if (isEnded) return;
+        const isSoft = !!opts.soft;
+        if (isEnded || allKeysExhausted) return;
         clearReconnectTimer();
-        setReconnectVisible(false);
-        setConnectionDot('connecting');
-        setStatus('កំពុងភ្ជាប់...', 'កំពុងភ្ជាប់ទៅកាន់ប្រព័ន្ធ Google Gemini Live...');
+        clearSoftRefreshTimer();
+        if (!isSoft) {{
+          setReconnectVisible(false);
+          setConnectionDot('connecting');
+          setStatus('កំពុងភ្ជាប់...', 'កំពុងភ្ជាប់ទៅកាន់ប្រព័ន្ធ Google Gemini Live...');
+        }} else {{
+          setSoftReconnectBadge(true);
+        }}
 
         let micOk = false;
         try {{
+          const needNewToken = !!opts.refreshToken || !!opts.failedKeyHash || !tokenInfo;
           const results = await Promise.all([
             initCaptureEngine(),
             initPlaybackEngine(),
-            (!opts.refreshToken && tokenInfo) ? Promise.resolve(tokenInfo) : fetchLiveToken(!!opts.refreshToken)
+            needNewToken ? fetchLiveToken(true, opts.failedKeyHash || '', opts.failReason || '') : Promise.resolve(tokenInfo)
           ]);
           micOk = results[0] && results[1];
           tokenInfo = results[2];
         }} catch (err) {{
+          isSoftReconnecting = false;
+          setSoftReconnectBadge(false);
+          if (err && err.exhausted) {{
+            allKeysExhausted = true;
+            clearReconnectTimer();
+            clearSoftRefreshTimer();
+            stopHealthWatchdog();
+            setConnectionDot('disconnected');
+            setReconnectVisible(true);
+            setStatus('អស់កូតា API Key បណ្ដោះអាសន្ន', 'សូមរង់ចាំ ១–២ នាទី រួចចុច «🔄 ភ្ជាប់ឡើងវិញ»');
+            showAlert('⚠️ ' + err.message);
+            return;
+          }}
           setConnectionDot('disconnected');
           setStatus('ភ្ជាប់មិនបានជោគជ័យ', err.message);
           showAlert('❌ ' + err.message);
@@ -1863,7 +2153,7 @@ def get_gemini_live_html() -> str:
             ws.onclose = null;
             ws.onerror = null;
             ws.onmessage = null;
-            ws.close(1000, 'Reconnecting');
+            ws.close(1000, isSoft ? 'SoftRollingReconnect' : 'Reconnecting');
           }} catch (e) {{}}
           ws = null;
         }}
@@ -1871,6 +2161,8 @@ def get_gemini_live_html() -> str:
         try {{
           ws = new WebSocket(tokenInfo.wsUrl);
         }} catch (err) {{
+          isSoftReconnecting = false;
+          setSoftReconnectBadge(false);
           setConnectionDot('disconnected');
           setStatus('កំហុស WebSocket', err.message);
           setReconnectVisible(true);
@@ -1884,7 +2176,7 @@ def get_gemini_live_html() -> str:
           if (ws !== currentWs || isEnded) return;
           hideAlert();
 
-          // Tuned Gemini Live Native Audio Setup (NO thinking_budget, AUDIO only, high-sensitivity VAD)
+          // Tuned Gemini Live Native Audio Setup (Multi-Hour: targetTokens=6000 compression + sessionResumption)
           const setupObj = {{
             model: fullModel,
             generationConfig: {{
@@ -1907,12 +2199,18 @@ def get_gemini_live_html() -> str:
               }},
               activityHandling: 'START_OF_ACTIVITY_INTERRUPTS'
             }},
-            sessionResumption: sessionResumptionHandle ? {{ handle: sessionResumptionHandle }} : {{}},
             systemInstruction: {{
               parts: [{{ text: activeSystemInstruction }}]
             }}
           }};
-          if (enableContextCompression) {{
+          if (enableSessionResumption) {{
+            setupObj.sessionResumption = sessionResumptionHandle ? {{ handle: sessionResumptionHandle }} : {{}};
+          }}
+          if (compressionMode === 'target') {{
+            setupObj.contextWindowCompression = {{
+              slidingWindow: {{ targetTokens: 6000 }}
+            }};
+          }} else if (compressionMode === 'bare') {{
             setupObj.contextWindowCompression = {{
               slidingWindow: {{}}
             }};
@@ -1934,17 +2232,24 @@ def get_gemini_live_html() -> str:
 
             if (msg.setupComplete) {{
               isSetupComplete = true;
+              isSoftReconnecting = false;
+              pendingSoftReconnect = false;
               reconnectAttempts = 0;
               tokenRefreshedOnce = false;
+              setSoftReconnectBadge(false);
               setConnectionDot('connected');
               setReconnectVisible(false);
               updateModelBadge(chosenModel);
+              startSessionDurationTimer();
+              scheduleProactiveSoftRefresh();
+              startHealthWatchdog();
+              acquireWakeLock();
               if (!isMuted) {{
                 if (pendingPersonaNotice) {{
                   const switchedName = pendingPersonaNotice;
                   pendingPersonaNotice = '';
                   setStatus('បានប្ដូរតួនាទីរួចរាល់', '🎭 ' + switchedName + ' — និយាយមកបានភ្លាមៗ!', 'state-listening');
-                }} else {{
+                }} else if (!isSoft) {{
                   setStatus('កំពុងស្ដាប់...', 'ភ្ជាប់ជោគជ័យ! និយាយចប់ភ្លាម ឆ្លើយតបភ្លាម (< 1s)', 'state-listening');
                 }}
               }}
@@ -1954,17 +2259,19 @@ def get_gemini_live_html() -> str:
               return;
             }}
 
-            // Save session resumption handle for seamless reconnect
+            // Save session resumption handle from top-level or serverContent for seamless multi-hour continuity
             if (msg.sessionResumptionUpdate && msg.sessionResumptionUpdate.newHandle) {{
               sessionResumptionHandle = msg.sessionResumptionUpdate.newHandle;
             }}
+            if (msg.serverContent && msg.serverContent.sessionResumptionUpdate && msg.serverContent.sessionResumptionUpdate.newHandle) {{
+              sessionResumptionHandle = msg.serverContent.sessionResumptionUpdate.newHandle;
+            }}
 
-            // Proactive reconnect on server GoAway notice
+            // Graceful GoAway handling: arm pendingSoftReconnect so we switch WS cleanly during silence
             if (msg.goAway) {{
-              setStatus('កំពុងបន្តខ្សែភ្ជាប់...', 'កំពុងរក្សាប្រវត្តិសន្ទនា និងភ្ជាប់ឡើងវិញដោយស្វ័យប្រវត្តិ...');
-              reconnectTimer = setTimeout(function() {{
-                connectLiveSession({{ refreshToken: true }});
-              }}, 300);
+              pendingSoftReconnect = true;
+              pushLiveDiag('Received server goAway -> armed soft reconnect');
+              maybeTriggerSoftReconnect();
               return;
             }}
 
@@ -1992,38 +2299,78 @@ def get_gemini_live_html() -> str:
               playbackWorklet.port.postMessage({{ type: 'turnComplete' }});
             }}
           }} catch (e) {{
-            console.warn('Live WS parse warning:', e);
+            pushLiveDiag('WS parse warn: ' + (e && e.message ? e.message : e));
           }}
         }};
 
         currentWs.onerror = function() {{
-          console.warn('WebSocket error on model:', chosenModel);
+          pushLiveDiag('WS error on ' + chosenModel);
         }};
 
         currentWs.onclose = function(ev) {{
           if (ws !== currentWs || isEnded) return;
           const wasReady = isSetupComplete;
           isSetupComplete = false;
+          isSoftReconnecting = false;
+          setSoftReconnectBadge(false);
           stopAiPlayback();
           if (isCameraOn) {{
             updateCameraBadgeUI(false);
           }}
 
+          const closeReason = String((ev && ev.reason) || '');
+          const isQuotaOrKeyClose = (
+            ev.code === 1008 ||
+            ev.code === 1011 ||
+            /quota|resource_exhausted|429|rate.?limit|api.?key|permission/i.test(closeReason)
+          );
+
+          // Case 0: Quota / Key Failure (1008 / 1011 / quota / 429) -> report failed_key & handover to healthy key
+          if (isQuotaOrKeyClose && tokenInfo && tokenInfo.keyHash) {{
+            pushLiveDiag('Key failover triggered (code=' + ev.code + ')');
+            setSoftReconnectBadge(true);
+            reconnectTimer = setTimeout(function() {{
+              connectLiveSession({{
+                refreshToken: true,
+                failedKeyHash: tokenInfo.keyHash,
+                failReason: closeReason || ('WS ' + ev.code),
+                soft: wasReady
+              }});
+            }}, 350);
+            return;
+          }}
+
           const modelsList = (tokenInfo && tokenInfo.fallbackModels) || DEFAULT_MODEL_CHAIN;
 
-          // Case A0: Closed BEFORE setupComplete with 1007 -> retry same model without contextWindowCompression
-          if (!wasReady && ev.code === 1007 && enableContextCompression) {{
-            enableContextCompression = false;
-            console.warn('Setup rejected with 1007; retrying without contextWindowCompression');
-            reconnectTimer = setTimeout(function() {{ connectLiveSession(); }}, 150);
-            return;
+          // Case A0: Closed BEFORE setupComplete with 1007 -> smart step-down unsupported setup fields without crashing
+          if (!wasReady && ev.code === 1007) {{
+            if (compressionMode === 'target') {{
+              compressionMode = 'bare';
+              pushLiveDiag('1007 -> retry compression bare slidingWindow');
+              reconnectTimer = setTimeout(function() {{ connectLiveSession({{ soft: isSoft }}); }}, 150);
+              return;
+            }}
+            if (compressionMode === 'bare') {{
+              compressionMode = 'off';
+              pushLiveDiag('1007 -> retry without contextWindowCompression');
+              reconnectTimer = setTimeout(function() {{ connectLiveSession({{ soft: isSoft }}); }}, 150);
+              return;
+            }}
+            if (enableSessionResumption) {{
+              enableSessionResumption = false;
+              sessionResumptionHandle = null;
+              pushLiveDiag('1007 -> retry without sessionResumption');
+              reconnectTimer = setTimeout(function() {{ connectLiveSession({{ soft: isSoft }}); }}, 150);
+              return;
+            }}
           }}
 
           // Case A: Closed BEFORE setupComplete -> model unavailable/404/unsupported -> fast fallback to next model
           if (!wasReady && ev.code !== 1000) {{
             if (modelIdx + 1 < modelsList.length) {{
               modelIdx++;
-              enableContextCompression = true;
+              compressionMode = 'target';
+              enableSessionResumption = true;
               sessionResumptionHandle = null;
               updateModelBadge(modelsList[modelIdx]);
               setStatus('កំពុងប្ដូរម៉ូដែល...', 'សាកល្បងភ្ជាប់ ' + modelsList[modelIdx] + '...');
@@ -2033,21 +2380,24 @@ def get_gemini_live_html() -> str:
             if (!tokenRefreshedOnce) {{
               tokenRefreshedOnce = true;
               modelIdx = 0;
+              compressionMode = 'target';
+              enableSessionResumption = true;
               sessionResumptionHandle = null;
               reconnectTimer = setTimeout(function() {{ connectLiveSession({{ refreshToken: true }}); }}, 400);
               return;
             }}
           }}
 
-          // Case B: Dropped AFTER setupComplete -> Auto-Reconnect keeping sessionResumptionHandle
-          if (wasReady && ev.code !== 1000 && reconnectAttempts < 5) {{
+          // Case B: Dropped AFTER setupComplete -> Auto-Reconnect with exponential backoff keeping mic/cam/resumptionHandle
+          if (wasReady && ev.code !== 1000 && reconnectAttempts < 8) {{
             reconnectAttempts++;
-            const delayMs = Math.min(4000, 700 * reconnectAttempts);
+            const delayMs = Math.min(12000, 600 * Math.pow(2, Math.min(reconnectAttempts - 1, 4)));
             setConnectionDot('connecting');
             setReconnectVisible(true);
-            setStatus('កំពុងភ្ជាប់ឡើងវិញ...', 'ខ្សែភ្ជាប់ដាច់បណ្ដោះអាសន្ន កំពុងភ្ជាប់ស្វ័យប្រវត្តិ (' + reconnectAttempts + '/5)...');
+            setSoftReconnectBadge(true);
+            setStatus('កំពុងភ្ជាប់ឡើងវិញ...', 'ខ្សែភ្ជាប់ដាច់បណ្ដោះអាសន្ន កំពុងភ្ជាប់ស្វ័យប្រវត្តិ (' + reconnectAttempts + '/8)...');
             reconnectTimer = setTimeout(function() {{
-              connectLiveSession({{ refreshToken: reconnectAttempts >= 2 }});
+              connectLiveSession({{ refreshToken: reconnectAttempts >= 2, soft: true }});
             }}, delayMs);
             return;
           }}
@@ -2063,10 +2413,15 @@ def get_gemini_live_html() -> str:
       function manualReconnect() {{
         resumeAudioContexts();
         isEnded = false;
+        allKeysExhausted = false;
+        pendingSoftReconnect = false;
+        isSoftReconnecting = false;
         modelIdx = 0;
-        enableContextCompression = true;
+        compressionMode = 'target';
+        enableSessionResumption = true;
         reconnectAttempts = 0;
         tokenRefreshedOnce = false;
+        setSoftReconnectBadge(false);
         stopAiPlayback();
         connectLiveSession({{ refreshToken: true }});
       }}
@@ -2408,8 +2763,15 @@ def get_gemini_live_html() -> str:
       // 4. Red End Call Button
       btnEnd.addEventListener('click', function() {{
         isEnded = true;
+        pendingSoftReconnect = false;
+        isSoftReconnecting = false;
         clearReconnectTimer();
+        clearSoftRefreshTimer();
+        stopHealthWatchdog();
+        stopSessionDurationTimer(true);
         stopSpeakerWatchdog();
+        releaseWakeLock();
+        setSoftReconnectBadge(false);
         stopAiPlayback();
         setConnectionDot('disconnected');
         setReconnectVisible(true);
