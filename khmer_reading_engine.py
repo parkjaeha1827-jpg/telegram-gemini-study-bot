@@ -35,6 +35,7 @@ from science_lesson_engine import (
     DEFAULT_TEACHER_CREDIT,
     DOC_RENDER_TIMEOUT_SEC,
     GEMINI_VISION_ATTEMPT_TIMEOUT_SEC,
+    GEMINI_VISION_READ_TIMEOUT_SEC,
     GEMINI_VISION_TOTAL_BUDGET_SEC,
     TELEGRAM_FILE_DOWNLOAD_TIMEOUT_SEC,
     TypingIndicator,
@@ -388,7 +389,8 @@ def _normalize_vocab_item(item: Any, idx: int) -> Optional[Dict[str, str]]:
     pos = clean_khmer_text(item.get("pos"), "(ន)")
     if not pos.startswith("("):
         pos = f"({pos})"
-    def_full = clean_khmer_text(item.get("definition_full"), "មានន័យត្រឹមត្រូវតាមវចនានុក្រមខ្មែរ\u00A0។")
+    raw_def = item.get("definition_full") or item.get("def") or item.get("definition")
+    def_full = clean_khmer_text(raw_def, "មានន័យត្រឹមត្រូវតាមវចនានុក្រមខ្មែរ\u00A0។")
     def_short = clean_khmer_text(item.get("definition_short"), "")
     if not def_short:
         tokens = [t for t in def_full.replace("\u00A0។", "").split() if t]
@@ -418,8 +420,8 @@ def normalize_khmer_reading_data(
     hint_text: str = "",
 ) -> Dict[str, Any]:
     """
-    Normalizes & validates Gemini JSON output for the 100%-exact Inquiry-Based Khmer Reading schema,
-    enforcing consistent `page_number` across the entire document and MoEYS spelling hygiene.
+    Assembles & validates either Compact JSON (fast Vision output) or legacy nested JSON
+    against the 100%-exact Inquiry-Based Khmer Reading schema, enforcing consistent `page_number`.
     """
     prefs = user_prefs or {}
     base = get_blank_khmer_template_data(prefs)
@@ -430,15 +432,15 @@ def normalize_khmer_reading_data(
     hint_grade_match = re.search(r"ថ្នាក់ទី\s*([០-៩0-9]{1,2})", hint)
     hint_dur_match = re.search(r"([០-៩0-9]{2,3})\s*នាទី", hint)
 
-    grade_label = clean_khmer_text(raw.get("grade_label"), "")
+    grade_raw = clean_khmer_text(raw.get("grade_num") or raw.get("grade_label"), "")
     if hint_grade_match:
         grade_label = f"ថ្នាក់ទី {_to_khmer_digits(hint_grade_match.group(1))}"
-    if not grade_label:
+    elif not grade_raw:
         grade_label = "ថ្នាក់ទី ៦"
-    elif not grade_label.startswith("ថ្នាក់"):
-        grade_label = f"ថ្នាក់ទី {_to_khmer_digits(grade_label)}"
+    elif not grade_raw.startswith("ថ្នាក់"):
+        grade_label = f"ថ្នាក់ទី {_to_khmer_digits(grade_raw)}"
     else:
-        grade_label = _to_khmer_digits(grade_label)
+        grade_label = _to_khmer_digits(grade_raw)
 
     grade_num = _parse_grade_number(grade_label)
     default_school = prefs.get("school_name") or (
@@ -460,7 +462,14 @@ def normalize_khmer_reading_data(
     elif not duration:
         duration = "៤០ នាទី" if grade_num <= 6 else "៥០ នាទី"
 
-    lesson_number = _to_khmer_digits(clean_khmer_text(raw.get("lesson_number"), "មេរៀនទី១"))
+    raw_lesson_num = _to_khmer_digits(clean_khmer_text(raw.get("lesson_num") or raw.get("lesson_number"), ""))
+    if not raw_lesson_num:
+        lesson_number = "មេរៀនទី១"
+    elif raw_lesson_num.startswith("មេរៀន"):
+        lesson_number = raw_lesson_num
+    else:
+        lesson_number = f"មេរៀនទី{raw_lesson_num}"
+
     lesson_theme = clean_khmer_text(raw.get("lesson_theme"), "អំណានភាសាខ្មែរ")
     reading_title = clean_khmer_text(raw.get("reading_title"), f"អំណាន\u00A0៖ « {lesson_theme} »")
     if "អំណាន" not in reading_title:
@@ -469,7 +478,7 @@ def normalize_khmer_reading_data(
     date_khmer = clean_khmer_text(raw.get("date_khmer"), DEFAULT_KHMER_DATE_TEMPLATE)
 
     # Consistent `page_number` across reference & all `passage_excerpt` occurrences!
-    raw_page = _to_khmer_digits(clean_khmer_text(raw.get("page_number"), ""))
+    raw_page = _to_khmer_digits(clean_khmer_text(raw.get("page_num") or raw.get("page_number"), ""))
     if not raw_page:
         ref_try = _to_khmer_digits(str(raw.get("reference") or ""))
         pm = re.search(r"ទំព័រ(?:ទី)?\s*([០-៩]+)", ref_try)
@@ -482,11 +491,19 @@ def normalize_khmer_reading_data(
     elif page_number != "...":
         reference = re.sub(r"ទំព័រ(?:ទី)?\s*[០-៩0-9]+", f"ទំព័រទី{page_number}", _to_khmer_digits(reference))
 
-    passage_excerpt = clean_khmer_text(raw.get("passage_excerpt"), f"អត្ថបទទំព័រ{page_number} (..........)")
-    if page_number != "...":
-        passage_excerpt = re.sub(r"អត្ថបទទំព័រ\s*[០-៩0-9]+", f"អត្ថបទទំព័រ{page_number}", _to_khmer_digits(passage_excerpt))
-        if "អត្ថបទទំព័រ" not in passage_excerpt:
-            passage_excerpt = f"អត្ថបទទំព័រ{page_number} ({passage_excerpt})"
+    ex_start = clean_khmer_text(raw.get("excerpt_start"), "")
+    ex_end = clean_khmer_text(raw.get("excerpt_end"), "")
+    if ex_start or ex_end:
+        if ex_start and ex_end:
+            passage_excerpt = f"អត្ថបទទំព័រ{page_number} ({ex_start}..........{ex_end})"
+        else:
+            passage_excerpt = f"អត្ថបទទំព័រ{page_number} ({ex_start or ex_end}..........)"
+    else:
+        passage_excerpt = clean_khmer_text(raw.get("passage_excerpt"), f"អត្ថបទទំព័រ{page_number} (..........)")
+        if page_number != "...":
+            passage_excerpt = re.sub(r"អត្ថបទទំព័រ\s*[០-៩0-9]+", f"អត្ថបទទំព័រ{page_number}", _to_khmer_digits(passage_excerpt))
+            if "អត្ថបទទំព័រ" not in passage_excerpt:
+                passage_excerpt = f"អត្ថបទទំព័រ{page_number} ({passage_excerpt})"
 
     obj_raw = raw.get("objectives") if isinstance(raw.get("objectives"), dict) else {}
     mat_raw = raw.get("materials") if isinstance(raw.get("materials"), dict) else {}
@@ -495,7 +512,7 @@ def normalize_khmer_reading_data(
     s5_raw = raw.get("step5_homework") if isinstance(raw.get("step5_homework"), dict) else {}
 
     vocab_list: List[Dict[str, str]] = []
-    raw_vocab = s3_raw.get("vocab_list")
+    raw_vocab = raw.get("vocab") if isinstance(raw.get("vocab"), list) else s3_raw.get("vocab_list")
     if isinstance(raw_vocab, list):
         for idx, item in enumerate(raw_vocab[:5]):
             norm_v = _normalize_vocab_item(item, idx)
@@ -504,8 +521,32 @@ def normalize_khmer_reading_data(
     if not vocab_list:
         vocab_list = base["step3_reading"]["vocab_list"]
 
-    prev_title = clean_khmer_text(s2_raw.get("prev_reading_title"), base["step2_review"]["prev_reading_title"])
-    rev_a1 = clean_khmer_text(s2_raw.get("review_a1"), prev_title)
+    raw_group_qa = raw.get("group_qa")
+    if isinstance(raw_group_qa, list) and raw_group_qa:
+        q_lines: List[str] = []
+        a_lines: List[str] = []
+        for idx, item in enumerate(raw_group_qa[:4], start=1):
+            if not isinstance(item, dict):
+                continue
+            k_num = _to_khmer_digits(str(idx))
+            qt = clean_khmer_text(item.get("q"), "")
+            at = clean_khmer_text(item.get("a"), "")
+            if qt:
+                if not re.match(r"^[០-៩0-9]+\.", qt):
+                    qt = f"{k_num}. {qt}"
+                q_lines.append(qt)
+            if at:
+                if not re.match(r"^[០-៩0-9]+\.", at):
+                    at = f"{k_num}. {at}"
+                a_lines.append(at)
+        group_questions = "\n".join(q_lines) if q_lines else base["step3_reading"]["group_questions"]
+        group_answers = "\n".join(a_lines) if a_lines else base["step3_reading"]["group_answers"]
+    else:
+        group_questions = _format_numbered_block(s3_raw.get("group_questions"), base["step3_reading"]["group_questions"])
+        group_answers = _format_numbered_block(s3_raw.get("group_answers"), base["step3_reading"]["group_answers"])
+
+    prev_title = clean_khmer_text(raw.get("prev_reading") or s2_raw.get("prev_reading_title"), base["step2_review"]["prev_reading_title"])
+    rev_a1 = clean_khmer_text(raw.get("review_a1") or s2_raw.get("review_a1"), prev_title)
 
     advice_teacher = _format_bullet_line(
         clean_khmer_text(
@@ -529,7 +570,7 @@ def normalize_khmer_reading_data(
         "objectives": {
             "knowledge": clean_khmer_text(obj_raw.get("knowledge"), base["objectives"]["knowledge"]),
             "skills": clean_khmer_text(obj_raw.get("skills"), base["objectives"]["skills"]),
-            "attitude": clean_khmer_text(obj_raw.get("attitude"), base["objectives"]["attitude"]),
+            "attitude": clean_khmer_text(raw.get("attitude_goal") or obj_raw.get("attitude"), base["objectives"]["attitude"]),
         },
         "materials": {
             "teacher": clean_khmer_text(mat_raw.get("teacher"), base["materials"]["teacher"]),
@@ -538,29 +579,29 @@ def normalize_khmer_reading_data(
         },
         "step2_review": {
             "prev_reading_title": prev_title,
-            "review_q1": clean_khmer_text(s2_raw.get("review_q1"), "តើអំណានយើងកាលពីថ្ងៃមុនរៀនពីអ្វី?"),
+            "review_q1": clean_khmer_text(raw.get("review_q1") or s2_raw.get("review_q1"), "តើអំណានយើងកាលពីថ្ងៃមុនរៀនពីអ្វី?"),
             "review_a1": rev_a1,
-            "review_q2": clean_khmer_text(s2_raw.get("review_q2"), base["step2_review"]["review_q2"]),
-            "review_a2": clean_khmer_text(s2_raw.get("review_a2"), base["step2_review"]["review_a2"]),
-            "bridge_q": clean_khmer_text(s2_raw.get("bridge_q"), base["step2_review"]["bridge_q"]),
-            "bridge_a": clean_khmer_text(s2_raw.get("bridge_a"), base["step2_review"]["bridge_a"]),
+            "review_q2": clean_khmer_text(raw.get("review_q2") or s2_raw.get("review_q2"), base["step2_review"]["review_q2"]),
+            "review_a2": clean_khmer_text(raw.get("review_a2") or s2_raw.get("review_a2"), base["step2_review"]["review_a2"]),
+            "bridge_q": clean_khmer_text(raw.get("bridge_q") or s2_raw.get("bridge_q"), base["step2_review"]["bridge_q"]),
+            "bridge_a": clean_khmer_text(raw.get("bridge_a") or s2_raw.get("bridge_a"), base["step2_review"]["bridge_a"]),
         },
         "step3_reading": {
             "pic_obs_q1": clean_khmer_text(s3_raw.get("pic_obs_q1"), "តើប្អូនឃើញអ្វីខ្លះនៅក្នុងរូបភាព?"),
-            "pic_obs_a1": clean_khmer_text(s3_raw.get("pic_obs_a1"), "សិស្សរៀបរាប់តាមរូបភាពជាក់ស្ដែង"),
-            "pic_obs_q2": clean_khmer_text(s3_raw.get("pic_obs_q2"), "តើមនុស្ស/តួអង្គនៅក្នុងរូបនេះកំពុងធ្វើអ្វី?"),
-            "pic_obs_content2": clean_khmer_text(s3_raw.get("pic_obs_content2"), "សកម្មភាពសំខាន់ក្នុងរូបភាពមេរៀន"),
-            "pic_obs_a2": clean_khmer_text(s3_raw.get("pic_obs_a2"), "កំពុងអនុវត្តសកម្មភាពក្នុងរូបភាព"),
+            "pic_obs_a1": clean_khmer_text(raw.get("pic_a1") or s3_raw.get("pic_obs_a1"), "សិស្សរៀបរាប់តាមរូបភាពជាក់ស្ដែង"),
+            "pic_obs_q2": clean_khmer_text(raw.get("pic_q2") or s3_raw.get("pic_obs_q2"), "តើមនុស្ស/តួអង្គនៅក្នុងរូបនេះកំពុងធ្វើអ្វី?"),
+            "pic_obs_content2": clean_khmer_text(raw.get("pic_content2") or s3_raw.get("pic_obs_content2"), "សកម្មភាពសំខាន់ក្នុងរូបភាពមេរៀន"),
+            "pic_obs_a2": clean_khmer_text(raw.get("pic_a2") or s3_raw.get("pic_obs_a2"), "កំពុងអនុវត្តសកម្មភាពក្នុងរូបភាព"),
             "key_question": clean_khmer_text(
                 s3_raw.get("key_question"),
                 "ចូរប្អូនអានអត្ថបទនេះ តើមានពាក្យអ្វីខ្លះដែលប្អូនមិនចេះអាន និងមិនយល់ន័យ?",
             ),
             "vocab_list": vocab_list,
-            "group_questions": _format_numbered_block(s3_raw.get("group_questions"), base["step3_reading"]["group_questions"]),
-            "group_answers": _format_numbered_block(s3_raw.get("group_answers"), base["step3_reading"]["group_answers"]),
+            "group_questions": group_questions,
+            "group_answers": group_answers,
         },
         "step5_homework": {
-            "homework_question": clean_khmer_text(s5_raw.get("homework_question"), base["step5_homework"]["homework_question"]),
+            "homework_question": clean_khmer_text(raw.get("homework_q") or s5_raw.get("homework_question"), base["step5_homework"]["homework_question"]),
             "advice_content": clean_khmer_text(
                 s5_raw.get("advice_content"),
                 "ទៅផ្ទះវិញត្រូវខិតខំមើលមេរៀនឡើងវិញ និងឆ្លៀតពេលទំនេរជួយធ្វើកិច្ចការផ្ទះផង\u00A0។",
@@ -574,69 +615,42 @@ def normalize_khmer_reading_data(
 # Gemini Vision Prompt & Analyzer (`gemini-3.7-flash -> 3.6 -> 3.5 -> lite`)
 # ---------------------------------------------------------------------------
 
-KHMER_READING_VISION_PROMPT = """អ្នកគឺជាគ្រូជំនាញគរុកោសល្យភាសាខ្មែរ (អំណាន) នៃក្រសួងអប់រំ យុវជន និងកីឡា កម្ពុជា។
-សូមអានរូបភាពទំព័រសៀវភៅសិក្សាភាសាខ្មែរ (ផ្នែកអំណាន) ឬប្រធានបទអំណានដែលអ្នកប្រើផ្ដល់ជូន យ៉ាងល្អិតល្អន់ រួចបង្កើត «កិច្ចតែងការបង្រៀនភាសាខ្មែរ — អំណាន តាមបែបរិះរក (Inquiry-Based Khmer Reading Lesson Plan)» ជាទម្រង់ Strict JSON សុទ្ធ (ហាមដាក់ Markdown ឬអត្ថបទក្រៅ JSON និងហាមលាយអក្សរថៃដាច់ខាត)។
+KHMER_READING_VISION_PROMPT = """អ្នកគឺជាគ្រូជំនាញគរុកោសល្យភាសាខ្មែរ (អំណាន) ក្រសួងអប់រំ យុវជន និងកីឡា កម្ពុជា។
+អានរូបភាពទំព័រអំណាន រួចស្រង់តែខ្លឹមសារស្នូលជា Compact JSON សុទ្ធ (ខ្លី លឿន ច្បាស់ ត្រឹមត្រូវ ១០០% ហាម Markdown ហាមលាយអក្សរថៃ)។
 
 ច្បាប់ដាច់ខាត៖
-1. **អក្ខរាវិរុទ្ធតាមវចនានុក្រមសម្ដេចជួនណាត ១០០%៖** ត្រូវពិនិត្យពាក្យនីមួយៗឱ្យត្រឹមត្រូវឥតខ្ចោះ ឧ. `សម្ភារឧបទ្ទេស`, `ក្តីស្រមៃ`, `អក្ខរាវិរុទ្ធ`, `សណ្តាប់ធ្នាប់`, `រំឭក`, `បណ្តាំផ្ញើ`, `ទាហាន`, `វិជ្ជាសម្បទា`, `បំណិនសម្បទា`, `ចរិយាសម្បទា`, `សេចក្តីថ្លៃថ្នូរ`។
-2. **លេខទំព័រដូចគ្នា ១០០% គ្រប់កន្លែង៖** ត្រូវអាន `page_number` ជាលេខខ្មែរពិតប្រាកដពីរូបភាព (ឧ. `១២៦`) ហើយប្រើលេខទំព័រដដែលនោះទាំងក្នុង `reference` និង `passage_excerpt` (ហាមសរសេរច្រឡំដូច `ទំព័រ១២៦` ទៅ `ទំព័រ២១` ដាច់ខាត)។
-3. **`vocab_list` (៣ ទៅ ៥ ពាក្យ)៖** ដកស្រង់ពាក្យពិបាកពិតប្រាកដចេញពីអត្ថបទអំណានក្នុងរូបភាព ដោយពាក្យនីមួយៗមាន `word`, `pos` (`(ន)`, `(កិ)`, `(គុ)`, `(កិ.វិ)`), `definition_full` (ពន្យល់ពេញតាមវចនានុក្រមខ្មែរ) និង `definition_short` (ទម្រង់កាត់សម្រាប់សិស្សសរសេរ ឧ. `សមរម្យ (កិ) ដែល.......ទាស់ភ្នែក ។`)។
-4. **`group_questions` & `group_answers`:** បង្កើតសំណួរយល់ដឹងអត្ថបទ ២ ទៅ ៣ សំណួរ (`១. ...?\\n២. ...?`) ផ្អែកលើខ្លឹមសារពិតក្នុងអត្ថបទអំណាន ភ្ជាប់ចម្លើយត្រឹមត្រូវ (`១. ... ។\\n២. ... ។`)។
-5. ប្រើលេខខ្មែរ `០១២៣៤៥៦៧៨៩` ជានិច្ច; `materials.method` ត្រូវតែជា `"តាមបែបរិះរក"`; កាលបរិច្ឆេទលំនាំដើមគឺ `"ថ្ងៃ ...... ខែ ...... ឆ្នាំ ...... ព.ស ...... ត្រូវនឹងថ្ងៃទី ... ខែ ... ឆ្នាំ ..."`។
+1. អក្ខរាវិរុទ្ធតាមវចនានុក្រមសម្ដេចជួនណាត (ឧ. ក្តីស្រមៃ, សណ្តាប់ធ្នាប់, រំឭក, សម្ភារឧបទ្ទេស, សេចក្តីថ្លៃថ្នូរ) ប្រើលេខខ្មែរ `០១២៣៤៥៦៧៨៩` ជានិច្ច។
+2. ដកស្រង់លេខទំព័រខ្មែរពិត (`page_num`) និងពាក្យដើម/ពាក្យចុងអត្ថបទពិតពីរូបភាព។
+3. `vocab` ត្រូវមាន ៣ ទៅ ៤ ពាក្យពិបាកពិតក្នុងអត្ថបទ; `group_qa` ត្រូវមាន ២ ទៅ ៣ សំណួរ-ចម្លើយយល់ដឹងអត្ថបទ។
 
-ត្រូវបញ្ជូនត្រឡប់តែ JSON តាម Schema ខាងក្រោមនេះគត់៖
+បញ្ជូនតែ Compact JSON តាមទម្រង់នេះគត់៖
 {
-  "grade_label": "ថ្នាក់ទី ៦",
-  "date_khmer": "ថ្ងៃ ...... ខែ ...... ឆ្នាំ ...... ព.ស ...... ត្រូវនឹងថ្ងៃទី ... ខែ ... ឆ្នាំ ...",
-  "lesson_number": "មេរៀនទី១០",
-  "lesson_theme": "ចំណងជើងមេរៀនធំ (ឧ. សេចក្តីថ្លៃថ្នូរ)",
-  "reading_title": "អំណាន ៖ « ចំណងជើងអំណាន »",
-  "duration": "៤០ នាទី (បឋម) ឬ ៥០ នាទី (មធ្យម)",
-  "page_number": "១២៦",
-  "reference": "សៀវភៅសិស្សភាសាខ្មែរថ្នាក់ទី ៦ ទំព័រទី១២៦",
-  "passage_excerpt": "អត្ថបទទំព័រ១២៦ (ពាក្យដើម..........ពាក្យចុងអត្ថបទ)",
-  "objectives": {
-    "knowledge": "សិស្សប្រាប់បានពីការពន្យល់ពាក្យ អានអត្ថបទតាមអក្ខរាវិរុទ្ធបានត្រឹមត្រូវតាមរយៈការណែនាំ និងសំណួរបំផុសរបស់គ្រូ ។",
-    "skills": "សិស្សចេះពន្យល់ពាក្យ និងចេះអានអត្ថបទតាមអក្ខរាវិរុទ្ធបានត្រឹមត្រូវតាមរយៈការអានជាបុគ្គល ដៃគូ និងក្រុមតូច ។",
-    "attitude": "បណ្តុះស្មារតីសិស្សឱ្យ... (ចំតម្លៃអប់រំនៃអត្ថបទ) ។"
-  },
-  "materials": {
-    "teacher": "សៀវភៅសិស្ស រូបភាព ប័ណ្ណសំណួរ ប័ណ្ណចម្លើយ ប័ណ្ណសង្ខេបរឿងគំរូ..........។",
-    "student": "សៀវភៅសិស្ស សម្ភារៈសិក្សា ...",
-    "method": "តាមបែបរិះរក"
-  },
-  "step2_review": {
-    "prev_reading_title": "អំណាន រឿង ...",
-    "review_q1": "តើអំណានយើងកាលពីថ្ងៃមុនរៀនពីអ្វី?",
-    "review_a1": "អំណាន រឿង ...",
-    "review_q2": "សំណួររំឭកទី២ ពីអំណានមុន?",
-    "review_a2": "ចម្លើយរំឭកទី២",
-    "bridge_q": "សំណួរទំនាក់ទំនងចូលមេរៀនអំណានថ្មី?",
-    "bridge_a": "ចម្លើយទំនាក់ទំនងមេរៀនថ្មី"
-  },
-  "step3_reading": {
-    "pic_obs_q1": "តើប្អូនឃើញអ្វីខ្លះនៅក្នុងរូបភាព?",
-    "pic_obs_a1": "អ្វីដែលឃើញក្នុងរូបភាពពិត",
-    "pic_obs_q2": "សំណួរទី២ ពីសកម្មភាពក្នុងរូបភាព?",
-    "pic_obs_content2": "ខ្លឹមសារសង្ខេបនៃសកម្មភាពក្នុងរូបភាព",
-    "pic_obs_a2": "ចម្លើយសិស្សពីសកម្មភាពក្នុងរូបភាព",
-    "key_question": "ចូរប្អូនអានអត្ថបទនេះ តើមានពាក្យអ្វីខ្លះដែលប្អូនមិនចេះអាន និងមិនយល់ន័យ?",
-    "vocab_list": [
-      {
-        "word": "ពាក្យពិបាក",
-        "pos": "(ន)",
-        "definition_full": "ការពន្យល់ន័យពេញលេញត្រឹមត្រូវតាមវចនានុក្រម ។",
-        "definition_short": "ពាក្យពិបាក (ន) ពាក្យដើម.......ពាក្យចុង ។"
-      }
-    ],
-    "group_questions": "១. សំណួរយល់ដឹងទី១?\n២. សំណួរយល់ដឹងទី២?",
-    "group_answers": "១. ចម្លើយត្រឹមត្រូវទី១ ។\n២. ចម្លើយត្រឹមត្រូវទី២ ។"
-  },
-  "step5_homework": {
-    "homework_question": "សំណួរគិតពិចារណាពីតម្លៃអប់រំនៃអំណាន?",
-    "advice_content": "ទៅផ្ទះវិញត្រូវខិតខំមើលមេរៀនឡើងវិញ និងឆ្លៀតពេលទំនេរជួយធ្វើកិច្ចការផ្ទះផង ។",
-    "advice_teacher": "- ពេលចេញទៅផ្ទះវិញប្អូនៗត្រូវជិះប្រកាន់ស្តាំ និងមិនត្រូវជិះកង់ទន្ទឹមគ្នាទេ"
-  }
+  "grade_num": "៦",
+  "lesson_num": "១០",
+  "lesson_theme": "ចំណងជើងមេរៀនធំ",
+  "reading_title": "ចំណងជើងអំណាន",
+  "page_num": "១២៦",
+  "excerpt_start": "ពាក្យដើមអត្ថបទ...",
+  "excerpt_end": "...ពាក្យចុងអត្ថបទ",
+  "attitude_goal": "បណ្តុះស្មារតីសិស្សឱ្យ... ។",
+  "prev_reading": "អំណាន រឿង ...",
+  "review_q1": "តើអំណានយើងកាលពីថ្ងៃមុនរៀនពីអ្វី?",
+  "review_a1": "អំណាន រឿង ...",
+  "review_q2": "សំណួររំឭកទី២ ពីអំណានមុន?",
+  "review_a2": "ចម្លើយរំឭកទី២",
+  "bridge_q": "សំណួរភ្ជាប់ចូលមេរៀនអំណានថ្មី?",
+  "bridge_a": "ចម្លើយភ្ជាប់ខ្លី",
+  "pic_a1": "អ្វីដែលឃើញក្នុងរូបភាពពិត",
+  "pic_q2": "សំណួរទី២ ពីសកម្មភាពក្នុងរូបភាព?",
+  "pic_content2": "ខ្លឹមសារសកម្មភាពក្នុងរូបភាព",
+  "pic_a2": "ចម្លើយសិស្សពីសកម្មភាពក្នុងរូប",
+  "vocab": [
+    {"word": "ពាក្យពិបាក១", "pos": "(ន)", "def": "ពន្យល់ន័យខ្លីត្រឹមត្រូវ ។"}
+  ],
+  "group_qa": [
+    {"q": "សំណួរយល់ដឹងទី១?", "a": "ចម្លើយត្រឹមត្រូវទី១ ។"}
+  ],
+  "homework_q": "សំណួរគិតពិចារណាពីតម្លៃអប់រំនៃអំណាន?"
 }"""
 
 
@@ -646,14 +660,12 @@ def analyze_khmer_reading_with_gemini(
     user_prefs: Optional[Dict[str, str]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], str]:
     """
-    Analyzes a Khmer Reading textbook page via Gemini Vision REST API with:
-    - Model ranking `gemini-3.7-flash -> 3.6-flash -> 3.5-flash -> 3.5-flash-lite`
-    - `thinkingBudget: 0` + `safetySettings: BLOCK_NONE` + `responseMimeType: application/json`
-    - Shared HTTP Keep-Alive session & multi-key 429 cooldown rotation.
+    Analyzes a Khmer Reading textbook page via Parallel 2-Model Racing + Compact JSON extraction
+    (`(5s connect, 22s read)`, `40s` total deadline, `<= 1024px / 150KB` JPEG).
     """
     parts: List[Dict[str, Any]] = []
     if image_bytes:
-        opt_bytes, mime = _optimize_image_for_vision(image_bytes, max_side=1280)
+        opt_bytes, mime = _optimize_image_for_vision(image_bytes, max_side=1024)
         parts.append({
             "inline_data": {
                 "mime_type": mime,
@@ -667,7 +679,7 @@ def analyze_khmer_reading_with_gemini(
     parsed, model_or_err = call_gemini_vision_json_with_budget(
         parts=parts,
         total_budget_sec=GEMINI_VISION_TOTAL_BUDGET_SEC,
-        per_attempt_sec=GEMINI_VISION_ATTEMPT_TIMEOUT_SEC,
+        per_attempt_sec=GEMINI_VISION_READ_TIMEOUT_SEC,
         safety_settings=_SAFETY_BLOCK_NONE,
     )
     if parsed:

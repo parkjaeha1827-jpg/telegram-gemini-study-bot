@@ -20,7 +20,7 @@ Performance & Quality Highlights:
 from __future__ import annotations
 
 import base64
-from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait as futures_wait
 import hashlib
 import io
 import json
@@ -58,12 +58,14 @@ MODEL_DISCOVERY_CACHE_TTL_SEC = 6.0 * 3600.0
 MODEL_DISCOVERY_TIMEOUT_SEC = 2.5
 MODEL_503_COOLDOWN_SEC = 180.0
 MODEL_404_BLACKLIST_TTL_SEC = 30.0 * 60.0
-GEMINI_VISION_FAST_MODEL_TIMEOUT_SEC = 9.0
-GEMINI_VISION_ATTEMPT_TIMEOUT_SEC = 10.0
-GEMINI_VISION_TIMEOUT_SEC = GEMINI_VISION_ATTEMPT_TIMEOUT_SEC
-GEMINI_VISION_TOTAL_BUDGET_SEC = 36.0
-GEMINI_VISION_MAX_OUTPUT_TOKENS = 2500
-GEMINI_VISION_MAX_IMAGE_BYTES = 250 * 1024
+GEMINI_VISION_CONNECT_TIMEOUT_SEC = 5.0
+GEMINI_VISION_READ_TIMEOUT_SEC = 22.0
+GEMINI_VISION_FAST_MODEL_TIMEOUT_SEC = GEMINI_VISION_READ_TIMEOUT_SEC
+GEMINI_VISION_ATTEMPT_TIMEOUT_SEC = GEMINI_VISION_READ_TIMEOUT_SEC
+GEMINI_VISION_TIMEOUT_SEC = GEMINI_VISION_READ_TIMEOUT_SEC
+GEMINI_VISION_TOTAL_BUDGET_SEC = 40.0
+GEMINI_VISION_MAX_OUTPUT_TOKENS = 1500
+GEMINI_VISION_MAX_IMAGE_BYTES = 150 * 1024
 TELEGRAM_FILE_DOWNLOAD_TIMEOUT_SEC = 6.0
 DOC_RENDER_TIMEOUT_SEC = 10.0
 TELEGRAM_UPLOAD_TIMEOUT_SEC = 8.0
@@ -586,7 +588,10 @@ def normalize_lesson_data(
     user_prefs: Optional[Dict[str, str]] = None,
     hint_text: str = "",
 ) -> Dict[str, Any]:
-    """Normalizes & validates Gemini JSON output against the 100% exact Inquiry-Based Science schema."""
+    """
+    Assembles & validates either Compact JSON (fast single-pass Vision output) or full nested JSON
+    into the 100% exact 5-step Inquiry-Based Science schema with MoEYS Khmer typography.
+    """
     prefs = user_prefs or {}
     base = get_blank_science_template_data(prefs)
     if not isinstance(raw, dict):
@@ -596,15 +601,15 @@ def normalize_lesson_data(
     hint_grade_match = re.search(r"ថ្នាក់ទី\s*([០-៩0-9]{1,2})", hint)
     hint_dur_match = re.search(r"([០-៩0-9]{2,3})\s*នាទី", hint)
 
-    grade_label = clean_khmer_text(raw.get("grade_label"), "")
+    grade_raw = clean_khmer_text(raw.get("grade_num") or raw.get("grade_label"), "")
     if hint_grade_match:
         grade_label = f"ថ្នាក់ទី{_to_khmer_digits(hint_grade_match.group(1))}"
-    if not grade_label:
+    elif not grade_raw:
         grade_label = "ថ្នាក់ទី៣"
-    elif not grade_label.startswith("ថ្នាក់"):
-        grade_label = f"ថ្នាក់ទី{_to_khmer_digits(grade_label)}"
+    elif not grade_raw.startswith("ថ្នាក់"):
+        grade_label = f"ថ្នាក់ទី{_to_khmer_digits(grade_raw)}"
     else:
-        grade_label = _to_khmer_digits(grade_label)
+        grade_label = _to_khmer_digits(grade_raw)
 
     grade_num = _parse_grade_number(grade_label)
 
@@ -628,8 +633,14 @@ def normalize_lesson_data(
         duration = "៤០ នាទី" if grade_num <= 6 else "៥០ នាទី"
 
     lesson_num_title = clean_khmer_text(raw.get("lesson_number_title"), "")
-    lesson_num_label = clean_khmer_text(raw.get("lesson_number_label"), "")
-    lesson_title = clean_khmer_text(raw.get("lesson_title"), "")
+    lesson_num_raw = clean_khmer_text(raw.get("lesson_num") or raw.get("lesson_number_label"), "")
+    lesson_title = clean_khmer_text(raw.get("lesson_theme") or raw.get("lesson_title"), "")
+
+    if lesson_num_raw:
+        l_kh = _to_khmer_digits(lesson_num_raw)
+        lesson_num_label = l_kh if l_kh.startswith("មេរៀន") else f"មេរៀនទី{l_kh}"
+    else:
+        lesson_num_label = ""
 
     if lesson_num_title and (not lesson_num_label or not lesson_title):
         parts = re.split(r"\s*[៖:]\s*", lesson_num_title, maxsplit=1)
@@ -648,7 +659,15 @@ def normalize_lesson_data(
 
     sub_title = clean_khmer_text(raw.get("sub_title"), f"ក. {lesson_title}")
     date_khmer = clean_khmer_text(raw.get("date_khmer"), DEFAULT_DATE_TEMPLATE)
-    reference = clean_khmer_text(raw.get("reference"), f"សៀវភៅសិស្សវិទ្យាសាស្ត្រ {grade_label}")
+
+    page_num = _to_khmer_digits(clean_khmer_text(raw.get("page_num") or raw.get("page_number"), "")).lstrip("ទំព័រទី").strip()
+    ref_raw = clean_khmer_text(raw.get("reference"), "")
+    if ref_raw:
+        reference = ref_raw
+    elif page_num:
+        reference = f"សៀវភៅសិស្សវិទ្យាសាស្ត្រ {grade_label} ទំព័រទី{page_num}"
+    else:
+        reference = f"សៀវភៅសិស្សវិទ្យាសាស្ត្រ {grade_label}"
 
     obj_raw = raw.get("objectives") if isinstance(raw.get("objectives"), dict) else {}
     mat_raw = raw.get("materials") if isinstance(raw.get("materials"), dict) else {}
@@ -657,15 +676,23 @@ def normalize_lesson_data(
     s4_raw = raw.get("step4_reinforcement") if isinstance(raw.get("step4_reinforcement"), dict) else {}
     s5_raw = raw.get("step5_homework") if isinstance(raw.get("step5_homework"), dict) else {}
 
-    group_ans = clean_khmer_text(s3_raw.get("group_answers"), base["step3_new_lesson"]["group_answers"])
+    extra_mat = clean_khmer_text(raw.get("extra_materials"), "")
+    if mat_raw.get("teacher"):
+        teacher_mat = clean_khmer_text(mat_raw.get("teacher"), "")
+    elif extra_mat:
+        teacher_mat = extra_mat if "សៀវភៅសិស្ស" in extra_mat else f"សៀវភៅសិស្ស រូបភាព ប័ណ្ណសំណួរ ប័ណ្ណចម្លើយ {extra_mat}\u00A0។"
+    else:
+        teacher_mat = "សៀវភៅសិស្ស រូបភាព ប័ណ្ណសំណួរ ប័ណ្ណចម្លើយ.........\u00A0។"
+
+    group_ans = clean_khmer_text(raw.get("group_answer") or s3_raw.get("group_answers"), base["step3_new_lesson"]["group_answers"])
     teacher_syn = clean_khmer_text(s3_raw.get("teacher_synthesis"), group_ans)
-    conclusion = clean_khmer_text(s3_raw.get("conclusion"), teacher_syn)
-    key_q = clean_khmer_text(s3_raw.get("key_question"), f"តើ{lesson_title}មានលក្ខណៈដូចម្តេចខ្លះ?")
+    conclusion = clean_khmer_text(raw.get("conclusion") or s3_raw.get("conclusion"), teacher_syn)
+    key_q = clean_khmer_text(raw.get("key_q") or s3_raw.get("key_question"), f"តើ{lesson_title}មានលក្ខណៈដូចម្តេចខ្លះ?")
     group_q = clean_khmer_text(s3_raw.get("group_question"), key_q)
 
-    rev_ans = clean_khmer_text(s2_raw.get("review_answer"), "សិស្សរំឭកខ្លឹមសារសំខាន់ៗនៃមេរៀនមុន")
+    rev_ans = clean_khmer_text(raw.get("review_a") or s2_raw.get("review_answer"), "សិស្សរំឭកខ្លឹមសារសំខាន់ៗនៃមេរៀនមុន")
     rev_stu = clean_khmer_text(s2_raw.get("review_student_answer"), rev_ans)
-    hook_ans = clean_khmer_text(s2_raw.get("hook_answer"), lesson_title)
+    hook_ans = clean_khmer_text(raw.get("hook_a") or s2_raw.get("hook_answer"), lesson_title)
     hook_stu = clean_khmer_text(s2_raw.get("hook_student_answer"), hook_ans)
 
     advice_teacher = _format_bullet_line(
@@ -687,22 +714,22 @@ def normalize_lesson_data(
         "duration": duration,
         "reference": reference,
         "objectives": {
-            "knowledge": clean_khmer_text(obj_raw.get("knowledge"), base["objectives"]["knowledge"]),
-            "skills": clean_khmer_text(obj_raw.get("skills"), base["objectives"]["skills"]),
-            "attitude": clean_khmer_text(obj_raw.get("attitude"), base["objectives"]["attitude"]),
+            "knowledge": clean_khmer_text(raw.get("obj_knowledge") or obj_raw.get("knowledge"), base["objectives"]["knowledge"]),
+            "skills": clean_khmer_text(raw.get("obj_skills") or obj_raw.get("skills"), base["objectives"]["skills"]),
+            "attitude": clean_khmer_text(raw.get("obj_attitude") or obj_raw.get("attitude"), base["objectives"]["attitude"]),
         },
         "materials": {
-            "teacher": clean_khmer_text(mat_raw.get("teacher"), "សៀវភៅសិស្ស រូបភាព ប័ណ្ណសំណួរ ប័ណ្ណចម្លើយ.........\u00A0។"),
+            "teacher": teacher_mat,
             "student": clean_khmer_text(mat_raw.get("student"), "សៀវភៅសិស្ស សម្ភារៈសិក្សា ..."),
             "method": "តាមបែបរិះរក",
         },
         "step2_review": {
-            "prev_lesson_title": clean_khmer_text(s2_raw.get("prev_lesson_title"), "មេរៀនមុនពាក់ព័ន្ធ"),
-            "review_q": clean_khmer_text(s2_raw.get("review_q"), "តើមេរៀនថ្ងៃមុនមានខ្លឹមសារសំខាន់អ្វីខ្លះ?"),
+            "prev_lesson_title": clean_khmer_text(raw.get("prev_lesson") or s2_raw.get("prev_lesson_title"), "មេរៀនមុនពាក់ព័ន្ធ"),
+            "review_q": clean_khmer_text(raw.get("review_q") or s2_raw.get("review_q"), "តើមេរៀនថ្ងៃមុនមានខ្លឹមសារសំខាន់អ្វីខ្លះ?"),
             "review_answer": rev_ans,
             "review_student_answer": rev_stu,
             "hook_teacher": clean_khmer_text(
-                s2_raw.get("hook_teacher"),
+                raw.get("hook_q") or s2_raw.get("hook_teacher"),
                 "គ្រូបង្ហាញឧទាហរណ៍ជាក់ស្ដែង រួចសួរសំណួរបំផុសភ្ជាប់ទៅមេរៀនថ្មី?",
             ),
             "hook_answer": hook_ans,
@@ -710,9 +737,9 @@ def normalize_lesson_data(
         },
         "step3_new_lesson": {
             "image_obs_q": clean_khmer_text(s3_raw.get("image_obs_q"), "តើប្អូនឃើញអ្វីខ្លះនៅក្នុងរូបភាព?"),
-            "image_obs_items": clean_khmer_text(s3_raw.get("image_obs_items"), "រូបភាពនិងវត្ថុផ្សេងៗក្នុងមេរៀន........."),
+            "image_obs_items": clean_khmer_text(raw.get("pic_items") or s3_raw.get("image_obs_items"), "រូបភាពនិងវត្ថុផ្សេងៗក្នុងមេរៀន........."),
             "key_question": key_q,
-            "student_predictions": clean_khmer_text(s3_raw.get("student_predictions"), "ចម្លើយប៉ាន់ស្មានផ្សេងៗរបស់សិស្ស ..............."),
+            "student_predictions": clean_khmer_text(raw.get("predictions") or s3_raw.get("student_predictions"), "ចម្លើយប៉ាន់ស្មានផ្សេងៗរបស់សិស្ស ..............."),
             "group_question": group_q,
             "group_answers": group_ans,
             "teacher_synthesis": teacher_syn,
@@ -724,7 +751,10 @@ def normalize_lesson_data(
             "copy_activity": clean_khmer_text(s4_raw.get("copy_activity"), "សេចក្តីសន្និដ្ឋាន"),
         },
         "step5_homework": {
-            "homework_task": clean_khmer_text(s5_raw.get("homework_task"), f"ចូរប្អូនសង្ខេបខ្លឹមសារសំខាន់នៃ{lesson_title} និងរកឧទាហរណ៍ជុំវិញខ្លួន\u00A0។"),
+            "homework_task": clean_khmer_text(
+                raw.get("homework_task") or s5_raw.get("homework_task"),
+                f"ចូរប្អូនសង្ខេបខ្លឹមសារសំខាន់នៃ{lesson_title} និងរកឧទាហរណ៍ជុំវិញខ្លួន\u00A0។",
+            ),
             "advice_teacher": advice_teacher,
             "advice_content": clean_khmer_text(
                 s5_raw.get("advice_content"),
@@ -883,11 +913,11 @@ def discover_active_vision_models(keys: List[str], force: bool = False) -> List[
 
 def _optimize_image_for_vision(
     image_bytes: bytes,
-    max_side: int = 1280,
+    max_side: int = 1024,
     max_bytes: int = GEMINI_VISION_MAX_IMAGE_BYTES,
 ) -> Tuple[bytes, str]:
     """
-    Compresses oversized images (`>250KB` or `>1280px`) cleanly in RAM before Base64 encoding
+    Compresses oversized images (`>150KB` or `>1024px`) cleanly in RAM before Base64 encoding
     to cut Gemini Vision upload/inference latency and prevent HTTP 503/timeouts.
     """
     try:
@@ -903,20 +933,20 @@ def _optimize_image_for_vision(
             scale = max_side / float(max(w, h))
             img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
 
-        for q in (80, 70, 58):
+        for q in (75, 65, 55):
             buf = io.BytesIO()
             img.save(buf, format="JPEG", quality=q, optimize=True)
             out = buf.getvalue()
             if len(out) <= max_bytes:
                 return out, "image/jpeg"
 
-        # Final resize step if dense scan still > 250KB
+        # Final resize step if dense scan still > 150KB
         w2, h2 = img.size
-        if max(w2, h2) > 960:
-            scale2 = 960.0 / float(max(w2, h2))
+        if max(w2, h2) > 768:
+            scale2 = 768.0 / float(max(w2, h2))
             img = img.resize((max(1, int(w2 * scale2)), max(1, int(h2 * scale2))), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=62, optimize=True)
+        img.save(buf, format="JPEG", quality=55, optimize=True)
         return buf.getvalue(), "image/jpeg"
     except Exception:
         return image_bytes, "image/jpeg"
@@ -947,81 +977,132 @@ def _extract_json_from_text(raw_text: str) -> Optional[Dict[str, Any]]:
 
 
 SCIENCE_VISION_PROMPT = """អ្នកគឺជាអ្នកជំនាញគរុកោសល្យវិទ្យាសាស្ត្រ ក្រសួងអប់រំ យុវជន និងកីឡា កម្ពុជា។
-សូមអានរូបភាពទំព័រសៀវភៅមេរៀនវិទ្យាសាស្ត្រ (ឬខ្លឹមសារមេរៀនដែលអ្នកប្រើផ្ដល់ជូន) យ៉ាងល្អិតល្អន់ រួចបង្កើត «កិច្ចតែងការបង្រៀនវិទ្យាសាស្ត្រតាមបែបរិះរក (Inquiry-Based Science Lesson Plan)» ជាទម្រង់ Strict JSON សុទ្ធ (ហាមដាក់ Markdown ឬអត្ថបទក្រៅ JSON និងហាមលាយអក្សរថៃដាច់ខាត)។
+អានរូបភាពមេរៀនវិទ្យាសាស្ត្រ រួចស្រង់តែខ្លឹមសារស្នូលជា Compact JSON សុទ្ធ (ខ្លី លឿន ច្បាស់ ត្រឹមត្រូវ ១០០% ហាម Markdown ហាមលាយអក្សរថៃ)។
 
-ច្បាប់អក្ខរវិរុទ្ធខ្មែរ និងគរុកោសល្យដាច់ខាត៖
-1. **អក្ខរវិរុទ្ធតាមវចនានុក្រមសម្ដេចជួនណាត និងសៀវភៅសិក្សាគោល ១០០%៖** ត្រូវពិនិត្យពាក្យបច្ចេកទេសវិទ្យាសាស្ត្រ និងពាក្យគរុកោសល្យឱ្យត្រឹមត្រូវឥតខ្ចោះតាមរូបភាពសៀវភៅដែលបានផ្ញើចូល (ឧ. ប្រដាប់បន្តពូជ, ស្ពែម៉ាតូសូអ៊ីត, អូវុល, សណ្តាប់ធ្នាប់, រំឭក, សម្ភារឧបទ្ទេស, សេចក្តីសន្និដ្ឋាន, បណ្តាំផ្ញើ, វិជ្ជាសម្បទា, បំណិនសម្បទា, ចរិយាសម្បទា) — **ហាមសរសេរខុសអក្ខរាវិរុទ្ធ ឬប្រឌិត/ច្រឡំសាច់រឿងមេរៀនដាច់ខាត**។
-2. ដកស្រង់ព័ត៌មានពិតប្រាកដពីរូបភាពមេរៀន៖ កម្រិតថ្នាក់ (ថ្នាក់ទី១ ដល់ ថ្នាក់ទី១២ ជាលេខខ្មែរ), មេរៀនទី, ចំណងជើងមេរៀន, ចំណងជើងរង (ឧ. ក. ឬ ១. ...), លេខទំព័រ, វត្ថុ/រូបភាពជាក់ស្ដែងដែលឃើញក្នុងទំព័រសៀវភៅ, និងខ្លឹមសារវិទ្យាសាស្ត្រត្រឹមត្រូវតាមកម្រិតថ្នាក់។
-3. `materials.method` ត្រូវតែជា `"តាមបែបរិះរក"` ជានិច្ច។
-4. ប្រើលេខខ្មែរ `០១២៣៤៥៦៧៨៩` ជានិច្ច ហើយហាមដាក់ចន្លោះមុនសញ្ញា `?` ឬដាក់សញ្ញា `-` ឈរតែឯងដាច់បន្ទាត់។
-5. ប្រសិនបើអ្នកប្រើមិនបានបញ្ជាក់កាលបរិច្ឆេទ សូមដាក់ `"ថ្ងៃ .......... ខែ .......... ឆ្នាំ .......... ព.ស .......... ត្រូវនឹងថ្ងៃទី ..... ខែ .......... ឆ្នាំ .........."`។
-6. `step3_new_lesson.teacher_synthesis` និង `step3_new_lesson.conclusion` ត្រូវសង្ខេបខ្លឹមសារវិទ្យាសាស្ត្រស្នូលឱ្យច្បាស់ ត្រឹមត្រូវ សង្ខេបល្មមស្អាតសម្រាប់សិស្សអាននិងកត់ត្រា។
+ច្បាប់អក្ខរាវិរុទ្ធ និងខ្លឹមសារ៖
+1. អក្ខរាវិរុទ្ធតាមវចនានុក្រមសម្ដេចជួនណាត និងសៀវភៅគោល (ឧ. សណ្តាប់ធ្នាប់, រំឭក, សម្ភារឧបទ្ទេស, សេចក្តីសន្និដ្ឋាន, វិជ្ជាសម្បទា) — ហាមប្រឌិតសាច់រឿងខុសពីរូបភាព។
+2. ប្រើលេខខ្មែរ `០១២៣៤៥៦៧៨៩` ជានិច្ច ហើយហាមដាក់ចន្លោះមុន `?`។
 
-ត្រូវបញ្ជូនត្រឡប់តែ JSON តាម Schema ខាងក្រោមនេះគត់៖
+បញ្ជូនតែ Compact JSON តាមទម្រង់នេះគត់៖
 {
-  "grade_label": "ថ្នាក់ទី...",
-  "date_khmer": "ថ្ងៃ .......... ខែ .......... ឆ្នាំ .......... ព.ស .......... ត្រូវនឹងថ្ងៃទី ..... ខែ .......... ឆ្នាំ ..........",
-  "lesson_number_label": "មេរៀនទី...",
-  "lesson_title": "ចំណងជើងមេរៀនធំ",
-  "lesson_number_title": "មេរៀនទី... ៖ ចំណងជើងមេរៀនធំ",
+  "grade_num": "៣",
+  "lesson_num": "១",
+  "lesson_theme": "ចំណងជើងមេរៀនធំ",
   "sub_title": "ក. ចំណងជើងរងមេរៀន",
-  "duration": "៤០ នាទី (បឋម) ឬ ៥០ នាទី (មធ្យម)",
-  "reference": "សៀវភៅសិស្សវិទ្យាសាស្ត្រ ... ថ្នាក់ទី... ទំព័រទី...",
-  "objectives": {
-    "knowledge": "សិស្សប្រាប់បាន/ពន្យល់បានពី... តាមរយៈការណែនាំ និងសំណួរបំផុសរបស់គ្រូ ។",
-    "skills": "សិស្សកំណត់បាន/ប្រៀបធៀបបាន/អនុវត្តបានពី... បានត្រឹមត្រូវតាមរយៈការងារក្រុម ។",
-    "attitude": "បណ្តុះស្មារតីសិស្សឱ្យ... ។"
-  },
-  "materials": {
-    "teacher": "សៀវភៅសិស្ស រូបភាព ប័ណ្ណសំណួរ ប័ណ្ណចម្លើយ ... ។",
-    "student": "សៀវភៅសិស្ស សម្ភារៈសិក្សា ...",
-    "method": "តាមបែបរិះរក"
-  },
-  "step2_review": {
-    "prev_lesson_title": "ចំណងជើងមេរៀនមុនពាក់ព័ន្ធ",
-    "review_q": "សំណួររំឭកមេរៀនចាស់ ១–២ សំណួរ?",
-    "review_answer": "ចម្លើយសង្ខេបខ្លឹមសាររំឭក",
-    "review_student_answer": "ចម្លើយសិស្សឆ្លើយតប",
-    "hook_teacher": "សកម្មភាព ឬសំណួរទំនាក់ទំនងមេរៀនថ្មី?",
-    "hook_answer": "ចម្លើយទំនាក់ទំនងខ្លី",
-    "hook_student_answer": "ចម្លើយសិស្ស"
-  },
-  "step3_new_lesson": {
-    "image_obs_q": "តើប្អូនឃើញអ្វីខ្លះនៅក្នុងរូបភាព?",
-    "image_obs_items": "វត្ថុ/រូបភាពពិតដែលឃើញក្នុងទំព័រសៀវភៅ...",
-    "key_question": "សំណួរគន្លឹះចំខ្លឹមសារមេរៀន?",
-    "student_predictions": "ចម្លើយប៉ាន់ស្មានសំណួរគន្លឹះរបស់សិស្ស ...",
-    "group_question": "សំណួរក្រុមសម្រាប់សិស្សពិភាក្សា?",
-    "group_answers": "ចម្លើយក្រុមសិស្សលម្អិតត្រឹមត្រូវតាមខ្លឹមសារមេរៀន",
-    "teacher_synthesis": "ខ្លឹមសារគ្រូសំយោគចម្លើយក្រុមសិស្សឱ្យត្រឹមត្រូវ",
-    "conclusion": "សេចក្តីសន្និដ្ឋានស្នូលនៃមេរៀន"
-  },
-  "step4_reinforcement": {
-    "game_activity": "លេងល្បែងជាមួយគ្រូ (ឬសំណួរពង្រឹងខ្លី)",
-    "read_activity": "សេចក្តីសន្និដ្ឋាន",
-    "copy_activity": "សេចក្តីសន្និដ្ឋាន"
-  },
-  "step5_homework": {
-    "homework_task": "កិច្ចការផ្ទះជាក់ស្ដែងទាក់ទងនឹងមេរៀន ។",
-    "advice_teacher": "- ពេលចេញទៅផ្ទះវិញប្អូនៗត្រូវជិះប្រកាន់ស្តាំ និងមិនត្រូវជិះកង់ទន្ទឹមគ្នាទេ",
-    "advice_content": "ទៅផ្ទះវិញត្រូវខិតខំមើលមេរៀនឡើងវិញ និងឆ្លៀតពេលទំនេរជួយធ្វើកិច្ចការផ្ទះផង ។"
-  }
+  "page_num": "លេខទំព័រខ្មែរ",
+  "obj_knowledge": "សិស្សប្រាប់បាន/ពន្យល់បានពី...",
+  "obj_skills": "សិស្សកំណត់បាន/អនុវត្តបានពី...",
+  "obj_attitude": "បណ្តុះស្មារតីសិស្សឱ្យ...",
+  "extra_materials": "រូបភាព ឬសម្ភារៈបន្ថែមជាក់ស្ដែងក្នុងមេរៀន",
+  "prev_lesson": "ចំណងជើងមេរៀនមុនពាក់ព័ន្ធ",
+  "review_q": "សំណួររំឭកមេរៀនចាស់?",
+  "review_a": "ចម្លើយរំឭកខ្លី",
+  "hook_q": "សំណួរបំផុសភ្ជាប់ទៅមេរៀនថ្មី?",
+  "hook_a": "ចម្លើយភ្ជាប់ខ្លី",
+  "pic_items": "វត្ថុ/រូបភាពពិតដែលឃើញក្នុងទំព័រសៀវភៅ",
+  "key_q": "សំណួរគន្លឹះចំខ្លឹមសារមេរៀន?",
+  "predictions": "ចម្លើយប៉ាន់ស្មាន ២–៣ ចំណុចរបស់សិស្ស",
+  "group_answer": "ខ្លឹមសារចម្លើយក្រុមសិស្សត្រឹមត្រូវតាមមេរៀន (សង្ខេបច្បាស់)",
+  "conclusion": "សេចក្តីសន្និដ្ឋានខ្លឹមសារស្នូលនៃមេរៀន",
+  "homework_task": "កិច្ចការផ្ទះជាក់ស្ដែងទាក់ទងមេរៀន ។"
 }"""
+
+
+def _invoke_single_vision_attempt(
+    model_name: str,
+    key: str,
+    parts: List[Dict[str, Any]],
+    deadline: float,
+    per_attempt_sec: float,
+    safety_settings: Optional[List[Dict[str, str]]] = None,
+) -> Dict[str, Any]:
+    """Executes one Gemini Vision HTTP request with `(5s connect, 22s read)` tuple timeout."""
+    short_m = model_name.removeprefix("models/").removeprefix("gemini-")
+    rem = deadline - time.monotonic()
+    if rem <= 1.0:
+        return {"ok": False, "model": model_name, "short": short_m, "status": None, "trace": f"{short_m}:BudgetExpired", "parsed": None}
+
+    gen_cfg: Dict[str, Any] = {
+        "temperature": 0.2,
+        "maxOutputTokens": GEMINI_VISION_MAX_OUTPUT_TOKENS,
+        "responseMimeType": "application/json",
+        "thinkingConfig": {"thinkingBudget": 0},
+    }
+    if "2.0" in model_name.lower():
+        gen_cfg.pop("thinkingConfig", None)
+
+    url = f"{GEMINI_API_BASE_V1BETA}/models/{model_name}:generateContent?key={key}"
+    headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "x-goog-api-key": key,
+    }
+    payload: Dict[str, Any] = {
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": dict(gen_cfg),
+    }
+    if safety_settings:
+        payload["safetySettings"] = safety_settings
+
+    def _timeout_pair() -> Tuple[float, float]:
+        r = max(1.5, deadline - time.monotonic())
+        return (min(GEMINI_VISION_CONNECT_TIMEOUT_SEC, r), min(float(per_attempt_sec), r))
+
+    try:
+        resp = _HTTP_SESSION.post(url, json=payload, headers=headers, timeout=_timeout_pair())
+        if resp.status_code == 400 and "thinkingConfig" in payload["generationConfig"]:
+            payload["generationConfig"].pop("thinkingConfig", None)
+            resp = _HTTP_SESSION.post(url, json=payload, headers=headers, timeout=_timeout_pair())
+        if resp.status_code == 400 and "responseMimeType" in payload["generationConfig"]:
+            payload["generationConfig"].pop("responseMimeType", None)
+            resp = _HTTP_SESSION.post(url, json=payload, headers=headers, timeout=_timeout_pair())
+
+        if resp.status_code == 200:
+            cands = (resp.json() or {}).get("candidates") or []
+            if cands:
+                out_parts = (cands[0].get("content") or {}).get("parts") or []
+                raw_txt = "".join(
+                    p.get("text", "")
+                    for p in out_parts
+                    if isinstance(p, dict) and p.get("text") and not p.get("thought")
+                ).strip()
+                parsed = _extract_json_from_text(raw_txt)
+                if parsed:
+                    return {"ok": True, "model": model_name, "short": short_m, "status": 200, "trace": f"{short_m}:200", "parsed": parsed}
+            return {"ok": False, "model": model_name, "short": short_m, "status": 200, "trace": f"{short_m}:BadJSON", "parsed": None}
+
+        return {
+            "ok": False,
+            "model": model_name,
+            "short": short_m,
+            "status": resp.status_code,
+            "trace": f"{short_m}:{resp.status_code}",
+            "error_text": resp.text or "",
+            "parsed": None,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "model": model_name,
+            "short": short_m,
+            "status": None,
+            "trace": f"{short_m}:{type(exc).__name__}",
+            "exc_name": type(exc).__name__,
+            "parsed": None,
+        }
 
 
 def call_gemini_vision_json_with_budget(
     parts: List[Dict[str, Any]],
     total_budget_sec: float = GEMINI_VISION_TOTAL_BUDGET_SEC,
-    per_attempt_sec: float = GEMINI_VISION_ATTEMPT_TIMEOUT_SEC,
+    per_attempt_sec: float = GEMINI_VISION_READ_TIMEOUT_SEC,
     safety_settings: Optional[List[Dict[str, str]]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], str]:
     """
-    Model-First Failover over Gemini Vision REST API with strict `36s` total budget:
-    - HTTP 503/500/502/504 or Timeout -> 180s short model cooldown (RAM + `/tmp/vision_model_cooldown.json`)
-      and IMMEDIATE jump to next model in 0ms (never retries same congested model with other keys).
-    - HTTP 429 -> rotates up to 2 distinct keys on that model before jumping to next model.
-    - HTTP 404 -> 30m model cooldown without locking keys, immediate jump to next model.
-    - First 2 models use `9s` per-attempt timeout; later fallback models use `10s`.
+    Parallel 2-Model Racing + Model-First Failover over Gemini Vision REST API (`40s` total budget, `(5s, 22s)` timeout):
+    - Phase 1 (Parallel 2-Model Racing): Launches the top 2 healthy models simultaneously with 2 distinct API keys;
+      first valid JSON returned wins immediately without waiting for the slower sibling.
+    - Phase 2 (Sequential Fallback): On overload/timeout/error, cools down unhealthy models (`180s` for `500/502/503/504`/Timeout,
+      `30m` for `404`, up to `2` keys for `429`) and steps through remaining healthy models.
     """
     keys = _get_ordered_keys()
     if not keys:
@@ -1030,16 +1111,121 @@ def call_gemini_vision_json_with_budget(
     deadline = time.monotonic() + float(total_budget_sec)
     models_to_try = list(discover_active_vision_models(keys, force=False))
 
-    # Ensure primary Khmer fallback chain is always present if active discovery missed any
-    for pm in ("gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"):
+    for pm in ("gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3-flash-preview"):
         if pm not in models_to_try and not _is_model_blacklisted(pm):
             models_to_try.append(pm)
 
     attempt_trace: List[str] = []
     did_rediscover = False
-    model_idx = 0
-    tried_model_count = 0
+    exhausted_models: Set[str] = set()
+    quota_429_counts: Dict[str, int] = {}
 
+    def _handle_failure(res: Dict[str, Any], key_used: str) -> None:
+        nonlocal did_rediscover
+        m_name = res["model"]
+        st = res.get("status")
+        kh = _short_hash(key_used)
+        attempt_trace.append(res["trace"])
+
+        if st == 200:
+            # BadJSON
+            exhausted_models.add(m_name)
+        elif st in (500, 502, 503, 504) or st is None:
+            _blacklist_model(m_name, ttl=MODEL_503_COOLDOWN_SEC)
+            exhausted_models.add(m_name)
+        elif st == 404:
+            _blacklist_model(m_name, ttl=MODEL_404_BLACKLIST_TTL_SEC)
+            exhausted_models.add(m_name)
+            if not did_rediscover and (deadline - time.monotonic()) > 6.0:
+                did_rediscover = True
+                for dm in discover_active_vision_models(keys, force=True):
+                    if dm not in models_to_try and not _is_model_blacklisted(dm):
+                        models_to_try.append(dm)
+        elif st == 429:
+            with _MODEL_LOCK:
+                _KEY_MODEL_429_UNTIL[(kh, m_name)] = time.time() + 90.0
+            quota_429_counts[m_name] = quota_429_counts.get(m_name, 0) + 1
+            if quota_429_counts[m_name] >= 2:
+                exhausted_models.add(m_name)
+        elif st in (401, 403):
+            if _gkm is not None:
+                _gkm.report_key_error(key_used, status_code=st, error_text=res.get("error_text") or "")
+        else:
+            exhausted_models.add(m_name)
+
+    # Phase 1: Parallel 2-Model Racing
+    race_models = [m for m in models_to_try if not _is_model_blacklisted(m)][:2]
+    if len(race_models) >= 2 and (deadline - time.monotonic()) > 1.5:
+        now = time.time()
+        chosen_pairs: List[Tuple[str, str]] = []
+        used_key_hashes: Set[str] = set()
+        for rm in race_models:
+            picked_key: Optional[str] = None
+            fallback_key: Optional[str] = None
+            with _MODEL_LOCK:
+                for k in keys:
+                    kh = _short_hash(k)
+                    if _KEY_MODEL_429_UNTIL.get((kh, rm), 0.0) > now:
+                        continue
+                    if fallback_key is None:
+                        fallback_key = k
+                    if kh not in used_key_hashes:
+                        picked_key = k
+                        used_key_hashes.add(kh)
+                        break
+            use_k = picked_key or fallback_key
+            if use_k:
+                chosen_pairs.append((rm, use_k))
+
+        if len(chosen_pairs) >= 2:
+            pool = ThreadPoolExecutor(max_workers=2)
+            won = False
+            try:
+                fut_map = {
+                    pool.submit(
+                        _invoke_single_vision_attempt,
+                        rm,
+                        rk,
+                        parts,
+                        deadline,
+                        per_attempt_sec,
+                        safety_settings,
+                    ): (rm, rk)
+                    for rm, rk in chosen_pairs
+                }
+                rem_race = max(1.0, deadline - time.monotonic())
+                for fut in as_completed(fut_map, timeout=rem_race):
+                    rm, rk = fut_map[fut]
+                    try:
+                        res = fut.result()
+                    except Exception as exc:
+                        short_m = rm.removeprefix("models/").removeprefix("gemini-")
+                        res = {"ok": False, "model": rm, "short": short_m, "status": None, "trace": f"{short_m}:{type(exc).__name__}", "parsed": None}
+                    if res.get("ok") and res.get("parsed"):
+                        won = True
+                        try:
+                            pool.shutdown(wait=False, cancel_futures=True)
+                        except TypeError:
+                            pool.shutdown(wait=False)
+                        return res["parsed"], res["model"]
+                    _handle_failure(res, rk)
+                    if res.get("status") in (401, 403):
+                        exhausted_models.add(rm)
+            except Exception:
+                pass
+            finally:
+                if not won:
+                    try:
+                        pool.shutdown(wait=False, cancel_futures=True)
+                    except TypeError:
+                        pool.shutdown(wait=False)
+
+            for rm, _ in chosen_pairs:
+                if rm not in exhausted_models and quota_429_counts.get(rm, 0) == 0:
+                    exhausted_models.add(rm)
+
+    # Phase 2: Sequential Fallback through remaining healthy models
+    model_idx = 0
     while model_idx < len(models_to_try):
         rem = deadline - time.monotonic()
         if rem <= 1.0:
@@ -1047,27 +1233,10 @@ def call_gemini_vision_json_with_budget(
 
         model_name = models_to_try[model_idx]
         model_idx += 1
-        if _is_model_blacklisted(model_name):
+        if model_name in exhausted_models or _is_model_blacklisted(model_name):
             continue
 
-        short_m = model_name.removeprefix("models/").removeprefix("gemini-")
-        model_timeout = min(
-            GEMINI_VISION_FAST_MODEL_TIMEOUT_SEC if tried_model_count < 2 else float(per_attempt_sec),
-            max(1.5, rem),
-        )
-        tried_model_count += 1
-
-        gen_cfg: Dict[str, Any] = {
-            "temperature": 0.2,
-            "maxOutputTokens": GEMINI_VISION_MAX_OUTPUT_TOKENS,
-            "responseMimeType": "application/json",
-            "thinkingConfig": {"thinkingBudget": 0},
-        }
-        if "2.0" in model_name.lower():
-            gen_cfg.pop("thinkingConfig", None)
-
         now = time.time()
-        quota_429_tries = 0
         for key in keys:
             rem = deadline - time.monotonic()
             if rem <= 1.0:
@@ -1078,83 +1247,22 @@ def call_gemini_vision_json_with_budget(
                 if _KEY_MODEL_429_UNTIL.get((kh, model_name), 0.0) > now:
                     continue
 
-            url = f"{GEMINI_API_BASE_V1BETA}/models/{model_name}:generateContent?key={key}"
-            headers = {
-                "Content-Type": "application/json; charset=utf-8",
-                "x-goog-api-key": key,
-            }
-            payload: Dict[str, Any] = {
-                "contents": [{"role": "user", "parts": parts}],
-                "generationConfig": dict(gen_cfg),
-            }
-            if safety_settings:
-                payload["safetySettings"] = safety_settings
+            res = _invoke_single_vision_attempt(
+                model_name=model_name,
+                key=key,
+                parts=parts,
+                deadline=deadline,
+                per_attempt_sec=per_attempt_sec,
+                safety_settings=safety_settings,
+            )
+            if res.get("ok") and res.get("parsed"):
+                return res["parsed"], res["model"]
 
-            attempt_timeout = min(model_timeout, max(1.5, rem))
-            try:
-                resp = _HTTP_SESSION.post(url, json=payload, headers=headers, timeout=attempt_timeout)
-                if resp.status_code == 400 and "thinkingConfig" in payload["generationConfig"]:
-                    rem2 = min(model_timeout, max(1.5, deadline - time.monotonic()))
-                    payload["generationConfig"].pop("thinkingConfig", None)
-                    resp = _HTTP_SESSION.post(url, json=payload, headers=headers, timeout=rem2)
-                if resp.status_code == 400 and "responseMimeType" in payload["generationConfig"]:
-                    rem3 = min(model_timeout, max(1.5, deadline - time.monotonic()))
-                    payload["generationConfig"].pop("responseMimeType", None)
-                    resp = _HTTP_SESSION.post(url, json=payload, headers=headers, timeout=rem3)
-
-                if resp.status_code == 200:
-                    cands = (resp.json() or {}).get("candidates") or []
-                    if cands:
-                        out_parts = (cands[0].get("content") or {}).get("parts") or []
-                        raw_txt = "".join(
-                            p.get("text", "")
-                            for p in out_parts
-                            if isinstance(p, dict) and p.get("text") and not p.get("thought")
-                        ).strip()
-                        parsed = _extract_json_from_text(raw_txt)
-                        if parsed:
-                            return parsed, model_name
-                    attempt_trace.append(f"{short_m}:BadJSON")
-                    break
-
-                # Overload / Gateway errors -> 180s short model cooldown & IMMEDIATE failover to next model!
-                if resp.status_code in (500, 502, 503, 504):
-                    _blacklist_model(model_name, ttl=MODEL_503_COOLDOWN_SEC)
-                    attempt_trace.append(f"{short_m}:{resp.status_code}")
-                    break
-
-                # Not found -> 30m model cooldown without locking any API key, immediate next model
-                if resp.status_code == 404:
-                    _blacklist_model(model_name, ttl=MODEL_404_BLACKLIST_TTL_SEC)
-                    attempt_trace.append(f"{short_m}:404")
-                    if not did_rediscover and (deadline - time.monotonic()) > 6.0:
-                        did_rediscover = True
-                        for dm in discover_active_vision_models(keys, force=True):
-                            if dm not in models_to_try and not _is_model_blacklisted(dm):
-                                models_to_try.append(dm)
-                    break
-
-                # Quota exceeded -> rotate up to 2 keys on this model, then move on
-                if resp.status_code == 429:
-                    with _MODEL_LOCK:
-                        _KEY_MODEL_429_UNTIL[(kh, model_name)] = time.time() + 90.0
-                    quota_429_tries += 1
-                    attempt_trace.append(f"{short_m}:429")
-                    if quota_429_tries >= 2:
-                        break
-                    continue
-
-                if resp.status_code in (401, 403) and _gkm is not None:
-                    _gkm.report_key_error(key, status_code=resp.status_code, error_text=resp.text or "")
-                attempt_trace.append(f"{short_m}:{resp.status_code}")
-                if resp.status_code in (401, 403):
-                    continue
-                break
-            except Exception as exc:
-                # ReadTimeout / ConnectTimeout / ConnectionError -> 180s cooldown & IMMEDIATE next model
-                _blacklist_model(model_name, ttl=MODEL_503_COOLDOWN_SEC)
-                attempt_trace.append(f"{short_m}:{type(exc).__name__}")
-                break
+            _handle_failure(res, key)
+            st = res.get("status")
+            if st in (429, 401, 403) and model_name not in exhausted_models:
+                continue
+            break
 
     summary = " | ".join(attempt_trace) if attempt_trace else "no active Vision models"
     if (deadline - time.monotonic()) <= 1.0:
@@ -1168,12 +1276,12 @@ def analyze_science_lesson_with_gemini(
     user_prefs: Optional[Dict[str, str]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], str]:
     """
-    Analyzes a science textbook photo via Gemini Vision REST API with strict `10s` per-attempt
-    & `22s` total deadline (`gemini-3.7-flash -> 3.6 -> 3.5 -> 3.5-lite`) and `thinkingBudget: 0`.
+    Analyzes a science textbook photo via Parallel 2-Model Racing + Compact JSON extraction
+    (`(5s connect, 22s read)`, `40s` total deadline, `<= 1024px / 150KB` JPEG).
     """
     parts: List[Dict[str, Any]] = []
     if image_bytes:
-        opt_bytes, mime = _optimize_image_for_vision(image_bytes)
+        opt_bytes, mime = _optimize_image_for_vision(image_bytes, max_side=1024)
         parts.append({
             "inline_data": {
                 "mime_type": mime,
@@ -1187,7 +1295,7 @@ def analyze_science_lesson_with_gemini(
     parsed, model_or_err = call_gemini_vision_json_with_budget(
         parts=parts,
         total_budget_sec=GEMINI_VISION_TOTAL_BUDGET_SEC,
-        per_attempt_sec=GEMINI_VISION_ATTEMPT_TIMEOUT_SEC,
+        per_attempt_sec=GEMINI_VISION_READ_TIMEOUT_SEC,
     )
     if parsed:
         return normalize_lesson_data(parsed, user_prefs=user_prefs, hint_text=hint_text), model_or_err
@@ -2664,11 +2772,15 @@ def _send_lesson_files(
 
 def _pick_optimal_photo_file_id(photo_list: Any) -> Optional[str]:
     """
-    Selects the crisp Telegram photo variant closest to `1000px` width (900–1280px instead of 4K)
-    to minimize Telegram download + Gemini Vision latency & prevent 503 timeouts.
+    Selects the crisp Telegram photo variant `900–1024px` (closest to `960px`) first,
+    then falls back to `900–1280px` to cut download & Gemini Vision latency while keeping text crisp.
     """
     if not isinstance(photo_list, list) or not photo_list:
         return None
+    in_tight_spot = [p for p in photo_list if isinstance(p, dict) and 900 <= int(p.get("width") or 0) <= 1024]
+    if in_tight_spot:
+        in_tight_spot.sort(key=lambda p: abs(int(p.get("width") or 0) - 960))
+        return in_tight_spot[0].get("file_id")
     in_sweet_spot = [p for p in photo_list if isinstance(p, dict) and 900 <= int(p.get("width") or 0) <= 1280]
     if in_sweet_spot:
         in_sweet_spot.sort(key=lambda p: abs(int(p.get("width") or 0) - 1000))
