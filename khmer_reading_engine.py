@@ -78,6 +78,7 @@ from science_lesson_engine import (
     discover_active_vision_models,
     get_user_science_prefs,
     resolve_font_paths,
+    safe_khmer_filename,
     sanitize_khmer_filename,
     set_user_science_prefs,
 )
@@ -226,12 +227,12 @@ def build_khmer_filename(lesson_data: Dict[str, Any], ext: str = "docx", is_blan
     """
     clean_ext = ext.lstrip(".").lower()
     if is_blank:
-        stem = sanitize_khmer_filename("គម្រូទទេ_កិច្ចតែងការបង្រៀន_ភាសាខ្មែរ_អំណាន")
+        stem = safe_khmer_filename("គម្រូទទេ_កិច្ចតែងការបង្រៀន_ភាសាខ្មែរ_អំណាន")
     else:
         raw_grade = str(lesson_data.get("grade_label") or "ថ្នាក់ទី៦").strip()
         compact_grade = re.sub(r"ថ្នាក់ទី\s+", "ថ្នាក់ទី", raw_grade)
-        grade_part = sanitize_khmer_filename(compact_grade)
-        stem = sanitize_khmer_filename(f"កិច្ចតែងការបង្រៀន_ភាសាខ្មែរ_អំណាន_{grade_part}")
+        grade_part = safe_khmer_filename(compact_grade)
+        stem = safe_khmer_filename(f"កិច្ចតែងការបង្រៀន_ភាសាខ្មែរ_អំណាន_{grade_part}")
     return f"{stem}.{clean_ext}"
 
 

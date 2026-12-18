@@ -402,24 +402,33 @@ def _format_bullet_line(text: str) -> str:
     return f"- {body}" if body else ""
 
 
-def sanitize_khmer_filename(name: str) -> str:
+def safe_khmer_filename(name: str) -> str:
     """
-    Sanitizes a filename while strictly preserving ALL Khmer consonants, vowels,
-    subscripts/Coeng (`\u17B6-\u17D3`, `\u17D2`), and digits.
+    Sanitizes a filename using a strict OS-forbidden blacklist ONLY (never `[^\\w]`),
+    preserving 100% of Khmer consonants, vowels, independent vowels, Coeng (`\\u17B6-\\u17D3`, `\\u17D2`),
+    and numerals.
     """
-    cleaned = re.sub(r'[\\/*?:"<>|\r\n\t]+', "", str(name or "")).strip()
+    cleaned = re.sub(r'[\\/*?:"<>|\r\n\t]+', "", (name or "").strip())
     cleaned = re.sub(r"\s+", "_", cleaned)
-    cleaned = re.sub(r"_+", "_", cleaned).strip("_.")
-    return cleaned or "កិច្ចតែងការបង្រៀន_វិទ្យាសាស្ត្រ"
+    cleaned = re.sub(r"_+", "_", cleaned)
+    return cleaned.strip("._") or "lesson_plan"
+
+
+def sanitize_khmer_filename(name: str) -> str:
+    """Alias delegating to `safe_khmer_filename` for Khmer vowel & subscript preservation."""
+    cleaned = safe_khmer_filename(name)
+    return cleaned if cleaned != "lesson_plan" else "កិច្ចតែងការបង្រៀន_វិទ្យាសាស្ត្រ"
 
 
 def build_science_filename(lesson_data: Dict[str, Any], ext: str = "docx", is_blank: bool = False) -> str:
     clean_ext = ext.lstrip(".").lower()
     if is_blank:
-        stem = sanitize_khmer_filename("គម្រូទទេ_កិច្ចតែងការបង្រៀន_វិទ្យាសាស្ត្រ")
+        stem = safe_khmer_filename("គម្រូទទេ_កិច្ចតែងការបង្រៀន_វិទ្យាសាស្ត្រ")
     else:
-        grade = sanitize_khmer_filename(str(lesson_data.get("grade_label") or "ថ្នាក់ទី៣"))
-        stem = sanitize_khmer_filename(f"កិច្ចតែងការបង្រៀន_វិទ្យាសាស្ត្រ_{grade}")
+        raw_grade = str(lesson_data.get("grade_label") or "ថ្នាក់ទី៣").strip()
+        compact_grade = re.sub(r"ថ្នាក់ទី\s+", "ថ្នាក់ទី", raw_grade)
+        grade = safe_khmer_filename(compact_grade)
+        stem = safe_khmer_filename(f"កិច្ចតែងការបង្រៀន_វិទ្យាសាស្ត្រ_{grade}")
     return f"{stem}.{clean_ext}"
 
 

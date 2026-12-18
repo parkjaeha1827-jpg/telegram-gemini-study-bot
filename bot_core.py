@@ -11,12 +11,13 @@ import re
 import time
 import json
 import html
+import tempfile
 import threading
 import importlib
 from concurrent.futures import ThreadPoolExecutor
 import requests
 from typing import Dict, Any, List, Optional, Union, Tuple
-from http_client import SHARED_IO_POOL, http_get, http_post, is_requests_mocked
+from http_client import SHARED_IO_POOL, http_get, http_post, is_requests_mocked, upstash_pipeline
 
 # PEP 562 Lazy Module Exports: keep cold start < 0.3s by loading solver & domain modules only on demand.
 _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
@@ -154,6 +155,197 @@ def _lazy(name: str) -> Any:
 
 
 _THAI_OR_MOJIBAKE_RE = re.compile(r'[\u0E00-\u0E7F\x80-\x9f]|Ã.|àž')
+
+# ---------------------------------------------------------------------------
+# Multi-Photo Album (`media_group_id`) Claim Guard (TTL = 600s)
+# ---------------------------------------------------------------------------
+
+MEDIA_GROUP_CLAIM_TTL = 600
+_SPECIAL_ALBUM_COMMANDS = frozenset({
+    "/khmer", "/kh", "/omnan", "/reading",
+    "/science", "/sci", "/ktk_sci",
+    "/lesson", "/ktk",
+    "/restore", "/stitch",
+})
+_CLAIMED_MEDIA_LOCK = threading.Lock()
+_CLAIMED_MEDIA_MEM: Dict[str, Dict[str, Any]] = {}
+_CLAIMED_CHAT_BURSTS_MEM: Dict[str, Dict[str, Any]] = {}
+
+
+def _claimed_media_file_path() -> str:
+    base_dir = "/tmp" if (os.name != "nt" and os.path.isdir("/tmp")) else tempfile.gettempdir()
+    return os.path.join(base_dir, "claimed_media_groups.json")
+
+
+def _load_claimed_media_disk() -> Dict[str, Dict[str, Any]]:
+    path = _claimed_media_file_path()
+    try:
+        if os.path.isfile(path):
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                groups = data.get("groups") if isinstance(data.get("groups"), dict) else {}
+                bursts = data.get("bursts") if isinstance(data.get("bursts"), dict) else {}
+                return {"groups": groups, "bursts": bursts}
+    except Exception:
+        pass
+    return {"groups": {}, "bursts": {}}
+
+
+def _save_claimed_media_disk(data: Dict[str, Dict[str, Any]]) -> None:
+    path = _claimed_media_file_path()
+    try:
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def claim_media_group(
+    chat_id: int,
+    media_group_id: str,
+    cmd: str = "",
+    msg_date: Optional[int] = None,
+) -> None:
+    """
+    Records a claimed `media_group_id` (and same-second chat burst timestamp) across RAM,
+    `/tmp/claimed_media_groups.json`, and Upstash Redis/Vercel KV (if configured) so secondary
+    uncaptioned album photos never fall through to KaTeX Photo Solver.
+    """
+    mg = str(media_group_id or "").strip()
+    if not mg:
+        return
+    now = time.time()
+    exp = now + MEDIA_GROUP_CLAIM_TTL
+    parsed_date: Optional[int] = None
+    if msg_date is not None:
+        try:
+            parsed_date = int(msg_date)
+        except (TypeError, ValueError):
+            parsed_date = None
+
+    entry = {"cmd": cmd, "chat_id": str(chat_id), "msg_date": parsed_date, "ts": now, "exp": exp}
+    burst_entry = {"cmd": cmd, "msg_date": parsed_date, "ts": now, "exp": now + 60.0}
+
+    with _CLAIMED_MEDIA_LOCK:
+        for k in [dk for dk, dv in list(_CLAIMED_MEDIA_MEM.items()) if float(dv.get("exp") or 0) <= now]:
+            _CLAIMED_MEDIA_MEM.pop(k, None)
+        for k in [bk for bk, bv in list(_CLAIMED_CHAT_BURSTS_MEM.items()) if float(bv.get("exp") or 0) <= now]:
+            _CLAIMED_CHAT_BURSTS_MEM.pop(k, None)
+
+        _CLAIMED_MEDIA_MEM[f"{chat_id}:{mg}"] = entry
+        _CLAIMED_MEDIA_MEM[f"mg:{mg}"] = entry
+        _CLAIMED_CHAT_BURSTS_MEM[str(chat_id)] = burst_entry
+
+        disk = _load_claimed_media_disk()
+        groups = {k: v for k, v in disk["groups"].items() if isinstance(v, dict) and float(v.get("exp") or 0) > now}
+        bursts = {k: v for k, v in disk["bursts"].items() if isinstance(v, dict) and float(v.get("exp") or 0) > now}
+        groups[f"{chat_id}:{mg}"] = entry
+        groups[f"mg:{mg}"] = entry
+        bursts[str(chat_id)] = burst_entry
+        _save_claimed_media_disk({"groups": groups, "bursts": bursts})
+
+    kv_url = (os.environ.get("KV_REST_API_URL") or os.environ.get("UPSTASH_REDIS_REST_URL") or "").strip()
+    kv_token = (os.environ.get("KV_REST_API_TOKEN") or os.environ.get("UPSTASH_REDIS_REST_TOKEN") or "").strip()
+    if kv_url and kv_token and not is_requests_mocked():
+        try:
+            payload_str = json.dumps(entry, ensure_ascii=False)
+            burst_str = json.dumps(burst_entry, ensure_ascii=False)
+            upstash_pipeline(
+                kv_url,
+                kv_token,
+                [
+                    ["SETEX", f"claimed_mg:{chat_id}:{mg}", str(MEDIA_GROUP_CLAIM_TTL), payload_str],
+                    ["SETEX", f"claimed_mg:{mg}", str(MEDIA_GROUP_CLAIM_TTL), payload_str],
+                    ["SETEX", f"claimed_burst:{chat_id}", "60", burst_str],
+                ],
+                timeout=1.2,
+            )
+        except Exception:
+            pass
+
+
+def is_media_group_claimed(
+    chat_id: int,
+    media_group_id: str,
+    msg_date: Optional[int] = None,
+) -> bool:
+    """
+    Checks RAM, `/tmp/claimed_media_groups.json`, and Upstash Redis/Vercel KV for a claimed
+    `media_group_id` or same-second album burst (`abs(msg_date - claimed_date) <= 3`).
+    """
+    mg = str(media_group_id or "").strip()
+    if not mg:
+        return False
+    now = time.time()
+    parsed_date: Optional[int] = None
+    if msg_date is not None:
+        try:
+            parsed_date = int(msg_date)
+        except (TypeError, ValueError):
+            parsed_date = None
+
+    def _burst_matches(b_entry: Any) -> bool:
+        if not isinstance(b_entry, dict) or float(b_entry.get("exp") or 0) <= now:
+            return False
+        if parsed_date is not None and b_entry.get("msg_date") is not None:
+            try:
+                return abs(parsed_date - int(b_entry["msg_date"])) <= 3
+            except (TypeError, ValueError):
+                return False
+        # Fallback within 3s wall-clock window if Telegram date wasn't supplied
+        return (now - float(b_entry.get("ts") or 0)) <= 3.0
+
+    with _CLAIMED_MEDIA_LOCK:
+        for key in (f"{chat_id}:{mg}", f"mg:{mg}"):
+            v = _CLAIMED_MEDIA_MEM.get(key)
+            if isinstance(v, dict) and float(v.get("exp") or 0) > now:
+                return True
+        if _burst_matches(_CLAIMED_CHAT_BURSTS_MEM.get(str(chat_id))):
+            return True
+
+        disk = _load_claimed_media_disk()
+        for key in (f"{chat_id}:{mg}", f"mg:{mg}"):
+            v = disk["groups"].get(key)
+            if isinstance(v, dict) and float(v.get("exp") or 0) > now:
+                _CLAIMED_MEDIA_MEM[key] = v
+                return True
+        b_disk = disk["bursts"].get(str(chat_id))
+        if _burst_matches(b_disk):
+            _CLAIMED_CHAT_BURSTS_MEM[str(chat_id)] = b_disk
+            return True
+
+    kv_url = (os.environ.get("KV_REST_API_URL") or os.environ.get("UPSTASH_REDIS_REST_URL") or "").strip()
+    kv_token = (os.environ.get("KV_REST_API_TOKEN") or os.environ.get("UPSTASH_REDIS_REST_TOKEN") or "").strip()
+    if kv_url and kv_token and not is_requests_mocked():
+        try:
+            res = upstash_pipeline(
+                kv_url,
+                kv_token,
+                [
+                    ["GET", f"claimed_mg:{chat_id}:{mg}"],
+                    ["GET", f"claimed_mg:{mg}"],
+                    ["GET", f"claimed_burst:{chat_id}"],
+                ],
+                timeout=1.2,
+            )
+            if isinstance(res, list):
+                for raw_item in res[:2]:
+                    if raw_item:
+                        return True
+                if len(res) >= 3 and res[2]:
+                    try:
+                        b_remote = json.loads(res[2]) if isinstance(res[2], str) else res[2]
+                        if _burst_matches(b_remote):
+                            return True
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    return False
 
 
 def _clean_text(text: Optional[str], respect_thai: bool = False) -> str:
@@ -3484,18 +3676,27 @@ class TelegramBot:
         document: Any,
         reply_to_msg: Dict[str, Any],
         update_id: Optional[int] = None,
+        media_group_id: str = "",
+        msg_date: Optional[int] = None,
     ) -> bool:
         """
-        Top-priority router for `/khmer` (`/kh`, `/omnan`, `/reading`) & `/science` (`/sci`, `/ktk_sci`)
-        photo/image-document captions and ForceReply replies. Always returns True on match (including
-        errors) so lesson-plan images NEVER fall through to the KaTeX Photo Solver.
+        Top-priority router for `/khmer` (`/kh`, `/omnan`, `/reading`), `/science` (`/sci`, `/ktk_sci`),
+        ForceReply replies, and multi-photo album (`media_group_id`) Claim Guard. Always returns True
+        on match (including errors and claimed secondary album photos) so lesson-plan images NEVER
+        fall through to the KaTeX Photo Solver.
         """
         is_image_doc = bool(document and str(document.get("mime_type") or "").startswith("image/"))
         if not photo and not is_image_doc:
             return False
         img_doc = document if is_image_doc else None
 
+        mg = str(media_group_id or "").strip()
         first_token, extra_args = self._parse_caption_command(caption)
+
+        # Immediately claim `media_group_id` BEFORE invoking Gemini Vision so Photo #2..N are skipped cleanly
+        if mg and first_token in _SPECIAL_ALBUM_COMMANDS:
+            claim_media_group(chat_id, mg, cmd=first_token, msg_date=msg_date)
+
         if first_token in {"/khmer", "/kh", "/omnan", "/reading"}:
             try:
                 import khmer_reading_engine as _kh_mod
@@ -3550,6 +3751,8 @@ class TelegramBot:
             try:
                 import khmer_reading_engine as _kh_mod
                 if _kh_mod.is_khmer_force_reply(reply_to_msg):
+                    if mg:
+                        claim_media_group(chat_id, mg, cmd="/khmer_reply", msg_date=msg_date)
                     _kh_mod.dispatch_khmer_command(
                         self,
                         chat_id=chat_id,
@@ -3577,6 +3780,8 @@ class TelegramBot:
             try:
                 import science_lesson_engine as _sci_mod
                 if _sci_mod.is_science_force_reply(reply_to_msg):
+                    if mg:
+                        claim_media_group(chat_id, mg, cmd="/science_reply", msg_date=msg_date)
                     _sci_mod.dispatch_science_command(
                         self,
                         chat_id=chat_id,
@@ -3598,6 +3803,17 @@ class TelegramBot:
                     )
                 except Exception:
                     pass
+                return True
+
+        # Uncaptioned album photo (`media_group_id` set, `caption == ""`):
+        # Check Claim Guard immediately, and wait 0.6s once if not found (in case Photo #2 arrived first).
+        if mg and not caption:
+            if is_media_group_claimed(chat_id, mg, msg_date=msg_date):
+                print(f"[AlbumClaimGuard] Skipping secondary album photo chat={chat_id} mg={mg}")
+                return True
+            time.sleep(0.6)
+            if is_media_group_claimed(chat_id, mg, msg_date=msg_date):
+                print(f"[AlbumClaimGuard] Skipping out-of-order album photo chat={chat_id} mg={mg}")
                 return True
 
         return False
@@ -3898,6 +4114,8 @@ class TelegramBot:
             document=document,
             reply_to_msg=reply_to_msg,
             update_id=update_id,
+            media_group_id=str(message.get("media_group_id") or "").strip(),
+            msg_date=message.get("date"),
         ):
             return
 
@@ -3946,6 +4164,9 @@ class TelegramBot:
                 import khmer_reading_engine as _kh_mod
                 import science_lesson_engine as _sci_mod
                 if _kh_mod.is_khmer_session_active(chat_id):
+                    mg_sess = str(message.get("media_group_id") or "").strip()
+                    if mg_sess:
+                        claim_media_group(chat_id, mg_sess, cmd="/khmer_session", msg_date=message.get("date"))
                     _kh_mod.dispatch_khmer_command(
                         self,
                         chat_id=chat_id,
@@ -3957,6 +4178,9 @@ class TelegramBot:
                     )
                     return
                 if _sci_mod.is_science_session_active(chat_id):
+                    mg_sess = str(message.get("media_group_id") or "").strip()
+                    if mg_sess:
+                        claim_media_group(chat_id, mg_sess, cmd="/science_session", msg_date=message.get("date"))
                     _sci_mod.dispatch_science_command(
                         self,
                         chat_id=chat_id,
@@ -4169,6 +4393,9 @@ class TelegramBot:
                 try:
                     import torn_paper_reconstructor as _tpr_mod
                     if _tpr_mod.is_restore_request(caption):
+                        mg_rest = str(message.get("media_group_id") or "").strip()
+                        if mg_rest:
+                            claim_media_group(chat_id, mg_rest, cmd="/restore", msg_date=message.get("date"))
                         _tpr_mod.dispatch_restore_command(
                             self,
                             chat_id=chat_id,
@@ -4235,6 +4462,9 @@ class TelegramBot:
                     import khmer_reading_engine as _kh_mod
                     import science_lesson_engine as _sci_mod
                     if _kh_mod.is_khmer_session_active(chat_id):
+                        mg_sess = str(message.get("media_group_id") or "").strip()
+                        if mg_sess:
+                            claim_media_group(chat_id, mg_sess, cmd="/khmer_session", msg_date=message.get("date"))
                         _kh_mod.dispatch_khmer_command(
                             self,
                             chat_id=chat_id,
@@ -4246,6 +4476,9 @@ class TelegramBot:
                         )
                         return
                     if _sci_mod.is_science_session_active(chat_id):
+                        mg_sess = str(message.get("media_group_id") or "").strip()
+                        if mg_sess:
+                            claim_media_group(chat_id, mg_sess, cmd="/science_session", msg_date=message.get("date"))
                         _sci_mod.dispatch_science_command(
                             self,
                             chat_id=chat_id,
@@ -4257,6 +4490,7 @@ class TelegramBot:
                         return
                 except Exception as e:
                     print(f"[LessonEngine Session Photo Error] {e}")
+                    return
 
             # Mode 2 (Multi-Photo / Album Restore Session): collect up to 10 torn paper photos
             if not caption:
