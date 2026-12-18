@@ -42,6 +42,7 @@ _LAZY_EXPORTS = {
     "record_proactive_ping": "proactive_service",
     "get_health_check_html": "health_service",
     "analyze_health_metrics_and_advice": "health_service",
+    "ocr_lab_sheet_with_gemini": "health_service",
 }
 
 
@@ -264,6 +265,34 @@ class handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
 
+    def _serve_health_ocr(self):
+        """Lab sheet photo OCR endpoint (/api/health-ocr) returning strict extracted JSON fields."""
+        try:
+            content_length = int(self.headers.get("Content-Length", 0) or 0)
+            body = self.rfile.read(content_length) if (0 < content_length <= 3145728) else b"{}"
+            req = json.loads(body.decode("utf-8")) if body else {}
+        except Exception:
+            req = {}
+
+        try:
+            result = _lazy("ocr_lab_sheet_with_gemini")(
+                image_base64=str(req.get("image_base64") or ""),
+                mime_type=str(req.get("mime_type") or "image/jpeg"),
+            )
+        except Exception as exc:
+            result = {
+                "ok": False,
+                "error": f"{type(exc).__name__}: {str(exc)[:140]}",
+                "fields": {},
+                "extracted_count": 0,
+            }
+
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.end_headers()
+        self.wfile.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+
     def do_GET(self):
         """Health check endpoint, Gemini Live Mini App (/live), /api/live-token, Live Preview, and KaTeX renderer."""
         parsed = urllib.parse.urlparse(self.path)
@@ -404,6 +433,10 @@ class handler(BaseHTTPRequestHandler):
 
         if self._is_route("health-analyze", ("/api/health-analyze", "/health-analyze")):
             self._serve_health_analyze()
+            return
+
+        if self._is_route("health-ocr", ("/api/health-ocr", "/health-ocr")):
+            self._serve_health_ocr()
             return
 
         # Check optional webhook secret header for security
