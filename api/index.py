@@ -41,6 +41,7 @@ _LAZY_EXPORTS = {
     "reset_proactive_slot": "proactive_service",
     "record_proactive_ping": "proactive_service",
     "get_health_check_html": "health_service",
+    "analyze_health_metrics_and_advice": "health_service",
 }
 
 
@@ -236,6 +237,33 @@ class handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+    def _serve_health_analyze(self):
+        """Fast WHO biometrics & Gemini lifestyle advice JSON endpoint (/api/health-analyze)."""
+        try:
+            content_length = int(self.headers.get("Content-Length", 0) or 0)
+            body = self.rfile.read(content_length) if (0 < content_length <= 32768) else b"{}"
+            req = json.loads(body.decode("utf-8")) if body else {}
+        except Exception:
+            req = {}
+
+        try:
+            result = _lazy("analyze_health_metrics_and_advice")(req)
+        except Exception as exc:
+            result = {
+                "ok": False,
+                "who_items": [],
+                "local_advice": "មានបញ្ហាបណ្ដោះអាសន្ន — សូមពិនិត្យតម្លៃ WHO ខាងលើ។",
+                "ai_advice": "",
+                "model_used": "",
+                "error": str(exc)[:160],
+            }
+
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.end_headers()
+        self.wfile.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+
     def do_GET(self):
         """Health check endpoint, Gemini Live Mini App (/live), /api/live-token, Live Preview, and KaTeX renderer."""
         parsed = urllib.parse.urlparse(self.path)
@@ -372,6 +400,10 @@ class handler(BaseHTTPRequestHandler):
 
         if self._is_route("chat-stream", ("/api/chat-stream", "/chat-stream")):
             self._serve_chat_stream()
+            return
+
+        if self._is_route("health-analyze", ("/api/health-analyze", "/health-analyze")):
+            self._serve_health_analyze()
             return
 
         # Check optional webhook secret header for security
