@@ -20,7 +20,7 @@ Performance & Quality Highlights:
 from __future__ import annotations
 
 import base64
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
 import hashlib
 import io
 import json
@@ -55,9 +55,14 @@ SCIENCE_DEDUP_TTL_SECONDS = 5 * 60
 
 GEMINI_API_BASE_V1BETA = "https://generativelanguage.googleapis.com/v1beta"
 MODEL_DISCOVERY_CACHE_TTL_SEC = 6.0 * 3600.0
-MODEL_DISCOVERY_TIMEOUT_SEC = 6.0
+MODEL_DISCOVERY_TIMEOUT_SEC = 2.5
 MODEL_404_BLACKLIST_TTL_SEC = 30.0 * 60.0
-GEMINI_VISION_TIMEOUT_SEC = 20.0
+GEMINI_VISION_ATTEMPT_TIMEOUT_SEC = 10.0
+GEMINI_VISION_TIMEOUT_SEC = GEMINI_VISION_ATTEMPT_TIMEOUT_SEC
+GEMINI_VISION_TOTAL_BUDGET_SEC = 22.0
+TELEGRAM_FILE_DOWNLOAD_TIMEOUT_SEC = 6.0
+DOC_RENDER_TIMEOUT_SEC = 10.0
+TELEGRAM_UPLOAD_TIMEOUT_SEC = 8.0
 
 # High-accuracy Khmer spelling models strictly prioritized BEFORE flash-lite
 PREFERRED_VISION_MODELS: Tuple[str, ...] = (
@@ -141,7 +146,7 @@ class TypingIndicator:
                 self.session.post(
                     f"{self.base_url}/sendChatAction",
                     json={"chat_id": self.chat_id, "action": "typing"},
-                    timeout=5,
+                    timeout=2.5,
                 )
             elif self.bot is not None and hasattr(self.bot, "send_chat_action"):
                 self.bot.send_chat_action(self.chat_id, "typing")
@@ -165,7 +170,7 @@ class TypingIndicator:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self._stop_event.set()
         if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=1.0)
+            self._thread.join(timeout=0.2)
 
 
 # ---------------------------------------------------------------------------
@@ -442,6 +447,19 @@ def _parse_grade_number(grade_label: str) -> int:
         except ValueError:
             pass
     return 3
+
+
+def build_ascii_lesson_filename(
+    prefix: str,
+    grade_label: Any,
+    ext: str = "docx",
+    is_blank: bool = False,
+) -> str:
+    clean_ext = ext.lstrip(".").lower()
+    if is_blank:
+        return f"{prefix}_Template.{clean_ext}"
+    g = _parse_grade_number(str(grade_label or ""))
+    return f"{prefix}_Grade{g}.{clean_ext}"
 
 
 # ---------------------------------------------------------------------------
@@ -790,7 +808,7 @@ def discover_active_vision_models(keys: List[str], force: bool = False) -> List[
         if not force and _DISCOVERED_MODELS and (now - _DISCOVERED_MODELS_TS) < MODEL_DISCOVERY_CACHE_TTL_SEC:
             return [m for m in _DISCOVERED_MODELS if not _is_model_blacklisted(m)]
 
-    for key in keys[:2]:
+    for key in keys[:1]:
         try:
             url = f"{GEMINI_API_BASE_V1BETA}/models?key={key}&pageSize=200"
             resp = _HTTP_SESSION.get(
@@ -934,38 +952,32 @@ SCIENCE_VISION_PROMPT = """អ្នកគឺជាអ្នកជំនាញ�
 }"""
 
 
-def analyze_science_lesson_with_gemini(
-    image_bytes: Optional[bytes] = None,
-    hint_text: str = "",
-    user_prefs: Optional[Dict[str, str]] = None,
+def call_gemini_vision_json_with_budget(
+    parts: List[Dict[str, Any]],
+    total_budget_sec: float = GEMINI_VISION_TOTAL_BUDGET_SEC,
+    per_attempt_sec: float = GEMINI_VISION_ATTEMPT_TIMEOUT_SEC,
+    safety_settings: Optional[List[Dict[str, str]]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], str]:
     """
-    Analyzes a science textbook photo (and/or text lesson request) via Gemini Vision REST API
-    prioritizing `gemini-3.7-flash -> 3.6-flash -> 3.5-flash` (using `3.5-flash-lite` ONLY as fallback)
-    with `thinkingBudget: 0` and shared HTTP Keep-Alive session.
+    Calls Gemini Vision REST API with strict per-attempt (`10s`) and total (`22s`) budgets
+    across prioritized models (`3.7-flash -> 3.6 -> 3.5 -> 3.5-lite`) & API keys.
+    Returns `(parsed_json, model_used_or_error)`.
     """
     keys = _get_ordered_keys()
     if not keys:
         return None, "មិនទាន់បានកំណត់ GEMINI_API_KEY ទេ។"
 
+    deadline = time.monotonic() + total_budget_sec
     models_to_try = list(discover_active_vision_models(keys, force=False))
-    parts: List[Dict[str, Any]] = []
-    if image_bytes:
-        opt_bytes, mime = _optimize_image_for_vision(image_bytes)
-        parts.append({
-            "inline_data": {
-                "mime_type": mime,
-                "data": base64.b64encode(opt_bytes).decode("ascii"),
-            }
-        })
-
-    user_note = f"\n\nព័ត៌មានបន្ថែមពីគ្រូ៖ {hint_text.strip()}" if (hint_text or "").strip() else ""
-    parts.append({"text": SCIENCE_VISION_PROMPT + user_note})
 
     last_err = ""
     did_rediscover = False
     idx = 0
     while idx < len(models_to_try):
+        rem = deadline - time.monotonic()
+        if rem <= 1.0:
+            return None, f"Timeout {int(total_budget_sec)}s លើ Gemini Vision ({last_err or 'slow response'})"
+
         model_name = models_to_try[idx]
         idx += 1
         if _is_model_blacklisted(model_name):
@@ -982,6 +994,10 @@ def analyze_science_lesson_with_gemini(
 
         now = time.time()
         for key in keys:
+            rem = deadline - time.monotonic()
+            if rem <= 1.0:
+                return None, f"Timeout {int(total_budget_sec)}s លើ Gemini Vision ({last_err or 'slow response'})"
+
             kh = _short_hash(key)
             with _MODEL_LOCK:
                 if _KEY_MODEL_429_UNTIL.get((kh, model_name), 0.0) > now:
@@ -995,14 +1011,20 @@ def analyze_science_lesson_with_gemini(
                 "contents": [{"role": "user", "parts": parts}],
                 "generationConfig": dict(gen_cfg),
             }
+            if safety_settings:
+                payload["safetySettings"] = safety_settings
+
+            attempt_timeout = min(per_attempt_sec, max(1.5, rem))
             try:
-                resp = _HTTP_SESSION.post(url, json=payload, headers=headers, timeout=GEMINI_VISION_TIMEOUT_SEC)
+                resp = _HTTP_SESSION.post(url, json=payload, headers=headers, timeout=attempt_timeout)
                 if resp.status_code == 400 and "thinkingConfig" in payload["generationConfig"]:
+                    rem2 = min(per_attempt_sec, max(1.5, deadline - time.monotonic()))
                     payload["generationConfig"].pop("thinkingConfig", None)
-                    resp = _HTTP_SESSION.post(url, json=payload, headers=headers, timeout=GEMINI_VISION_TIMEOUT_SEC)
+                    resp = _HTTP_SESSION.post(url, json=payload, headers=headers, timeout=rem2)
                 if resp.status_code == 400 and "responseMimeType" in payload["generationConfig"]:
+                    rem3 = min(per_attempt_sec, max(1.5, deadline - time.monotonic()))
                     payload["generationConfig"].pop("responseMimeType", None)
-                    resp = _HTTP_SESSION.post(url, json=payload, headers=headers, timeout=GEMINI_VISION_TIMEOUT_SEC)
+                    resp = _HTTP_SESSION.post(url, json=payload, headers=headers, timeout=rem3)
 
                 if resp.status_code == 200:
                     cands = (resp.json() or {}).get("candidates") or []
@@ -1015,13 +1037,13 @@ def analyze_science_lesson_with_gemini(
                         ).strip()
                         parsed = _extract_json_from_text(raw_txt)
                         if parsed:
-                            return normalize_lesson_data(parsed, user_prefs=user_prefs, hint_text=hint_text), model_name
+                            return parsed, model_name
                     last_err = f"{model_name}: Empty/invalid JSON output"
                     continue
 
                 if resp.status_code == 404:
                     _blacklist_model(model_name)
-                    if not did_rediscover:
+                    if not did_rediscover and (deadline - time.monotonic()) > 4.0:
                         did_rediscover = True
                         for dm in discover_active_vision_models(keys, force=True):
                             if dm not in models_to_try and not _is_model_blacklisted(dm):
@@ -1042,6 +1064,38 @@ def analyze_science_lesson_with_gemini(
                 continue
 
     return None, last_err or "មិនអាចភ្ជាប់ទៅ Gemini Vision បានទេ"
+
+
+def analyze_science_lesson_with_gemini(
+    image_bytes: Optional[bytes] = None,
+    hint_text: str = "",
+    user_prefs: Optional[Dict[str, str]] = None,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """
+    Analyzes a science textbook photo via Gemini Vision REST API with strict `10s` per-attempt
+    & `22s` total deadline (`gemini-3.7-flash -> 3.6 -> 3.5 -> 3.5-lite`) and `thinkingBudget: 0`.
+    """
+    parts: List[Dict[str, Any]] = []
+    if image_bytes:
+        opt_bytes, mime = _optimize_image_for_vision(image_bytes)
+        parts.append({
+            "inline_data": {
+                "mime_type": mime,
+                "data": base64.b64encode(opt_bytes).decode("ascii"),
+            }
+        })
+
+    user_note = f"\n\nព័ត៌មានបន្ថែមពីគ្រូ៖ {hint_text.strip()}" if (hint_text or "").strip() else ""
+    parts.append({"text": SCIENCE_VISION_PROMPT + user_note})
+
+    parsed, model_or_err = call_gemini_vision_json_with_budget(
+        parts=parts,
+        total_budget_sec=GEMINI_VISION_TOTAL_BUDGET_SEC,
+        per_attempt_sec=GEMINI_VISION_ATTEMPT_TIMEOUT_SEC,
+    )
+    if parsed:
+        return normalize_lesson_data(parsed, user_prefs=user_prefs, hint_text=hint_text), model_or_err
+    return None, model_or_err
 
 
 # ---------------------------------------------------------------------------
@@ -2269,6 +2323,77 @@ def _tg_edit_status_message(bot: Any, chat_id: int, status_msg_id: Optional[int]
             pass
 
 
+def _tg_get_file_bytes_fast(
+    bot: Any,
+    file_id: str,
+    timeout: float = TELEGRAM_FILE_DOWNLOAD_TIMEOUT_SEC,
+) -> Optional[bytes]:
+    """Downloads a Telegram image with strict `6s` timeout (falls back to `bot.get_file_bytes` in tests)."""
+    base_url = (getattr(bot, "base_url", "") or "").rstrip("/")
+    file_url = (getattr(bot, "file_url", "") or "").rstrip("/")
+    if base_url and file_url:
+        try:
+            r1 = _HTTP_SESSION.get(
+                f"{base_url}/getFile",
+                params={"file_id": file_id},
+                timeout=min(4.0, timeout),
+            )
+            if r1.status_code == 200:
+                fp = (r1.json().get("result") or {}).get("file_path")
+                if fp:
+                    r2 = _HTTP_SESSION.get(f"{file_url}/{fp}", timeout=timeout)
+                    if r2.status_code == 200 and r2.content:
+                        return r2.content
+        except Exception as e:
+            print(f"[Fast getFile Timeout/Error] {type(e).__name__}: {e}")
+    return bot.get_file_bytes(file_id)
+
+
+def _render_docx_and_pdf_parallel(
+    docx_fn: Any,
+    pdf_fn: Any,
+    lesson_data: Dict[str, Any],
+    tmp_docx: str,
+    tmp_pdf: str,
+    textbook_image_bytes: Optional[bytes],
+    timeout: float = DOC_RENDER_TIMEOUT_SEC,
+) -> Tuple[Optional[bytes], Optional[bytes], str, str]:
+    """
+    Runs DOCX + PDF generation concurrently with non-blocking `10s` wait (`pool.shutdown(wait=False)`).
+    If PDF times out or fails while DOCX succeeds, DOCX is returned immediately without blocking.
+    """
+    docx_bytes: Optional[bytes] = None
+    pdf_bytes: Optional[bytes] = None
+    docx_err = ""
+    pdf_err = ""
+
+    pool = ThreadPoolExecutor(max_workers=2)
+    try:
+        fut_docx = pool.submit(docx_fn, lesson_data, tmp_docx, textbook_image_bytes)
+        fut_pdf = pool.submit(pdf_fn, lesson_data, tmp_pdf, textbook_image_bytes)
+        futures_wait((fut_docx, fut_pdf), timeout=timeout)
+
+        if fut_docx.done():
+            try:
+                docx_bytes = fut_docx.result()
+            except Exception as e:
+                docx_err = f"{type(e).__name__}: {e}"
+        else:
+            docx_err = f"TimeoutError: DOCX render exceeded {int(timeout)}s"
+
+        if fut_pdf.done():
+            try:
+                pdf_bytes = fut_pdf.result()
+            except Exception as e:
+                pdf_err = f"{type(e).__name__}: {e}"
+        else:
+            pdf_err = f"TimeoutError: PDF render exceeded {int(timeout)}s"
+    finally:
+        pool.shutdown(wait=False)
+
+    return docx_bytes, pdf_bytes, docx_err, pdf_err
+
+
 def _tg_send_document_fast(
     bot: Any,
     chat_id: int,
@@ -2277,38 +2402,61 @@ def _tg_send_document_fast(
     mime_type: str,
     caption: str,
     reply_to_message_id: Optional[int] = None,
+    ascii_fallback: str = "",
+    timeout: float = TELEGRAM_UPLOAD_TIMEOUT_SEC,
 ) -> bool:
-    """Sends document via shared Keep-Alive session (or falls back to `bot.send_document` for tests)."""
+    """
+    Sends document via shared Keep-Alive session (`8s` timeout) using Khmer Unicode filename first,
+    automatically falling back to safe ASCII filename (e.g. `Khmer_Lesson_Grade6.docx`) on any
+    multipart/encoding/HTTP failure so upload NEVER crashes or freezes silently.
+    """
     base_url = (getattr(bot, "base_url", "") or "").rstrip("/")
+    candidates = [filename]
+    if ascii_fallback and ascii_fallback != filename:
+        candidates.append(ascii_fallback)
+
+    last_err = ""
     if base_url:
+        data: Dict[str, Any] = {
+            "chat_id": str(chat_id),
+            "caption": caption[:1024],
+            "parse_mode": "HTML",
+        }
+        if reply_to_message_id:
+            data["reply_to_message_id"] = str(reply_to_message_id)
+
+        for cand_name in candidates:
+            try:
+                resp = _HTTP_SESSION.post(
+                    f"{base_url}/sendDocument",
+                    data=data,
+                    files={"document": (cand_name, file_bytes, mime_type)},
+                    timeout=timeout,
+                )
+                if resp.status_code == 200 and resp.json().get("ok"):
+                    return True
+                last_err = f"HTTP {resp.status_code}: {(resp.text or '')[:140]}"
+                print(f"[Fast sendDocument Retry] name={cand_name!r} -> {last_err}")
+            except Exception as e:
+                last_err = f"{type(e).__name__}: {e}"
+                print(f"[Fast sendDocument Exception] name={cand_name!r} -> {last_err}")
+
+    for cand_name in candidates:
         try:
-            data: Dict[str, Any] = {
-                "chat_id": str(chat_id),
-                "caption": caption[:1024],
-                "parse_mode": "HTML",
-            }
-            if reply_to_message_id:
-                data["reply_to_message_id"] = str(reply_to_message_id)
-            resp = _HTTP_SESSION.post(
-                f"{base_url}/sendDocument",
-                data=data,
-                files={"document": (filename, file_bytes, mime_type)},
-                timeout=30,
+            ok = bot.send_document(
+                chat_id,
+                file_bytes,
+                filename=cand_name,
+                mime_type=mime_type,
+                caption=caption,
+                reply_to_message_id=reply_to_message_id,
             )
-            if resp.status_code == 200 and resp.json().get("ok"):
+            if ok:
                 return True
         except Exception as e:
-            print(f"[ScienceLesson Fast sendDocument Fallback] {e}")
-    return bool(
-        bot.send_document(
-            chat_id,
-            file_bytes,
-            filename=filename,
-            mime_type=mime_type,
-            caption=caption,
-            reply_to_message_id=reply_to_message_id,
-        )
-    )
+            last_err = f"{type(e).__name__}: {e}"
+            print(f"[bot.send_document Fallback Error] name={cand_name!r} -> {last_err}")
+    raise RuntimeError(last_err or "Telegram sendDocument failed")
 
 
 def _send_lesson_files(
@@ -2319,46 +2467,46 @@ def _send_lesson_files(
     textbook_image_bytes: Optional[bytes] = None,
     model_used: str = "",
     is_blank: bool = False,
-) -> bool:
+    stage_cb: Optional[Any] = None,
+) -> Tuple[bool, str]:
     """
-    Generates `.docx` and `.pdf` IN PARALLEL (`ThreadPoolExecutor(max_workers=2)`), writing
-    temporary files strictly under `/tmp/` and deleting them in `finally:`, then sends Word FIRST
-    and PDF second with full Khmer Unicode filenames intact.
+    Generates `.docx` and `.pdf` in parallel (strict `10s` deadline), cleans up `/tmp/`,
+    and uploads Word first + PDF second (`8s` timeout + ASCII fallback filename).
+    Returns `(sent_any, error_summary)`.
     """
+    if stage_cb:
+        stage_cb("3/4 បង្កើត Word & PDF")
     docx_name = build_science_filename(lesson_data, ext="docx", is_blank=is_blank)
     pdf_name = build_science_filename(lesson_data, ext="pdf", is_blank=is_blank)
+    ascii_docx = build_ascii_lesson_filename("Science_Lesson", lesson_data.get("grade_label"), "docx", is_blank=is_blank)
+    ascii_pdf = build_ascii_lesson_filename("Science_Lesson", lesson_data.get("grade_label"), "pdf", is_blank=is_blank)
     tmp_dir = _temp_state_dir()
     uid = f"{chat_id}_{int(time.time() * 1000)}"
     tmp_docx = os.path.join(tmp_dir, f"sci_{uid}.docx")
     tmp_pdf = os.path.join(tmp_dir, f"sci_{uid}.pdf")
 
     try:
-        docx_bytes: Optional[bytes] = None
-        pdf_bytes: Optional[bytes] = None
-        docx_err = ""
-        pdf_err = ""
+        docx_bytes, pdf_bytes, docx_err, pdf_err = _render_docx_and_pdf_parallel(
+            generate_science_lesson_docx,
+            generate_science_lesson_pdf,
+            lesson_data,
+            tmp_docx,
+            tmp_pdf,
+            textbook_image_bytes,
+            timeout=DOC_RENDER_TIMEOUT_SEC,
+        )
 
-        # Parallel Word & PDF build for ~2x faster turnaround
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            fut_docx = pool.submit(generate_science_lesson_docx, lesson_data, tmp_docx, textbook_image_bytes)
-            fut_pdf = pool.submit(generate_science_lesson_pdf, lesson_data, tmp_pdf, textbook_image_bytes)
+        if not docx_bytes and not pdf_bytes:
+            return False, f"DOCX={docx_err or 'none'} | PDF={pdf_err or 'none'}"
 
-            try:
-                docx_bytes = fut_docx.result()
-            except Exception as e:
-                docx_err = f"{type(e).__name__}: {e}"
-                print(f"[ScienceLesson DOCX Error] {docx_err}")
-
-            try:
-                pdf_bytes = fut_pdf.result()
-            except Exception as e:
-                pdf_err = f"{type(e).__name__}: {e}"
-                print(f"[ScienceLesson PDF Error] {pdf_err}")
-
+        if stage_cb:
+            stage_cb("4/4 ផ្ញើឯកសារ")
         title_line = f"{lesson_data.get('lesson_number_title', '')} ({lesson_data.get('grade_label', '')})"
         model_note = f"\n🤖 ម៉ូដែលវិភាគ៖ {model_used}" if model_used else ""
 
         sent_any = False
+        upload_errs: List[str] = []
+
         if docx_bytes:
             cap_docx = (
                 "📄 <b>គម្រូទទេ កិច្ចតែងការបង្រៀនវិទ្យាសាស្ត្រ (.docx)</b>\n"
@@ -2368,16 +2516,20 @@ def _send_lesson_files(
                      f"• {title_line}\n"
                      f"• វិធីសាស្ត្រ៖ តាមបែបរិះរក (៥ ជំហានពេញលេញ){model_note}"
             )
-            _tg_send_document_fast(
-                bot=bot,
-                chat_id=chat_id,
-                file_bytes=docx_bytes,
-                filename=docx_name,
-                mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                caption=cap_docx,
-                reply_to_message_id=message_id,
-            )
-            sent_any = True
+            try:
+                _tg_send_document_fast(
+                    bot=bot,
+                    chat_id=chat_id,
+                    file_bytes=docx_bytes,
+                    filename=docx_name,
+                    mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    caption=cap_docx,
+                    reply_to_message_id=message_id,
+                    ascii_fallback=ascii_docx,
+                )
+                sent_any = True
+            except Exception as ue:
+                upload_errs.append(f"DOCX upload: {ue}")
 
         if pdf_bytes:
             cap_pdf = (
@@ -2388,24 +2540,23 @@ def _send_lesson_files(
                      f"• {title_line}\n"
                      f"• រៀបប្លង់ A4 ១០០% ដូចគម្រូដើម រួចរាល់សម្រាប់ព្រីន"
             )
-            _tg_send_document_fast(
-                bot=bot,
-                chat_id=chat_id,
-                file_bytes=pdf_bytes,
-                filename=pdf_name,
-                mime_type="application/pdf",
-                caption=cap_pdf,
-                reply_to_message_id=message_id,
-            )
-            sent_any = True
+            try:
+                _tg_send_document_fast(
+                    bot=bot,
+                    chat_id=chat_id,
+                    file_bytes=pdf_bytes,
+                    filename=pdf_name,
+                    mime_type="application/pdf",
+                    caption=cap_pdf,
+                    reply_to_message_id=message_id,
+                    ascii_fallback=ascii_pdf,
+                )
+                sent_any = True
+            except Exception as ue:
+                upload_errs.append(f"PDF upload: {ue}")
 
-        if not sent_any:
-            bot.send_message(
-                chat_id,
-                f"⚠️ មិនអាចបង្កើតឯកសារកិច្ចតែងការបង្រៀនបានទេ (DOCX: {docx_err} | PDF: {pdf_err})",
-                reply_to_message_id=message_id,
-            )
-        return sent_any
+        err_summary = " | ".join(x for x in (docx_err, pdf_err, *upload_errs) if x)
+        return sent_any, err_summary
     finally:
         for p in (tmp_docx, tmp_pdf):
             try:
@@ -2560,56 +2711,78 @@ def dispatch_science_command(
     set_science_session_active(chat_id, False)
 
     with TypingIndicator(chat_id=chat_id, session=_HTTP_SESSION, bot=bot, interval_sec=4.0):
-        image_bytes: Optional[bytes] = None
-        if file_id:
-            image_bytes = bot.get_file_bytes(file_id)
-            if not image_bytes:
-                bot.send_message(
-                    chat_id,
-                    "❌ មិនអាចទាញយករូបភាពមេរៀនបានទេ។ សូមព្យាយាមផ្ញើរូបភាពម្ដងទៀតដោយដាក់ Caption <code>/science</code>។",
-                    reply_to_message_id=message_id,
-                    parse_mode="HTML",
-                )
+        status_msg_id: Optional[int] = None
+        current_stage = "1/4 ទាញរូបភាព"
+        try:
+            image_bytes: Optional[bytes] = None
+            if file_id:
+                image_bytes = _tg_get_file_bytes_fast(bot, file_id, timeout=TELEGRAM_FILE_DOWNLOAD_TIMEOUT_SEC)
+                if not image_bytes:
+                    bot.send_message(
+                        chat_id,
+                        "❌ មិនអាចទាញយករូបភាពមេរៀនបានទេ។ សូមព្យាយាមផ្ញើរូបភាពម្ដងទៀតដោយដាក់ Caption <code>/science</code>។",
+                        reply_to_message_id=message_id,
+                        parse_mode="HTML",
+                    )
+                    return
+
+            status_msg_id = _tg_send_status_message(
+                bot,
+                chat_id,
+                "🔬 កំពុងវិភាគមេរៀនវិទ្យាសាស្ត្រ និងរៀបចំកិច្ចតែងការបង្រៀនតាមបែបរិះរក ១០០% (.docx + .pdf) សូមរង់ចាំបន្តិច...",
+                reply_to_message_id=message_id,
+            )
+
+            current_stage = "2/4 វិភាគ Gemini Vision"
+            prefs = get_user_science_prefs(chat_id)
+            lesson_data, model_or_err = analyze_science_lesson_with_gemini(
+                image_bytes=image_bytes,
+                hint_text=hint,
+                user_prefs=prefs,
+            )
+            if not lesson_data:
+                err_txt = f"❌ មានបញ្ហានៅជំហាន [{current_stage}]: {str(model_or_err)[:200]}"
+                if status_msg_id:
+                    _tg_edit_status_message(bot, chat_id, status_msg_id, err_txt)
+                else:
+                    bot.send_message(chat_id, err_txt, reply_to_message_id=message_id)
                 return
 
-        status_msg_id = _tg_send_status_message(
-            bot,
-            chat_id,
-            "🔬 កំពុងវិភាគមេរៀនវិទ្យាសាស្ត្រ និងរៀបចំកិច្ចតែងការបង្រៀនតាមបែបរិះរក ១០០% (.docx + .pdf) សូមរង់ចាំបន្តិច...",
-            reply_to_message_id=message_id,
-        )
+            def _set_stage(st: str) -> None:
+                nonlocal current_stage
+                current_stage = st
 
-        prefs = get_user_science_prefs(chat_id)
-        lesson_data, model_or_err = analyze_science_lesson_with_gemini(
-            image_bytes=image_bytes,
-            hint_text=hint,
-            user_prefs=prefs,
-        )
-        if not lesson_data:
-            err_txt = f"⚠️ មិនអាចវិភាគមេរៀនវិទ្យាសាស្ត្របានទេនៅពេលនេះ ({model_or_err})។ សូមផ្ញើរូបភាពច្បាស់ជាងមុន ឬព្យាយាមម្ដងទៀត!"
+            ok_sent, err_detail = _send_lesson_files(
+                bot=bot,
+                chat_id=chat_id,
+                message_id=message_id,
+                lesson_data=lesson_data,
+                textbook_image_bytes=image_bytes,
+                model_used=model_or_err,
+                is_blank=False,
+                stage_cb=_set_stage,
+            )
+            if not ok_sent:
+                raise RuntimeError(err_detail or "Failed to generate or upload DOCX/PDF")
+
+            elapsed_s = time.monotonic() - t_start
+            if status_msg_id:
+                _tg_edit_status_message(
+                    bot,
+                    chat_id,
+                    status_msg_id,
+                    f"✅ បានបង្កើតកិច្ចតែងការបង្រៀនរួចរាល់! (ប្រើពេល {elapsed_s:.1f}s)",
+                )
+        except BaseException as exc:
+            err_txt = f"❌ មានបញ្ហានៅជំហាន [{current_stage}]: {type(exc).__name__}: {str(exc)[:200]}"
+            print(f"[ScienceLesson Error] {err_txt}")
             if status_msg_id:
                 _tg_edit_status_message(bot, chat_id, status_msg_id, err_txt)
             else:
-                bot.send_message(chat_id, err_txt, reply_to_message_id=message_id)
-            return
-
-        ok_sent = _send_lesson_files(
-            bot=bot,
-            chat_id=chat_id,
-            message_id=message_id,
-            lesson_data=lesson_data,
-            textbook_image_bytes=image_bytes,
-            model_used=model_or_err,
-            is_blank=False,
-        )
-        elapsed_s = time.monotonic() - t_start
-        if ok_sent and status_msg_id:
-            _tg_edit_status_message(
-                bot,
-                chat_id,
-                status_msg_id,
-                f"✅ រួចរាល់! បានបង្កើតកិច្ចតែងការបង្រៀនវិទ្យាសាស្ត្រ (Word + PDF) ជោគជ័យ (ប្រើពេល {elapsed_s:.1f} វិនាទី)",
-            )
+                try:
+                    bot.send_message(chat_id, err_txt, reply_to_message_id=message_id)
+                except Exception:
+                    pass
 
 
 def handle_science_callback(

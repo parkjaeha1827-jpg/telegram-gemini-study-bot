@@ -3806,12 +3806,12 @@ class TelegramBot:
                 return True
 
         # Uncaptioned album photo (`media_group_id` set, `caption == ""`):
-        # Check Claim Guard immediately, and wait 0.6s once if not found (in case Photo #2 arrived first).
+        # Check Claim Guard immediately, and wait 0.35s (<= 0.4s) once if not found (in case Photo #2 arrived first).
         if mg and not caption:
             if is_media_group_claimed(chat_id, mg, msg_date=msg_date):
                 print(f"[AlbumClaimGuard] Skipping secondary album photo chat={chat_id} mg={mg}")
                 return True
-            time.sleep(0.6)
+            time.sleep(0.35)
             if is_media_group_claimed(chat_id, mg, msg_date=msg_date):
                 print(f"[AlbumClaimGuard] Skipping out-of-order album photo chat={chat_id} mg={mg}")
                 return True

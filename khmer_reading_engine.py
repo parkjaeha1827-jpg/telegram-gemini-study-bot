@@ -17,7 +17,6 @@ Shares battle-tested utilities from `science_lesson_engine.py` & `gemini_key_man
 from __future__ import annotations
 
 import base64
-from concurrent.futures import ThreadPoolExecutor
 import io
 import os
 import re
@@ -30,22 +29,16 @@ _ENGINE_DIR = os.path.dirname(os.path.abspath(__file__))
 if _ENGINE_DIR and _ENGINE_DIR not in sys.path:
     sys.path.insert(0, _ENGINE_DIR)
 
-try:
-    import gemini_key_manager as _gkm
-except Exception:
-    _gkm = None  # type: ignore
-
 import science_lesson_engine as _sci
 from science_lesson_engine import (
     DEFAULT_SCHOOL_NAME,
     DEFAULT_TEACHER_CREDIT,
-    GEMINI_API_BASE_V1BETA,
-    GEMINI_VISION_TIMEOUT_SEC,
+    DOC_RENDER_TIMEOUT_SEC,
+    GEMINI_VISION_ATTEMPT_TIMEOUT_SEC,
+    GEMINI_VISION_TOTAL_BUDGET_SEC,
+    TELEGRAM_FILE_DOWNLOAD_TIMEOUT_SEC,
     TypingIndicator,
     _HTTP_SESSION,
-    _KEY_MODEL_429_UNTIL,
-    _MODEL_LOCK,
-    _blacklist_model,
     _docx_add_kv_rows,
     _docx_add_p,
     _docx_add_page_number_field,
@@ -59,23 +52,22 @@ from science_lesson_engine import (
     _docx_set_run_font,
     _docx_set_table_borders,
     _extract_image_file_id,
-    _extract_json_from_text,
     _format_bullet_line,
-    _get_ordered_keys,
-    _is_model_blacklisted,
     _load_json_file,
     _make_thumbnail_bytes,
     _optimize_image_for_vision,
     _parse_grade_number,
+    _render_docx_and_pdf_parallel,
     _save_json_file,
-    _short_hash,
     _temp_state_dir,
     _tg_edit_status_message,
+    _tg_get_file_bytes_fast,
     _tg_send_document_fast,
     _tg_send_status_message,
     _to_khmer_digits,
+    build_ascii_lesson_filename,
+    call_gemini_vision_json_with_budget,
     clean_khmer_text,
-    discover_active_vision_models,
     get_user_science_prefs,
     resolve_font_paths,
     safe_khmer_filename,
@@ -659,11 +651,6 @@ def analyze_khmer_reading_with_gemini(
     - `thinkingBudget: 0` + `safetySettings: BLOCK_NONE` + `responseMimeType: application/json`
     - Shared HTTP Keep-Alive session & multi-key 429 cooldown rotation.
     """
-    keys = _get_ordered_keys()
-    if not keys:
-        return None, "មិនទាន់បានកំណត់ GEMINI_API_KEY ទេ។"
-
-    models_to_try = list(discover_active_vision_models(keys, force=False))
     parts: List[Dict[str, Any]] = []
     if image_bytes:
         opt_bytes, mime = _optimize_image_for_vision(image_bytes, max_side=1280)
@@ -677,87 +664,15 @@ def analyze_khmer_reading_with_gemini(
     user_note = f"\n\nព័ត៌មានបន្ថែមពីគ្រូ៖ {hint_text.strip()}" if (hint_text or "").strip() else ""
     parts.append({"text": KHMER_READING_VISION_PROMPT + user_note})
 
-    last_err = ""
-    did_rediscover = False
-    idx = 0
-    while idx < len(models_to_try):
-        model_name = models_to_try[idx]
-        idx += 1
-        if _is_model_blacklisted(model_name):
-            continue
-
-        gen_cfg: Dict[str, Any] = {
-            "temperature": 0.2,
-            "maxOutputTokens": 4096,
-            "responseMimeType": "application/json",
-            "thinkingConfig": {"thinkingBudget": 0},
-        }
-        if "2.0" in model_name.lower():
-            gen_cfg.pop("thinkingConfig", None)
-
-        now = time.time()
-        for key in keys:
-            kh = _short_hash(key)
-            with _MODEL_LOCK:
-                if _KEY_MODEL_429_UNTIL.get((kh, model_name), 0.0) > now:
-                    continue
-            url = f"{GEMINI_API_BASE_V1BETA}/models/{model_name}:generateContent?key={key}"
-            headers = {
-                "Content-Type": "application/json; charset=utf-8",
-                "x-goog-api-key": key,
-            }
-            payload: Dict[str, Any] = {
-                "contents": [{"role": "user", "parts": parts}],
-                "generationConfig": dict(gen_cfg),
-                "safetySettings": _SAFETY_BLOCK_NONE,
-            }
-            try:
-                resp = _HTTP_SESSION.post(url, json=payload, headers=headers, timeout=GEMINI_VISION_TIMEOUT_SEC)
-                if resp.status_code == 400 and "thinkingConfig" in payload["generationConfig"]:
-                    payload["generationConfig"].pop("thinkingConfig", None)
-                    resp = _HTTP_SESSION.post(url, json=payload, headers=headers, timeout=GEMINI_VISION_TIMEOUT_SEC)
-                if resp.status_code == 400 and "responseMimeType" in payload["generationConfig"]:
-                    payload["generationConfig"].pop("responseMimeType", None)
-                    resp = _HTTP_SESSION.post(url, json=payload, headers=headers, timeout=GEMINI_VISION_TIMEOUT_SEC)
-
-                if resp.status_code == 200:
-                    cands = (resp.json() or {}).get("candidates") or []
-                    if cands:
-                        out_parts = (cands[0].get("content") or {}).get("parts") or []
-                        raw_txt = "".join(
-                            p.get("text", "")
-                            for p in out_parts
-                            if isinstance(p, dict) and p.get("text") and not p.get("thought")
-                        ).strip()
-                        parsed = _extract_json_from_text(raw_txt)
-                        if parsed:
-                            return normalize_khmer_reading_data(parsed, user_prefs=user_prefs, hint_text=hint_text), model_name
-                    last_err = f"{model_name}: Empty/invalid JSON output"
-                    continue
-
-                if resp.status_code == 404:
-                    _blacklist_model(model_name)
-                    if not did_rediscover:
-                        did_rediscover = True
-                        for dm in discover_active_vision_models(keys, force=True):
-                            if dm not in models_to_try and not _is_model_blacklisted(dm):
-                                models_to_try.append(dm)
-                    break
-
-                if resp.status_code == 429:
-                    with _MODEL_LOCK:
-                        _KEY_MODEL_429_UNTIL[(kh, model_name)] = time.time() + 90.0
-                    last_err = f"{model_name}: HTTP 429"
-                    continue
-
-                if resp.status_code in (401, 403) and _gkm is not None:
-                    _gkm.report_key_error(key, status_code=resp.status_code, error_text=resp.text or "")
-                last_err = f"{model_name}: HTTP {resp.status_code}"
-            except Exception as exc:
-                last_err = f"{model_name}: {type(exc).__name__}: {exc}"
-                continue
-
-    return None, last_err or "មិនអាចភ្ជាប់ទៅ Gemini Vision បានទេ"
+    parsed, model_or_err = call_gemini_vision_json_with_budget(
+        parts=parts,
+        total_budget_sec=GEMINI_VISION_TOTAL_BUDGET_SEC,
+        per_attempt_sec=GEMINI_VISION_ATTEMPT_TIMEOUT_SEC,
+        safety_settings=_SAFETY_BLOCK_NONE,
+    )
+    if parsed:
+        return normalize_khmer_reading_data(parsed, user_prefs=user_prefs, hint_text=hint_text), model_or_err
+    return None, model_or_err
 
 
 # ---------------------------------------------------------------------------
@@ -1685,45 +1600,46 @@ def _send_khmer_lesson_files(
     textbook_image_bytes: Optional[bytes] = None,
     model_used: str = "",
     is_blank: bool = False,
-) -> bool:
+    stage_cb: Optional[Any] = None,
+) -> Tuple[bool, str]:
     """
-    Generates `.docx` and `.pdf` in parallel (`ThreadPoolExecutor(max_workers=2)`), writes
-    temp files strictly inside `/tmp/` and deletes them in `finally:`, then sends Word first
-    and PDF second with full Khmer Unicode filenames intact.
+    Generates `.docx` and `.pdf` in parallel (`10s` render timeout), deletes `/tmp/` files,
+    and uploads Word first + PDF second (`8s` timeout + ASCII fallback filename).
+    Returns `(sent_any, err_summary)`.
     """
+    if stage_cb:
+        stage_cb("3/4 បង្កើត Word & PDF")
     docx_name = build_khmer_filename(lesson_data, ext="docx", is_blank=is_blank)
     pdf_name = build_khmer_filename(lesson_data, ext="pdf", is_blank=is_blank)
+    ascii_docx = build_ascii_lesson_filename("Khmer_Lesson", lesson_data.get("grade_label"), "docx", is_blank=is_blank)
+    ascii_pdf = build_ascii_lesson_filename("Khmer_Lesson", lesson_data.get("grade_label"), "pdf", is_blank=is_blank)
     tmp_dir = _temp_state_dir()
     uid = f"{chat_id}_{int(time.time() * 1000)}"
     tmp_docx = os.path.join(tmp_dir, f"kh_{uid}.docx")
     tmp_pdf = os.path.join(tmp_dir, f"kh_{uid}.pdf")
 
     try:
-        docx_bytes: Optional[bytes] = None
-        pdf_bytes: Optional[bytes] = None
-        docx_err = ""
-        pdf_err = ""
+        docx_bytes, pdf_bytes, docx_err, pdf_err = _render_docx_and_pdf_parallel(
+            generate_khmer_reading_docx,
+            generate_khmer_reading_pdf,
+            lesson_data,
+            tmp_docx,
+            tmp_pdf,
+            textbook_image_bytes,
+            timeout=DOC_RENDER_TIMEOUT_SEC,
+        )
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            fut_docx = pool.submit(generate_khmer_reading_docx, lesson_data, tmp_docx, textbook_image_bytes)
-            fut_pdf = pool.submit(generate_khmer_reading_pdf, lesson_data, tmp_pdf, textbook_image_bytes)
+        if not docx_bytes and not pdf_bytes:
+            return False, f"DOCX={docx_err or 'none'} | PDF={pdf_err or 'none'}"
 
-            try:
-                docx_bytes = fut_docx.result()
-            except Exception as e:
-                docx_err = f"{type(e).__name__}: {e}"
-                print(f"[KhmerReading DOCX Error] {docx_err}")
-
-            try:
-                pdf_bytes = fut_pdf.result()
-            except Exception as e:
-                pdf_err = f"{type(e).__name__}: {e}"
-                print(f"[KhmerReading PDF Error] {pdf_err}")
-
+        if stage_cb:
+            stage_cb("4/4 ផ្ញើឯកសារ")
         title_line = f"{lesson_data.get('lesson_number', '')} — {lesson_data.get('reading_title', '')} ({lesson_data.get('grade_label', '')})"
         model_note = f"\n🤖 ម៉ូដែលវិភាគ៖ {model_used}" if model_used else ""
 
         sent_any = False
+        upload_errs: List[str] = []
+
         if docx_bytes:
             cap_docx = (
                 "📄 <b>គម្រូទទេ កិច្ចតែងការបង្រៀនភាសាខ្មែរ — អំណាន (.docx)</b>\n"
@@ -1733,16 +1649,20 @@ def _send_khmer_lesson_files(
                      f"• {title_line}\n"
                      f"• វិធីសាស្ត្រ៖ តាមបែបរិះរក (៥ ជំហានពេញលេញ){model_note}"
             )
-            _tg_send_document_fast(
-                bot=bot,
-                chat_id=chat_id,
-                file_bytes=docx_bytes,
-                filename=docx_name,
-                mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                caption=cap_docx,
-                reply_to_message_id=message_id,
-            )
-            sent_any = True
+            try:
+                _tg_send_document_fast(
+                    bot=bot,
+                    chat_id=chat_id,
+                    file_bytes=docx_bytes,
+                    filename=docx_name,
+                    mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    caption=cap_docx,
+                    reply_to_message_id=message_id,
+                    ascii_fallback=ascii_docx,
+                )
+                sent_any = True
+            except Exception as ue:
+                upload_errs.append(f"DOCX upload: {ue}")
 
         if pdf_bytes:
             cap_pdf = (
@@ -1753,24 +1673,23 @@ def _send_khmer_lesson_files(
                      f"• {title_line}\n"
                      f"• រៀបប្លង់ A4 ១០០% ដូចគម្រូដើម រួចរាល់សម្រាប់ព្រីន"
             )
-            _tg_send_document_fast(
-                bot=bot,
-                chat_id=chat_id,
-                file_bytes=pdf_bytes,
-                filename=pdf_name,
-                mime_type="application/pdf",
-                caption=cap_pdf,
-                reply_to_message_id=message_id,
-            )
-            sent_any = True
+            try:
+                _tg_send_document_fast(
+                    bot=bot,
+                    chat_id=chat_id,
+                    file_bytes=pdf_bytes,
+                    filename=pdf_name,
+                    mime_type="application/pdf",
+                    caption=cap_pdf,
+                    reply_to_message_id=message_id,
+                    ascii_fallback=ascii_pdf,
+                )
+                sent_any = True
+            except Exception as ue:
+                upload_errs.append(f"PDF upload: {ue}")
 
-        if not sent_any:
-            bot.send_message(
-                chat_id,
-                f"⚠️ មិនអាចបង្កើតឯកសារកិច្ចតែងការអំណានបានទេ (DOCX: {docx_err} | PDF: {pdf_err})",
-                reply_to_message_id=message_id,
-            )
-        return sent_any
+        err_summary = " | ".join(x for x in (docx_err, pdf_err, *upload_errs) if x)
+        return sent_any, err_summary
     finally:
         for p in (tmp_docx, tmp_pdf):
             try:
@@ -1895,10 +1814,11 @@ def dispatch_khmer_command(
 
     with TypingIndicator(chat_id=chat_id, session=_HTTP_SESSION, bot=bot, interval_sec=4.0):
         status_msg_id: Optional[int] = None
+        current_stage = "1/4 ទាញរូបភាព"
         try:
             image_bytes: Optional[bytes] = None
             if file_id:
-                image_bytes = bot.get_file_bytes(file_id)
+                image_bytes = _tg_get_file_bytes_fast(bot, file_id, timeout=TELEGRAM_FILE_DOWNLOAD_TIMEOUT_SEC)
                 if not image_bytes:
                     bot.send_message(
                         chat_id,
@@ -1915,6 +1835,7 @@ def dispatch_khmer_command(
                 reply_to_message_id=message_id,
             )
 
+            current_stage = "2/4 វិភាគ Gemini Vision"
             prefs = get_user_science_prefs(chat_id)
             lesson_data, model_or_err = analyze_khmer_reading_with_gemini(
                 image_bytes=image_bytes,
@@ -1922,14 +1843,18 @@ def dispatch_khmer_command(
                 user_prefs=prefs,
             )
             if not lesson_data:
-                err_txt = f"⚠️ មិនអាចវិភាគមេរៀនអំណានបានទេនៅពេលនេះ ({model_or_err})។ សូមផ្ញើរូបភាពច្បាស់ជាងមុន ឬព្យាយាមម្ដងទៀត!"
+                err_txt = f"❌ មានបញ្ហានៅជំហាន [{current_stage}]: {str(model_or_err)[:200]}"
                 if status_msg_id:
                     _tg_edit_status_message(bot, chat_id, status_msg_id, err_txt)
                 else:
                     bot.send_message(chat_id, err_txt, reply_to_message_id=message_id)
                 return
 
-            ok_sent = _send_khmer_lesson_files(
+            def _set_stage(st: str) -> None:
+                nonlocal current_stage
+                current_stage = st
+
+            ok_sent, err_detail = _send_khmer_lesson_files(
                 bot=bot,
                 chat_id=chat_id,
                 message_id=message_id,
@@ -1937,17 +1862,21 @@ def dispatch_khmer_command(
                 textbook_image_bytes=image_bytes,
                 model_used=model_or_err,
                 is_blank=False,
+                stage_cb=_set_stage,
             )
+            if not ok_sent:
+                raise RuntimeError(err_detail or "Failed to generate or upload DOCX/PDF")
+
             elapsed_s = time.monotonic() - t_start
-            if ok_sent and status_msg_id:
+            if status_msg_id:
                 _tg_edit_status_message(
                     bot,
                     chat_id,
                     status_msg_id,
-                    f"✅ រួចរាល់! បានបង្កើតកិច្ចតែងការបង្រៀនភាសាខ្មែរ (អំណាន Word + PDF) ជោគជ័យ (ប្រើពេល {elapsed_s:.1f} វិនាទី)",
+                    f"✅ បានបង្កើតកិច្ចតែងការបង្រៀនរួចរាល់! (ប្រើពេល {elapsed_s:.1f}s)",
                 )
-        except Exception as exc:
-            err_msg = f"⚠️ មានបញ្ហាក្នុងការបង្កើតកិច្ចតែងការអំណាន ({type(exc).__name__}: {str(exc)[:180]})"
+        except BaseException as exc:
+            err_msg = f"❌ មានបញ្ហានៅជំហាន [{current_stage}]: {type(exc).__name__}: {str(exc)[:200]}"
             print(f"[KhmerReading Dispatch Error] {err_msg}")
             if status_msg_id:
                 _tg_edit_status_message(bot, chat_id, status_msg_id, err_msg)
