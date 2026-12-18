@@ -793,6 +793,7 @@ def normalize_lesson_data(
                 "ទៅផ្ទះវិញត្រូវខិតខំមើលមេរៀនឡើងវិញ និងឆ្លៀតពេលទំនេរជួយធ្វើកិច្ចការផ្ទះផង\u00A0។",
             ),
         },
+        "illustration_bbox": _normalize_illustration_bbox(raw.get("illustration_bbox")),
     }
 
 
@@ -987,6 +988,204 @@ def _optimize_image_for_vision(
         return image_bytes, "image/jpeg"
 
 
+def _normalize_illustration_bbox(raw_bbox: Any) -> Optional[List[int]]:
+    """
+    Validates Gemini Vision `[ymin, xmin, ymax, xmax]` normalized coordinates (0–1000).
+    Rejects empty/corrupt boxes, tiny slivers (<12% W or <10% H), and full-page boxes (>88% area).
+    """
+    try:
+        vals: Any = raw_bbox
+        if isinstance(vals, str):
+            s = vals.strip()
+            if not s or s.lower() in ("null", "none"):
+                return None
+            vals = json.loads(s)
+        if not isinstance(vals, (list, tuple)) or len(vals) != 4:
+            return None
+        coords = [float(v) for v in vals]
+        ymin, xmin, ymax, xmax = coords
+        if not (0.0 <= ymin < ymax <= 1000.0 and 0.0 <= xmin < xmax <= 1000.0):
+            return None
+        box_w = xmax - xmin
+        box_h = ymax - ymin
+        if box_w < 120.0 or box_h < 100.0:
+            return None
+        area_ratio = (box_w * box_h) / 1_000_000.0
+        if area_ratio > 0.88:
+            return None
+        return [int(round(ymin)), int(round(xmin)), int(round(ymax)), int(round(xmax))]
+    except Exception:
+        return None
+
+
+def prepare_transposed_lesson_image(
+    image_bytes: Optional[bytes],
+    max_side: int = 880,
+    quality: int = 78,
+) -> Tuple[Optional[Any], Optional[bytes]]:
+    """
+    Step 1 of High-Clarity Crop & Enhance:
+    1) Opens `image_bytes` and applies `ImageOps.exif_transpose(img).convert("RGB")` FIRST so
+       `full_res_img` and Vision bounding-box coordinates (`0-1000`) always share exact orientation.
+    2) Produces a fast resized JPEG (`max_side=880px`, `quality=78`) for low-latency Gemini Vision.
+    Returns `(full_res_img, vision_jpeg_bytes)`. Fails gracefully on corrupt/mock bytes.
+    """
+    if not image_bytes:
+        return None, None
+    try:
+        from PIL import Image, ImageOps
+        raw_img = Image.open(io.BytesIO(image_bytes))
+        full_res_img = ImageOps.exif_transpose(raw_img).convert("RGB")
+        v_img = full_res_img
+        w, h = v_img.size
+        if max(w, h) > max_side:
+            scale = max_side / float(max(w, h))
+            v_img = v_img.resize(
+                (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                Image.Resampling.LANCZOS,
+            )
+        vision_bytes: Optional[bytes] = None
+        for q in (quality, 68, 56):
+            buf = io.BytesIO()
+            v_img.save(buf, format="JPEG", quality=q, optimize=True)
+            cand = buf.getvalue()
+            vision_bytes = cand
+            if len(cand) <= max(GEMINI_VISION_MAX_IMAGE_BYTES, 150 * 1024):
+                break
+        return full_res_img, (vision_bytes or image_bytes)
+    except Exception:
+        return None, image_bytes
+
+
+def extract_clear_illustration(
+    full_res_img: Any,
+    bbox: Any,
+    out_png_path: Optional[str] = None,
+) -> Optional[bytes]:
+    """
+    Crops & enhances a textbook illustration/diagram using lightweight Pillow ONLY (`< 0.3s`):
+    - Validates `bbox` (`[ymin, xmin, ymax, xmax]` 0–1000, >=12% W, >=10% H, <=88% area).
+    - Applies 1.5% safe margin padding clamped to image bounds.
+    - Upscales crops narrower than 900px cleanly to 1000px width via LANCZOS.
+    - Enhances print clarity (`autocontrast`, contrast 1.18, brightness 1.06, UnsharpMask).
+    - Encodes lossless PNG bytes and optionally writes to `out_png_path` (`/tmp/lesson_illus_<uid>.png`).
+    """
+    if full_res_img is None:
+        return None
+    norm_box = _normalize_illustration_bbox(bbox)
+    if norm_box is None:
+        return None
+
+    try:
+        from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+
+        img = full_res_img
+        if isinstance(img, (bytes, bytearray)):
+            img = ImageOps.exif_transpose(Image.open(io.BytesIO(img))).convert("RGB")
+        elif getattr(img, "mode", None) != "RGB":
+            img = img.convert("RGB")
+
+        img_w, img_h = img.size
+        if img_w < 32 or img_h < 32:
+            return None
+
+        ymin, xmin, ymax, xmax = norm_box
+        pad_x = int(round(img_w * 0.015))
+        pad_y = int(round(img_h * 0.015))
+
+        x0 = max(0, int(round((xmin / 1000.0) * img_w)) - pad_x)
+        y0 = max(0, int(round((ymin / 1000.0) * img_h)) - pad_y)
+        x1 = min(img_w, int(round((xmax / 1000.0) * img_w)) + pad_x)
+        y1 = min(img_h, int(round((ymax / 1000.0) * img_h)) + pad_y)
+
+        if x1 <= x0 + 20 or y1 <= y0 + 20:
+            return None
+
+        crop = img.crop((x0, y0, x1, y1))
+
+        if crop.width < 900:
+            new_h = max(1, int(round(crop.height * (1000.0 / float(crop.width)))))
+            crop = crop.resize((1000, new_h), Image.Resampling.LANCZOS)
+
+        crop = ImageOps.autocontrast(crop, cutoff=1)
+        crop = ImageEnhance.Contrast(crop).enhance(1.18)
+        crop = ImageEnhance.Brightness(crop).enhance(1.06)
+        crop = crop.filter(ImageFilter.UnsharpMask(radius=1.4, percent=140, threshold=3))
+
+        out_buf = io.BytesIO()
+        crop.save(out_buf, format="PNG", optimize=True)
+        png_bytes = out_buf.getvalue()
+        if out_png_path and png_bytes:
+            with open(out_png_path, "wb") as fh:
+                fh.write(png_bytes)
+        return png_bytes
+    except Exception:
+        return None
+
+
+def _fit_image_box(
+    img_source: Any,
+    max_w: float,
+    max_h: float,
+    fallback: Tuple[float, float],
+) -> Tuple[float, float]:
+    """Computes aspect-ratio-preserving dimensions fitted strictly inside `(max_w, max_h)`."""
+    try:
+        from PIL import Image
+        if isinstance(img_source, (bytes, bytearray)):
+            with Image.open(io.BytesIO(img_source)) as im:
+                iw, ih = im.width, im.height
+        elif isinstance(img_source, str) and os.path.isfile(img_source):
+            with Image.open(img_source) as im:
+                iw, ih = im.width, im.height
+        else:
+            return fallback
+        aspect = ih / float(max(1, iw))
+        w = max_w
+        h = w * aspect
+        if h > max_h:
+            h = max_h
+            w = h / max(0.05, aspect)
+        return w, h
+    except Exception:
+        return fallback
+
+
+def _resolve_lesson_illustration(
+    lesson_data: Dict[str, Any],
+    textbook_image_bytes: Optional[bytes] = None,
+    full_res_img: Optional[Any] = None,
+    out_png_path: Optional[str] = None,
+) -> Tuple[Optional[bytes], Optional[str]]:
+    """
+    Resolves enhanced PNG bytes & path for Step 3 embedding without cropping the full page on `bbox=None`.
+    Reuses `_illustration_path` / `_illustration_bytes` when pre-extracted in `_send_*_lesson_files`.
+    """
+    try:
+        pre_path = lesson_data.get("_illustration_path")
+        pre_bytes = lesson_data.get("_illustration_bytes")
+        if isinstance(pre_bytes, (bytes, bytearray)) and pre_bytes:
+            p_str = pre_path if (isinstance(pre_path, str) and os.path.isfile(pre_path)) else None
+            return bytes(pre_bytes), p_str
+        if isinstance(pre_path, str) and os.path.isfile(pre_path):
+            with open(pre_path, "rb") as fh:
+                return fh.read(), pre_path
+
+        bbox = lesson_data.get("illustration_bbox")
+        if bbox is None:
+            return None, None
+        src = full_res_img if full_res_img is not None else textbook_image_bytes
+        if src is None:
+            return None, None
+        png_bytes = extract_clear_illustration(src, bbox, out_png_path=out_png_path)
+        if not png_bytes:
+            return None, None
+        valid_path = out_png_path if (out_png_path and os.path.isfile(out_png_path)) else None
+        return png_bytes, valid_path
+    except Exception:
+        return None, None
+
+
 def _extract_json_from_text(raw_text: str) -> Optional[Dict[str, Any]]:
     txt = (raw_text or "").strip()
     if not txt:
@@ -1017,6 +1216,7 @@ SCIENCE_VISION_PROMPT = """អ្នកគឺជាអ្នកជំនាញ�
 ច្បាប់អក្ខរាវិរុទ្ធ និងខ្លឹមសារ៖
 1. អក្ខរាវិរុទ្ធតាមវចនានុក្រមសម្ដេចជួនណាត និងសៀវភៅគោល (ឧ. សណ្តាប់ធ្នាប់, រំឭក, សម្ភារឧបទ្ទេស, សេចក្តីសន្និដ្ឋាន, វិជ្ជាសម្បទា) — ហាមប្រឌិតសាច់រឿងខុសពីរូបភាព។
 2. ប្រើលេខខ្មែរ `០១២៣៤៥៦៧៨៩` ជានិច្ច ហើយហាមដាក់ចន្លោះមុន `?`។
+3. `"illustration_bbox"`: កូអរដោណេ `[ymin, xmin, ymax, xmax]` (០–១០០០) នៃរូបភាពគំនូរ ឬដ្យាក្រាមសំខាន់ក្នុងទំព័រ (រាប់បញ្ចូលពាក្យចង្អុលផ្នែកបើមាន ហាមកាត់កថាខណ្ឌអត្ថបទ ឬបន្ទាត់សំណួរ; បើទំព័រមានតែអក្សរសុទ្ធ ដាក់ `null`)។
 
 បញ្ជូនតែ Compact JSON តាមទម្រង់នេះគត់៖
 {
@@ -1039,7 +1239,8 @@ SCIENCE_VISION_PROMPT = """អ្នកគឺជាអ្នកជំនាញ�
   "predictions": "ចម្លើយប៉ាន់ស្មាន ២–៣ ចំណុចរបស់សិស្ស",
   "group_answer": "ខ្លឹមសារចម្លើយក្រុមសិស្សត្រឹមត្រូវតាមមេរៀន (សង្ខេបច្បាស់)",
   "conclusion": "សេចក្តីសន្និដ្ឋានខ្លឹមសារស្នូលនៃមេរៀន",
-  "homework_task": "កិច្ចការផ្ទះជាក់ស្ដែងទាក់ទងមេរៀន ។"
+  "homework_task": "កិច្ចការផ្ទះជាក់ស្ដែងទាក់ទងមេរៀន ។",
+  "illustration_bbox": [180, 120, 520, 880]
 }"""
 
 
@@ -1355,14 +1556,20 @@ def analyze_science_lesson_with_gemini(
     image_bytes: Optional[bytes] = None,
     hint_text: str = "",
     user_prefs: Optional[Dict[str, str]] = None,
+    pre_optimized: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], str]:
     """
-    Analyzes a science textbook photo via Parallel Wave-1 Racing (`3.5-flash-lite` + `3.1-flash-lite`)
-    + SSE Streaming (`(5s connect, 18s read)`, `40s` budget, `<= 800px / 120KB` JPEG).
+    Analyzes a science textbook photo via Parallel Wave-1 Racing (`3.1-flash-lite` + `flash-lite-latest`)
+    + SSE Streaming (`(5s connect, 18s read)`, `40s` budget, `800px–960px` EXIF-transposed JPEG).
     """
     parts: List[Dict[str, Any]] = []
     if image_bytes:
-        opt_bytes, mime = _optimize_image_for_vision(image_bytes, max_side=800)
+        if pre_optimized:
+            opt_bytes, mime = image_bytes, "image/jpeg"
+        else:
+            _, prep_bytes = prepare_transposed_lesson_image(image_bytes, max_side=880, quality=78)
+            opt_bytes = prep_bytes or image_bytes
+            mime = "image/jpeg" if opt_bytes.startswith(b"\xff\xd8") else "image/png"
         parts.append({
             "inline_data": {
                 "mime_type": mime,
@@ -1404,6 +1611,7 @@ def _make_thumbnail_bytes(image_bytes: bytes, max_w: int = 320, max_h: int = 135
 def _build_granular_table_rows(
     lesson_data: Dict[str, Any],
     textbook_thumb: Optional[bytes] = None,
+    illustration_path: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """
     Constructs the exact 20+ granular activity rows for the 3-column Inquiry-Based Science table
@@ -1423,7 +1631,16 @@ def _build_granular_table_rows(
     s4 = d["step4_reinforcement"]
     s5 = d["step5_homework"]
 
-    def _T(text: str, align: str = "L", bold: bool = False, underline: bool = False, moul: bool = False, boxed: bool = False) -> Dict[str, Any]:
+    def _T(
+        text: str,
+        align: str = "L",
+        bold: bool = False,
+        underline: bool = False,
+        moul: bool = False,
+        boxed: bool = False,
+        italic: bool = False,
+        caption: bool = False,
+    ) -> Dict[str, Any]:
         return {
             "text": clean_khmer_text(text),
             "align": align,
@@ -1431,6 +1648,8 @@ def _build_granular_table_rows(
             "underline": underline,
             "moul": moul,
             "boxed": boxed,
+            "italic": italic,
+            "caption": caption,
         }
 
     def _B(text: str) -> List[Dict[str, Any]]:
@@ -1532,7 +1751,12 @@ def _build_granular_table_rows(
         ],
     })
     img_center: List[Dict[str, Any]] = (
-        [{"image_bytes": textbook_thumb}] if textbook_thumb else [_T("រូបភាពក្នុងទំព័រមេរៀន", align="C")]
+        [
+            {"image_bytes": textbook_thumb, "image_path": illustration_path},
+            _T("រូបភាពមេរៀន", align="C", italic=True, caption=True),
+        ]
+        if (textbook_thumb or (illustration_path and os.path.isfile(illustration_path)))
+        else [_T("រូបភាពក្នុងទំព័រមេរៀន", align="C")]
     )
     rows.append({
         "kind": "3col",
@@ -1699,6 +1923,7 @@ def _docx_set_run_font(
     size_pt: float,
     bold: bool = False,
     underline: bool = False,
+    italic: bool = False,
 ) -> None:
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
@@ -1706,6 +1931,7 @@ def _docx_set_run_font(
 
     run.bold = bold
     run.underline = underline
+    run.italic = italic
     run.font.name = font_name
     run.font.size = Pt(size_pt)
     rPr = run._r.get_or_add_rPr()
@@ -1883,6 +2109,7 @@ def _docx_add_p(
     line_spacing: float = 1.12,
     keep_with_next: bool = False,
     boxed: bool = False,
+    italic: bool = False,
 ) -> Any:
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
@@ -1910,7 +2137,7 @@ def _docx_add_p(
         pPr.append(pBdr)
 
     run = p.add_run(text)
-    _docx_set_run_font(run, font_name, size_pt, bold=bold, underline=underline)
+    _docx_set_run_font(run, font_name, size_pt, bold=bold, underline=underline, italic=italic)
     return p
 
 
@@ -2137,24 +2364,38 @@ def generate_science_lesson_docx(
             keep_with_next=True,
         )
 
-    thumb = _make_thumbnail_bytes(textbook_image_bytes) if textbook_image_bytes else None
-    spec_rows = _build_granular_table_rows(d, textbook_thumb=thumb)
+    illus_bytes, illus_path = _resolve_lesson_illustration(d, textbook_image_bytes=textbook_image_bytes)
+    spec_rows = _build_granular_table_rows(d, textbook_thumb=illus_bytes, illustration_path=illus_path)
 
     def _render_blocks_into_cell(cell: Any, blocks: List[Dict[str, Any]], keep_next: bool) -> None:
         if not blocks:
             _docx_add_p(cell, "", size_pt=4.0, space_before=0.0, space_after=0.0, keep_with_next=keep_next)
             return
         for b_idx, blk in enumerate(blocks):
-            if "image_bytes" in blk:
-                p_img = cell.add_paragraph()
-                p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                p_img.paragraph_format.space_before = Pt(1)
-                p_img.paragraph_format.space_after = Pt(1)
-                p_img.paragraph_format.keep_with_next = keep_next
-                p_img.add_run().add_picture(io.BytesIO(blk["image_bytes"]), width=Inches(1.75))
+            if "image_bytes" in blk or "image_path" in blk:
+                try:
+                    img_p = blk.get("image_path")
+                    img_b = blk.get("image_bytes")
+                    img_src: Any = (
+                        img_p if (isinstance(img_p, str) and os.path.isfile(img_p)) else io.BytesIO(img_b)
+                    )
+                    w_in, h_in = _fit_image_box(
+                        img_p if isinstance(img_src, str) else img_b,
+                        max_w=2.4,
+                        max_h=2.2,
+                        fallback=(2.2, 1.6),
+                    )
+                    p_img = cell.add_paragraph()
+                    p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    p_img.paragraph_format.space_before = Pt(2)
+                    p_img.paragraph_format.space_after = Pt(1)
+                    p_img.paragraph_format.keep_with_next = keep_next
+                    p_img.add_run().add_picture(img_src, width=Inches(w_in), height=Inches(h_in))
+                except Exception:
+                    pass
                 continue
             font_nm = "Khmer OS Moul Light" if blk.get("moul") else "Khmer OS Battambang"
-            sz = 9.4 if blk.get("moul") else 9.6
+            sz = 9.0 if blk.get("caption") else (9.4 if blk.get("moul") else 9.6)
             al = WD_ALIGN_PARAGRAPH.CENTER if blk.get("align") == "C" else WD_ALIGN_PARAGRAPH.LEFT
             is_last = (b_idx == len(blocks) - 1)
             _docx_add_p(
@@ -2164,6 +2405,7 @@ def generate_science_lesson_docx(
                 size_pt=sz,
                 bold=bool(blk.get("bold", False)),
                 underline=bool(blk.get("underline", False)),
+                italic=bool(blk.get("italic", False)),
                 align=al,
                 space_before=0.0,
                 space_after=0.0 if is_last else 2.0,
@@ -2372,22 +2614,13 @@ def generate_science_lesson_pdf(
         if blk.get("moul"):
             st = "U" if blk.get("underline") else ""
             return "KhMoul", st, 8.8, 4.7
+        if blk.get("caption"):
+            return "KhBat", "", 8.0, 3.8
         st = ("B" if blk.get("bold") else "") + ("U" if blk.get("underline") else "")
         return "KhBat", st, 8.8, 4.35
 
-    def _img_size_mm(img_bytes: bytes, max_w_mm: float = 40.0, max_h_mm: float = 20.0) -> Tuple[float, float]:
-        try:
-            from PIL import Image
-            ti = Image.open(io.BytesIO(img_bytes))
-            aspect = ti.height / float(max(1, ti.width))
-            w = max_w_mm
-            h = w * aspect
-            if h > max_h_mm:
-                h = max_h_mm
-                w = h / max(0.05, aspect)
-            return w, h
-        except Exception:
-            return 34.0, 18.0
+    def _img_size_mm(img_src: Any, max_w_mm: float = 62.0, max_h_mm: float = 56.0) -> Tuple[float, float]:
+        return _fit_image_box(img_src, max_w=max_w_mm, max_h=max_h_mm, fallback=(52.0, 38.0))
 
     def _measure_blocks(blocks: List[Dict[str, Any]], cell_w: float) -> float:
         if not blocks:
@@ -2395,8 +2628,9 @@ def generate_science_lesson_pdf(
         inner_w = max(8.0, cell_w - 2 * PAD_X)
         h = PAD_Y
         for idx_b, blk in enumerate(blocks):
-            if "image_bytes" in blk:
-                _, ih = _img_size_mm(blk["image_bytes"], max_w_mm=min(inner_w, 42.0), max_h_mm=20.0)
+            if "image_bytes" in blk or "image_path" in blk:
+                src = blk.get("image_path") if (isinstance(blk.get("image_path"), str) and os.path.isfile(blk["image_path"])) else blk.get("image_bytes")
+                _, ih = _img_size_mm(src, max_w_mm=min(inner_w, 62.0), max_h_mm=56.0)
                 h += ih
             else:
                 fam, st, sz, lh = _pdf_font_spec(blk)
@@ -2429,10 +2663,14 @@ def generate_science_lesson_pdf(
         inner_w = max(8.0, cell_w - 2 * PAD_X)
         cur_y = y + PAD_Y
         for idx_b, blk in enumerate(blocks):
-            if "image_bytes" in blk:
-                iw, ih = _img_size_mm(blk["image_bytes"], max_w_mm=min(inner_w, 42.0), max_h_mm=20.0)
+            if "image_bytes" in blk or "image_path" in blk:
+                p_src = blk.get("image_path")
+                b_src = blk.get("image_bytes")
+                use_src: Any = p_src if (isinstance(p_src, str) and os.path.isfile(p_src)) else b_src
+                iw, ih = _img_size_mm(use_src, max_w_mm=min(inner_w, 62.0), max_h_mm=56.0)
                 try:
-                    pdf.image(io.BytesIO(blk["image_bytes"]), x=x + (cell_w - iw) / 2.0, y=cur_y, w=iw, h=ih)
+                    img_arg: Any = use_src if isinstance(use_src, str) else io.BytesIO(use_src)
+                    pdf.image(img_arg, x=x + (cell_w - iw) / 2.0, y=cur_y, w=iw, h=ih)
                 except Exception:
                     pass
                 cur_y += ih
@@ -2440,7 +2678,10 @@ def generate_science_lesson_pdf(
                 fam, st, sz, lh = _pdf_font_spec(blk)
                 align = blk.get("align", "L")
                 boxed = bool(blk.get("boxed", False))
+                is_cap = bool(blk.get("caption", False))
                 pdf.set_font(fam, st, sz)
+                if is_cap:
+                    pdf.set_text_color(80, 88, 98)
                 if boxed:
                     bx = x + PAD_X + 0.4
                     bw = inner_w - 0.8
@@ -2460,6 +2701,8 @@ def generate_science_lesson_pdf(
                     pdf.set_xy(x + PAD_X, cur_y)
                     pdf.multi_cell(inner_w, lh, blk["text"], align=align)
                     cur_y = pdf.get_y()
+                if is_cap:
+                    pdf.set_text_color(0, 0, 0)
             if idx_b < len(blocks) - 1:
                 cur_y += BLOCK_GAP
 
@@ -2478,8 +2721,8 @@ def generate_science_lesson_pdf(
             cx += w
         pdf.set_y(y0 + hdr_h)
 
-    thumb = _make_thumbnail_bytes(textbook_image_bytes) if textbook_image_bytes else None
-    spec_rows = _build_granular_table_rows(d, textbook_thumb=thumb)
+    illus_bytes, illus_path = _resolve_lesson_illustration(d, textbook_image_bytes=textbook_image_bytes)
+    spec_rows = _build_granular_table_rows(d, textbook_thumb=illus_bytes, illustration_path=illus_path)
     row_heights = [_measure_row(r) for r in spec_rows]
 
     # Ensure table header + first 2 rows stay together at start of table
@@ -2753,11 +2996,11 @@ def _send_lesson_files(
     model_used: str = "",
     is_blank: bool = False,
     stage_cb: Optional[Any] = None,
+    full_res_img: Optional[Any] = None,
 ) -> Tuple[bool, str]:
     """
-    Generates `.docx` and `.pdf` in parallel (strict `10s` deadline), cleans up `/tmp/`,
-    and uploads Word first + PDF second (`8s` timeout + ASCII fallback filename).
-    Returns `(sent_any, error_summary)`.
+    Extracts & enhances Step-3 illustration once (`/tmp/lesson_illus_<uid>.png`), generates `.docx` and `.pdf`
+    in parallel (`10s` deadline), deletes all `/tmp/` artifacts in `finally:`, and uploads Word + PDF.
     """
     if stage_cb:
         stage_cb("3/4 បង្កើត Word & PDF")
@@ -2769,12 +3012,26 @@ def _send_lesson_files(
     uid = f"{chat_id}_{int(time.time() * 1000)}"
     tmp_docx = os.path.join(tmp_dir, f"sci_{uid}.docx")
     tmp_pdf = os.path.join(tmp_dir, f"sci_{uid}.pdf")
+    tmp_illus = os.path.join(tmp_dir, f"lesson_illus_{uid}.png")
 
+    render_data = dict(lesson_data)
     try:
+        if not is_blank and lesson_data.get("illustration_bbox"):
+            illus_bytes, illus_path = _resolve_lesson_illustration(
+                lesson_data,
+                textbook_image_bytes=textbook_image_bytes,
+                full_res_img=full_res_img,
+                out_png_path=tmp_illus,
+            )
+            if illus_bytes:
+                render_data["_illustration_bytes"] = illus_bytes
+                if illus_path:
+                    render_data["_illustration_path"] = illus_path
+
         docx_bytes, pdf_bytes, docx_err, pdf_err = _render_docx_and_pdf_parallel(
             generate_science_lesson_docx,
             generate_science_lesson_pdf,
-            lesson_data,
+            render_data,
             tmp_docx,
             tmp_pdf,
             textbook_image_bytes,
@@ -2843,7 +3100,7 @@ def _send_lesson_files(
         err_summary = " | ".join(x for x in (docx_err, pdf_err, *upload_errs) if x)
         return sent_any, err_summary
     finally:
-        for p in (tmp_docx, tmp_pdf):
+        for p in (tmp_docx, tmp_pdf, tmp_illus):
             try:
                 if os.path.exists(p):
                     os.remove(p)
@@ -2853,26 +3110,18 @@ def _send_lesson_files(
 
 def _pick_optimal_photo_file_id(photo_list: Any) -> Optional[str]:
     """
-    Selects the Telegram photo variant closest to `800px` width (`640–900px`, typically `photo[-2]`)
-    first — printed Khmer text stays 100% sharp at ~800px while halving Vision inference time.
+    Selects the highest-resolution Telegram photo variant (`photo[-1]` / max width) ONCE so both
+    EXIF-transposed Vision analysis and lossless illustration cropping stay razor sharp.
     """
     if not isinstance(photo_list, list) or not photo_list:
         return None
-    in_tight_spot = [p for p in photo_list if isinstance(p, dict) and 640 <= int(p.get("width") or 0) <= 900]
-    if in_tight_spot:
-        in_tight_spot.sort(key=lambda p: abs(int(p.get("width") or 0) - 800))
-        return in_tight_spot[0].get("file_id")
-    in_sweet_spot = [p for p in photo_list if isinstance(p, dict) and 640 <= int(p.get("width") or 0) <= 1080]
-    if in_sweet_spot:
-        in_sweet_spot.sort(key=lambda p: abs(int(p.get("width") or 0) - 800))
-        return in_sweet_spot[0].get("file_id")
-    at_least_640 = [p for p in photo_list if isinstance(p, dict) and int(p.get("width") or 0) >= 640]
-    if at_least_640:
-        at_least_640.sort(key=lambda p: int(p.get("width") or 0))
-        return at_least_640[0].get("file_id")
-    if len(photo_list) >= 2 and isinstance(photo_list[-2], dict):
-        return photo_list[-2].get("file_id")
-    return photo_list[-1].get("file_id")
+    valid = [p for p in photo_list if isinstance(p, dict) and p.get("file_id")]
+    if not valid:
+        return None
+    best = max(valid, key=lambda p: (int(p.get("width") or 0), int(p.get("file_size") or 0)))
+    if int(best.get("width") or 0) > 0:
+        return best.get("file_id")
+    return valid[-1].get("file_id")
 
 
 def _extract_image_file_id(
@@ -3026,10 +3275,12 @@ def dispatch_science_command(
 
             current_stage = "2/4 វិភាគ Gemini Vision"
             prefs = get_user_science_prefs(chat_id)
+            full_res_img, vision_bytes = prepare_transposed_lesson_image(image_bytes, max_side=880, quality=78)
             lesson_data, model_or_err = analyze_science_lesson_with_gemini(
-                image_bytes=image_bytes,
+                image_bytes=vision_bytes or image_bytes,
                 hint_text=hint,
                 user_prefs=prefs,
+                pre_optimized=bool(full_res_img is not None and vision_bytes),
             )
             if not lesson_data:
                 err_txt = f"❌ មានបញ្ហានៅជំហាន [{current_stage}]: {str(model_or_err)[:200]}"
@@ -3052,6 +3303,7 @@ def dispatch_science_command(
                 model_used=model_or_err,
                 is_blank=False,
                 stage_cb=_set_stage,
+                full_res_img=full_res_img,
             )
             if not ok_sent:
                 raise RuntimeError(err_detail or "Failed to generate or upload DOCX/PDF")

@@ -53,12 +53,15 @@ from science_lesson_engine import (
     _docx_set_run_font,
     _docx_set_table_borders,
     _extract_image_file_id,
+    _fit_image_box,
     _format_bullet_line,
     _load_json_file,
     _make_thumbnail_bytes,
+    _normalize_illustration_bbox,
     _optimize_image_for_vision,
     _parse_grade_number,
     _render_docx_and_pdf_parallel,
+    _resolve_lesson_illustration,
     _save_json_file,
     _temp_state_dir,
     _tg_edit_status_message,
@@ -69,7 +72,9 @@ from science_lesson_engine import (
     build_ascii_lesson_filename,
     call_gemini_vision_json_with_budget,
     clean_khmer_text,
+    extract_clear_illustration,
     get_user_science_prefs,
+    prepare_transposed_lesson_image,
     resolve_font_paths,
     safe_khmer_filename,
     sanitize_khmer_filename,
@@ -608,6 +613,7 @@ def normalize_khmer_reading_data(
             ),
             "advice_teacher": advice_teacher,
         },
+        "illustration_bbox": _normalize_illustration_bbox(raw.get("illustration_bbox")),
     }
 
 
@@ -621,7 +627,8 @@ KHMER_READING_VISION_PROMPT = """អ្នកគឺជាគ្រូជំន�
 ច្បាប់ដាច់ខាត៖
 1. អក្ខរាវិរុទ្ធតាមវចនានុក្រមសម្ដេចជួនណាត (ឧ. ក្តីស្រមៃ, សណ្តាប់ធ្នាប់, រំឭក, សម្ភារឧបទ្ទេស, សេចក្តីថ្លៃថ្នូរ) ប្រើលេខខ្មែរ `០១២៣៤៥៦៧៨៩` ជានិច្ច។
 2. ដកស្រង់លេខទំព័រខ្មែរពិត (`page_num`) និងពាក្យដើម/ពាក្យចុងអត្ថបទពិតពីរូបភាព។
-3. `vocab` ត្រូវមាន ៣ ទៅ ៤ ពាក្យពិបាកពិតក្នុងអត្ថបទ; `group_qa` ត្រូវមាន ២ ទៅ ៣ សំណួរ-ចម្លើយយល់ដឹងអត្ថបទ។
+៣. `vocab` ត្រូវមាន ៣ ទៅ ៤ ពាក្យពិបាកពិតក្នុងអត្ថបទ; `group_qa` ត្រូវមាន ២ ទៅ ៣ សំណួរ-ចម្លើយយល់ដឹងអត្ថបទ។
+4. `"illustration_bbox"`: កូអរដោណេ `[ymin, xmin, ymax, xmax]` (០–១០០០) នៃរូបភាពគំនូរ ឬរូបថតសំខាន់នៃមេរៀន (ហាមកាត់កថាខណ្ឌអត្ថបទ ឬបន្ទាត់សំណួរ; បើទំព័រមានតែអក្សរសុទ្ធ ដាក់ `null`)។
 
 បញ្ជូនតែ Compact JSON តាមទម្រង់នេះគត់៖
 {
@@ -650,7 +657,8 @@ KHMER_READING_VISION_PROMPT = """អ្នកគឺជាគ្រូជំន�
   "group_qa": [
     {"q": "សំណួរយល់ដឹងទី១?", "a": "ចម្លើយត្រឹមត្រូវទី១ ។"}
   ],
-  "homework_q": "សំណួរគិតពិចារណាពីតម្លៃអប់រំនៃអំណាន?"
+  "homework_q": "សំណួរគិតពិចារណាពីតម្លៃអប់រំនៃអំណាន?",
+  "illustration_bbox": [160, 120, 480, 880]
 }"""
 
 
@@ -658,14 +666,20 @@ def analyze_khmer_reading_with_gemini(
     image_bytes: Optional[bytes] = None,
     hint_text: str = "",
     user_prefs: Optional[Dict[str, str]] = None,
+    pre_optimized: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], str]:
     """
-    Analyzes a Khmer Reading textbook page via Parallel Wave-1 Racing (`3.5-flash-lite` + `3.1-flash-lite`)
-    + SSE Streaming (`(5s connect, 18s read)`, `40s` budget, `<= 800px / 120KB` JPEG).
+    Analyzes a Khmer Reading textbook page via Parallel Wave-1 Racing (`3.1-flash-lite` + `flash-lite-latest`)
+    + SSE Streaming (`(5s connect, 18s read)`, `40s` budget, `800px–960px` EXIF-transposed JPEG).
     """
     parts: List[Dict[str, Any]] = []
     if image_bytes:
-        opt_bytes, mime = _optimize_image_for_vision(image_bytes, max_side=800)
+        if pre_optimized:
+            opt_bytes, mime = image_bytes, "image/jpeg"
+        else:
+            _, prep_bytes = prepare_transposed_lesson_image(image_bytes, max_side=880, quality=78)
+            opt_bytes = prep_bytes or image_bytes
+            mime = "image/jpeg" if opt_bytes.startswith(b"\xff\xd8") else "image/png"
         parts.append({
             "inline_data": {
                 "mime_type": mime,
@@ -694,6 +708,7 @@ def analyze_khmer_reading_with_gemini(
 def _build_khmer_reading_table_rows(
     lesson_data: Dict[str, Any],
     textbook_thumb: Optional[bytes] = None,
+    illustration_path: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """
     Constructs the granular row-by-row 3-column Inquiry-Based Khmer Reading table matching
@@ -708,13 +723,23 @@ def _build_khmer_reading_table_rows(
     s5 = d["step5_homework"]
     excerpt = clean_khmer_text(d["passage_excerpt"])
 
-    def _T(text: str, align: str = "L", bold: bool = False, underline: bool = False, moul: bool = False) -> Dict[str, Any]:
+    def _T(
+        text: str,
+        align: str = "L",
+        bold: bool = False,
+        underline: bool = False,
+        moul: bool = False,
+        italic: bool = False,
+        caption: bool = False,
+    ) -> Dict[str, Any]:
         return {
             "text": clean_khmer_text(text),
             "align": align,
             "bold": bold,
             "underline": underline,
             "moul": moul,
+            "italic": italic,
+            "caption": caption,
         }
 
     def _B(text: str) -> List[Dict[str, Any]]:
@@ -826,7 +851,12 @@ def _build_khmer_reading_table_rows(
         ],
     })
     img_center: List[Dict[str, Any]] = (
-        [{"image_bytes": textbook_thumb}] if textbook_thumb else [_T("រូបភាពក្នុងទំព័រមេរៀន", align="C")]
+        [
+            {"image_bytes": textbook_thumb, "image_path": illustration_path},
+            _T("រូបភាពមេរៀន", align="C", italic=True, caption=True),
+        ]
+        if (textbook_thumb or (illustration_path and os.path.isfile(illustration_path)))
+        else [_T("រូបភាពក្នុងទំព័រមេរៀន", align="C")]
     )
     rows.append({
         "kind": "3col",
@@ -1208,24 +1238,38 @@ def generate_khmer_reading_docx(
             keep_with_next=True,
         )
 
-    thumb = _make_thumbnail_bytes(textbook_image_bytes) if textbook_image_bytes else None
-    spec_rows = _build_khmer_reading_table_rows(d, textbook_thumb=thumb)
+    illus_bytes, illus_path = _resolve_lesson_illustration(d, textbook_image_bytes=textbook_image_bytes)
+    spec_rows = _build_khmer_reading_table_rows(d, textbook_thumb=illus_bytes, illustration_path=illus_path)
 
     def _render_blocks_into_cell(cell: Any, blocks: List[Dict[str, Any]], keep_next: bool) -> None:
         if not blocks:
             _docx_add_p(cell, "", size_pt=4.0, space_before=0.0, space_after=0.0, keep_with_next=keep_next)
             return
         for b_idx, blk in enumerate(blocks):
-            if "image_bytes" in blk:
-                p_img = cell.add_paragraph()
-                p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                p_img.paragraph_format.space_before = Pt(1)
-                p_img.paragraph_format.space_after = Pt(1)
-                p_img.paragraph_format.keep_with_next = keep_next
-                p_img.add_run().add_picture(io.BytesIO(blk["image_bytes"]), width=Inches(1.75))
+            if "image_bytes" in blk or "image_path" in blk:
+                try:
+                    img_p = blk.get("image_path")
+                    img_b = blk.get("image_bytes")
+                    img_src: Any = (
+                        img_p if (isinstance(img_p, str) and os.path.isfile(img_p)) else io.BytesIO(img_b)
+                    )
+                    w_in, h_in = _fit_image_box(
+                        img_p if isinstance(img_src, str) else img_b,
+                        max_w=2.4,
+                        max_h=2.2,
+                        fallback=(2.2, 1.6),
+                    )
+                    p_img = cell.add_paragraph()
+                    p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    p_img.paragraph_format.space_before = Pt(2)
+                    p_img.paragraph_format.space_after = Pt(1)
+                    p_img.paragraph_format.keep_with_next = keep_next
+                    p_img.add_run().add_picture(img_src, width=Inches(w_in), height=Inches(h_in))
+                except Exception:
+                    pass
                 continue
             font_nm = "Khmer OS Moul Light" if blk.get("moul") else "Khmer OS Battambang"
-            sz = 9.4 if blk.get("moul") else 9.6
+            sz = 9.0 if blk.get("caption") else (9.4 if blk.get("moul") else 9.6)
             al = WD_ALIGN_PARAGRAPH.CENTER if blk.get("align") == "C" else WD_ALIGN_PARAGRAPH.LEFT
             is_last = (b_idx == len(blocks) - 1)
             _docx_add_p(
@@ -1235,6 +1279,7 @@ def generate_khmer_reading_docx(
                 size_pt=sz,
                 bold=bool(blk.get("bold", False)),
                 underline=bool(blk.get("underline", False)),
+                italic=bool(blk.get("italic", False)),
                 align=al,
                 space_before=0.0,
                 space_after=0.0 if is_last else 2.0,
@@ -1436,22 +1481,13 @@ def generate_khmer_reading_pdf(
         if blk.get("moul"):
             st = "U" if blk.get("underline") else ""
             return "KhMoul", st, 8.8, 4.7
+        if blk.get("caption"):
+            return "KhBat", "", 8.0, 3.8
         st = ("B" if blk.get("bold") else "") + ("U" if blk.get("underline") else "")
         return "KhBat", st, 8.8, 4.35
 
-    def _img_size_mm(img_bytes: bytes, max_w_mm: float = 40.0, max_h_mm: float = 20.0) -> Tuple[float, float]:
-        try:
-            from PIL import Image
-            ti = Image.open(io.BytesIO(img_bytes))
-            aspect = ti.height / float(max(1, ti.width))
-            w = max_w_mm
-            h = w * aspect
-            if h > max_h_mm:
-                h = max_h_mm
-                w = h / max(0.05, aspect)
-            return w, h
-        except Exception:
-            return 34.0, 18.0
+    def _img_size_mm(img_src: Any, max_w_mm: float = 62.0, max_h_mm: float = 56.0) -> Tuple[float, float]:
+        return _fit_image_box(img_src, max_w=max_w_mm, max_h=max_h_mm, fallback=(52.0, 38.0))
 
     def _measure_blocks(blocks: List[Dict[str, Any]], cell_w: float) -> float:
         if not blocks:
@@ -1459,8 +1495,9 @@ def generate_khmer_reading_pdf(
         inner_w = max(8.0, cell_w - 2 * PAD_X)
         h = PAD_Y
         for idx_b, blk in enumerate(blocks):
-            if "image_bytes" in blk:
-                _, ih = _img_size_mm(blk["image_bytes"], max_w_mm=min(inner_w, 42.0), max_h_mm=20.0)
+            if "image_bytes" in blk or "image_path" in blk:
+                src = blk.get("image_path") if (isinstance(blk.get("image_path"), str) and os.path.isfile(blk["image_path"])) else blk.get("image_bytes")
+                _, ih = _img_size_mm(src, max_w_mm=min(inner_w, 62.0), max_h_mm=56.0)
                 h += ih
             else:
                 fam, st, sz, lh = _pdf_font_spec(blk)
@@ -1491,20 +1528,29 @@ def generate_khmer_reading_pdf(
         inner_w = max(8.0, cell_w - 2 * PAD_X)
         cur_y = y + PAD_Y
         for idx_b, blk in enumerate(blocks):
-            if "image_bytes" in blk:
-                iw, ih = _img_size_mm(blk["image_bytes"], max_w_mm=min(inner_w, 42.0), max_h_mm=20.0)
+            if "image_bytes" in blk or "image_path" in blk:
+                p_src = blk.get("image_path")
+                b_src = blk.get("image_bytes")
+                use_src: Any = p_src if (isinstance(p_src, str) and os.path.isfile(p_src)) else b_src
+                iw, ih = _img_size_mm(use_src, max_w_mm=min(inner_w, 62.0), max_h_mm=56.0)
                 try:
-                    pdf.image(io.BytesIO(blk["image_bytes"]), x=x + (cell_w - iw) / 2.0, y=cur_y, w=iw, h=ih)
+                    img_arg: Any = use_src if isinstance(use_src, str) else io.BytesIO(use_src)
+                    pdf.image(img_arg, x=x + (cell_w - iw) / 2.0, y=cur_y, w=iw, h=ih)
                 except Exception:
                     pass
                 cur_y += ih
             else:
                 fam, st, sz, lh = _pdf_font_spec(blk)
                 align = blk.get("align", "L")
+                is_cap = bool(blk.get("caption", False))
                 pdf.set_font(fam, st, sz)
+                if is_cap:
+                    pdf.set_text_color(80, 88, 98)
                 pdf.set_xy(x + PAD_X, cur_y)
                 pdf.multi_cell(inner_w, lh, blk["text"], align=align)
                 cur_y = pdf.get_y()
+                if is_cap:
+                    pdf.set_text_color(0, 0, 0)
             if idx_b < len(blocks) - 1:
                 cur_y += BLOCK_GAP
 
@@ -1523,8 +1569,8 @@ def generate_khmer_reading_pdf(
             cx += w
         pdf.set_y(y0 + hdr_h)
 
-    thumb = _make_thumbnail_bytes(textbook_image_bytes) if textbook_image_bytes else None
-    spec_rows = _build_khmer_reading_table_rows(d, textbook_thumb=thumb)
+    illus_bytes, illus_path = _resolve_lesson_illustration(d, textbook_image_bytes=textbook_image_bytes)
+    spec_rows = _build_khmer_reading_table_rows(d, textbook_thumb=illus_bytes, illustration_path=illus_path)
     row_heights = [_measure_row(r) for r in spec_rows]
 
     if pdf.get_y() + 7.2 + sum(row_heights[:2]) > PAGE_BOTTOM_Y:
@@ -1613,11 +1659,11 @@ def _send_khmer_lesson_files(
     model_used: str = "",
     is_blank: bool = False,
     stage_cb: Optional[Any] = None,
+    full_res_img: Optional[Any] = None,
 ) -> Tuple[bool, str]:
     """
-    Generates `.docx` and `.pdf` in parallel (`10s` render timeout), deletes `/tmp/` files,
-    and uploads Word first + PDF second (`8s` timeout + ASCII fallback filename).
-    Returns `(sent_any, err_summary)`.
+    Extracts & enhances Step-3 illustration once (`/tmp/lesson_illus_<uid>.png`), generates `.docx` and `.pdf`
+    in parallel (`10s` deadline), deletes all `/tmp/` files in `finally:`, and uploads Word + PDF.
     """
     if stage_cb:
         stage_cb("3/4 បង្កើត Word & PDF")
@@ -1629,12 +1675,26 @@ def _send_khmer_lesson_files(
     uid = f"{chat_id}_{int(time.time() * 1000)}"
     tmp_docx = os.path.join(tmp_dir, f"kh_{uid}.docx")
     tmp_pdf = os.path.join(tmp_dir, f"kh_{uid}.pdf")
+    tmp_illus = os.path.join(tmp_dir, f"lesson_illus_{uid}.png")
 
+    render_data = dict(lesson_data)
     try:
+        if not is_blank and lesson_data.get("illustration_bbox"):
+            illus_bytes, illus_path = _resolve_lesson_illustration(
+                lesson_data,
+                textbook_image_bytes=textbook_image_bytes,
+                full_res_img=full_res_img,
+                out_png_path=tmp_illus,
+            )
+            if illus_bytes:
+                render_data["_illustration_bytes"] = illus_bytes
+                if illus_path:
+                    render_data["_illustration_path"] = illus_path
+
         docx_bytes, pdf_bytes, docx_err, pdf_err = _render_docx_and_pdf_parallel(
             generate_khmer_reading_docx,
             generate_khmer_reading_pdf,
-            lesson_data,
+            render_data,
             tmp_docx,
             tmp_pdf,
             textbook_image_bytes,
@@ -1703,7 +1763,7 @@ def _send_khmer_lesson_files(
         err_summary = " | ".join(x for x in (docx_err, pdf_err, *upload_errs) if x)
         return sent_any, err_summary
     finally:
-        for p in (tmp_docx, tmp_pdf):
+        for p in (tmp_docx, tmp_pdf, tmp_illus):
             try:
                 if os.path.exists(p):
                     os.remove(p)
@@ -1849,10 +1909,12 @@ def dispatch_khmer_command(
 
             current_stage = "2/4 វិភាគ Gemini Vision"
             prefs = get_user_science_prefs(chat_id)
+            full_res_img, vision_bytes = prepare_transposed_lesson_image(image_bytes, max_side=880, quality=78)
             lesson_data, model_or_err = analyze_khmer_reading_with_gemini(
-                image_bytes=image_bytes,
+                image_bytes=vision_bytes or image_bytes,
                 hint_text=hint,
                 user_prefs=prefs,
+                pre_optimized=bool(full_res_img is not None and vision_bytes),
             )
             if not lesson_data:
                 err_txt = f"❌ មានបញ្ហានៅជំហាន [{current_stage}]: {str(model_or_err)[:200]}"
@@ -1875,6 +1937,7 @@ def dispatch_khmer_command(
                 model_used=model_or_err,
                 is_blank=False,
                 stage_cb=_set_stage,
+                full_res_img=full_res_img,
             )
             if not ok_sent:
                 raise RuntimeError(err_detail or "Failed to generate or upload DOCX/PDF")
