@@ -3240,6 +3240,22 @@ class TelegramBot:
         message_id: Any,
     ) -> None:
 
+        if data.startswith("science:"):
+            try:
+                import science_lesson_engine as _sci_mod
+                if _sci_mod.handle_science_callback(
+                    self,
+                    cq_id=cq_id,
+                    data=data,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                ):
+                    return
+            except Exception as e:
+                print(f"[ScienceLesson Callback Error] {e}")
+                self.answer_callback_query(cq_id, text="⚠️ មានបញ្ហាបណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត")
+                return
+
         if data.startswith("restore:"):
             try:
                 import torn_paper_reconstructor as _tpr_mod
@@ -3538,6 +3554,45 @@ class TelegramBot:
                         reply_to_message_id=message_id,
                     )
                     return
+            if lower_cmd == "/science_setup" or lower_cmd.startswith("/science_setup@"):
+                try:
+                    import science_lesson_engine as _sci_mod
+                    _sci_mod.dispatch_science_setup_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=text,
+                    )
+                    return
+                except Exception as e:
+                    print(f"[ScienceLesson Setup Error] {e}")
+                    self.send_message(
+                        chat_id,
+                        "⚠️ មុខងារកំណត់កិច្ចតែងការវិទ្យាសាស្ត្រមានបញ្ហាបណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត។",
+                        reply_to_message_id=message_id,
+                    )
+                    return
+            if lower_cmd in ("/science", "/sci", "/ktk_sci") or lower_cmd.startswith(("/science@", "/sci@", "/ktk_sci@")):
+                try:
+                    import science_lesson_engine as _sci_mod
+                    _sci_mod.dispatch_science_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=text,
+                        photo=photo,
+                        document=document,
+                        reply_to_msg=reply_to_msg,
+                    )
+                    return
+                except Exception as e:
+                    print(f"[ScienceLesson Command Error] {e}")
+                    self.send_message(
+                        chat_id,
+                        "⚠️ មុខងារបង្កើតកិច្ចតែងការវិទ្យាសាស្ត្រកំពុងរវល់បណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀតនៅបន្តិចទៀត។",
+                        reply_to_message_id=message_id,
+                    )
+                    return
             if lower_cmd in ("/restore", "/stitch") or lower_cmd.startswith(("/restore@", "/stitch@")):
                 try:
                     import torn_paper_reconstructor as _tpr_mod
@@ -3676,6 +3731,32 @@ class TelegramBot:
             audio=audio,
         ):
             return
+
+        # Handle Science Lesson Plan Image Document (/science caption, ForceReply, or active /science session)
+        if document and str(document.get("mime_type") or "").startswith("image/"):
+            try:
+                import science_lesson_engine as _sci_mod
+                if caption and _sci_mod.is_science_command(caption):
+                    _sci_mod.dispatch_science_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=caption,
+                        document=document,
+                    )
+                    return
+                if _sci_mod.is_science_force_reply(reply_to_msg) or (not caption and _sci_mod.is_science_session_active(chat_id)):
+                    _sci_mod.dispatch_science_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=caption,
+                        document=document,
+                        from_force_reply=True,
+                    )
+                    return
+            except Exception as e:
+                print(f"[ScienceLesson Document Error] {e}")
 
         # Handle Torn Paper Image Document (instant caption or active /restore session)
         if document and str(document.get("mime_type") or "").startswith("image/"):
@@ -3872,6 +3953,22 @@ class TelegramBot:
             best_photo = photo[-1]
             file_id = best_photo.get("file_id")
 
+            # Science Lesson Plan Mode 1 (Instant 1-step photo caption `/science`, `/sci`, `/ktk_sci`)
+            if caption:
+                try:
+                    import science_lesson_engine as _sci_mod
+                    if _sci_mod.is_science_command(caption):
+                        _sci_mod.dispatch_science_command(
+                            self,
+                            chat_id=chat_id,
+                            message_id=message_id,
+                            raw_text=caption,
+                            photo=photo,
+                        )
+                        return
+                except Exception as e:
+                    print(f"[ScienceLesson Photo Caption Error] {e}")
+
             # Mode 1 (Instant 1-Photo Restore): photo attached with caption "ផ្គុំក្រដាស" / "/restore" / "/stitch"
             if caption:
                 try:
@@ -3936,6 +4033,22 @@ class TelegramBot:
                     return
                 self._handle_ai_video_generation(chat_id, message_id, caption_video_prompt, image_bytes=image_bytes)
                 return
+
+            # Science Lesson Plan Mode 2 (ForceReply photo reply or explicit active `/science` session)
+            try:
+                import science_lesson_engine as _sci_mod
+                if _sci_mod.is_science_force_reply(reply_to_msg) or (not caption and _sci_mod.is_science_session_active(chat_id)):
+                    _sci_mod.dispatch_science_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=caption,
+                        photo=photo,
+                        from_force_reply=True,
+                    )
+                    return
+            except Exception as e:
+                print(f"[ScienceLesson Session Photo Error] {e}")
 
             # Mode 2 (Multi-Photo / Album Restore Session): collect up to 10 torn paper photos
             if not caption:
@@ -4046,6 +4159,23 @@ class TelegramBot:
                         ref_bytes = self.get_file_bytes(replied_photo[-1].get("file_id", ""))
                     self._handle_ai_video_generation(chat_id, message_id, vid_intent_prompt, image_bytes=ref_bytes)
                     return
+
+            # 2b. Stateless ForceReply text topic for Inquiry-Based Science Lesson Plan (/science)
+            if reply_to_msg:
+                try:
+                    import science_lesson_engine as _sci_mod
+                    if _sci_mod.is_science_force_reply(reply_to_msg):
+                        _sci_mod.dispatch_science_command(
+                            self,
+                            chat_id=chat_id,
+                            message_id=message_id,
+                            raw_text=text,
+                            reply_to_msg=reply_to_msg,
+                            from_force_reply=True,
+                        )
+                        return
+                except Exception as e:
+                    print(f"[ScienceLesson ForceReply Text Error] {e}")
 
             # 3. Natural Intent: Save Home Address ("ខ្ញុំរស់នៅភូមិ... ឃុំ... ស្រុក... ខេត្ត...", "ផ្ទះខ្ញុំនៅ...")
             if "parse_home_address_intent" in globals() or _FAST_ADDR_HINT_RE.search(text):
