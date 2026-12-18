@@ -56,10 +56,14 @@ SCIENCE_DEDUP_TTL_SECONDS = 5 * 60
 GEMINI_API_BASE_V1BETA = "https://generativelanguage.googleapis.com/v1beta"
 MODEL_DISCOVERY_CACHE_TTL_SEC = 6.0 * 3600.0
 MODEL_DISCOVERY_TIMEOUT_SEC = 2.5
+MODEL_503_COOLDOWN_SEC = 180.0
 MODEL_404_BLACKLIST_TTL_SEC = 30.0 * 60.0
+GEMINI_VISION_FAST_MODEL_TIMEOUT_SEC = 9.0
 GEMINI_VISION_ATTEMPT_TIMEOUT_SEC = 10.0
 GEMINI_VISION_TIMEOUT_SEC = GEMINI_VISION_ATTEMPT_TIMEOUT_SEC
-GEMINI_VISION_TOTAL_BUDGET_SEC = 22.0
+GEMINI_VISION_TOTAL_BUDGET_SEC = 36.0
+GEMINI_VISION_MAX_OUTPUT_TOKENS = 2500
+GEMINI_VISION_MAX_IMAGE_BYTES = 250 * 1024
 TELEGRAM_FILE_DOWNLOAD_TIMEOUT_SEC = 6.0
 DOC_RENDER_TIMEOUT_SEC = 10.0
 TELEGRAM_UPLOAD_TIMEOUT_SEC = 8.0
@@ -780,6 +784,24 @@ def _rank_vision_model(name: str) -> Optional[Tuple[int, float, str]]:
     return None
 
 
+def _cooldown_file_path() -> str:
+    return os.path.join(_temp_state_dir(), "vision_model_cooldown.json")
+
+
+def _get_model_cooldowns_unlocked(now: float) -> Dict[str, float]:
+    disk = _load_json_file(_cooldown_file_path())
+    active: Dict[str, float] = {}
+    for k, v in disk.items():
+        if isinstance(v, (int, float)) and float(v) > now:
+            active[str(k)] = float(v)
+    for k, v in list(_MODEL_404_UNTIL.items()):
+        if v <= now:
+            _MODEL_404_UNTIL.pop(k, None)
+        elif k not in active or v > active[k]:
+            active[k] = v
+    return active
+
+
 def _is_model_blacklisted(name: str) -> bool:
     clean = (name or "").strip().removeprefix("models/")
     if _is_model_excluded(clean):
@@ -787,18 +809,28 @@ def _is_model_blacklisted(name: str) -> bool:
     now = time.time()
     with _MODEL_LOCK:
         until = _MODEL_404_UNTIL.get(clean, 0.0)
-        if until <= now:
-            _MODEL_404_UNTIL.pop(clean, None)
-            return False
-        return True
+        if until > now:
+            return True
+        _MODEL_404_UNTIL.pop(clean, None)
+        disk = _load_json_file(_cooldown_file_path())
+        d_until = disk.get(clean, 0.0)
+        if isinstance(d_until, (int, float)) and float(d_until) > now:
+            _MODEL_404_UNTIL[clean] = float(d_until)
+            return True
+        return False
 
 
 def _blacklist_model(name: str, ttl: float = MODEL_404_BLACKLIST_TTL_SEC) -> None:
     clean = (name or "").strip().removeprefix("models/")
     if not clean:
         return
+    now = time.time()
+    exp = now + float(ttl)
     with _MODEL_LOCK:
-        _MODEL_404_UNTIL[clean] = time.time() + ttl
+        _MODEL_404_UNTIL[clean] = exp
+        disk = _get_model_cooldowns_unlocked(now)
+        disk[clean] = max(exp, disk.get(clean, 0.0))
+        _save_json_file(_cooldown_file_path(), disk)
 
 
 def discover_active_vision_models(keys: List[str], force: bool = False) -> List[str]:
@@ -806,7 +838,8 @@ def discover_active_vision_models(keys: List[str], force: bool = False) -> List[
     now = time.time()
     with _MODEL_LOCK:
         if not force and _DISCOVERED_MODELS and (now - _DISCOVERED_MODELS_TS) < MODEL_DISCOVERY_CACHE_TTL_SEC:
-            return [m for m in _DISCOVERED_MODELS if not _is_model_blacklisted(m)]
+            active_cached = [m for m in _DISCOVERED_MODELS if not _is_model_blacklisted(m)]
+            return active_cached or [m for m in PREFERRED_VISION_MODELS if not _is_model_excluded(m)]
 
     for key in keys[:1]:
         try:
@@ -837,7 +870,8 @@ def discover_active_vision_models(keys: List[str], force: bool = False) -> List[
                     with _MODEL_LOCK:
                         _DISCOVERED_MODELS = ranked
                         _DISCOVERED_MODELS_TS = time.time()
-                    return [m for m in ranked if not _is_model_blacklisted(m)] or ranked
+                    active_ranked = [m for m in ranked if not _is_model_blacklisted(m)]
+                    return active_ranked or ranked
             elif resp.status_code in (401, 403) and _gkm is not None:
                 _gkm.report_key_error(key, status_code=resp.status_code, error_text=resp.text or "")
         except Exception:
@@ -847,19 +881,42 @@ def discover_active_vision_models(keys: List[str], force: bool = False) -> List[
     return active or list(PREFERRED_VISION_MODELS)
 
 
-def _optimize_image_for_vision(image_bytes: bytes, max_side: int = 1280) -> Tuple[bytes, str]:
-    """Resizes oversized photos cleanly in RAM (max 1280px JPEG) for fast Vision upload & parsing."""
+def _optimize_image_for_vision(
+    image_bytes: bytes,
+    max_side: int = 1280,
+    max_bytes: int = GEMINI_VISION_MAX_IMAGE_BYTES,
+) -> Tuple[bytes, str]:
+    """
+    Compresses oversized images (`>250KB` or `>1280px`) cleanly in RAM before Base64 encoding
+    to cut Gemini Vision upload/inference latency and prevent HTTP 503/timeouts.
+    """
     try:
         from PIL import Image
         img = Image.open(io.BytesIO(image_bytes))
         if img.mode not in ("RGB", "L"):
             img = img.convert("RGB")
         w, h = img.size
+        if max(w, h) <= max_side and len(image_bytes) <= max_bytes:
+            return image_bytes, "image/jpeg" if image_bytes.startswith(b"\xff\xd8") else "image/png"
+
         if max(w, h) > max_side:
             scale = max_side / float(max(w, h))
             img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
+
+        for q in (80, 70, 58):
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=q, optimize=True)
+            out = buf.getvalue()
+            if len(out) <= max_bytes:
+                return out, "image/jpeg"
+
+        # Final resize step if dense scan still > 250KB
+        w2, h2 = img.size
+        if max(w2, h2) > 960:
+            scale2 = 960.0 / float(max(w2, h2))
+            img = img.resize((max(1, int(w2 * scale2)), max(1, int(h2 * scale2))), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=82, optimize=True)
+        img.save(buf, format="JPEG", quality=62, optimize=True)
         return buf.getvalue(), "image/jpeg"
     except Exception:
         return image_bytes, "image/jpeg"
@@ -959,33 +1016,50 @@ def call_gemini_vision_json_with_budget(
     safety_settings: Optional[List[Dict[str, str]]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], str]:
     """
-    Calls Gemini Vision REST API with strict per-attempt (`10s`) and total (`22s`) budgets
-    across prioritized models (`3.7-flash -> 3.6 -> 3.5 -> 3.5-lite`) & API keys.
-    Returns `(parsed_json, model_used_or_error)`.
+    Model-First Failover over Gemini Vision REST API with strict `36s` total budget:
+    - HTTP 503/500/502/504 or Timeout -> 180s short model cooldown (RAM + `/tmp/vision_model_cooldown.json`)
+      and IMMEDIATE jump to next model in 0ms (never retries same congested model with other keys).
+    - HTTP 429 -> rotates up to 2 distinct keys on that model before jumping to next model.
+    - HTTP 404 -> 30m model cooldown without locking keys, immediate jump to next model.
+    - First 2 models use `9s` per-attempt timeout; later fallback models use `10s`.
     """
     keys = _get_ordered_keys()
     if not keys:
         return None, "មិនទាន់បានកំណត់ GEMINI_API_KEY ទេ។"
 
-    deadline = time.monotonic() + total_budget_sec
+    deadline = time.monotonic() + float(total_budget_sec)
     models_to_try = list(discover_active_vision_models(keys, force=False))
 
-    last_err = ""
+    # Ensure primary Khmer fallback chain is always present if active discovery missed any
+    for pm in ("gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"):
+        if pm not in models_to_try and not _is_model_blacklisted(pm):
+            models_to_try.append(pm)
+
+    attempt_trace: List[str] = []
     did_rediscover = False
-    idx = 0
-    while idx < len(models_to_try):
+    model_idx = 0
+    tried_model_count = 0
+
+    while model_idx < len(models_to_try):
         rem = deadline - time.monotonic()
         if rem <= 1.0:
-            return None, f"Timeout {int(total_budget_sec)}s លើ Gemini Vision ({last_err or 'slow response'})"
+            break
 
-        model_name = models_to_try[idx]
-        idx += 1
+        model_name = models_to_try[model_idx]
+        model_idx += 1
         if _is_model_blacklisted(model_name):
             continue
 
+        short_m = model_name.removeprefix("models/").removeprefix("gemini-")
+        model_timeout = min(
+            GEMINI_VISION_FAST_MODEL_TIMEOUT_SEC if tried_model_count < 2 else float(per_attempt_sec),
+            max(1.5, rem),
+        )
+        tried_model_count += 1
+
         gen_cfg: Dict[str, Any] = {
             "temperature": 0.2,
-            "maxOutputTokens": 4096,
+            "maxOutputTokens": GEMINI_VISION_MAX_OUTPUT_TOKENS,
             "responseMimeType": "application/json",
             "thinkingConfig": {"thinkingBudget": 0},
         }
@@ -993,15 +1067,17 @@ def call_gemini_vision_json_with_budget(
             gen_cfg.pop("thinkingConfig", None)
 
         now = time.time()
+        quota_429_tries = 0
         for key in keys:
             rem = deadline - time.monotonic()
             if rem <= 1.0:
-                return None, f"Timeout {int(total_budget_sec)}s លើ Gemini Vision ({last_err or 'slow response'})"
+                break
 
             kh = _short_hash(key)
             with _MODEL_LOCK:
                 if _KEY_MODEL_429_UNTIL.get((kh, model_name), 0.0) > now:
                     continue
+
             url = f"{GEMINI_API_BASE_V1BETA}/models/{model_name}:generateContent?key={key}"
             headers = {
                 "Content-Type": "application/json; charset=utf-8",
@@ -1014,15 +1090,15 @@ def call_gemini_vision_json_with_budget(
             if safety_settings:
                 payload["safetySettings"] = safety_settings
 
-            attempt_timeout = min(per_attempt_sec, max(1.5, rem))
+            attempt_timeout = min(model_timeout, max(1.5, rem))
             try:
                 resp = _HTTP_SESSION.post(url, json=payload, headers=headers, timeout=attempt_timeout)
                 if resp.status_code == 400 and "thinkingConfig" in payload["generationConfig"]:
-                    rem2 = min(per_attempt_sec, max(1.5, deadline - time.monotonic()))
+                    rem2 = min(model_timeout, max(1.5, deadline - time.monotonic()))
                     payload["generationConfig"].pop("thinkingConfig", None)
                     resp = _HTTP_SESSION.post(url, json=payload, headers=headers, timeout=rem2)
                 if resp.status_code == 400 and "responseMimeType" in payload["generationConfig"]:
-                    rem3 = min(per_attempt_sec, max(1.5, deadline - time.monotonic()))
+                    rem3 = min(model_timeout, max(1.5, deadline - time.monotonic()))
                     payload["generationConfig"].pop("responseMimeType", None)
                     resp = _HTTP_SESSION.post(url, json=payload, headers=headers, timeout=rem3)
 
@@ -1038,32 +1114,52 @@ def call_gemini_vision_json_with_budget(
                         parsed = _extract_json_from_text(raw_txt)
                         if parsed:
                             return parsed, model_name
-                    last_err = f"{model_name}: Empty/invalid JSON output"
-                    continue
+                    attempt_trace.append(f"{short_m}:BadJSON")
+                    break
 
+                # Overload / Gateway errors -> 180s short model cooldown & IMMEDIATE failover to next model!
+                if resp.status_code in (500, 502, 503, 504):
+                    _blacklist_model(model_name, ttl=MODEL_503_COOLDOWN_SEC)
+                    attempt_trace.append(f"{short_m}:{resp.status_code}")
+                    break
+
+                # Not found -> 30m model cooldown without locking any API key, immediate next model
                 if resp.status_code == 404:
-                    _blacklist_model(model_name)
-                    if not did_rediscover and (deadline - time.monotonic()) > 4.0:
+                    _blacklist_model(model_name, ttl=MODEL_404_BLACKLIST_TTL_SEC)
+                    attempt_trace.append(f"{short_m}:404")
+                    if not did_rediscover and (deadline - time.monotonic()) > 6.0:
                         did_rediscover = True
                         for dm in discover_active_vision_models(keys, force=True):
                             if dm not in models_to_try and not _is_model_blacklisted(dm):
                                 models_to_try.append(dm)
                     break
 
+                # Quota exceeded -> rotate up to 2 keys on this model, then move on
                 if resp.status_code == 429:
                     with _MODEL_LOCK:
                         _KEY_MODEL_429_UNTIL[(kh, model_name)] = time.time() + 90.0
-                    last_err = f"{model_name}: HTTP 429"
+                    quota_429_tries += 1
+                    attempt_trace.append(f"{short_m}:429")
+                    if quota_429_tries >= 2:
+                        break
                     continue
 
                 if resp.status_code in (401, 403) and _gkm is not None:
                     _gkm.report_key_error(key, status_code=resp.status_code, error_text=resp.text or "")
-                last_err = f"{model_name}: HTTP {resp.status_code}"
+                attempt_trace.append(f"{short_m}:{resp.status_code}")
+                if resp.status_code in (401, 403):
+                    continue
+                break
             except Exception as exc:
-                last_err = f"{model_name}: {type(exc).__name__}: {exc}"
-                continue
+                # ReadTimeout / ConnectTimeout / ConnectionError -> 180s cooldown & IMMEDIATE next model
+                _blacklist_model(model_name, ttl=MODEL_503_COOLDOWN_SEC)
+                attempt_trace.append(f"{short_m}:{type(exc).__name__}")
+                break
 
-    return None, last_err or "មិនអាចភ្ជាប់ទៅ Gemini Vision បានទេ"
+    summary = " | ".join(attempt_trace) if attempt_trace else "no active Vision models"
+    if (deadline - time.monotonic()) <= 1.0:
+        return None, f"Timeout {int(total_budget_sec)}s លើ Gemini Vision ({summary})"
+    return None, summary
 
 
 def analyze_science_lesson_with_gemini(
@@ -2568,14 +2664,14 @@ def _send_lesson_files(
 
 def _pick_optimal_photo_file_id(photo_list: Any) -> Optional[str]:
     """
-    Selects the fastest crisp Telegram photo size (width in 900–1280px instead of huge 4K uploads)
-    to cut Telegram download + Gemini Vision upload latency in half while keeping Khmer OCR crystal clear.
+    Selects the crisp Telegram photo variant closest to `1000px` width (900–1280px instead of 4K)
+    to minimize Telegram download + Gemini Vision latency & prevent 503 timeouts.
     """
     if not isinstance(photo_list, list) or not photo_list:
         return None
     in_sweet_spot = [p for p in photo_list if isinstance(p, dict) and 900 <= int(p.get("width") or 0) <= 1280]
     if in_sweet_spot:
-        in_sweet_spot.sort(key=lambda p: int(p.get("width") or 0), reverse=True)
+        in_sweet_spot.sort(key=lambda p: abs(int(p.get("width") or 0) - 1000))
         return in_sweet_spot[0].get("file_id")
     at_least_900 = [p for p in photo_list if isinstance(p, dict) and int(p.get("width") or 0) >= 900]
     if at_least_900:
