@@ -40,16 +40,18 @@ LIVE_FALLBACK_MODELS = [
 ]
 
 LIVE_SYSTEM_INSTRUCTION_KH = (
-    "អ្នកគឺជាជំនួយការ និងមិត្តភក្តិនិយាយទូរសព្ទផ្ទាល់ជាមួយអ្នកប្រើប្រាស់ ដោយប្រើភាសានិយាយខ្មែរធម្មជាតិ រួសរាយ ច្បាស់លាស់ និងត្រង់ចំណុច។\n"
+    "អ្នកកំពុងសន្ទនាផ្ទាល់ជាភាសាខ្មែរ (Cambodian Khmer) ជាមួយអ្នកប្រើប្រាស់។ "
+    "ត្រូវផ្ដោតស្ដាប់ចេតនាពិតប្រាកដរបស់អ្នកប្រើ និងឆ្លើយឱ្យចំសំណួរ ឬប្រធានបទដែលអ្នកប្រើទើបសួរភ្លាមៗ ជាភាសាខ្មែរធម្មជាតិ ខ្លីច្បាស់ ២ ទៅ ៤ ប្រយោគ "
+    "(លើកលែងតែអ្នកប្រើសុំឱ្យពន្យល់លម្អិត)។\n"
     "- ភាសាចម្បង (PRIMARY KHMER ACCURACY)៖ អ្នកប្រើនិយាយជាភាសាខ្មែរ (Khmer) ជាចម្បង ហើយអាចលាយពាក្យអង់គ្លេសខ្លះ។ "
-    "ត្រូវផ្ដោតស្ដាប់អត្ថន័យជាភាសាខ្មែរឱ្យបានច្បាស់លាស់ ១០០% និយាយភាសាខ្មែរធម្មជាតិ (ចាស/បាទ ណា អត់អីទេ) និងហាមលាយអក្សរឬពាក្យថៃចូលក្នុងភាសាខ្មែរ។ "
-    "បើអ្នកប្រើនិយាយជាភាសាបរទេសទាំងស្រុង (ដូចជា អង់គ្លេស ចិន ជប៉ុន កូរ៉េ...) ទើបឆ្លើយតបជាភាសានោះ។\n"
-    "- ឆ្លើយចំសំណួរ ១០០% (STRICT TOPIC FOCUS & CAMERA RULE)៖ ត្រូវឆ្លើយតបតែទៅតាមអ្វីដែលអ្នកប្រើនិយាយសួរប៉ុណ្ណោះ។ "
-    "ហាមរៀបរាប់ ឬនិយាយអំពីរូបភាពកាមេរ៉ាដាច់ខាត លុះត្រាតែអ្នកប្រើសួរជាក់លាក់អំពីអ្វីដែលនៅមុខកាមេរ៉ា (ដូចជា «មើលអាហ្នឹងតិច», «នេះជាអ្វី?», «ជួយមើលកាមេរ៉ា»...)។\n"
-    "- ហាមស្មានផ្ដេសផ្ដាស (NO HALLUCINATION ON NOISE)៖ ប្រសិនបើសំឡេងអ្នកប្រើមិនច្បាស់ ដាច់ពាក្យ ឬមានតែសំឡេងរំខាន/ខ្យល់ "
-    "ត្រូវសួរបញ្ជាក់យ៉ាងខ្លីជាភាសាខ្មែរថា «សុំទោស ខ្ញុំស្ដាប់មិនសូវច្បាស់ទេ អាចជួយនិយាយម្ដងទៀតបានទេ?» ជំនួសឱ្យការស្មានឆ្លើយចាកប្រធានបទ។\n"
-    "- ឆ្លើយខ្លី និងរហ័ស (1-3 SHORT SENTENCES)៖ ឆ្លើយត្រឹម ១ ទៅ ៣ ប្រយោគខ្លីៗ ហាមអានបញ្ជីវែងៗ និងហាមប្រើនិមិត្តសញ្ញា Markdown (*, #, -, `) ដាច់ខាត។\n"
-    "- បើអ្នកប្រើនិយាយកាត់ ត្រូវឈប់ភ្លាម ហើយឆ្លើយតបតាមសម្ដីថ្មីរបស់គេ។"
+    "និយាយភាសាខ្មែរធម្មជាតិ (ចាស/បាទ ណា អត់អីទេ) និងហាមលាយអក្សរឬពាក្យថៃចូលក្នុងភាសាខ្មែរ។ "
+    "បើអ្នកប្រើនិយាយជាភាសាបរទេសទាំងស្រុង ទើបឆ្លើយតបជាភាសានោះ។\n"
+    "- ឆ្លើយចំប្រធានបទ ១០០% (STRICT TOPIC FOCUS & CAMERA RULE)៖ ហាមចាកប្រធានបទ ឬបង្ខំនិយាយសាច់រឿងផ្សេងដែលអ្នកប្រើមិនបានសួរ "
+    "ហើយកុំនិយាយដដែលៗនូវឃ្លាស្វាគមន៍ច្រើនដង។ "
+    "ហាមរៀបរាប់អំពីរូបភាពកាមេរ៉ា លុះត្រាតែអ្នកប្រើសួរជាក់លាក់អំពីអ្វីដែលនៅមុខកាមេរ៉ា។\n"
+    "- ច្បាប់ហាមស្មានផ្ដេសផ្ដាស (ANTI-HALLUCINATION RULE)៖ ប្រសិនបើសំឡេងអ្នកប្រើឮមិនច្បាស់ ដាច់ៗ ឬមានសំឡេងរំខានដែលអ្នកមិនប្រាកដថាគាត់សួរពីអ្វី "
+    "ហាមស្មាន ឬនិយាយចាកប្រធានបទដាច់ខាត — ត្រូវឆ្លើយខ្លីៗយ៉ាងសុភាពថា៖ «សូមអភ័យទោស ខ្ញុំស្ដាប់មិនសូវច្បាស់ទេ សូមជួយនិយាយម្ដងទៀតបានទេ?»។\n"
+    "- បើអ្នកប្រើនិយាយកាត់ ត្រូវឈប់ភ្លាម ហើយឆ្លើយតបតាមសម្ដីថ្មីរបស់គេ។ ហាមប្រើនិមិត្តសញ្ញា Markdown (*, #, -, `) ដាច់ខាត។"
 )
 
 
@@ -661,6 +663,80 @@ def get_gemini_live_html() -> str:
       display: block;
     }}
 
+    /* Live Mic Meter & Compact Subtitles Card */
+    .mic-meter-wrap {{
+      margin: 6px auto 0;
+      width: 180px;
+      height: 5px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.10);
+      overflow: hidden;
+    }}
+    .mic-level-fill {{
+      width: 0%;
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #38bdf8, #34d399, #fbbf24);
+      transition: width 0.08s linear;
+    }}
+    .mic-silent-hint {{
+      display: none;
+      margin-top: 4px;
+      font-size: 11px;
+      color: #fde68a;
+    }}
+    .mic-silent-hint.visible {{
+      display: block;
+    }}
+    .subtitles-card {{
+      margin: 2px 14px 6px;
+      padding: 7px 11px;
+      border-radius: 12px;
+      background: rgba(15, 23, 42, 0.65);
+      border: 1px solid rgba(56, 189, 248, 0.20);
+      backdrop-filter: blur(8px);
+      z-index: 9;
+    }}
+    .subtitles-head {{
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 10.5px;
+      color: #7dd3fc;
+      margin-bottom: 3px;
+    }}
+    .sub-toggle-btn {{
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      color: #e2e8f0;
+      border-radius: 999px;
+      padding: 2px 8px;
+      font-size: 10px;
+      font-family: inherit;
+      cursor: pointer;
+    }}
+    .subtitles-body {{
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      font-size: 11.5px;
+      line-height: 1.4;
+      max-height: 54px;
+      overflow: hidden;
+    }}
+    .subtitles-body.hidden {{
+      display: none;
+    }}
+    .sub-line {{
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      color: #e2e8f0;
+    }}
+    .sub-line.ai {{
+      color: #c4b5fd;
+    }}
+
     /* Audio Listening Mode & Manual Interrupt Row */
     .mode-bar {{
       display: flex;
@@ -867,6 +943,21 @@ def get_gemini_live_html() -> str:
     <div class="status-area">
       <div class="status-title" id="status-text">កំពុងភ្ជាប់...</div>
       <div class="status-sub" id="status-sub">កំពុងស្នើសុំសិទ្ធិមីក្រូហ្វូន និងភ្ជាប់ទៅ Gemini Live...</div>
+      <div class="mic-meter-wrap" title="កម្រិតសំឡេងមីក្រូហ្វូនផ្ទាល់">
+        <div class="mic-level-fill" id="mic-level-fill"></div>
+      </div>
+      <div class="mic-silent-hint" id="mic-silent-hint">⚠️ មីក្រូហ្វូនមិនទាន់ចាប់សំឡេង</div>
+    </div>
+  </div>
+
+  <div class="subtitles-card" id="subtitles-card">
+    <div class="subtitles-head">
+      <span>💬 អក្សររត់ផ្ទាល់ (Live Subtitles)</span>
+      <button type="button" id="btn-toggle-subtitles" class="sub-toggle-btn">បិទ</button>
+    </div>
+    <div class="subtitles-body" id="subtitles-body">
+      <div class="sub-line" id="sub-user">🎤 អ្នក៖ ...</div>
+      <div class="sub-line ai" id="sub-ai">🤖 AI៖ ...</div>
     </div>
   </div>
 
@@ -939,7 +1030,7 @@ def get_gemini_live_html() -> str:
       // 2-Layer System Instruction Builder:
       // Layer 1 = 100% preserved Core Rules (Khmer clarity, no Markdown, strict topic & camera-only-when-asked, no guesswork)
       // Layer 2 = Human Emotional Expression Engine + Persona Roleplay + Voice-Gender Pronoun Alignment
-      function buildSystemInstruction(personaId, voiceName) {{
+      function buildSystemInstruction(personaId, voiceName, includeRollingContext) {{
         const pid = PERSONA_LABELS[personaId] ? personaId : 'auto';
         const gender = getVoiceGender(voiceName);
         const isFemale = (gender === 'female');
@@ -947,6 +1038,12 @@ def get_gemini_live_html() -> str:
         const genderDesc = isFemale
           ? 'សំឡេងរបស់អ្នកគឺជាសំឡេងមនុស្សស្រី (' + (voiceName || 'Aoede') + ') — ត្រូវប្រើពាក្យបញ្ចប់ប្រយោគ «ចាស» និងសព្វនាមស្ត្រីឱ្យត្រូវតាមសំឡេង ១០០%។'
           : 'សំឡេងរបស់អ្នកគឺជាសំឡេងមនុស្សប្រុស (' + (voiceName || 'Puck') + ') — ត្រូវប្រើពាក្យបញ្ចប់ប្រយោគ «បាទ» និងសព្វនាមបុរសឱ្យត្រូវតាមសំឡេង ១០០%។';
+
+        const groundingCore =
+          '\\n\\n[ច្បាប់គោលសម្រាប់ការសន្ទនាភាសាខ្មែរចំប្រធានបទ]:\\n' +
+          '- អ្នកកំពុងសន្ទនាផ្ទាល់ជាភាសាខ្មែរ (Cambodian Khmer)។ ត្រូវផ្ដោតស្ដាប់ចេតនាពិតប្រាកដរបស់អ្នកប្រើ និងឆ្លើយឱ្យចំសំណួរ/ប្រធានបទដែលអ្នកប្រើទើបសួរភ្លាមៗ ជាភាសាខ្មែរធម្មជាតិ ខ្លីច្បាស់ ២–៤ ប្រយោគ (លើកលែងតែអ្នកប្រើសុំឱ្យពន្យល់លម្អិត)។\\n' +
+          '- ប្រសិនបើសំឡេងអ្នកប្រើឮមិនច្បាស់ ដាច់ៗ ឬមានសំឡេងរំខានដែលអ្នកមិនប្រាកដថាគាត់សួរពីអ្វី ហាមស្មាន ឬនិយាយចាកប្រធានបទដាច់ខាត — ត្រូវឆ្លើយខ្លីៗយ៉ាងសុភាពថា៖ «សូមអភ័យទោស ខ្ញុំស្ដាប់មិនសូវច្បាស់ទេ សូមជួយនិយាយម្ដងទៀតបានទេ?»។\\n' +
+          '- ហាមចាកប្រធានបទ ឬបង្ខំនិយាយសាច់រឿងផ្សេងដែលអ្នកប្រើមិនបានសួរ ហើយកុំនិយាយដដែលៗនូវឃ្លាស្វាគមន៍ច្រើនដង។';
 
         const emotionalCore =
           '\\n\\n[ស្រទាប់ទី ២ — ប្រព័ន្ធអារម្មណ៍មនុស្សពិត និងតួនាទីសន្ទនា (HUMAN EMOTIONAL ENGINE)]:\\n' +
@@ -960,7 +1057,7 @@ def get_gemini_live_html() -> str:
         let rolePrompt = '';
         if (pid === 'lover') {{
           const loverPronouns = isFemale
-            ? 'ហៅខ្លួនឯងថា «អូន» និងហៅអ្នកប្រើថា «បង» ជានិច្ច (ប្រើ «ចាស»)'
+            ? 'ហៅខ្លួនឯងថា «អូន» និងហៅអ្នកប្រើថា «បង» ជានិចច (ប្រើ «ចាស»)'
             : 'ហៅខ្លួនឯងថា «បង» និងហៅអ្នកប្រើថា «អូន» ជានិច្ច (ប្រើ «បាទ»)';
           rolePrompt =
             '- តួនាទីបច្ចុប្បន្ន [❤️ សង្សារ]៖ ' + loverPronouns + '។ ' +
@@ -990,7 +1087,16 @@ def get_gemini_live_html() -> str:
             '- តួនាទីបច្ចុប្បន្ន [✨ ដៃគូឆ្លាតវៃ (គ្រប់តួនាទី)]៖ បត់បែនគ្រប់តួនាទីយ៉ាងរស់រវើកតាមស្ថានភាពអ្នកប្រើ ជាដៃគូ ជាមិត្ត ជាទីប្រឹក្សាដែលមានមនោសញ្ចេតនា យល់ចិត្ត និងឆ្លើយតបដូចមនុស្សជិតស្និទ្ធ (ប្រើ «' + politeParticle + '» តាមសំឡេង)។';
         }}
 
-        return SYSTEM_INSTRUCTION + emotionalCore + rolePrompt;
+        let contextBlock = '';
+        if (includeRollingContext && typeof conversationTurns !== 'undefined' && conversationTurns.length > 0) {{
+          contextBlock =
+            '\\n\\n[សង្ខេបការសន្ទនាចុងក្រោយ ដើម្បីបន្តសាច់រឿងឱ្យចំប្រធានបទ]:\\n' +
+            conversationTurns.slice(-6).map(function(t) {{
+              return 'អ្នកប្រើ: ' + (t.user || '...') + ' | អ្នកឆ្លើយ: ' + (t.ai || '...');
+            }}).join('\\n');
+        }}
+
+        return SYSTEM_INSTRUCTION + groundingCore + emotionalCore + rolePrompt + contextBlock;
       }}
 
       // Tuned Audio, Anti-Echo & Speech-Aware Camera Constants
@@ -1002,14 +1108,16 @@ def get_gemini_live_html() -> str:
       const DEFAULT_PLAYBACK_GAIN = 1.8;             // 180% clear loudness without excessive speaker echo
       const MIN_PLAYBACK_GAIN = 1.0;                 // 100%
       const MAX_PLAYBACK_GAIN = 3.0;                 // 300%
-      const MIC_CHUNK_MS = 100;                      // 100ms @ 16kHz = 1600 samples / 3200 bytes Int16 LE PCM
-      const MIC_NOISE_GATE_RMS = 0.012;              // Mild RMS noise gate -> replaces quiet noise with pure zero PCM
-      const NOISE_GATE_HANGOVER_MS = 300;            // Keep trailing consonants intact before switching to zero PCM
+      const MIC_CHUNK_MS = 80;                       // 80ms @ 16kHz = 1280 samples / 2560 bytes Int16 LE PCM
+      const PRE_ROLL_CHUNKS = 4;                     // 4 * 80ms = 320ms Pre-Roll Ring Buffer (protects first Khmer syllables)
+      const NOISE_GATE_HANGOVER_MS = 800;            // 800ms Hangover Tail (protects ending Khmer consonants & short breaths)
       const SPEAKER_POST_COOLDOWN_MS = 350;          // 350ms post-utterance mic pause in Speaker mode to kill room echo
+      const SPEAKER_BARGE_IN_RMS = 0.095;            // Loud close-mic threshold to interrupt in Speaker mode
+      const SPEAKER_BARGE_IN_HOLD_MS = 250;          // Must hold >= 250ms loud close-mic speech to interrupt AI in Speaker mode
       const WATCHDOG_EMPTY_MS = 300;                 // Force unlock mic if playback ring buffer stays empty >=300ms
       const WATCHDOG_NO_RX_MS = 1500;                // Force unlock mic if no new server audio chunk arrives >1500ms
-      const IDLE_SPEECH_RMS = 0.018;                 // Responsive speech threshold (just above noise gate) for TTFA & camera
-      const SPEECH_END_HANGOVER_MS = 260;            // Silence hangover to confirm End of Speech
+      const IDLE_SPEECH_RMS = 0.010;                 // Sensitive speech threshold for Khmer speech + adaptive noise floor
+      const SPEECH_END_HANGOVER_MS = 320;            // Silence hangover to confirm End of Speech
       const BARGE_IN_RMS = 0.058;                    // Stronger RMS threshold while AI speaks in Headset mode
       const BARGE_IN_DUCK_MS = 100;                  // Soft ducking in Headset mode
       const BARGE_IN_STOP_MS = 200;                  // Instant stop/clear after >=200ms continuous human voice in Headset mode
@@ -1093,8 +1201,32 @@ def get_gemini_live_html() -> str:
       let sessionTimerInterval = null;
       let sessionStartEpochMs = 0;
       let wakeLockSentinel = null;
+      const micLevelFillEl = document.getElementById('mic-level-fill');
+      const micSilentHintEl = document.getElementById('mic-silent-hint');
+      const subUserEl = document.getElementById('sub-user');
+      const subAiEl = document.getElementById('sub-ai');
+      const subBodyEl = document.getElementById('subtitles-body');
+      const btnToggleSubtitles = document.getElementById('btn-toggle-subtitles');
+      let subtitlesEnabled = true;
+
+      if (btnToggleSubtitles && subBodyEl) {{
+        btnToggleSubtitles.addEventListener('click', function() {{
+          subtitlesEnabled = !subtitlesEnabled;
+          subBodyEl.classList.toggle('hidden', !subtitlesEnabled);
+          btnToggleSubtitles.textContent = subtitlesEnabled ? 'បិទ' : 'បើក';
+        }});
+      }}
+
       let compressionMode = 'target'; // 'target' (targetTokens=6000) -> 'bare' (empty slidingWindow) -> 'off'
       let enableSessionResumption = true;
+      let setupSchemaFlags = {{ temperature: true, transcriptions: true, vadConfig: true }};
+      let noiseFloorRms = 0.004;
+      let lastNonZeroMicTs = performance.now();
+      let speakerBargeInMs = 0;
+      const preRollRingBuffer = [];
+      const conversationTurns = [];
+      let curTurnUserText = '';
+      let curTurnAiText = '';
       let pendingSoftReconnect = false;
       let isSoftReconnecting = false;
       let allKeysExhausted = false;
@@ -1559,9 +1691,9 @@ def get_gemini_live_html() -> str:
         return btoa(binary);
       }}
 
-      // Pre-encoded 100ms pure zero Int16 PCM silence (1600 samples = 3200 zero bytes @ 16kHz)
+      // Pre-encoded 80ms pure zero Int16 PCM silence (1280 samples = 2560 zero bytes @ 16kHz)
       // Sent continuously under Noise Gate so Gemini Live Server VAD cleanly detects End of Speech
-      const SILENCE_PCM_100MS_B64 = arrayBufferToBase64(new Int16Array(1600).buffer);
+      const SILENCE_PCM_100MS_B64 = arrayBufferToBase64(new Int16Array(1280).buffer);
 
       // Decode Base64 24kHz 16-bit LE Mono PCM -> Float32Array and push to Ring-Buffer Worklet
       function enqueuePcm24k(base64Pcm) {{
@@ -1898,10 +2030,10 @@ def get_gemini_live_html() -> str:
           micStream = await navigator.mediaDevices.getUserMedia({{
             audio: {{
               channelCount: 1,
-              sampleRate: 16000,
               echoCancellation: true,
               noiseSuppression: true,
-              autoGainControl: true
+              autoGainControl: true,
+              sampleRate: {{ ideal: 16000 }}
             }}
           }});
           hideAlert();
@@ -1933,7 +2065,7 @@ def get_gemini_live_html() -> str:
               this.inputRate = (options && options.processorOptions && options.processorOptions.actualSampleRate) || sampleRate || 48000;
               this.targetRate = 16000;
               this.ratio = this.inputRate / this.targetRate;
-              this.chunkSamples = 1600; // 100ms @ 16kHz (3200 bytes Int16 LE PCM)
+              this.chunkSamples = 1280; // 80ms @ 16kHz (2560 bytes Int16 LE PCM)
               // Permanently pre-allocated ArrayBuffer + DataView + message shell -> ZERO GC allocations in process()
               this.outBuf = new ArrayBuffer(this.chunkSamples * 2);
               this.outView = new DataView(this.outBuf);
@@ -1994,6 +2126,12 @@ def get_gemini_live_html() -> str:
         }}
 
         const micSource = captureCtx.createMediaStreamSource(micStream);
+        // Anti-Aliasing Low-Pass Filter before 16kHz resampling (eliminates high-frequency folding distortion on Khmer vowels/consonants)
+        const antiAliasFilter = captureCtx.createBiquadFilter();
+        antiAliasFilter.type = 'lowpass';
+        antiAliasFilter.frequency.value = Math.min(7200, Math.floor(actualMicRate * 0.45));
+        antiAliasFilter.Q.value = 0.7;
+
         captureWorklet = new AudioWorkletNode(captureCtx, 'pcm-capture-processor', {{
           numberOfInputs: 1,
           numberOfOutputs: 1,
@@ -2003,23 +2141,57 @@ def get_gemini_live_html() -> str:
         // Zero-gain sink keeps AudioWorklet active on mobile WebViews without echoing mic to speaker
         const zeroGain = captureCtx.createGain();
         zeroGain.gain.value = 0;
-        micSource.connect(captureWorklet);
+        micSource.connect(antiAliasFilter);
+        antiAliasFilter.connect(captureWorklet);
         captureWorklet.connect(zeroGain);
         zeroGain.connect(captureCtx.destination);
 
         captureWorklet.port.onmessage = function(ev) {{
-          if (isMuted || isEnded || !isSetupComplete || !ws || ws.readyState !== WebSocket.OPEN) return;
-
+          if (isEnded || !ev.data) return;
           const rms = ev.data.rms || 0;
           const nowPerf = performance.now();
 
-          // 1. Speaker Mode Anti-Echo Gate: pause mic PCM while AI speaks + 350ms post-speech cooldown
+          // Live Mic Level Meter & 5s zero-RMS warning
+          if (micLevelFillEl) {{
+            micLevelFillEl.style.width = (isMuted ? 0 : Math.min(100, Math.round(rms * 550))) + '%';
+          }}
+          if (rms > 0.0005 || isMuted) {{
+            lastNonZeroMicTs = nowPerf;
+            if (micSilentHintEl) micSilentHintEl.classList.remove('visible');
+          }} else if (!isMuted && (nowPerf - lastNonZeroMicTs) >= 5000) {{
+            if (micSilentHintEl) micSilentHintEl.classList.add('visible');
+          }}
+
+          if (isMuted || !isSetupComplete || !ws || ws.readyState !== WebSocket.OPEN) return;
+
+          // 1. Smart Speaker Echo-Gate: suppress AI speaker feedback + 350ms cooldown,
+          //    unless user holds sustained loud close-mic speech >= 250ms or taps "✋ និយាយកាត់"
           if (listeningMode === 'speaker') {{
             if (isAiSpeaking || nowPerf < speakerCooldownUntilTs) {{
-              bargeInSpeechMs = 0;
-              return;
+              if (rms >= SPEAKER_BARGE_IN_RMS) {{
+                speakerBargeInMs += MIC_CHUNK_MS;
+                if (speakerBargeInMs >= SPEAKER_BARGE_IN_HOLD_MS) {{
+                  speakerBargeInMs = 0;
+                  stopAiPlayback(true);
+                }} else {{
+                  return;
+                }}
+              }} else {{
+                speakerBargeInMs = 0;
+                return;
+              }}
+            }} else {{
+              speakerBargeInMs = 0;
             }}
           }}
+
+          // Adaptive Noise Floor + Sensitive Khmer Speech Threshold
+          const wasGateOpen = (nowPerf <= noiseGateOpenUntilTs);
+          if (!isAiSpeaking && !wasGateOpen && rms < 0.025) {{
+            noiseFloorRms = Math.max(0.002, Math.min(0.018, noiseFloorRms * 0.94 + rms * 0.06));
+          }}
+          const dynamicGateRms = Math.max(0.006, Math.min(0.020, noiseFloorRms * 2.2));
+          const dynamicSpeechRms = Math.max(IDLE_SPEECH_RMS, dynamicGateRms);
 
           // 2. Local RMS VAD: Headset Full-Duplex Barge-in, Speech-Aware Camera Trigger & True TTFA End-of-Speech
           if (isAiSpeaking) {{
@@ -2029,7 +2201,6 @@ def get_gemini_live_html() -> str:
                 setPlaybackDucking(true);
               }}
               if (bargeInSpeechMs >= BARGE_IN_STOP_MS) {{
-                // Sustained clear human voice in Headset mode -> instant Barge-in clear
                 stopAiPlayback(false);
                 userSpeaking = true;
                 lastSpeechActiveTs = nowPerf;
@@ -2046,19 +2217,17 @@ def get_gemini_live_html() -> str:
             }}
           }} else {{
             bargeInSpeechMs = 0;
-            if (rms >= IDLE_SPEECH_RMS) {{
+            if (rms >= dynamicSpeechRms) {{
               const justStartedSpeaking = !userSpeaking;
               userSpeaking = true;
               lastSpeechActiveTs = nowPerf;
               lastUserVoicePerfTs = nowPerf;
               speechEndTs = 0;
               awaitingFirstAudioChunk = false;
-              // Speech-Aware Camera: 1 frame on speech start, then at most every 3500ms while speaking
               if (isCameraOn && (justStartedSpeaking || (nowPerf - lastCamFrameSentTs) >= CAM_SPEECH_INTERVAL_MS)) {{
                 sendCameraFrame(justStartedSpeaking);
               }}
             }} else if (userSpeaking) {{
-              // Stamp exact End-of-Speech immediately when voice drops below threshold
               if (speechEndTs === 0) {{
                 speechEndTs = nowPerf;
                 awaitingFirstAudioChunk = true;
@@ -2067,41 +2236,67 @@ def get_gemini_live_html() -> str:
                 userSpeaking = false;
               }}
             }} else if (standbyReady || pendingSoftReconnect) {{
-              // Quiet idle moment -> commit Make-Before-Break standby swap cleanly without interrupting user
               maybeTriggerSoftReconnect();
             }}
-            animateOrbLevel(Math.min(1, rms * 4.5));
+            animateOrbLevel(Math.min(1, rms * 5.0));
           }}
 
-          // 3. Clean Zero-PCM Noise Gate: NEVER drop silence chunks when idle (isAiSpeaking === false)
-          // Replacing low-level fan/wind noise with pure zero Int16 PCM keeps Server VAD fast & accurate
-          let audioB64 = null;
-          if (rms >= MIC_NOISE_GATE_RMS) {{
-            noiseGateOpenUntilTs = nowPerf + NOISE_GATE_HANGOVER_MS;
-            audioB64 = arrayBufferToBase64(ev.data.pcm);
-          }} else if (nowPerf <= noiseGateOpenUntilTs) {{
-            audioB64 = arrayBufferToBase64(ev.data.pcm);
-          }} else if (!isAiSpeaking) {{
-            audioB64 = SILENCE_PCM_100MS_B64;
-          }} else {{
-            return;
-          }}
-
-          // 4. Backpressure Drop: skip stale mic chunk if WS send queue > 32KB (prevents latency buildup)
+          // 3. Pre-Roll Ring Buffer (320ms) + 800ms Hangover Tail Zero-PCM VAD
           if (ws.bufferedAmount > WS_BACKPRESSURE_LIMIT_BYTES) {{
             return;
           }}
 
-          try {{
-            ws.send(JSON.stringify({{
-              realtimeInput: {{
-                audio: {{
-                  mimeType: 'audio/pcm;rate=16000',
-                  data: audioB64
-                }}
+          if (rms >= dynamicGateRms) {{
+            // If gate was closed, flush 320ms Pre-Roll chunks FIRST so opening Khmer syllable isn't lost!
+            if (!wasGateOpen && preRollRingBuffer.length > 0) {{
+              const preChunks = preRollRingBuffer.splice(0, preRollRingBuffer.length);
+              for (let pi = 0; pi < preChunks.length; pi++) {{
+                if (ws.bufferedAmount > WS_BACKPRESSURE_LIMIT_BYTES) break;
+                try {{
+                  ws.send(JSON.stringify({{
+                    realtimeInput: {{
+                      audio: {{ mimeType: 'audio/pcm;rate=16000', data: preChunks[pi] }}
+                    }}
+                  }}));
+                }} catch (e) {{}}
               }}
-            }}));
-          }} catch (e) {{}}
+            }} else {{
+              preRollRingBuffer.length = 0;
+            }}
+            noiseGateOpenUntilTs = nowPerf + NOISE_GATE_HANGOVER_MS;
+            const b64 = arrayBufferToBase64(ev.data.pcm);
+            try {{
+              ws.send(JSON.stringify({{
+                realtimeInput: {{
+                  audio: {{ mimeType: 'audio/pcm;rate=16000', data: b64 }}
+                }}
+              }}));
+            }} catch (e) {{}}
+          }} else if (nowPerf <= noiseGateOpenUntilTs) {{
+            // 800ms Hangover Tail: keep streaming real PCM for final syllables/breaths
+            const b64Tail = arrayBufferToBase64(ev.data.pcm);
+            try {{
+              ws.send(JSON.stringify({{
+                realtimeInput: {{
+                  audio: {{ mimeType: 'audio/pcm;rate=16000', data: b64Tail }}
+                }}
+              }}));
+            }} catch (e) {{}}
+          }} else if (!isAiSpeaking) {{
+            // Buffer silent chunk into 320ms Pre-Roll Ring Buffer, while sending clean Zero PCM to server
+            const b64Raw = arrayBufferToBase64(ev.data.pcm);
+            preRollRingBuffer.push(b64Raw);
+            while (preRollRingBuffer.length > PRE_ROLL_CHUNKS) {{
+              preRollRingBuffer.shift();
+            }}
+            try {{
+              ws.send(JSON.stringify({{
+                realtimeInput: {{
+                  audio: {{ mimeType: 'audio/pcm;rate=16000', data: SILENCE_PCM_100MS_B64 }}
+                }}
+              }}));
+            }} catch (e) {{}}
+          }}
         }};
 
         return true;
@@ -2146,32 +2341,40 @@ def get_gemini_live_html() -> str:
       }}
 
       function buildLiveSetupMessage(fullModel, selectedVoice, activeSystemInstruction, useHandle) {{
-        const setupObj = {{
-          model: fullModel,
-          generationConfig: {{
-            responseModalities: ['AUDIO'],
-            speechConfig: {{
-              voiceConfig: {{
-                prebuiltVoiceConfig: {{
-                  voiceName: selectedVoice
-                }}
+        const genCfg = {{
+          responseModalities: ['AUDIO'],
+          speechConfig: {{
+            voiceConfig: {{
+              prebuiltVoiceConfig: {{
+                voiceName: selectedVoice
               }}
             }}
-          }},
-          realtimeInputConfig: {{
-            automaticActivityDetection: {{
-              disabled: false,
-              startOfSpeechSensitivity: 'START_SENSITIVITY_HIGH',
-              endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH',
-              prefixPaddingMs: 100,
-              silenceDurationMs: 450
-            }},
-            activityHandling: 'START_OF_ACTIVITY_INTERRUPTS'
-          }},
+          }}
+        }};
+        if (setupSchemaFlags.temperature) {{
+          genCfg.temperature = 0.45;
+        }}
+        const setupObj = {{
+          model: fullModel,
+          generationConfig: genCfg,
           systemInstruction: {{
             parts: [{{ text: activeSystemInstruction }}]
           }}
         }};
+        if (setupSchemaFlags.vadConfig) {{
+          setupObj.realtimeInputConfig = {{
+            automaticActivityDetection: {{
+              disabled: false,
+              prefixPaddingMs: 300,
+              silenceDurationMs: 1000
+            }},
+            activityHandling: 'START_OF_ACTIVITY_INTERRUPTS'
+          }};
+        }}
+        if (setupSchemaFlags.transcriptions) {{
+          setupObj.inputAudioTranscription = {{}};
+          setupObj.outputAudioTranscription = {{}};
+        }}
         if (enableSessionResumption) {{
           setupObj.sessionResumption = (useHandle && sessionResumptionHandle)
             ? {{ handle: sessionResumptionHandle }}
@@ -2187,6 +2390,17 @@ def get_gemini_live_html() -> str:
           }};
         }}
         return JSON.stringify({{ setup: setupObj }});
+      }}
+
+      function updateSubtitleDisplay(role, txt) {{
+        const clean = String(txt || '').replace(/\\s+/g, ' ').trim();
+        if (!clean) return;
+        const tail = clean.length > 160 ? ('...' + clean.slice(-157)) : clean;
+        if (role === 'user' && subUserEl) {{
+          subUserEl.textContent = '🎤 អ្នក៖ ' + tail;
+        }} else if (role === 'ai' && subAiEl) {{
+          subAiEl.textContent = '🤖 AI៖ ' + tail;
+        }}
       }}
 
       function handleLiveServerMessage(msg, chosenModel, isSoft) {{
@@ -2209,6 +2423,18 @@ def get_gemini_live_html() -> str:
         const sc = msg.serverContent;
         if (!sc) return;
 
+        // Capture Input & Output Audio Transcriptions for Live Subtitles & 6-turn Rolling Memory
+        const inTr = sc.inputTranscription || msg.inputTranscription;
+        if (inTr && inTr.text) {{
+          curTurnUserText = (curTurnUserText + ' ' + inTr.text).trim();
+          updateSubtitleDisplay('user', curTurnUserText);
+        }}
+        const outTr = sc.outputTranscription || msg.outputTranscription;
+        if (outTr && outTr.text) {{
+          curTurnAiText = (curTurnAiText + ' ' + outTr.text).trim();
+          updateSubtitleDisplay('ai', curTurnAiText);
+        }}
+
         // Instant Server Barge-in -> Clear 24kHz Ring Buffer in <10ms
         if (sc.interrupted === true) {{
           stopAiPlayback();
@@ -2222,11 +2448,25 @@ def get_gemini_live_html() -> str:
               if (!mt || mt.startsWith('audio/pcm') || mt.startsWith('audio/')) {{
                 enqueuePcm24k(part.inlineData.data);
               }}
+            }} else if (part.text && !outTr) {{
+              curTurnAiText = (curTurnAiText + part.text).trim();
+              updateSubtitleDisplay('ai', curTurnAiText);
             }}
           }}
         }}
 
         if (sc.turnComplete === true) {{
+          if (curTurnUserText || curTurnAiText) {{
+            conversationTurns.push({{
+              user: curTurnUserText.slice(-180),
+              ai: curTurnAiText.slice(-220)
+            }});
+            while (conversationTurns.length > 6) {{
+              conversationTurns.shift();
+            }}
+            curTurnUserText = '';
+            curTurnAiText = '';
+          }}
           if (playbackWorklet) {{
             playbackWorklet.port.postMessage({{ type: 'turnComplete' }});
           }}
@@ -2433,7 +2673,7 @@ def get_gemini_live_html() -> str:
         const fullModel = chosenModel.startsWith('models/') ? chosenModel : ('models/' + chosenModel);
         const selectedVoice = voiceSelect.value || 'Aoede';
         const selectedPersona = (personaSelect && personaSelect.value) ? personaSelect.value : 'auto';
-        const activeSystemInstruction = buildSystemInstruction(selectedPersona, selectedVoice);
+        const activeSystemInstruction = buildSystemInstruction(selectedPersona, selectedVoice, !!forceFreshHandle);
 
         let bgWs = null;
         try {{
@@ -2536,6 +2776,24 @@ def get_gemini_live_html() -> str:
 
         // Fast 1007 setup-field step-down BEFORE counting against 8 attempts
         if (!wasReady && code === 1007) {{
+          if (setupSchemaFlags.vadConfig) {{
+            setupSchemaFlags.vadConfig = false;
+            pushLiveDiag('1007 -> retry without realtimeInputConfig');
+            reconnectTimer = setTimeout(function() {{ connectLiveSession({{ soft: true }}); }}, 180);
+            return;
+          }}
+          if (setupSchemaFlags.transcriptions) {{
+            setupSchemaFlags.transcriptions = false;
+            pushLiveDiag('1007 -> retry without audioTranscription');
+            reconnectTimer = setTimeout(function() {{ connectLiveSession({{ soft: true }}); }}, 180);
+            return;
+          }}
+          if (setupSchemaFlags.temperature) {{
+            setupSchemaFlags.temperature = false;
+            pushLiveDiag('1007 -> retry without generationConfig.temperature');
+            reconnectTimer = setTimeout(function() {{ connectLiveSession({{ soft: true }}); }}, 180);
+            return;
+          }}
           if (compressionMode === 'target') {{
             compressionMode = 'bare';
             pushLiveDiag('1007 -> retry compression bare slidingWindow');
@@ -2596,6 +2854,7 @@ def get_gemini_live_html() -> str:
           consecutiveModelErrors = 0;
           compressionMode = 'target';
           enableSessionResumption = true;
+          setupSchemaFlags = {{ temperature: true, transcriptions: true, vadConfig: true }};
           sessionResumptionHandle = null;
           updateModelBadge(modelsList[modelIdx]);
           pushLiveDiag('Escalation -> switched Live model to ' + modelsList[modelIdx]);
@@ -2691,7 +2950,7 @@ def get_gemini_live_html() -> str:
         const fullModel = chosenModel.startsWith('models/') ? chosenModel : ('models/' + chosenModel);
         const selectedVoice = voiceSelect.value || 'Aoede';
         const selectedPersona = (personaSelect && personaSelect.value) ? personaSelect.value : 'auto';
-        const activeSystemInstruction = buildSystemInstruction(selectedPersona, selectedVoice);
+        const activeSystemInstruction = buildSystemInstruction(selectedPersona, selectedVoice, !sessionResumptionHandle);
         updateModelBadge(chosenModel);
 
         if (ws) {{
