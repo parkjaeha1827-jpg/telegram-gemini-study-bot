@@ -1865,15 +1865,20 @@ def dispatch_khmer_command(
     reply_to_msg: Optional[Dict[str, Any]] = None,
     from_force_reply: bool = False,
     update_id: Optional[int] = None,
+    extra_args: Optional[str] = None,
 ) -> None:
     """
     Main entry point for `/khmer`, `/kh`, `/omnan`, `/reading`:
     - Stateless ForceReply & 1-step photo caption workflow
     - Webhook retry dedup guard `(chat_id, message_id)` / `update_id`
     - Continuous `TypingIndicator` until Word + PDF are sent
-    - Status message edited cleanly with elapsed seconds (`✅ រួចរាល់! ... វិនាទី`).
+    - Status message edited cleanly with elapsed seconds (`✅ រួចរាល់! ... វិនាទី`) or clear error.
     """
-    hint = raw_text.strip() if from_force_reply else extract_khmer_command_args(raw_text)
+    hint = (
+        extra_args.strip()
+        if extra_args is not None
+        else (raw_text.strip() if from_force_reply else extract_khmer_command_args(raw_text))
+    )
     file_id = _extract_image_file_id(photo=photo, document=document, reply_to_msg=reply_to_msg)
 
     if not file_id and not hint:
@@ -1888,56 +1893,68 @@ def dispatch_khmer_command(
     set_khmer_session_active(chat_id, False)
 
     with TypingIndicator(chat_id=chat_id, session=_HTTP_SESSION, bot=bot, interval_sec=4.0):
-        image_bytes: Optional[bytes] = None
-        if file_id:
-            image_bytes = bot.get_file_bytes(file_id)
-            if not image_bytes:
-                bot.send_message(
-                    chat_id,
-                    "❌ មិនអាចទាញយករូបភាពមេរៀនអំណានបានទេ។ សូមព្យាយាមផ្ញើរូបភាពម្ដងទៀតដោយដាក់ Caption <code>/khmer</code>។",
-                    reply_to_message_id=message_id,
-                    parse_mode="HTML",
-                )
-                return
+        status_msg_id: Optional[int] = None
+        try:
+            image_bytes: Optional[bytes] = None
+            if file_id:
+                image_bytes = bot.get_file_bytes(file_id)
+                if not image_bytes:
+                    bot.send_message(
+                        chat_id,
+                        "❌ មិនអាចទាញយករូបភាពមេរៀនអំណានបានទេ។ សូមព្យាយាមផ្ញើរូបភាពម្ដងទៀតដោយដាក់ Caption <code>/khmer</code>។",
+                        reply_to_message_id=message_id,
+                        parse_mode="HTML",
+                    )
+                    return
 
-        status_msg_id = _tg_send_status_message(
-            bot,
-            chat_id,
-            "📖 កំពុងវិភាគអត្ថបទអំណានភាសាខ្មែរ និងរៀបចំកិច្ចតែងការបង្រៀនតាមបែបរិះរក ១០០% (.docx + .pdf) សូមរង់ចាំបន្តិច...",
-            reply_to_message_id=message_id,
-        )
-
-        prefs = get_user_science_prefs(chat_id)
-        lesson_data, model_or_err = analyze_khmer_reading_with_gemini(
-            image_bytes=image_bytes,
-            hint_text=hint,
-            user_prefs=prefs,
-        )
-        if not lesson_data:
-            err_txt = f"⚠️ មិនអាចវិភាគមេរៀនអំណានបានទេនៅពេលនេះ ({model_or_err})។ សូមផ្ញើរូបភាពច្បាស់ជាងមុន ឬព្យាយាមម្ដងទៀត!"
-            if status_msg_id:
-                _tg_edit_status_message(bot, chat_id, status_msg_id, err_txt)
-            else:
-                bot.send_message(chat_id, err_txt, reply_to_message_id=message_id)
-            return
-
-        ok_sent = _send_khmer_lesson_files(
-            bot=bot,
-            chat_id=chat_id,
-            message_id=message_id,
-            lesson_data=lesson_data,
-            textbook_image_bytes=image_bytes,
-            model_used=model_or_err,
-            is_blank=False,
-        )
-        elapsed_s = time.monotonic() - t_start
-        if ok_sent and status_msg_id:
-            _tg_edit_status_message(
+            status_msg_id = _tg_send_status_message(
                 bot,
                 chat_id,
-                status_msg_id,
-                f"✅ រួចរាល់! បានបង្កើតកិច្ចតែងការបង្រៀនភាសាខ្មែរ (អំណាន Word + PDF) ជោគជ័យ (ប្រើពេល {elapsed_s:.1f} វិនាទី)",
+                "📖 កំពុងវិភាគអត្ថបទអំណានភាសាខ្មែរ និងរៀបចំកិច្ចតែងការបង្រៀនតាមបែបរិះរក ១០០% (.docx + .pdf) សូមរង់ចាំបន្តិច...",
+                reply_to_message_id=message_id,
             )
+
+            prefs = get_user_science_prefs(chat_id)
+            lesson_data, model_or_err = analyze_khmer_reading_with_gemini(
+                image_bytes=image_bytes,
+                hint_text=hint,
+                user_prefs=prefs,
+            )
+            if not lesson_data:
+                err_txt = f"⚠️ មិនអាចវិភាគមេរៀនអំណានបានទេនៅពេលនេះ ({model_or_err})។ សូមផ្ញើរូបភាពច្បាស់ជាងមុន ឬព្យាយាមម្ដងទៀត!"
+                if status_msg_id:
+                    _tg_edit_status_message(bot, chat_id, status_msg_id, err_txt)
+                else:
+                    bot.send_message(chat_id, err_txt, reply_to_message_id=message_id)
+                return
+
+            ok_sent = _send_khmer_lesson_files(
+                bot=bot,
+                chat_id=chat_id,
+                message_id=message_id,
+                lesson_data=lesson_data,
+                textbook_image_bytes=image_bytes,
+                model_used=model_or_err,
+                is_blank=False,
+            )
+            elapsed_s = time.monotonic() - t_start
+            if ok_sent and status_msg_id:
+                _tg_edit_status_message(
+                    bot,
+                    chat_id,
+                    status_msg_id,
+                    f"✅ រួចរាល់! បានបង្កើតកិច្ចតែងការបង្រៀនភាសាខ្មែរ (អំណាន Word + PDF) ជោគជ័យ (ប្រើពេល {elapsed_s:.1f} វិនាទី)",
+                )
+        except Exception as exc:
+            err_msg = f"⚠️ មានបញ្ហាក្នុងការបង្កើតកិច្ចតែងការអំណាន ({type(exc).__name__}: {str(exc)[:180]})"
+            print(f"[KhmerReading Dispatch Error] {err_msg}")
+            if status_msg_id:
+                _tg_edit_status_message(bot, chat_id, status_msg_id, err_msg)
+            else:
+                try:
+                    bot.send_message(chat_id, err_msg, reply_to_message_id=message_id)
+                except Exception:
+                    pass
 
 
 def handle_khmer_callback(
