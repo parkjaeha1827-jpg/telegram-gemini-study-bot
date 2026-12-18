@@ -94,7 +94,7 @@ BOT_CAPABILITIES = [
         "category": "ai",
         "command": "/essay",
         "aliases": ["/somner", "/teng", "/taeng"],
-        "short_desc": "បង្កើត & ដកស្រង់សំណេរតែងសេចក្ដីខ្មែរ (ថ្នាក់ទី១០–១២ Word .docx + PDF .pdf)",
+        "short_desc": "តែងសេចក្ដីខ្មែរ ថ្នាក់ទី១០–១២ (.docx/.pdf)",
         "usage": (
             "វាយ /essay <ប្រធានបទ...> ឬ /essay ថ្នាក់ទី១២ បែបពិភាក្សា <ប្រធាន> "
             "ឬផ្ញើរូបភាពប្រធានបទជាមួយ Caption /essay"

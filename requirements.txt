@@ -13,3 +13,4 @@ uharfbuzz>=0.39.0
 pypdf>=4.0.0
 gTTS>=2.5.0
 PySocks
+python-pptx>=1.0.0

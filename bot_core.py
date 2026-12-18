@@ -168,6 +168,7 @@ _SPECIAL_ALBUM_COMMANDS = frozenset({
     "/math", "/mt", "/konit",
     "/meeting", "/meet", "/minute", "/knh",
     "/essay", "/somner", "/teng", "/taeng",
+    "/ppt", "/slide", "/slides", "/pptx",
     "/lesson", "/ktk",
     "/restore", "/stitch",
 })
@@ -3909,6 +3910,32 @@ class TelegramBot:
                     pass
             return True
 
+        if first_token in {"/ppt", "/slide", "/slides", "/pptx"}:
+            try:
+                import ppt_slide_engine as _ppt_mod
+                _ppt_mod.dispatch_ppt_command(
+                    self,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    raw_text=caption,
+                    photo=photo,
+                    document=img_doc,
+                    reply_to_msg=reply_to_msg,
+                    update_id=update_id,
+                    extra_args=extra_args,
+                )
+            except Exception as e:
+                print(f"[PPTSlide Photo Caption Error] {e}")
+                try:
+                    self.send_message(
+                        chat_id,
+                        f"⚠️ មុខងារបង្កើតស្លាយ PowerPoint មានបញ្ហា៖ {type(e).__name__}: {str(e)[:180]}",
+                        reply_to_message_id=message_id,
+                    )
+                except Exception:
+                    pass
+            return True
+
         if first_token in {"/essay", "/somner", "/teng", "/taeng"}:
             try:
                 import khmer_essay_engine as _essay_mod
@@ -4109,6 +4136,35 @@ class TelegramBot:
                     pass
                 return True
 
+            try:
+                import ppt_slide_engine as _ppt_mod
+                if _ppt_mod.is_ppt_force_reply(reply_to_msg):
+                    if mg:
+                        claim_media_group(chat_id, mg, cmd="/ppt_reply", msg_date=msg_date)
+                    _ppt_mod.dispatch_ppt_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=caption,
+                        photo=photo,
+                        document=img_doc,
+                        reply_to_msg=reply_to_msg,
+                        from_force_reply=True,
+                        update_id=update_id,
+                    )
+                    return True
+            except Exception as e:
+                print(f"[PPTSlide ForceReply Media Error] {e}")
+                try:
+                    self.send_message(
+                        chat_id,
+                        f"⚠️ មុខងារបង្កើតស្លាយ PowerPoint មានបញ្ហា៖ {type(e).__name__}: {str(e)[:180]}",
+                        reply_to_message_id=message_id,
+                    )
+                except Exception:
+                    pass
+                return True
+
         # Uncaptioned album photo (`media_group_id` set, `caption == ""`):
         # Check Claim Guard immediately, and wait 0.35s (<= 0.4s) once if not found (in case Photo #2 arrived first).
         if mg and not caption:
@@ -4187,6 +4243,28 @@ class TelegramBot:
             if lower_cmd.startswith("/carestatus"):
                 self._handle_carestatus_command(chat_id, message_id)
                 return
+            if lower_cmd in ("/ppt", "/slide", "/slides", "/pptx") or lower_cmd.startswith(("/ppt@", "/slide@", "/slides@", "/pptx@")):
+                try:
+                    import ppt_slide_engine as _ppt_mod
+                    _ppt_mod.dispatch_ppt_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=text,
+                        photo=photo,
+                        document=document,
+                        reply_to_msg=reply_to_msg,
+                        update_id=update_id,
+                    )
+                    return
+                except Exception as e:
+                    print(f"[PPTSlide Command Error] {e}")
+                    self.send_message(
+                        chat_id,
+                        f"⚠️ មុខងារបង្កើតស្លាយ PowerPoint កំពុងរវល់បណ្ដោះអាសន្ន៖ {type(e).__name__}: {str(e)[:160]}",
+                        reply_to_message_id=message_id,
+                    )
+                    return
             if lower_cmd in ("/essay", "/somner", "/teng", "/taeng") or lower_cmd.startswith(("/essay@", "/somner@", "/teng@", "/taeng@")):
                 try:
                     import khmer_essay_engine as _essay_mod
@@ -4689,6 +4767,21 @@ class TelegramBot:
                         update_id=update_id,
                     )
                     return
+                import ppt_slide_engine as _ppt_mod
+                if _ppt_mod.is_ppt_session_active(chat_id):
+                    mg_sess = str(message.get("media_group_id") or "").strip()
+                    if mg_sess:
+                        claim_media_group(chat_id, mg_sess, cmd="/ppt_session", msg_date=message.get("date"))
+                    _ppt_mod.dispatch_ppt_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=caption,
+                        document=document,
+                        from_force_reply=True,
+                        update_id=update_id,
+                    )
+                    return
             except Exception as e:
                 print(f"[LessonEngine Session Document Error] {e}")
 
@@ -5047,6 +5140,21 @@ class TelegramBot:
                             update_id=update_id,
                         )
                         return
+                    import ppt_slide_engine as _ppt_mod
+                    if _ppt_mod.is_ppt_session_active(chat_id):
+                        mg_sess = str(message.get("media_group_id") or "").strip()
+                        if mg_sess:
+                            claim_media_group(chat_id, mg_sess, cmd="/ppt_session", msg_date=message.get("date"))
+                        _ppt_mod.dispatch_ppt_command(
+                            self,
+                            chat_id=chat_id,
+                            message_id=message_id,
+                            raw_text=caption,
+                            photo=photo,
+                            from_force_reply=True,
+                            update_id=update_id,
+                        )
+                        return
                 except Exception as e:
                     print(f"[LessonEngine Session Photo Error] {e}")
                     return
@@ -5271,6 +5379,23 @@ class TelegramBot:
                     return
             except Exception as e:
                 print(f"[KhmerEssay ForceReply Text Error] {e}")
+
+            # 2g. ForceReply / Active Session text topic for PowerPoint Slides (/ppt)
+            try:
+                import ppt_slide_engine as _ppt_mod
+                if (reply_to_msg and _ppt_mod.is_ppt_force_reply(reply_to_msg)) or _ppt_mod.is_ppt_session_active(chat_id):
+                    _ppt_mod.dispatch_ppt_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=text,
+                        reply_to_msg=reply_to_msg,
+                        from_force_reply=True,
+                        update_id=update_id,
+                    )
+                    return
+            except Exception as e:
+                print(f"[PPTSlide ForceReply Text Error] {e}")
 
             # 3. Natural Intent: Save Home Address ("ខ្ញុំរស់នៅភូមិ... ឃុំ... ស្រុក... ខេត្ត...", "ផ្ទះខ្ញុំនៅ...")
             if "parse_home_address_intent" in globals() or _FAST_ADDR_HINT_RE.search(text):

@@ -841,15 +841,15 @@ def build_capability_registry(
 # HTML Formatting & Safe Truncation (< 3800 chars, valid Telegram HTML)
 # ---------------------------------------------------------------------------
 
-def _fmt_cmd_badge(cap: Dict[str, Any]) -> str:
+def _fmt_cmd_badge(cap: Dict[str, Any], max_aliases: int = 3) -> str:
     cmd = cap["command"]
     all_aliases = list(cap.get("aliases") or [])
     setup_cmd = cap.get("setup_cmd") or ""
     if cmd.startswith("/"):
         slash_aliases = [a for a in all_aliases if str(a).startswith("/")]
         main_part = f"<code>{html.escape(cmd)}</code>"
-        if slash_aliases:
-            al_str = ", ".join(f"<code>{html.escape(a)}</code>" for a in slash_aliases[:3])
+        if slash_aliases and max_aliases > 0:
+            al_str = ", ".join(f"<code>{html.escape(a)}</code>" for a in slash_aliases[:max_aliases])
             main_part += f" ({al_str})"
         if setup_cmd:
             main_part += f" + <code>{html.escape(setup_cmd)}</code>"
@@ -928,6 +928,7 @@ def _compact_desc(text: str, limit: int = 58) -> str:
 def _format_overview_block(
     grouped: Dict[str, List[Dict[str, Any]]],
     compact_limit: int = 62,
+    max_non_lesson_aliases: int = 3,
 ) -> str:
     lines: List[str] = [
         "📖 <b>មជ្ឈមណ្ឌលជំនួយ និងសមត្ថភាពទាំងអស់របស់ Bot</b>",
@@ -957,8 +958,9 @@ def _format_overview_block(
             if ck == "system" and cap["command"] in ("/setaddress", "/carestatus", "/myid"):
                 continue
             is_dynamic = cap.get("source") != "base"
-            desc = cap["short_desc"] if is_dynamic else _compact_desc(cap["short_desc"], compact_limit)
-            lines.append(f"• {_fmt_cmd_badge(cap)} — {html.escape(desc)}")
+            desc = _compact_desc(cap["short_desc"], compact_limit) if (not is_dynamic or compact_limit < 90) else cap["short_desc"]
+            ma = 3 if cap["command"] in ("/restore", "/read", "/voices") else max_non_lesson_aliases
+            lines.append(f"• {_fmt_cmd_badge(cap, max_aliases=ma)} — {html.escape(desc)}")
 
     if grouped["other"]:
         lines.append("")
@@ -994,8 +996,8 @@ def build_help_message(
 
     if cat_key in ("home", "", "overview", "menu"):
         rendered = ""
-        for lim in (200, 90, 64, 36):
-            rendered = _format_overview_block(grouped, compact_limit=lim)
+        for lim, max_al in ((200, 3), (90, 3), (64, 3), (64, 1), (64, 0), (52, 0), (36, 0)):
+            rendered = _format_overview_block(grouped, compact_limit=lim, max_non_lesson_aliases=max_al)
             if len(rendered) <= MAX_HELP_TEXT_CHARS:
                 break
         return ensure_safe_html_length(rendered, max_len=MAX_HELP_TEXT_CHARS)
