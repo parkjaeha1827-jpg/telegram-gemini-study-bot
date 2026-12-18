@@ -165,6 +165,7 @@ _SPECIAL_ALBUM_COMMANDS = frozenset({
     "/khmer", "/kh", "/omnan", "/reading",
     "/science", "/sci", "/ktk_sci",
     "/social", "/soc", "/sangkom",
+    "/math", "/mt", "/konit",
     "/lesson", "/ktk",
     "/restore", "/stitch",
 })
@@ -3481,6 +3482,22 @@ class TelegramBot:
                 self.answer_callback_query(cq_id, text="⚠️ មានបញ្ហាបណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត")
                 return
 
+        if data.startswith("math:"):
+            try:
+                import math_lesson_engine as _mt_mod
+                if _mt_mod.handle_math_callback(
+                    self,
+                    cq_id=cq_id,
+                    data=data,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                ):
+                    return
+            except Exception as e:
+                print(f"[MathLesson Callback Error] {e}")
+                self.answer_callback_query(cq_id, text="⚠️ មានបញ្ហាបណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត")
+                return
+
         if data.startswith("restore:"):
             try:
                 import torn_paper_reconstructor as _tpr_mod
@@ -3790,6 +3807,32 @@ class TelegramBot:
                     pass
             return True
 
+        if first_token in {"/math", "/mt", "/konit"}:
+            try:
+                import math_lesson_engine as _mt_mod
+                _mt_mod.dispatch_math_command(
+                    self,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    raw_text=caption,
+                    photo=photo,
+                    document=img_doc,
+                    reply_to_msg=reply_to_msg,
+                    update_id=update_id,
+                    extra_args=extra_args,
+                )
+            except Exception as e:
+                print(f"[MathLesson Photo Caption Error] {e}")
+                try:
+                    self.send_message(
+                        chat_id,
+                        f"⚠️ មុខងារបង្កើតកិច្ចតែងការគណិតវិទ្យាមានបញ្ហា៖ {type(e).__name__}: {str(e)[:180]}",
+                        reply_to_message_id=message_id,
+                    )
+                except Exception:
+                    pass
+            return True
+
         if reply_to_msg:
             try:
                 import khmer_reading_engine as _kh_mod
@@ -3871,6 +3914,35 @@ class TelegramBot:
                     self.send_message(
                         chat_id,
                         f"⚠️ មុខងារបង្កើតកិច្ចតែងការសិក្សាសង្គមមានបញ្ហា៖ {type(e).__name__}: {str(e)[:180]}",
+                        reply_to_message_id=message_id,
+                    )
+                except Exception:
+                    pass
+                return True
+
+            try:
+                import math_lesson_engine as _mt_mod
+                if _mt_mod.is_math_force_reply(reply_to_msg):
+                    if mg:
+                        claim_media_group(chat_id, mg, cmd="/math_reply", msg_date=msg_date)
+                    _mt_mod.dispatch_math_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=caption,
+                        photo=photo,
+                        document=img_doc,
+                        reply_to_msg=reply_to_msg,
+                        from_force_reply=True,
+                        update_id=update_id,
+                    )
+                    return True
+            except Exception as e:
+                print(f"[MathLesson ForceReply Media Error] {e}")
+                try:
+                    self.send_message(
+                        chat_id,
+                        f"⚠️ មុខងារបង្កើតកិច្ចតែងការគណិតវិទ្យាមានបញ្ហា៖ {type(e).__name__}: {str(e)[:180]}",
                         reply_to_message_id=message_id,
                     )
                 except Exception:
@@ -4116,6 +4188,46 @@ class TelegramBot:
                         reply_to_message_id=message_id,
                     )
                     return
+            if lower_cmd == "/math_setup" or lower_cmd.startswith("/math_setup@"):
+                try:
+                    import math_lesson_engine as _mt_mod
+                    _mt_mod.dispatch_math_setup_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=text,
+                    )
+                    return
+                except Exception as e:
+                    print(f"[MathLesson Setup Error] {e}")
+                    self.send_message(
+                        chat_id,
+                        "⚠️ មុខងារកំណត់កិច្ចតែងការគណិតវិទ្យាមានបញ្ហាបណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត។",
+                        reply_to_message_id=message_id,
+                    )
+                    return
+            if lower_cmd in ("/math", "/mt", "/konit") or lower_cmd.startswith(("/math@", "/mt@", "/konit@")):
+                try:
+                    import math_lesson_engine as _mt_mod
+                    _mt_mod.dispatch_math_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=text,
+                        photo=photo,
+                        document=document,
+                        reply_to_msg=reply_to_msg,
+                        update_id=update_id,
+                    )
+                    return
+                except Exception as e:
+                    print(f"[MathLesson Command Error] {e}")
+                    self.send_message(
+                        chat_id,
+                        "⚠️ មុខងារបង្កើតកិច្ចតែងការគណិតវិទ្យាកំពុងរវល់បណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀតនៅបន្តិចទៀត។",
+                        reply_to_message_id=message_id,
+                    )
+                    return
             if lower_cmd in ("/restore", "/stitch") or lower_cmd.startswith(("/restore@", "/stitch@")):
                 try:
                     import torn_paper_reconstructor as _tpr_mod
@@ -4308,6 +4420,21 @@ class TelegramBot:
                     if mg_sess:
                         claim_media_group(chat_id, mg_sess, cmd="/social_session", msg_date=message.get("date"))
                     _soc_mod.dispatch_social_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=caption,
+                        document=document,
+                        from_force_reply=True,
+                        update_id=update_id,
+                    )
+                    return
+                import math_lesson_engine as _mt_mod
+                if _mt_mod.is_math_session_active(chat_id):
+                    mg_sess = str(message.get("media_group_id") or "").strip()
+                    if mg_sess:
+                        claim_media_group(chat_id, mg_sess, cmd="/math_session", msg_date=message.get("date"))
+                    _mt_mod.dispatch_math_command(
                         self,
                         chat_id=chat_id,
                         message_id=message_id,
@@ -4630,6 +4757,21 @@ class TelegramBot:
                             update_id=update_id,
                         )
                         return
+                    import math_lesson_engine as _mt_mod
+                    if _mt_mod.is_math_session_active(chat_id):
+                        mg_sess = str(message.get("media_group_id") or "").strip()
+                        if mg_sess:
+                            claim_media_group(chat_id, mg_sess, cmd="/math_session", msg_date=message.get("date"))
+                        _mt_mod.dispatch_math_command(
+                            self,
+                            chat_id=chat_id,
+                            message_id=message_id,
+                            raw_text=caption,
+                            photo=photo,
+                            from_force_reply=True,
+                            update_id=update_id,
+                        )
+                        return
                 except Exception as e:
                     print(f"[LessonEngine Session Photo Error] {e}")
                     return
@@ -4802,6 +4944,24 @@ class TelegramBot:
                         return
                 except Exception as e:
                     print(f"[SocialStudies ForceReply Text Error] {e}")
+
+            # 2d. Stateless ForceReply text topic for Math Lesson Plan (/math)
+            if reply_to_msg:
+                try:
+                    import math_lesson_engine as _mt_mod
+                    if _mt_mod.is_math_force_reply(reply_to_msg):
+                        _mt_mod.dispatch_math_command(
+                            self,
+                            chat_id=chat_id,
+                            message_id=message_id,
+                            raw_text=text,
+                            reply_to_msg=reply_to_msg,
+                            from_force_reply=True,
+                            update_id=update_id,
+                        )
+                        return
+                except Exception as e:
+                    print(f"[MathLesson ForceReply Text Error] {e}")
 
             # 3. Natural Intent: Save Home Address ("ខ្ញុំរស់នៅភូមិ... ឃុំ... ស្រុក... ខេត្ត...", "ផ្ទះខ្ញុំនៅ...")
             if "parse_home_address_intent" in globals() or _FAST_ADDR_HINT_RE.search(text):
