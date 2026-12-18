@@ -3240,6 +3240,22 @@ class TelegramBot:
         message_id: Any,
     ) -> None:
 
+        if data.startswith("khmer:"):
+            try:
+                import khmer_reading_engine as _kh_mod
+                if _kh_mod.handle_khmer_callback(
+                    self,
+                    cq_id=cq_id,
+                    data=data,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                ):
+                    return
+            except Exception as e:
+                print(f"[KhmerReading Callback Error] {e}")
+                self.answer_callback_query(cq_id, text="⚠️ មានបញ្ហាបណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត")
+                return
+
         if data.startswith("science:"):
             try:
                 import science_lesson_engine as _sci_mod
@@ -3554,6 +3570,46 @@ class TelegramBot:
                         reply_to_message_id=message_id,
                     )
                     return
+            if lower_cmd == "/khmer_setup" or lower_cmd.startswith("/khmer_setup@"):
+                try:
+                    import khmer_reading_engine as _kh_mod
+                    _kh_mod.dispatch_khmer_setup_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=text,
+                    )
+                    return
+                except Exception as e:
+                    print(f"[KhmerReading Setup Error] {e}")
+                    self.send_message(
+                        chat_id,
+                        "⚠️ មុខងារកំណត់កិច្ចតែងការអំណានមានបញ្ហាបណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត។",
+                        reply_to_message_id=message_id,
+                    )
+                    return
+            if lower_cmd in ("/khmer", "/kh", "/omnan", "/reading") or lower_cmd.startswith(("/khmer@", "/kh@", "/omnan@", "/reading@")):
+                try:
+                    import khmer_reading_engine as _kh_mod
+                    _kh_mod.dispatch_khmer_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=text,
+                        photo=photo,
+                        document=document,
+                        reply_to_msg=reply_to_msg,
+                        update_id=update.get("update_id"),
+                    )
+                    return
+                except Exception as e:
+                    print(f"[KhmerReading Command Error] {e}")
+                    self.send_message(
+                        chat_id,
+                        "⚠️ មុខងារបង្កើតកិច្ចតែងការអំណានកំពុងរវល់បណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀតនៅបន្តិចទៀត។",
+                        reply_to_message_id=message_id,
+                    )
+                    return
             if lower_cmd == "/science_setup" or lower_cmd.startswith("/science_setup@"):
                 try:
                     import science_lesson_engine as _sci_mod
@@ -3732,10 +3788,21 @@ class TelegramBot:
         ):
             return
 
-        # Handle Science Lesson Plan Image Document (/science caption, ForceReply, or active /science session)
+        # Handle Khmer Reading / Science Lesson Plan Image Document (explicit ForceReply / caption / active session)
         if document and str(document.get("mime_type") or "").startswith("image/"):
             try:
+                import khmer_reading_engine as _kh_mod
                 import science_lesson_engine as _sci_mod
+                if caption and _kh_mod.is_khmer_command(caption):
+                    _kh_mod.dispatch_khmer_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=caption,
+                        document=document,
+                        update_id=update.get("update_id"),
+                    )
+                    return
                 if caption and _sci_mod.is_science_command(caption):
                     _sci_mod.dispatch_science_command(
                         self,
@@ -3745,7 +3812,39 @@ class TelegramBot:
                         document=document,
                     )
                     return
-                if _sci_mod.is_science_force_reply(reply_to_msg) or (not caption and _sci_mod.is_science_session_active(chat_id)):
+                if _kh_mod.is_khmer_force_reply(reply_to_msg):
+                    _kh_mod.dispatch_khmer_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=caption,
+                        document=document,
+                        from_force_reply=True,
+                        update_id=update.get("update_id"),
+                    )
+                    return
+                if _sci_mod.is_science_force_reply(reply_to_msg):
+                    _sci_mod.dispatch_science_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=caption,
+                        document=document,
+                        from_force_reply=True,
+                    )
+                    return
+                if not caption and _kh_mod.is_khmer_session_active(chat_id):
+                    _kh_mod.dispatch_khmer_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=caption,
+                        document=document,
+                        from_force_reply=True,
+                        update_id=update.get("update_id"),
+                    )
+                    return
+                if not caption and _sci_mod.is_science_session_active(chat_id):
                     _sci_mod.dispatch_science_command(
                         self,
                         chat_id=chat_id,
@@ -3756,7 +3855,7 @@ class TelegramBot:
                     )
                     return
             except Exception as e:
-                print(f"[ScienceLesson Document Error] {e}")
+                print(f"[LessonEngine Document Error] {e}")
 
         # Handle Torn Paper Image Document (instant caption or active /restore session)
         if document and str(document.get("mime_type") or "").startswith("image/"):
@@ -3953,6 +4052,23 @@ class TelegramBot:
             best_photo = photo[-1]
             file_id = best_photo.get("file_id")
 
+            # Khmer Reading Lesson Plan Mode 1 (Instant 1-step photo caption `/khmer`, `/kh`, `/omnan`, `/reading`)
+            if caption:
+                try:
+                    import khmer_reading_engine as _kh_mod
+                    if _kh_mod.is_khmer_command(caption):
+                        _kh_mod.dispatch_khmer_command(
+                            self,
+                            chat_id=chat_id,
+                            message_id=message_id,
+                            raw_text=caption,
+                            photo=photo,
+                            update_id=update.get("update_id"),
+                        )
+                        return
+                except Exception as e:
+                    print(f"[KhmerReading Photo Caption Error] {e}")
+
             # Science Lesson Plan Mode 1 (Instant 1-step photo caption `/science`, `/sci`, `/ktk_sci`)
             if caption:
                 try:
@@ -4034,10 +4150,43 @@ class TelegramBot:
                 self._handle_ai_video_generation(chat_id, message_id, caption_video_prompt, image_bytes=image_bytes)
                 return
 
-            # Science Lesson Plan Mode 2 (ForceReply photo reply or explicit active `/science` session)
+            # Mode 2 (ForceReply photo reply BEFORE active session fallback so ForceReply targets never cross)
             try:
+                import khmer_reading_engine as _kh_mod
                 import science_lesson_engine as _sci_mod
-                if _sci_mod.is_science_force_reply(reply_to_msg) or (not caption and _sci_mod.is_science_session_active(chat_id)):
+                if _kh_mod.is_khmer_force_reply(reply_to_msg):
+                    _kh_mod.dispatch_khmer_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=caption,
+                        photo=photo,
+                        from_force_reply=True,
+                        update_id=update.get("update_id"),
+                    )
+                    return
+                if _sci_mod.is_science_force_reply(reply_to_msg):
+                    _sci_mod.dispatch_science_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=caption,
+                        photo=photo,
+                        from_force_reply=True,
+                    )
+                    return
+                if not caption and _kh_mod.is_khmer_session_active(chat_id):
+                    _kh_mod.dispatch_khmer_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=caption,
+                        photo=photo,
+                        from_force_reply=True,
+                        update_id=update.get("update_id"),
+                    )
+                    return
+                if not caption and _sci_mod.is_science_session_active(chat_id):
                     _sci_mod.dispatch_science_command(
                         self,
                         chat_id=chat_id,
@@ -4048,7 +4197,7 @@ class TelegramBot:
                     )
                     return
             except Exception as e:
-                print(f"[ScienceLesson Session Photo Error] {e}")
+                print(f"[LessonEngine Session Photo Error] {e}")
 
             # Mode 2 (Multi-Photo / Album Restore Session): collect up to 10 torn paper photos
             if not caption:
@@ -4159,6 +4308,24 @@ class TelegramBot:
                         ref_bytes = self.get_file_bytes(replied_photo[-1].get("file_id", ""))
                     self._handle_ai_video_generation(chat_id, message_id, vid_intent_prompt, image_bytes=ref_bytes)
                     return
+
+            # 2a. Stateless ForceReply text topic for Inquiry-Based Khmer Reading Lesson Plan (/khmer)
+            if reply_to_msg:
+                try:
+                    import khmer_reading_engine as _kh_mod
+                    if _kh_mod.is_khmer_force_reply(reply_to_msg):
+                        _kh_mod.dispatch_khmer_command(
+                            self,
+                            chat_id=chat_id,
+                            message_id=message_id,
+                            raw_text=text,
+                            reply_to_msg=reply_to_msg,
+                            from_force_reply=True,
+                            update_id=update.get("update_id"),
+                        )
+                        return
+                except Exception as e:
+                    print(f"[KhmerReading ForceReply Text Error] {e}")
 
             # 2b. Stateless ForceReply text topic for Inquiry-Based Science Lesson Plan (/science)
             if reply_to_msg:
