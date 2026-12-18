@@ -5,18 +5,22 @@ Generates official Cambodian Inquiry-Based Science lesson plans (កិច្ច
 តាមបែបរិះរក) for ALL grade levels (Grades 1–12) from a textbook page photo (or text topic),
 exporting BOTH Word (`.docx`) and Khmer-shaped PDF (`.pdf`) directly in Telegram.
 
-Architecture & Vercel Serverless Guarantees:
-- Path-safe imports & Khmer TTF font resolution (`assets/fonts/*.ttf`).
-- Uses `gemini_key_manager.py` + dynamic `ListModels` active Vision model discovery
-  (excludes retired 404 `gemini-2.5-flash` and zero-quota `omni` models; uses `thinkingBudget: 0`).
-- Strictly writes any temporary files only under `/tmp/` (or OS tempdir) and deletes them in `finally:`.
-- Stateless ForceReply support + 1-step photo caption (`/science`, `/sci`, `/ktk_sci`) so Vercel
-  cold starts never break user flow and normal photos sent to the bot remain 100% untouched.
+Performance & Quality Highlights:
+- Granular Row-by-Row 3-column table (>=20 compact rows with `keep_with_next` on headings and
+  `w:cantSplit` on individual activity rows) -> zero awkward white space gaps & crisp horizontal
+  alignment between Teacher, Content, and Student columns across Page 1 & Page 2.
+- MoEYS / Samdech Chuon Nath Khmer spelling prompt + `clean_khmer_text()` preventing orphan `។`
+  or standalone `-` lines + full Khmer Unicode filename preservation (`sanitize_khmer_filename`).
+- Continuous `TypingIndicator` (daemon thread pinging Telegram `sendChatAction("typing")` every 4s).
+- Optimal 900–1280px Telegram photo selection + shared HTTP Keep-Alive `requests.Session()` +
+  parallel `.docx` & `.pdf` rendering via `ThreadPoolExecutor(max_workers=2)` + `(chat_id, message_id)`
+  webhook retry dedup guard + `editMessageText` completion timer.
 """
 
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
 import json
@@ -41,12 +45,13 @@ except Exception:
 
 
 # ---------------------------------------------------------------------------
-# Constants & Markers
+# Constants, Shared HTTP Keep-Alive Session & Markers
 # ---------------------------------------------------------------------------
 
 SCIENCE_FORCE_REPLY_MARKER = "🔬 កិច្ចតែងការបង្រៀនវិទ្យាសាស្ត្រ (លំនាំរិះរក ១០០%)"
 SCIENCE_CALLBACK_PREFIX = "science:"
 SCIENCE_SESSION_TTL_SECONDS = 5 * 60
+SCIENCE_DEDUP_TTL_SECONDS = 5 * 60
 
 GEMINI_API_BASE_V1BETA = "https://generativelanguage.googleapis.com/v1beta"
 MODEL_DISCOVERY_CACHE_TTL_SEC = 6.0 * 3600.0
@@ -54,6 +59,7 @@ MODEL_DISCOVERY_TIMEOUT_SEC = 6.0
 MODEL_404_BLACKLIST_TTL_SEC = 30.0 * 60.0
 GEMINI_VISION_TIMEOUT_SEC = 20.0
 
+# High-accuracy Khmer spelling models strictly prioritized BEFORE flash-lite
 PREFERRED_VISION_MODELS: Tuple[str, ...] = (
     "gemini-3.7-flash",
     "gemini-3.6-flash",
@@ -76,11 +82,17 @@ _EXCLUDED_EXACT_MODELS: Set[str] = {
     "gemini-2.0-flash-lite",
 }
 
+_HTTP_SESSION = requests.Session()
+_HTTP_SESSION.headers.update({"Connection": "keep-alive"})
+
 _MODEL_LOCK = threading.Lock()
 _DISCOVERED_MODELS: List[str] = []
 _DISCOVERED_MODELS_TS: float = 0.0
 _MODEL_404_UNTIL: Dict[str, float] = {}
 _KEY_MODEL_429_UNTIL: Dict[Tuple[str, str], float] = {}
+
+_DEDUP_LOCK = threading.Lock()
+_DEDUP_MEM: Dict[str, float] = {}
 
 _KHMER_DIGITS_MAP = str.maketrans("0123456789", "០១២៣៤៥៦៧៨៩")
 _ARABIC_DIGITS_MAP = str.maketrans("០១២៣៤៥៦៧៨៩", "0123456789")
@@ -98,7 +110,66 @@ _THAI_CHAR_RE = re.compile(r"[\u0E00-\u0E7F]+")
 
 
 # ---------------------------------------------------------------------------
-# Path-Safe Khmer Font & Temp State Helpers
+# Continuous Telegram Typing Indicator Context Manager
+# ---------------------------------------------------------------------------
+
+class TypingIndicator:
+    """
+    Lightweight context manager that immediately fires `sendChatAction(typing)` and refreshes
+    every 4 seconds on a daemon thread using shared HTTP Keep-Alive session until exited.
+    """
+
+    def __init__(
+        self,
+        chat_id: int,
+        session: Optional[requests.Session] = None,
+        base_url: str = "",
+        bot: Optional[Any] = None,
+        interval_sec: float = 4.0,
+    ) -> None:
+        self.chat_id = chat_id
+        self.session = session or _HTTP_SESSION
+        self.base_url = (base_url or getattr(bot, "base_url", "") or "").rstrip("/")
+        self.bot = bot
+        self.interval_sec = max(1.0, float(interval_sec))
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def _pulse_once(self) -> None:
+        try:
+            if self.base_url:
+                self.session.post(
+                    f"{self.base_url}/sendChatAction",
+                    json={"chat_id": self.chat_id, "action": "typing"},
+                    timeout=5,
+                )
+            elif self.bot is not None and hasattr(self.bot, "send_chat_action"):
+                self.bot.send_chat_action(self.chat_id, "typing")
+        except Exception:
+            pass
+
+    def _run_loop(self) -> None:
+        while not self._stop_event.wait(self.interval_sec):
+            self._pulse_once()
+
+    def __enter__(self) -> "TypingIndicator":
+        self._pulse_once()
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            name=f"ScienceTyping-{self.chat_id}",
+            daemon=True,
+        )
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self._stop_event.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+
+
+# ---------------------------------------------------------------------------
+# Path-Safe Khmer Font, Dedup & Temp State Helpers
 # ---------------------------------------------------------------------------
 
 def _temp_state_dir() -> str:
@@ -113,6 +184,39 @@ def _prefs_file_path() -> str:
 
 def _sessions_file_path() -> str:
     return os.path.join(_temp_state_dir(), "science_lesson_sessions.json")
+
+
+def _dedup_file_path() -> str:
+    return os.path.join(_temp_state_dir(), "science_lesson_dedup.json")
+
+
+def _claim_science_message_once(chat_id: int, message_id: Optional[int]) -> bool:
+    """
+    Deduplicates webhook retries for the same `(chat_id, message_id)` so Telegram never shows
+    duplicate "កំពុងវិភាគ..." messages. Returns True if newly claimed, False if duplicate.
+    """
+    if not message_id:
+        return True
+    key = f"{chat_id}:{message_id}"
+    now = time.time()
+    with _DEDUP_LOCK:
+        # Prune expired in-memory keys
+        for k in [dk for dk, exp in list(_DEDUP_MEM.items()) if exp <= now]:
+            _DEDUP_MEM.pop(k, None)
+        if key in _DEDUP_MEM:
+            return False
+
+        disk_map = _load_json_file(_dedup_file_path())
+        disk_clean = {k: v for k, v in disk_map.items() if isinstance(v, (int, float)) and v > now}
+        if key in disk_clean:
+            _DEDUP_MEM[key] = float(disk_clean[key])
+            return False
+
+        exp = now + SCIENCE_DEDUP_TTL_SECONDS
+        _DEDUP_MEM[key] = exp
+        disk_clean[key] = exp
+        _save_json_file(_dedup_file_path(), disk_clean)
+        return True
 
 
 def resolve_font_paths() -> Dict[str, Optional[str]]:
@@ -210,7 +314,6 @@ def set_user_science_prefs(
 def set_science_session_active(chat_id: int, active: bool = True) -> None:
     sessions = _load_json_file(_sessions_file_path())
     now = time.time()
-    # Prune expired
     sessions = {k: v for k, v in sessions.items() if isinstance(v, (int, float)) and v > now}
     if active:
         sessions[str(chat_id)] = now + SCIENCE_SESSION_TTL_SECONDS
@@ -226,7 +329,7 @@ def is_science_session_active(chat_id: int) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Command & ForceReply Detection
+# Khmer Text Hygiene, Filename Sanitizer & Command Detection
 # ---------------------------------------------------------------------------
 
 def is_science_command(text: str) -> bool:
@@ -262,18 +365,62 @@ def _to_khmer_digits(s: str) -> str:
     return (s or "").translate(_KHMER_DIGITS_MAP)
 
 
-def _clean_khmer_text(val: Any, default: str = "") -> str:
+def clean_khmer_text(val: Any, default: str = "") -> str:
+    """
+    Cleans Khmer educational text prior to Word/PDF writing:
+    - Strips accidental Thai characters and Markdown tokens.
+    - Eliminates standalone `-` lines (`-\n...` -> `- ...`) and normalizes leading dashes (`- ខ្លឹមសារ`).
+    - Replaces spaces/newlines before `។` and `៖` with non-breaking space `\u00A0` so Khmer
+      punctuation (`។`, `៖`) NEVER wraps onto an orphan line by itself.
+    """
     if val is None:
         return default
-    txt = str(val).strip()
+    txt = str(val).replace("\r\n", "\n").replace("\r", "\n").strip()
     if not txt:
         return default
     txt = _THAI_CHAR_RE.sub("", txt)
-    # Strip stray markdown markers
     txt = txt.replace("**", "").replace("__", "").replace("```", "").replace("`", "")
+    # Merge any standalone `-` line with the following content line
+    txt = re.sub(r"(?m)^\s*[-–—]\s*\n+", "- ", txt)
+    # Remove any trailing lonely `-` line
+    txt = re.sub(r"(?m)\n?\s*[-–—]\s*$", "", txt)
+    # Normalize dash prefix spacing (`-កិច្ចការ` -> `- កិច្ចការ`)
+    txt = re.sub(r"(?m)^\s*[-–—]\s*", "- ", txt)
+    # Prevent orphan `។` or `៖` wrapping onto a new line
+    txt = re.sub(r"[ \t\n]+។", "\u00A0។", txt)
+    txt = re.sub(r"[ \t\n]+៖", "\u00A0៖", txt)
     txt = re.sub(r"[ \t]+", " ", txt)
     txt = re.sub(r"\n{3,}", "\n\n", txt)
     return txt.strip() or default
+
+
+def _format_bullet_line(text: str) -> str:
+    cleaned = clean_khmer_text(text)
+    if not cleaned:
+        return ""
+    body = re.sub(r"^\s*[-–—]\s*", "", cleaned).strip()
+    return f"- {body}" if body else ""
+
+
+def sanitize_khmer_filename(name: str) -> str:
+    """
+    Sanitizes a filename while strictly preserving ALL Khmer consonants, vowels,
+    subscripts/Coeng (`\u17B6-\u17D3`, `\u17D2`), and digits.
+    """
+    cleaned = re.sub(r'[\\/*?:"<>|\r\n\t]+', "", str(name or "")).strip()
+    cleaned = re.sub(r"\s+", "_", cleaned)
+    cleaned = re.sub(r"_+", "_", cleaned).strip("_.")
+    return cleaned or "កិច្ចតែងការបង្រៀន_វិទ្យាសាស្ត្រ"
+
+
+def build_science_filename(lesson_data: Dict[str, Any], ext: str = "docx", is_blank: bool = False) -> str:
+    clean_ext = ext.lstrip(".").lower()
+    if is_blank:
+        stem = sanitize_khmer_filename("គម្រូទទេ_កិច្ចតែងការបង្រៀន_វិទ្យាសាស្ត្រ")
+    else:
+        grade = sanitize_khmer_filename(str(lesson_data.get("grade_label") or "ថ្នាក់ទី៣"))
+        stem = sanitize_khmer_filename(f"កិច្ចតែងការបង្រៀន_វិទ្យាសាស្ត្រ_{grade}")
+    return f"{stem}.{clean_ext}"
 
 
 def _parse_grade_number(grade_label: str) -> int:
@@ -301,38 +448,38 @@ def get_grade3_sample_data() -> Dict[str, Any]:
         "date_khmer": "ថ្ងៃ ព្រហស្បតិ៍ ៦កើត ខែ ស្រាពណ៍ ឆ្នាំម្សាញ់ សប្តស័ក ព.ស ២៥៦៩ ត្រូវនឹងថ្ងៃទី ៣១ ខែ កក្កដា ឆ្នាំ ២០២៥",
         "lesson_number_label": "មេរៀនទី៣",
         "lesson_title": "សូរសំឡេងនិងតន្ត្រី",
-        "lesson_number_title": "មេរៀនទី៣ ៖ សូរសំឡេងនិងតន្ត្រី",
+        "lesson_number_title": "មេរៀនទី៣\u00A0៖ សូរសំឡេងនិងតន្ត្រី",
         "sub_title": "ក. សូរសំឡេងផ្សេងៗនៅតាមមូលដ្ឋាន",
         "duration": "៤០ នាទី",
-        "reference": "សៀវភៅសិស្សវិទ្យាសាស្ត្រ សិក្សាសង្គម ថ្នាក់ទី៣ទំព័រទី៩៦",
+        "reference": "សៀវភៅសិស្សវិទ្យាសាស្ត្រ សិក្សាសង្គម ថ្នាក់ទី៣ ទំព័រទី៩៦",
         "objectives": {
-            "knowledge": "សិស្សប្រាប់បានពីសូរសំឡេងផ្សេងៗនៅតាមមូលដ្ឋានរយៈការណែនាំ និង សំណួរបំផុសរបស់គ្រូ ។",
-            "skills": "សិស្សកំណត់បានពីសូរសំឡេងផ្សេងៗនៅតាមមូលដ្ឋាន បានត្រឹមត្រូវតាមរយៈការងារក្រុម ។",
-            "attitude": "បណ្តុះស្មារតីសិស្សឱ្យស្គាល់ពីសូរសំឡេងផ្សេងៗនៅតាមមូលដ្ឋាន ។",
+            "knowledge": "សិស្សប្រាប់បានពីសូរសំឡេងផ្សេងៗនៅតាមមូលដ្ឋានតាមរយៈការណែនាំ និងសំណួរបំផុសរបស់គ្រូ\u00A0។",
+            "skills": "សិស្សកំណត់បានពីសូរសំឡេងផ្សេងៗនៅតាមមូលដ្ឋាន បានត្រឹមត្រូវតាមរយៈការងារក្រុម\u00A0។",
+            "attitude": "បណ្តុះស្មារតីសិស្សឱ្យស្គាល់ពីសូរសំឡេងផ្សេងៗនៅតាមមូលដ្ឋាន\u00A0។",
         },
         "materials": {
-            "teacher": "សៀវភៅសិស្ស រូបភាព ប័ណ្ណសំណួរ ប័ណ្ណចម្លើយ.........។",
+            "teacher": "សៀវភៅសិស្ស រូបភាព ប័ណ្ណសំណួរ ប័ណ្ណចម្លើយ.........\u00A0។",
             "student": "សៀវភៅសិស្ស សម្ភារៈសិក្សា ...",
             "method": "តាមបែបរិះរក",
         },
         "step2_review": {
             "prev_lesson_title": "ខ. ឥទ្ធិពលនៃកម្ដៅ",
             "review_q": "តើកម្ដៅអាចធ្វើឱ្យទឹកប្រែប្រួលដូចម្តេចខ្លះ?",
-            "review_answer": "កម្ដៅធ្វើឱ្យទឹកប្តូរពីរឹងទៅរាវ ពីរាវទៅឧស្ម័ន និង ពីរាវទៅរឹង",
-            "review_student_answer": "កម្ដៅធ្វើឱ្យទឹកប្តូរពីរឹងទៅរាវ ពីរាវទៅឧស្ម័ន និង ពីរាវទៅរឹង។",
-            "hook_teacher": "ឱ្យសិស្សទះដៃ រួចសួរថា តើពេលប្អូនទះដៃមានអ្វីកើតឡើង ?",
+            "review_answer": "កម្ដៅធ្វើឱ្យទឹកប្តូរពីរឹងទៅរាវ ពីរាវទៅឧស្ម័ន និងពីរាវទៅរឹង",
+            "review_student_answer": "កម្ដៅធ្វើឱ្យទឹកប្តូរពីរឹងទៅរាវ ពីរាវទៅឧស្ម័ន និងពីរាវទៅរឹង\u00A0។",
+            "hook_teacher": "ឱ្យសិស្សទះដៃ រួចសួរថា តើពេលប្អូនទះដៃមានអ្វីកើតឡើង?",
             "hook_answer": "សំឡេងទះដៃ",
             "hook_student_answer": "សំឡេងទះដៃ",
         },
         "step3_new_lesson": {
             "image_obs_q": "តើប្អូនឃើញអ្វីខ្លះនៅក្នុងរូបភាព?",
             "image_obs_items": "ឡាន ម៉ូតូ សិស្ស សាលារៀន ផ្ទះ ដើមឈើ.........",
-            "key_question": "តើប្អូនធ្លាប់ឮសូរសំឡេងអ្វីខ្លះ ?",
+            "key_question": "តើប្អូនធ្លាប់ឮសូរសំឡេងអ្វីខ្លះ?",
             "student_predictions": "សំឡេងឡាន ម៉ូតូ ភ្លេង ចម្រៀង ...............",
-            "group_question": "តើប្អូនធ្លាប់ឮសូរសំឡេងអ្វីខ្លះ ?",
-            "group_answers": "ឮសំឡេងដូចជា ៖ ឡាន ម៉ូតូ ភ្លេង ចម្រៀង សំឡេងស្រែក សំឡេងជួង សំឡេងសត្វស្រែក ( មាន់ ទា ឆ្កែ....)សំឡេងស្គរ",
-            "teacher_synthesis": "ឮសំឡេងដូចជា ៖ ឡាន ម៉ូតូ ភ្លេង ចម្រៀង សំឡេងស្រែក សំឡេងជួង សំឡេងសត្វស្រែក ( មាន់ ទា ឆ្កែ....)សំឡេងស្គរ",
-            "conclusion": "ឮសំឡេងដូចជា ៖ ឡាន ម៉ូតូ ភ្លេង ចម្រៀង សំឡេងស្រែក សំឡេងជួង សំឡេងសត្វស្រែក ( មាន់ ទា ឆ្កែ....)សំឡេងស្គរ",
+            "group_question": "តើប្អូនធ្លាប់ឮសូរសំឡេងអ្វីខ្លះ?",
+            "group_answers": "ឮសំឡេងដូចជា\u00A0៖ ឡាន ម៉ូតូ ភ្លេង ចម្រៀង សំឡេងស្រែក សំឡេងជួង សំឡេងសត្វស្រែក (មាន់ ទា ឆ្កែ....) សំឡេងស្គរ",
+            "teacher_synthesis": "ឮសំឡេងដូចជា\u00A0៖ ឡាន ម៉ូតូ ភ្លេង ចម្រៀង សំឡេងស្រែក សំឡេងជួង សំឡេងសត្វស្រែក (មាន់ ទា ឆ្កែ....) សំឡេងស្គរ",
+            "conclusion": "ឮសំឡេងដូចជា\u00A0៖ ឡាន ម៉ូតូ ភ្លេង ចម្រៀង សំឡេងស្រែក សំឡេងជួង សំឡេងសត្វស្រែក (មាន់ ទា ឆ្កែ....) សំឡេងស្គរ",
         },
         "step4_reinforcement": {
             "game_activity": "លេងល្បែងជាមួយគ្រូ",
@@ -340,9 +487,9 @@ def get_grade3_sample_data() -> Dict[str, Any]:
             "copy_activity": "សេចក្តីសន្និដ្ឋាន",
         },
         "step5_homework": {
-            "homework_task": "ចូរប្អូនរកសំឡេងពីវត្ថុផ្សេងៗដែលនៅជុំវិញខ្លួនឱ្យបាន១០ ។",
+            "homework_task": "ចូរប្អូនរកសំឡេងពីវត្ថុផ្សេងៗដែលនៅជុំវិញខ្លួនឱ្យបាន១០\u00A0។",
             "advice_teacher": "- ពេលចេញទៅផ្ទះវិញប្អូនៗត្រូវជិះប្រកាន់ស្តាំ និងមិនត្រូវជិះកង់ទន្ទឹមគ្នាទេ",
-            "advice_content": "ទៅផ្ទះវិញត្រូវខិតខំមើលមេរៀនឡើងវិញ និង ឆ្លៀតពេលទំនេរជួយធ្វើកិច្ចការផ្ទះផង ។",
+            "advice_content": "ទៅផ្ទះវិញត្រូវខិតខំមើលមេរៀនឡើងវិញ និងឆ្លៀតពេលទំនេរជួយធ្វើកិច្ចការផ្ទះផង\u00A0។",
         },
     }
 
@@ -357,17 +504,17 @@ def get_blank_science_template_data(user_prefs: Optional[Dict[str, str]] = None)
         "date_khmer": DEFAULT_DATE_TEMPLATE,
         "lesson_number_label": "មេរៀនទី...",
         "lesson_title": "..................................................",
-        "lesson_number_title": "មេរៀនទី... ៖ ..................................................",
+        "lesson_number_title": "មេរៀនទី...\u00A0៖ ..................................................",
         "sub_title": "ក. ..................................................",
         "duration": prefs.get("default_duration") or "៤០ នាទី",
         "reference": "សៀវភៅសិស្សវិទ្យាសាស្ត្រ ថ្នាក់ទី... ទំព័រទី...",
         "objectives": {
-            "knowledge": "សិស្សប្រាប់បានពី.................................................. តាមរយៈការណែនាំ និងសំណួរបំផុសរបស់គ្រូ ។",
-            "skills": "សិស្សកំណត់បានពី.................................................. បានត្រឹមត្រូវតាមរយៈការងារក្រុម ។",
-            "attitude": "បណ្តុះស្មារតីសិស្សឱ្យ.................................................. ។",
+            "knowledge": "សិស្សប្រាប់បានពី.................................................. តាមរយៈការណែនាំ និងសំណួរបំផុសរបស់គ្រូ\u00A0។",
+            "skills": "សិស្សកំណត់បានពី.................................................. បានត្រឹមត្រូវតាមរយៈការងារក្រុម\u00A0។",
+            "attitude": "បណ្តុះស្មារតីសិស្សឱ្យ..................................................\u00A0។",
         },
         "materials": {
-            "teacher": "សៀវភៅសិស្ស រូបភាព ប័ណ្ណសំណួរ ប័ណ្ណចម្លើយ ......................... ។",
+            "teacher": "សៀវភៅសិស្ស រូបភាព ប័ណ្ណសំណួរ ប័ណ្ណចម្លើយ .........................\u00A0។",
             "student": "សៀវភៅសិស្ស សម្ភារៈសិក្សា .........................",
             "method": "តាមបែបរិះរក",
         },
@@ -383,9 +530,9 @@ def get_blank_science_template_data(user_prefs: Optional[Dict[str, str]] = None)
         "step3_new_lesson": {
             "image_obs_q": "តើប្អូនឃើញអ្វីខ្លះនៅក្នុងរូបភាព?",
             "image_obs_items": "..................................................",
-            "key_question": "តើ.................................................. ?",
+            "key_question": "តើ..................................................?",
             "student_predictions": "..................................................",
-            "group_question": "តើ.................................................. ?",
+            "group_question": "តើ..................................................?",
             "group_answers": "....................................................................................................",
             "teacher_synthesis": "....................................................................................................",
             "conclusion": "....................................................................................................",
@@ -396,9 +543,9 @@ def get_blank_science_template_data(user_prefs: Optional[Dict[str, str]] = None)
             "copy_activity": "សេចក្តីសន្និដ្ឋាន",
         },
         "step5_homework": {
-            "homework_task": "ចូរប្អូន.................................................. ។",
+            "homework_task": "ចូរប្អូន..................................................\u00A0។",
             "advice_teacher": "- ពេលចេញទៅផ្ទះវិញប្អូនៗត្រូវជិះប្រកាន់ស្តាំ និងមិនត្រូវជិះកង់ទន្ទឹមគ្នាទេ",
-            "advice_content": "ទៅផ្ទះវិញត្រូវខិតខំមើលមេរៀនឡើងវិញ និងឆ្លៀតពេលទំនេរជួយធ្វើកិច្ចការផ្ទះផង ។",
+            "advice_content": "ទៅផ្ទះវិញត្រូវខិតខំមើលមេរៀនឡើងវិញ និងឆ្លៀតពេលទំនេរជួយធ្វើកិច្ចការផ្ទះផង\u00A0។",
         },
     }
 
@@ -414,12 +561,11 @@ def normalize_lesson_data(
     if not isinstance(raw, dict):
         return base
 
-    # Detect explicit grade/duration from hint_text if provided
     hint = (hint_text or "").strip()
     hint_grade_match = re.search(r"ថ្នាក់ទី\s*([០-៩0-9]{1,2})", hint)
     hint_dur_match = re.search(r"([០-៩0-9]{2,3})\s*នាទី", hint)
 
-    grade_label = _clean_khmer_text(raw.get("grade_label"), "")
+    grade_label = clean_khmer_text(raw.get("grade_label"), "")
     if hint_grade_match:
         grade_label = f"ថ្នាក់ទី{_to_khmer_digits(hint_grade_match.group(1))}"
     if not grade_label:
@@ -434,15 +580,15 @@ def normalize_lesson_data(
     default_school = prefs.get("school_name") or (
         "សាលាបឋមសិក្សា ......................" if grade_num <= 6 else "អនុវិទ្យាល័យ/វិទ្យាល័យ ......................"
     )
-    school_name = _clean_khmer_text(raw.get("school_name"), "")
+    school_name = clean_khmer_text(raw.get("school_name"), "")
     if prefs.get("school_name") and prefs["school_name"] != DEFAULT_SCHOOL_NAME:
         school_name = prefs["school_name"]
     elif not school_name:
         school_name = default_school
 
-    teacher_credit = prefs.get("teacher_credit") or _clean_khmer_text(raw.get("teacher_credit"), DEFAULT_TEACHER_CREDIT)
+    teacher_credit = prefs.get("teacher_credit") or clean_khmer_text(raw.get("teacher_credit"), DEFAULT_TEACHER_CREDIT)
 
-    duration = _clean_khmer_text(raw.get("duration"), "")
+    duration = clean_khmer_text(raw.get("duration"), "")
     if hint_dur_match:
         duration = f"{_to_khmer_digits(hint_dur_match.group(1))} នាទី"
     elif prefs.get("default_duration"):
@@ -450,9 +596,9 @@ def normalize_lesson_data(
     elif not duration:
         duration = "៤០ នាទី" if grade_num <= 6 else "៥០ នាទី"
 
-    lesson_num_title = _clean_khmer_text(raw.get("lesson_number_title"), "")
-    lesson_num_label = _clean_khmer_text(raw.get("lesson_number_label"), "")
-    lesson_title = _clean_khmer_text(raw.get("lesson_title"), "")
+    lesson_num_title = clean_khmer_text(raw.get("lesson_number_title"), "")
+    lesson_num_label = clean_khmer_text(raw.get("lesson_number_label"), "")
+    lesson_title = clean_khmer_text(raw.get("lesson_title"), "")
 
     if lesson_num_title and (not lesson_num_label or not lesson_title):
         parts = re.split(r"\s*[៖:]\s*", lesson_num_title, maxsplit=1)
@@ -467,11 +613,11 @@ def normalize_lesson_data(
     if not lesson_title:
         lesson_title = "មេរៀនវិទ្យាសាស្ត្រ"
     if not lesson_num_title:
-        lesson_num_title = f"{lesson_num_label} ៖ {lesson_title}"
+        lesson_num_title = f"{lesson_num_label}\u00A0៖ {lesson_title}"
 
-    sub_title = _clean_khmer_text(raw.get("sub_title"), f"ក. {lesson_title}")
-    date_khmer = _clean_khmer_text(raw.get("date_khmer"), DEFAULT_DATE_TEMPLATE)
-    reference = _clean_khmer_text(raw.get("reference"), f"សៀវភៅសិស្សវិទ្យាសាស្ត្រ {grade_label}")
+    sub_title = clean_khmer_text(raw.get("sub_title"), f"ក. {lesson_title}")
+    date_khmer = clean_khmer_text(raw.get("date_khmer"), DEFAULT_DATE_TEMPLATE)
+    reference = clean_khmer_text(raw.get("reference"), f"សៀវភៅសិស្សវិទ្យាសាស្ត្រ {grade_label}")
 
     obj_raw = raw.get("objectives") if isinstance(raw.get("objectives"), dict) else {}
     mat_raw = raw.get("materials") if isinstance(raw.get("materials"), dict) else {}
@@ -480,23 +626,23 @@ def normalize_lesson_data(
     s4_raw = raw.get("step4_reinforcement") if isinstance(raw.get("step4_reinforcement"), dict) else {}
     s5_raw = raw.get("step5_homework") if isinstance(raw.get("step5_homework"), dict) else {}
 
-    group_ans = _clean_khmer_text(s3_raw.get("group_answers"), base["step3_new_lesson"]["group_answers"])
-    teacher_syn = _clean_khmer_text(s3_raw.get("teacher_synthesis"), group_ans)
-    conclusion = _clean_khmer_text(s3_raw.get("conclusion"), teacher_syn)
-    key_q = _clean_khmer_text(s3_raw.get("key_question"), f"តើ{lesson_title}មានលក្ខណៈដូចម្តេចខ្លះ ?")
-    group_q = _clean_khmer_text(s3_raw.get("group_question"), key_q)
+    group_ans = clean_khmer_text(s3_raw.get("group_answers"), base["step3_new_lesson"]["group_answers"])
+    teacher_syn = clean_khmer_text(s3_raw.get("teacher_synthesis"), group_ans)
+    conclusion = clean_khmer_text(s3_raw.get("conclusion"), teacher_syn)
+    key_q = clean_khmer_text(s3_raw.get("key_question"), f"តើ{lesson_title}មានលក្ខណៈដូចម្តេចខ្លះ?")
+    group_q = clean_khmer_text(s3_raw.get("group_question"), key_q)
 
-    rev_ans = _clean_khmer_text(s2_raw.get("review_answer"), "សិស្សរំឭកខ្លឹមសារសំខាន់ៗនៃមេរៀនមុន")
-    rev_stu = _clean_khmer_text(s2_raw.get("review_student_answer"), rev_ans)
-    hook_ans = _clean_khmer_text(s2_raw.get("hook_answer"), lesson_title)
-    hook_stu = _clean_khmer_text(s2_raw.get("hook_student_answer"), hook_ans)
+    rev_ans = clean_khmer_text(s2_raw.get("review_answer"), "សិស្សរំឭកខ្លឹមសារសំខាន់ៗនៃមេរៀនមុន")
+    rev_stu = clean_khmer_text(s2_raw.get("review_student_answer"), rev_ans)
+    hook_ans = clean_khmer_text(s2_raw.get("hook_answer"), lesson_title)
+    hook_stu = clean_khmer_text(s2_raw.get("hook_student_answer"), hook_ans)
 
-    advice_teacher = _clean_khmer_text(
-        s5_raw.get("advice_teacher"),
-        "- ពេលចេញទៅផ្ទះវិញប្អូនៗត្រូវជិះប្រកាន់ស្តាំ និងមិនត្រូវជិះកង់ទន្ទឹមគ្នាទេ",
+    advice_teacher = _format_bullet_line(
+        clean_khmer_text(
+            s5_raw.get("advice_teacher"),
+            "- ពេលចេញទៅផ្ទះវិញប្អូនៗត្រូវជិះប្រកាន់ស្តាំ និងមិនត្រូវជិះកង់ទន្ទឹមគ្នាទេ",
+        )
     )
-    if advice_teacher and not advice_teacher.startswith("-"):
-        advice_teacher = f"- {advice_teacher}"
 
     return {
         "grade_label": grade_label,
@@ -510,21 +656,21 @@ def normalize_lesson_data(
         "duration": duration,
         "reference": reference,
         "objectives": {
-            "knowledge": _clean_khmer_text(obj_raw.get("knowledge"), base["objectives"]["knowledge"]),
-            "skills": _clean_khmer_text(obj_raw.get("skills"), base["objectives"]["skills"]),
-            "attitude": _clean_khmer_text(obj_raw.get("attitude"), base["objectives"]["attitude"]),
+            "knowledge": clean_khmer_text(obj_raw.get("knowledge"), base["objectives"]["knowledge"]),
+            "skills": clean_khmer_text(obj_raw.get("skills"), base["objectives"]["skills"]),
+            "attitude": clean_khmer_text(obj_raw.get("attitude"), base["objectives"]["attitude"]),
         },
         "materials": {
-            "teacher": _clean_khmer_text(mat_raw.get("teacher"), "សៀវភៅសិស្ស រូបភាព ប័ណ្ណសំណួរ ប័ណ្ណចម្លើយ.........។"),
-            "student": _clean_khmer_text(mat_raw.get("student"), "សៀវភៅសិស្ស សម្ភារៈសិក្សា ..."),
-            "method": "តាមបែបរិះរក",  # Strictly fixed per Inquiry-Based Science template
+            "teacher": clean_khmer_text(mat_raw.get("teacher"), "សៀវភៅសិស្ស រូបភាព ប័ណ្ណសំណួរ ប័ណ្ណចម្លើយ.........\u00A0។"),
+            "student": clean_khmer_text(mat_raw.get("student"), "សៀវភៅសិស្ស សម្ភារៈសិក្សា ..."),
+            "method": "តាមបែបរិះរក",
         },
         "step2_review": {
-            "prev_lesson_title": _clean_khmer_text(s2_raw.get("prev_lesson_title"), "មេរៀនមុនពាក់ព័ន្ធ"),
-            "review_q": _clean_khmer_text(s2_raw.get("review_q"), "តើមេរៀនថ្ងៃមុនមានខ្លឹមសារសំខាន់អ្វីខ្លះ?"),
+            "prev_lesson_title": clean_khmer_text(s2_raw.get("prev_lesson_title"), "មេរៀនមុនពាក់ព័ន្ធ"),
+            "review_q": clean_khmer_text(s2_raw.get("review_q"), "តើមេរៀនថ្ងៃមុនមានខ្លឹមសារសំខាន់អ្វីខ្លះ?"),
             "review_answer": rev_ans,
             "review_student_answer": rev_stu,
-            "hook_teacher": _clean_khmer_text(
+            "hook_teacher": clean_khmer_text(
                 s2_raw.get("hook_teacher"),
                 "គ្រូបង្ហាញឧទាហរណ៍ជាក់ស្ដែង រួចសួរសំណួរបំផុសភ្ជាប់ទៅមេរៀនថ្មី?",
             ),
@@ -532,26 +678,26 @@ def normalize_lesson_data(
             "hook_student_answer": hook_stu,
         },
         "step3_new_lesson": {
-            "image_obs_q": _clean_khmer_text(s3_raw.get("image_obs_q"), "តើប្អូនឃើញអ្វីខ្លះនៅក្នុងរូបភាព?"),
-            "image_obs_items": _clean_khmer_text(s3_raw.get("image_obs_items"), "រូបភាពនិងវត្ថុផ្សេងៗក្នុងមេរៀន........."),
+            "image_obs_q": clean_khmer_text(s3_raw.get("image_obs_q"), "តើប្អូនឃើញអ្វីខ្លះនៅក្នុងរូបភាព?"),
+            "image_obs_items": clean_khmer_text(s3_raw.get("image_obs_items"), "រូបភាពនិងវត្ថុផ្សេងៗក្នុងមេរៀន........."),
             "key_question": key_q,
-            "student_predictions": _clean_khmer_text(s3_raw.get("student_predictions"), "ចម្លើយប៉ាន់ស្មានផ្សេងៗរបស់សិស្ស ..............."),
+            "student_predictions": clean_khmer_text(s3_raw.get("student_predictions"), "ចម្លើយប៉ាន់ស្មានផ្សេងៗរបស់សិស្ស ..............."),
             "group_question": group_q,
             "group_answers": group_ans,
             "teacher_synthesis": teacher_syn,
             "conclusion": conclusion,
         },
         "step4_reinforcement": {
-            "game_activity": _clean_khmer_text(s4_raw.get("game_activity"), "លេងល្បែងជាមួយគ្រូ"),
-            "read_activity": _clean_khmer_text(s4_raw.get("read_activity"), "សេចក្តីសន្និដ្ឋាន"),
-            "copy_activity": _clean_khmer_text(s4_raw.get("copy_activity"), "សេចក្តីសន្និដ្ឋាន"),
+            "game_activity": clean_khmer_text(s4_raw.get("game_activity"), "លេងល្បែងជាមួយគ្រូ"),
+            "read_activity": clean_khmer_text(s4_raw.get("read_activity"), "សេចក្តីសន្និដ្ឋាន"),
+            "copy_activity": clean_khmer_text(s4_raw.get("copy_activity"), "សេចក្តីសន្និដ្ឋាន"),
         },
         "step5_homework": {
-            "homework_task": _clean_khmer_text(s5_raw.get("homework_task"), f"ចូរប្អូនសង្ខេបខ្លឹមសារសំខាន់នៃ{lesson_title} និងរកឧទាហរណ៍ជុំវិញខ្លួន ។"),
+            "homework_task": clean_khmer_text(s5_raw.get("homework_task"), f"ចូរប្អូនសង្ខេបខ្លឹមសារសំខាន់នៃ{lesson_title} និងរកឧទាហរណ៍ជុំវិញខ្លួន\u00A0។"),
             "advice_teacher": advice_teacher,
-            "advice_content": _clean_khmer_text(
+            "advice_content": clean_khmer_text(
                 s5_raw.get("advice_content"),
-                "ទៅផ្ទះវិញត្រូវខិតខំមើលមេរៀនឡើងវិញ និងឆ្លៀតពេលទំនេរជួយធ្វើកិច្ចការផ្ទះផង ។",
+                "ទៅផ្ទះវិញត្រូវខិតខំមើលមេរៀនឡើងវិញ និងឆ្លៀតពេលទំនេរជួយធ្វើកិច្ចការផ្ទះផង\u00A0។",
             ),
         },
     }
@@ -585,6 +731,10 @@ def _is_model_excluded(name: str) -> bool:
 
 
 def _rank_vision_model(name: str) -> Optional[Tuple[int, float, str]]:
+    """
+    Strictly ranks high-accuracy non-lite flash models first (`3.7-flash -> 3.6-flash -> 3.5-flash`)
+    BEFORE `flash-lite` so Khmer scientific spelling stays rock-solid.
+    """
     low = (name or "").strip().lower().removeprefix("models/")
     if not low.startswith("gemini-") or _is_model_excluded(low):
         return None
@@ -594,10 +744,12 @@ def _rank_vision_model(name: str) -> Optional[Tuple[int, float, str]]:
     ver = float(m.group(1)) if m else 0.0
     if 0.0 < ver < 2.0:
         return None
-    if "flash" in low:
+    if "flash" in low and "lite" not in low:
         return (1, -ver, low)
-    if "pro" in low:
+    if "flash-lite" in low:
         return (2, -ver, low)
+    if "pro" in low:
+        return (3, -ver, low)
     return None
 
 
@@ -632,7 +784,7 @@ def discover_active_vision_models(keys: List[str], force: bool = False) -> List[
     for key in keys[:2]:
         try:
             url = f"{GEMINI_API_BASE_V1BETA}/models?key={key}&pageSize=200"
-            resp = requests.get(
+            resp = _HTTP_SESSION.get(
                 url,
                 headers={"Content-Type": "application/json", "x-goog-api-key": key},
                 timeout=MODEL_DISCOVERY_TIMEOUT_SEC,
@@ -668,8 +820,8 @@ def discover_active_vision_models(keys: List[str], force: bool = False) -> List[
     return active or list(PREFERRED_VISION_MODELS)
 
 
-def _optimize_image_for_vision(image_bytes: bytes, max_side: int = 1600) -> Tuple[bytes, str]:
-    """Resizes oversized camera photos cleanly in RAM for fast Gemini Vision analysis under Vercel timeout."""
+def _optimize_image_for_vision(image_bytes: bytes, max_side: int = 1280) -> Tuple[bytes, str]:
+    """Resizes oversized photos cleanly in RAM (max 1280px JPEG) for fast Vision upload & parsing."""
     try:
         from PIL import Image
         img = Image.open(io.BytesIO(image_bytes))
@@ -680,7 +832,7 @@ def _optimize_image_for_vision(image_bytes: bytes, max_side: int = 1600) -> Tupl
             scale = max_side / float(max(w, h))
             img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=85, optimize=True)
+        img.save(buf, format="JPEG", quality=82, optimize=True)
         return buf.getvalue(), "image/jpeg"
     except Exception:
         return image_bytes, "image/jpeg"
@@ -710,15 +862,16 @@ def _extract_json_from_text(raw_text: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-SCIENCE_VISION_PROMPT = """អ្នកគឺជាអ្នកជំនាញគរុកោសល្យវិទ្យាសាស្ត្រក្រសួងអប់រំ យុវជន និងកីឡា កម្ពុជា។
+SCIENCE_VISION_PROMPT = """អ្នកគឺជាអ្នកជំនាញគរុកោសល្យវិទ្យាសាស្ត្រ ក្រសួងអប់រំ យុវជន និងកីឡា កម្ពុជា។
 សូមអានរូបភាពទំព័រសៀវភៅមេរៀនវិទ្យាសាស្ត្រ (ឬខ្លឹមសារមេរៀនដែលអ្នកប្រើផ្ដល់ជូន) យ៉ាងល្អិតល្អន់ រួចបង្កើត «កិច្ចតែងការបង្រៀនវិទ្យាសាស្ត្រតាមបែបរិះរក (Inquiry-Based Science Lesson Plan)» ជាទម្រង់ Strict JSON សុទ្ធ (ហាមដាក់ Markdown ឬអត្ថបទក្រៅ JSON និងហាមលាយអក្សរថៃដាច់ខាត)។
 
-ច្បាប់សំខាន់ៗ៖
-1. ដកស្រង់ព័ត៌មានពិតប្រាកដពីរូបភាពមេរៀន៖ កម្រិតថ្នាក់ (ថ្នាក់ទី១ ដល់ ថ្នាក់ទី១២ ជាលេខខ្មែរ), មេរៀនទី, ចំណងជើងមេរៀន, ចំណងជើងរង (ឧ. ក. ...), លេខទំព័រ, វត្ថុ/រូបភាពជាក់ស្ដែងដែលឃើញក្នុងទំព័រសៀវភៅ, និងខ្លឹមសារវិទ្យាសាស្ត្រត្រឹមត្រូវតាមកម្រិតថ្នាក់។
-2. `materials.method` ត្រូវតែជា `"តាមបែបរិះរក"` ជានិច្ច។
-3. ប្រើភាសាខ្មែរផ្លូវការសម្រាប់កិច្ចតែងការបង្រៀន (ប្រើលេខខ្មែរ ០១២៣៤៥៦៧៨៩)។
-4. ប្រសិនបើអ្នកប្រើមិនបានបញ្ជាក់កាលបរិច្ឆេទ សូមដាក់ `"ថ្ងៃ .......... ខែ .......... ឆ្នាំ .......... ព.ស .......... ត្រូវនឹងថ្ងៃទី ..... ខែ .......... ឆ្នាំ .........."`។
-5. `step3_new_lesson.teacher_synthesis` និង `step3_new_lesson.conclusion` ត្រូវសង្ខេបខ្លឹមសារវិទ្យាសាស្ត្រស្នូលឱ្យច្បាស់លាស់ ត្រឹមត្រូវ ងាយឱ្យសិស្សអាននិងកត់ត្រា។
+ច្បាប់អក្ខរវិរុទ្ធខ្មែរ និងគរុកោសល្យដាច់ខាត៖
+1. **អក្ខរវិរុទ្ធតាមវចនានុក្រមសម្ដេចជួនណាត និងសៀវភៅសិក្សាគោល ១០០%៖** ត្រូវពិនិត្យពាក្យបច្ចេកទេសវិទ្យាសាស្ត្រ និងពាក្យគរុកោសល្យឱ្យត្រឹមត្រូវឥតខ្ចោះតាមរូបភាពសៀវភៅដែលបានផ្ញើចូល (ឧ. ប្រដាប់បន្តពូជ, ស្ពែម៉ាតូសូអ៊ីត, អូវុល, សណ្តាប់ធ្នាប់, រំឭក, សម្ភារឧបទ្ទេស, សេចក្តីសន្និដ្ឋាន, បណ្តាំផ្ញើ, វិជ្ជាសម្បទា, បំណិនសម្បទា, ចរិយាសម្បទា) — **ហាមសរសេរខុសអក្ខរាវិរុទ្ធ ឬប្រឌិត/ច្រឡំសាច់រឿងមេរៀនដាច់ខាត**។
+2. ដកស្រង់ព័ត៌មានពិតប្រាកដពីរូបភាពមេរៀន៖ កម្រិតថ្នាក់ (ថ្នាក់ទី១ ដល់ ថ្នាក់ទី១២ ជាលេខខ្មែរ), មេរៀនទី, ចំណងជើងមេរៀន, ចំណងជើងរង (ឧ. ក. ឬ ១. ...), លេខទំព័រ, វត្ថុ/រូបភាពជាក់ស្ដែងដែលឃើញក្នុងទំព័រសៀវភៅ, និងខ្លឹមសារវិទ្យាសាស្ត្រត្រឹមត្រូវតាមកម្រិតថ្នាក់។
+3. `materials.method` ត្រូវតែជា `"តាមបែបរិះរក"` ជានិច្ច។
+4. ប្រើលេខខ្មែរ `០១២៣៤៥៦៧៨៩` ជានិច្ច ហើយហាមដាក់ចន្លោះមុនសញ្ញា `?` ឬដាក់សញ្ញា `-` ឈរតែឯងដាច់បន្ទាត់។
+5. ប្រសិនបើអ្នកប្រើមិនបានបញ្ជាក់កាលបរិច្ឆេទ សូមដាក់ `"ថ្ងៃ .......... ខែ .......... ឆ្នាំ .......... ព.ស .......... ត្រូវនឹងថ្ងៃទី ..... ខែ .......... ឆ្នាំ .........."`។
+6. `step3_new_lesson.teacher_synthesis` និង `step3_new_lesson.conclusion` ត្រូវសង្ខេបខ្លឹមសារវិទ្យាសាស្ត្រស្នូលឱ្យច្បាស់ ត្រឹមត្រូវ សង្ខេបល្មមស្អាតសម្រាប់សិស្សអាននិងកត់ត្រា។
 
 ត្រូវបញ្ជូនត្រឡប់តែ JSON តាម Schema ខាងក្រោមនេះគត់៖
 {
@@ -752,9 +905,9 @@ SCIENCE_VISION_PROMPT = """អ្នកគឺជាអ្នកជំនាញ�
   "step3_new_lesson": {
     "image_obs_q": "តើប្អូនឃើញអ្វីខ្លះនៅក្នុងរូបភាព?",
     "image_obs_items": "វត្ថុ/រូបភាពពិតដែលឃើញក្នុងទំព័រសៀវភៅ...",
-    "key_question": "សំណួរគន្លឹះចំខ្លឹមសារមេរៀន ?",
+    "key_question": "សំណួរគន្លឹះចំខ្លឹមសារមេរៀន?",
     "student_predictions": "ចម្លើយប៉ាន់ស្មានសំណួរគន្លឹះរបស់សិស្ស ...",
-    "group_question": "សំណួរក្រុមសម្រាប់សិស្សពិភាក្សា ?",
+    "group_question": "សំណួរក្រុមសម្រាប់សិស្សពិភាក្សា?",
     "group_answers": "ចម្លើយក្រុមសិស្សលម្អិតត្រឹមត្រូវតាមខ្លឹមសារមេរៀន",
     "teacher_synthesis": "ខ្លឹមសារគ្រូសំយោគចម្លើយក្រុមសិស្សឱ្យត្រឹមត្រូវ",
     "conclusion": "សេចក្តីសន្និដ្ឋានស្នូលនៃមេរៀន"
@@ -779,8 +932,8 @@ def analyze_science_lesson_with_gemini(
 ) -> Tuple[Optional[Dict[str, Any]], str]:
     """
     Analyzes a science textbook photo (and/or text lesson request) via Gemini Vision REST API
-    using `gemini_key_manager` and active auto-discovered fast models (`thinkingBudget: 0`).
-    Returns `(normalized_lesson_data, model_used_or_error)`.
+    prioritizing `gemini-3.7-flash -> 3.6-flash -> 3.5-flash` (using `3.5-flash-lite` ONLY as fallback)
+    with `thinkingBudget: 0` and shared HTTP Keep-Alive session.
     """
     keys = _get_ordered_keys()
     if not keys:
@@ -810,7 +963,7 @@ def analyze_science_lesson_with_gemini(
             continue
 
         gen_cfg: Dict[str, Any] = {
-            "temperature": 0.25,
+            "temperature": 0.2,
             "maxOutputTokens": 4096,
             "responseMimeType": "application/json",
             "thinkingConfig": {"thinkingBudget": 0},
@@ -834,13 +987,13 @@ def analyze_science_lesson_with_gemini(
                 "generationConfig": dict(gen_cfg),
             }
             try:
-                resp = requests.post(url, json=payload, headers=headers, timeout=GEMINI_VISION_TIMEOUT_SEC)
+                resp = _HTTP_SESSION.post(url, json=payload, headers=headers, timeout=GEMINI_VISION_TIMEOUT_SEC)
                 if resp.status_code == 400 and "thinkingConfig" in payload["generationConfig"]:
                     payload["generationConfig"].pop("thinkingConfig", None)
-                    resp = requests.post(url, json=payload, headers=headers, timeout=GEMINI_VISION_TIMEOUT_SEC)
+                    resp = _HTTP_SESSION.post(url, json=payload, headers=headers, timeout=GEMINI_VISION_TIMEOUT_SEC)
                 if resp.status_code == 400 and "responseMimeType" in payload["generationConfig"]:
                     payload["generationConfig"].pop("responseMimeType", None)
-                    resp = requests.post(url, json=payload, headers=headers, timeout=GEMINI_VISION_TIMEOUT_SEC)
+                    resp = _HTTP_SESSION.post(url, json=payload, headers=headers, timeout=GEMINI_VISION_TIMEOUT_SEC)
 
                 if resp.status_code == 200:
                     cands = (resp.json() or {}).get("candidates") or []
@@ -883,7 +1036,313 @@ def analyze_science_lesson_with_gemini(
 
 
 # ---------------------------------------------------------------------------
-# Word (.docx) Generator — 100% Exact Inquiry-Based Science Layout
+# Granular Row-by-Row Lesson Table Specification (Shared by DOCX & PDF!)
+# ---------------------------------------------------------------------------
+
+def _make_thumbnail_bytes(image_bytes: bytes, max_w: int = 320, max_h: int = 135) -> Optional[bytes]:
+    try:
+        from PIL import Image
+        img = Image.open(io.BytesIO(image_bytes))
+        if img.mode not in ("RGB", "L"):
+            img = img.convert("RGB")
+        img.thumbnail((max_w, max_h), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=80, optimize=True)
+        return buf.getvalue()
+    except Exception:
+        return None
+
+
+def _build_granular_table_rows(
+    lesson_data: Dict[str, Any],
+    textbook_thumb: Optional[bytes] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Constructs the exact 20+ granular activity rows for the 3-column Inquiry-Based Science table
+    so Page 1 fills cleanly into Page 2 with ZERO large white gaps and exact Teacher / Content /
+    Student horizontal alignment.
+
+    Each row dict has:
+      - `kind`: `"3col"` | `"banner"`
+      - `keep_with_next`: bool (prevents heading rows from sitting orphaned at bottom of a page)
+      - `step_start`: bool (draws dark top separator between major steps vs subtle light line within a step)
+      - For `"3col"`: `c0`, `c1`, `c2` lists of block dicts
+      - For `"banner"`: `title`, `subtitle`
+    """
+    d = lesson_data
+    s2 = d["step2_review"]
+    s3 = d["step3_new_lesson"]
+    s4 = d["step4_reinforcement"]
+    s5 = d["step5_homework"]
+
+    def _T(text: str, align: str = "L", bold: bool = False, underline: bool = False, moul: bool = False, boxed: bool = False) -> Dict[str, Any]:
+        return {
+            "text": clean_khmer_text(text),
+            "align": align,
+            "bold": bold,
+            "underline": underline,
+            "moul": moul,
+            "boxed": boxed,
+        }
+
+    def _B(text: str) -> List[Dict[str, Any]]:
+        return [_T(_format_bullet_line(text), align="L")]
+
+    rows: List[Dict[str, Any]] = []
+
+    # --- STEP 1: រដ្ឋបាលថ្នាក់ ---
+    rows.append({
+        "kind": "3col",
+        "step_start": True,
+        "keep_with_next": True,
+        "c0": [],
+        "c1": [_T("ជំហានទី១ រដ្ឋបាលថ្នាក់", align="C", underline=True, moul=True)],
+        "c2": [],
+    })
+    rows.append({
+        "kind": "3col",
+        "step_start": False,
+        "keep_with_next": False,
+        "c0": _B("ត្រួតពិនិត្យ វត្តមាន អនាម័យ សណ្តាប់ធ្នាប់"),
+        "c1": [_T("វត្តមាន អនាម័យ សណ្តាប់ធ្នាប់", align="C")],
+        "c2": _B("ប្រធានថ្នាក់រាយការណ៍"),
+    })
+
+    # --- STEP 2: កែកិច្ចការចាស់ ---
+    rows.append({
+        "kind": "3col",
+        "step_start": True,
+        "keep_with_next": True,
+        "c0": [],
+        "c1": [_T("ជំហានទី២ កែកិច្ចការចាស់", align="C", underline=True, moul=True)],
+        "c2": [],
+    })
+    rows.append({
+        "kind": "3col",
+        "step_start": False,
+        "keep_with_next": False,
+        "c0": _B("ឱ្យសិស្សប្រមូលសៀវភៅដាក់កែ"),
+        "c1": [_T("កិច្ចការផ្ទះ", align="C")],
+        "c2": _B("ប្រមូលដាក់កែ"),
+    })
+    rows.append({
+        "kind": "3col",
+        "step_start": False,
+        "keep_with_next": True,
+        "c0": _B("តើមេរៀនថ្ងៃមុនយើងរៀនពីអ្វី?"),
+        "c1": [
+            _T("រំឭកមេរៀនចាស់", align="C", bold=True, underline=True),
+            _T(s2["prev_lesson_title"], align="C"),
+        ],
+        "c2": _B(s2["prev_lesson_title"]),
+    })
+    rows.append({
+        "kind": "3col",
+        "step_start": False,
+        "keep_with_next": False,
+        "c0": _B(s2["review_q"]),
+        "c1": [_T(s2["review_answer"], align="C")],
+        "c2": _B(s2["review_student_answer"]),
+    })
+    rows.append({
+        "kind": "3col",
+        "step_start": False,
+        "keep_with_next": False,
+        "c0": _B(s2["hook_teacher"]),
+        "c1": [
+            _T("ទំនាក់ទំនងមេរៀនថ្មី", align="C", bold=True, underline=True),
+            _T(s2["hook_answer"], align="C"),
+        ],
+        "c2": _B(s2["hook_student_answer"]),
+    })
+
+    # --- STEP 3: មេរៀនថ្មី ---
+    rows.append({
+        "kind": "3col",
+        "step_start": True,
+        "keep_with_next": True,
+        "c0": [],
+        "c1": [
+            _T("ជំហានទី៣ មេរៀនថ្មី", align="C", underline=True, moul=True),
+            _T(d["lesson_number_title"], align="C", bold=True, underline=True),
+            _T(d["sub_title"], align="C", bold=True),
+        ],
+        "c2": [],
+    })
+    rows.append({
+        "kind": "3col",
+        "step_start": False,
+        "keep_with_next": False,
+        "c0": [
+            _T(_format_bullet_line("សរសេរចំណងជើងដាក់លើក្តារខៀន និងឱ្យសិស្សអានចំណងជើងមេរៀន"), align="L"),
+            _T(_format_bullet_line("គ្រូបង្ហាញវត្ថុបំណង និងអានវត្ថុបំណង"), align="L"),
+        ],
+        "c1": [_T("បិទវត្ថុបំណងលើក្តារខៀន", align="C")],
+        "c2": [
+            _T(_format_bullet_line("សង្កេតដោយយកចិត្តទុកដាក់ និងអាន"), align="L"),
+            _T(_format_bullet_line("ស្តាប់"), align="L"),
+        ],
+    })
+    img_center: List[Dict[str, Any]] = (
+        [{"image_bytes": textbook_thumb}] if textbook_thumb else [_T("រូបភាពក្នុងទំព័រមេរៀន", align="C")]
+    )
+    rows.append({
+        "kind": "3col",
+        "step_start": False,
+        "keep_with_next": False,
+        "c0": _B("បង្ហាញរូបភាពឱ្យសិស្សសង្កេត"),
+        "c1": img_center,
+        "c2": _B("សង្កេតរូបភាព"),
+    })
+    rows.append({
+        "kind": "3col",
+        "step_start": False,
+        "keep_with_next": False,
+        "c0": _B(s3["image_obs_q"]),
+        "c1": [_T(s3["image_obs_items"], align="C")],
+        "c2": _B(s3["image_obs_items"]),
+    })
+
+    # Merged Key Question Banner (`keep_with_next=True` so it stays attached to the Inquiry rows!)
+    rows.append({
+        "kind": "banner",
+        "step_start": True,
+        "keep_with_next": True,
+        "title": "សំណួរគន្លឹះ\u00A0៖",
+        "subtitle": clean_khmer_text(s3["key_question"]),
+    })
+
+    # Inquiry Cycle — Granular 1-activity-per-row
+    rows.append({
+        "kind": "3col",
+        "step_start": False,
+        "keep_with_next": False,
+        "c0": _B("ឱ្យសិស្សអានសំណួរគន្លឹះ ២ ឬ ៣ នាក់"),
+        "c1": [_T(s3["key_question"], align="C", bold=True)],
+        "c2": _B("អាន"),
+    })
+    rows.append({
+        "kind": "3col",
+        "step_start": False,
+        "keep_with_next": False,
+        "c0": _B("ឱ្យសិស្សប៉ាន់ស្មានសំណួរគន្លឹះ"),
+        "c1": [_T(s3["student_predictions"], align="C")],
+        "c2": _B(s3["student_predictions"]),
+    })
+    rows.append({
+        "kind": "3col",
+        "step_start": False,
+        "keep_with_next": False,
+        "c0": _B("គ្រូចែកសិស្សជាបួនក្រុម និងចែកផ្ទាំងសំណួរដល់ក្រុមសិស្ស"),
+        "c1": [
+            _T("សំណួរក្រុម", align="C", bold=True, underline=True),
+            _T(s3["group_question"], align="C", bold=True),
+        ],
+        "c2": _B("ចូលក្រុមពិភាក្សា"),
+    })
+    rows.append({
+        "kind": "3col",
+        "step_start": False,
+        "keep_with_next": False,
+        "c0": _B("ឱ្យក្រុមសិស្សឡើងបិទចម្លើយ និងអានលើក្តារខៀន"),
+        "c1": [
+            _T("ចម្លើយក្រុមសិស្ស", align="C", bold=True, underline=True),
+            _T(s3["group_answers"], align="L"),
+        ],
+        "c2": _B(s3["group_answers"]),
+    })
+    rows.append({
+        "kind": "3col",
+        "step_start": False,
+        "keep_with_next": False,
+        "c0": _B("គ្រូសំយោគចម្លើយក្រុមសិស្ស"),
+        "c1": [
+            _T("សេចក្តីសន្និដ្ឋាន", align="C", bold=True, underline=True),
+            _T(s3["teacher_synthesis"], align="L", boxed=True),
+        ],
+        "c2": _B("ស្តាប់តាមការណែនាំរបស់គ្រូ"),
+    })
+    rows.append({
+        "kind": "3col",
+        "step_start": False,
+        "keep_with_next": False,
+        "c0": _B("ឱ្យសិស្សអានសេចក្តីសន្និដ្ឋានឮ ២ ឬ ៣ នាក់"),
+        "c1": [
+            _T("សេចក្តីសន្និដ្ឋាន", align="C", bold=True, underline=True),
+            _T(s3["conclusion"], align="L", boxed=True),
+        ],
+        "c2": _B("អានឮ"),
+    })
+
+    # --- STEP 4: ពង្រឹងពុទ្ធិ ---
+    rows.append({
+        "kind": "3col",
+        "step_start": True,
+        "keep_with_next": True,
+        "c0": [],
+        "c1": [_T("ជំហានទី៤ ពង្រឹងពុទ្ធិ", align="C", underline=True, moul=True)],
+        "c2": [],
+    })
+    rows.append({
+        "kind": "3col",
+        "step_start": False,
+        "keep_with_next": False,
+        "c0": _B("គ្រូនាំសិស្សលេងល្បែង"),
+        "c1": [_T(s4["game_activity"], align="C")],
+        "c2": _B(s4["game_activity"]),
+    })
+    rows.append({
+        "kind": "3col",
+        "step_start": False,
+        "keep_with_next": False,
+        "c0": [
+            _T(_format_bullet_line("ឱ្យសិស្សអានប្រណាំងគ្នា"), align="L"),
+            _T(_format_bullet_line("ឱ្យសិស្សកត់មេរៀន"), align="L"),
+        ],
+        "c1": [
+            _T(s4["read_activity"], align="C"),
+            _T(s4["copy_activity"], align="C"),
+        ],
+        "c2": [
+            _T(_format_bullet_line("អានប្រណាំងគ្នា"), align="L"),
+            _T(_format_bullet_line("សិស្សកត់មេរៀន"), align="L"),
+        ],
+    })
+
+    # --- STEP 5: កិច្ចការផ្ទះ & បណ្តាំផ្ញើ ---
+    rows.append({
+        "kind": "3col",
+        "step_start": True,
+        "keep_with_next": True,
+        "c0": [],
+        "c1": [_T("ជំហានទី៥ កិច្ចការផ្ទះ", align="C", underline=True, moul=True)],
+        "c2": [],
+    })
+    rows.append({
+        "kind": "3col",
+        "step_start": False,
+        "keep_with_next": False,
+        "c0": _B("គ្រូដាក់កិច្ចការផ្ទះឱ្យសិស្សធ្វើ"),
+        "c1": [_T(s5["homework_task"], align="C")],
+        "c2": _B("កត់ត្រា"),
+    })
+    rows.append({
+        "kind": "3col",
+        "step_start": False,
+        "keep_with_next": False,
+        "c0": _B(s5["advice_teacher"]),
+        "c1": [
+            _T("បណ្តាំផ្ញើ", align="C", bold=True, underline=True),
+            _T(s5["advice_content"], align="C"),
+        ],
+        "c2": _B("បាទ/ចាស!"),
+    })
+
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# Word (.docx) Generator — Granular Row-by-Row Inquiry-Based Science Layout
 # ---------------------------------------------------------------------------
 
 def _docx_set_run_font(
@@ -945,14 +1404,41 @@ def _docx_set_table_borders(table: Any, color: str = "222222", sz: str = "6") ->
     if borders is not None:
         tblPr.remove(borders)
     borders = OxmlElement("w:tblBorders")
-    for edge in ("top", "left", "bottom", "right", "insideH", "insideV"):
+    for edge in ("top", "left", "bottom", "right", "insideV"):
         el = OxmlElement(f"w:{edge}")
         el.set(qn("w:val"), "single")
         el.set(qn("w:sz"), sz)
         el.set(qn("w:space"), "0")
         el.set(qn("w:color"), color)
         borders.append(el)
+    # Subtle horizontal lines between granular rows within the same step; bold top edges on new steps
+    ih = OxmlElement("w:insideH")
+    ih.set(qn("w:val"), "single")
+    ih.set(qn("w:sz"), "2")
+    ih.set(qn("w:space"), "0")
+    ih.set(qn("w:color"), "D0D7DE")
+    borders.append(ih)
     tblPr.append(borders)
+
+
+def _docx_set_cell_top_border(cell: Any, color: str = "222222", sz: str = "6") -> None:
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    tcPr = cell._tc.get_or_add_tcPr()
+    tcBorders = tcPr.find(qn("w:tcBorders"))
+    if tcBorders is None:
+        tcBorders = OxmlElement("w:tcBorders")
+        tcPr.append(tcBorders)
+    top_el = tcBorders.find(qn("w:top"))
+    if top_el is not None:
+        tcBorders.remove(top_el)
+    top_el = OxmlElement("w:top")
+    top_el.set(qn("w:val"), "single")
+    top_el.set(qn("w:sz"), sz)
+    top_el.set(qn("w:space"), "0")
+    top_el.set(qn("w:color"), color)
+    tcBorders.append(top_el)
 
 
 def _docx_set_cell_shading(cell: Any, fill_hex: str) -> None:
@@ -970,7 +1456,8 @@ def _docx_set_cell_shading(cell: Any, fill_hex: str) -> None:
     tcPr.append(shd)
 
 
-def _docx_set_cell_margins(cell: Any, top: int = 55, bottom: int = 55, left: int = 85, right: int = 85) -> None:
+def _docx_set_cell_margins(cell: Any, top: int = 60, bottom: int = 60, left: int = 100, right: int = 100) -> None:
+    """Sets compact cell padding: default 3pt top/bottom (60 dxa) and 5pt left/right (100 dxa)."""
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
 
@@ -1039,12 +1526,14 @@ def _docx_add_p(
     container: Any,
     text: str,
     font_name: str = "Khmer OS Battambang",
-    size_pt: float = 10.0,
+    size_pt: float = 9.8,
     bold: bool = False,
     underline: bool = False,
     align: Any = None,
     space_before: float = 0.0,
     space_after: float = 2.0,
+    line_spacing: float = 1.12,
+    keep_with_next: bool = False,
     boxed: bool = False,
 ) -> Any:
     from docx.oxml import OxmlElement
@@ -1057,7 +1546,8 @@ def _docx_add_p(
     pf = p.paragraph_format
     pf.space_before = Pt(space_before)
     pf.space_after = Pt(space_after)
-    pf.line_spacing = 1.15
+    pf.line_spacing = line_spacing
+    pf.keep_with_next = keep_with_next
 
     if boxed:
         pPr = p._p.get_or_add_pPr()
@@ -1087,12 +1577,12 @@ def _docx_add_kv_rows(
     rows_data: List[Tuple[str, str]],
     col_widths_in: Tuple[float, float, float],
     indent_in: float = 0.0,
-    size_pt: float = 10.0,
+    size_pt: float = 9.8,
 ) -> None:
     from docx.enum.table import WD_TABLE_ALIGNMENT
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
-    from docx.shared import Inches
+    from docx.shared import Inches, Pt
 
     tbl = doc.add_table(rows=len(rows_data), cols=3)
     tbl.alignment = WD_TABLE_ALIGNMENT.LEFT
@@ -1109,31 +1599,17 @@ def _docx_add_kv_rows(
     for r_idx, (label, value) in enumerate(rows_data):
         row = tbl.rows[r_idx]
         _docx_set_row_cant_split(row)
-        vals = (label, "៖", value)
+        vals = (label, "៖", clean_khmer_text(value))
         for c_idx, txt in enumerate(vals):
             cell = row.cells[c_idx]
             cell.width = Inches(col_widths_in[c_idx])
-            _docx_set_cell_margins(cell, top=18, bottom=18, left=25, right=25)
+            _docx_set_cell_margins(cell, top=15, bottom=15, left=22, right=22)
             p = cell.paragraphs[0]
-            p.paragraph_format.space_before = 0
-            p.paragraph_format.space_after = 0
-            p.paragraph_format.line_spacing = 1.15
+            p.paragraph_format.space_before = Pt(0)
+            p.paragraph_format.space_after = Pt(1)
+            p.paragraph_format.line_spacing = 1.12
             run = p.add_run(txt)
             _docx_set_run_font(run, "Khmer OS Battambang", size_pt)
-
-
-def _make_thumbnail_bytes(image_bytes: bytes, max_w: int = 360, max_h: int = 190) -> Optional[bytes]:
-    try:
-        from PIL import Image
-        img = Image.open(io.BytesIO(image_bytes))
-        if img.mode not in ("RGB", "L"):
-            img = img.convert("RGB")
-        img.thumbnail((max_w, max_h), Image.Resampling.LANCZOS)
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=82, optimize=True)
-        return buf.getvalue()
-    except Exception:
-        return None
 
 
 def generate_science_lesson_docx(
@@ -1142,55 +1618,44 @@ def generate_science_lesson_docx(
     textbook_image_bytes: Optional[bytes] = None,
 ) -> bytes:
     """
-    Generates an official A4 Word (`.docx`) Inquiry-Based Science Lesson Plan
-    matching the 100% exact layout (Khmer OS Moul Light + Khmer OS Battambang,
-    Running Header & Footer with PAGE field, aligned `៖` metadata/objectives/materials,
-    3-column 5-step table with repeating header row, `cantSplit`, and bordered Conclusion boxes).
+    Generates an official A4 Word (`.docx`) Inquiry-Based Science Lesson Plan with
+    granular row-by-row 3-column layout (20+ rows, `keep_with_next` on headings,
+    `w:cantSplit` on every small activity row, repeating table header across pages).
     """
     from docx import Document
     from docx.enum.table import WD_TABLE_ALIGNMENT
     from docx.enum.text import WD_ALIGN_PARAGRAPH
-    from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
     from docx.shared import Inches, Mm, Pt
 
     d = lesson_data
     obj = d["objectives"]
     mat = d["materials"]
-    s2 = d["step2_review"]
-    s3 = d["step3_new_lesson"]
-    s4 = d["step4_reinforcement"]
-    s5 = d["step5_homework"]
 
     doc = Document()
-
-    # A4 page setup with clean margins matching the template
     section = doc.sections[0]
     section.page_width = Mm(210)
     section.page_height = Mm(297)
-    section.top_margin = Inches(0.65)
-    section.bottom_margin = Inches(0.62)
-    section.left_margin = Inches(0.58)
-    section.right_margin = Inches(0.58)
-    section.header_distance = Inches(0.24)
-    section.footer_distance = Inches(0.24)
+    section.top_margin = Inches(0.62)
+    section.bottom_margin = Inches(0.58)
+    section.left_margin = Inches(0.55)
+    section.right_margin = Inches(0.55)
+    section.header_distance = Inches(0.22)
+    section.footer_distance = Inches(0.22)
 
-    # Set default Normal style font to Khmer OS Battambang
     normal_style = doc.styles["Normal"]
     normal_style.font.name = "Khmer OS Battambang"
-    normal_style.font.size = Pt(10)
+    normal_style.font.size = Pt(9.8)
 
-    # --- Running Header (every page) ---
+    # Running Header (every page)
     header = section.header
     if header.paragraphs:
         header.paragraphs[0]._element.getparent().remove(header.paragraphs[0]._element)
-    htbl = header.add_table(rows=1, cols=2, width=Inches(7.10))
+    htbl = header.add_table(rows=1, cols=2, width=Inches(7.16))
     htbl.alignment = WD_TABLE_ALIGNMENT.CENTER
     htbl.autofit = False
     _docx_remove_table_borders(htbl)
-    # Add subtle bottom border under header row
-    htbl_pr = htbl._tbl.tblPr
-    hbdr = htbl_pr.find(qn("w:tblBorders"))
+    hbdr = htbl._tbl.tblPr.find(qn("w:tblBorders"))
     if hbdr is not None:
         b_el = hbdr.find(qn("w:bottom"))
         if b_el is not None:
@@ -1199,61 +1664,57 @@ def generate_science_lesson_docx(
             b_el.set(qn("w:color"), "888888")
 
     hc0, hc1 = htbl.rows[0].cells[0], htbl.rows[0].cells[1]
-    hc0.width = Inches(4.30)
+    hc0.width = Inches(4.36)
     hc1.width = Inches(2.80)
-    _docx_set_cell_margins(hc0, top=0, bottom=40, left=0, right=40)
-    _docx_set_cell_margins(hc1, top=0, bottom=40, left=40, right=0)
+    _docx_set_cell_margins(hc0, top=0, bottom=36, left=0, right=40)
+    _docx_set_cell_margins(hc1, top=0, bottom=36, left=40, right=0)
 
     hp0 = hc0.paragraphs[0]
     hp0.alignment = WD_ALIGN_PARAGRAPH.LEFT
     hp0.paragraph_format.space_after = Pt(0)
-    hr0 = hp0.add_run(f"កិច្ចតែងការបង្រៀនវិទ្យាសាស្ត្រ{d['grade_label']}")
-    _docx_set_run_font(hr0, "Khmer OS Moul Light", 11.0, bold=False)
+    _docx_set_run_font(hp0.add_run(f"កិច្ចតែងការបង្រៀនវិទ្យាសាស្ត្រ{d['grade_label']}"), "Khmer OS Moul Light", 11.0)
 
     hp1 = hc1.paragraphs[0]
     hp1.alignment = WD_ALIGN_PARAGRAPH.RIGHT
     hp1.paragraph_format.space_after = Pt(0)
-    hr1 = hp1.add_run(d["school_name"])
-    _docx_set_run_font(hr1, "Khmer OS Moul Light", 11.0, bold=False)
+    _docx_set_run_font(hp1.add_run(d["school_name"]), "Khmer OS Moul Light", 11.0)
 
-    # --- Running Footer (every page) ---
+    # Running Footer (every page)
     footer = section.footer
     if footer.paragraphs:
         footer.paragraphs[0]._element.getparent().remove(footer.paragraphs[0]._element)
-    ftbl = footer.add_table(rows=1, cols=2, width=Inches(7.10))
+    ftbl = footer.add_table(rows=1, cols=2, width=Inches(7.16))
     ftbl.alignment = WD_TABLE_ALIGNMENT.CENTER
     ftbl.autofit = False
     _docx_remove_table_borders(ftbl)
     fc0, fc1 = ftbl.rows[0].cells[0], ftbl.rows[0].cells[1]
-    fc0.width = Inches(5.90)
+    fc0.width = Inches(5.96)
     fc1.width = Inches(1.20)
-    _docx_set_cell_margins(fc0, top=20, bottom=0, left=0, right=20)
-    _docx_set_cell_margins(fc1, top=20, bottom=0, left=20, right=0)
+    _docx_set_cell_margins(fc0, top=18, bottom=0, left=0, right=20)
+    _docx_set_cell_margins(fc1, top=18, bottom=0, left=20, right=0)
 
     fp0 = fc0.paragraphs[0]
     fp0.alignment = WD_ALIGN_PARAGRAPH.LEFT
     fp0.paragraph_format.space_after = Pt(0)
-    fr0 = fp0.add_run(d["teacher_credit"])
-    _docx_set_run_font(fr0, "Khmer OS Moul Light", 10.5, bold=False)
+    _docx_set_run_font(fp0.add_run(d["teacher_credit"]), "Khmer OS Moul Light", 10.5)
 
     fp1 = fc1.paragraphs[0]
     fp1.alignment = WD_ALIGN_PARAGRAPH.RIGHT
     fp1.paragraph_format.space_after = Pt(0)
     _docx_add_page_number_field(fp1, font_name="Khmer OS Battambang", size_pt=10.5)
 
-    # --- Main Document Title ---
+    # Main Title
     _docx_add_p(
         doc,
         "កិច្ចតែងការបង្រៀន",
         font_name="Khmer OS Moul Light",
         size_pt=12.0,
-        bold=False,
         align=WD_ALIGN_PARAGRAPH.CENTER,
-        space_before=2.0,
-        space_after=4.0,
+        space_before=0.0,
+        space_after=3.0,
     )
 
-    # --- Metadata Block (aligned `៖`) ---
+    # Metadata Block
     _docx_add_kv_rows(
         doc,
         [
@@ -1263,21 +1724,13 @@ def generate_science_lesson_docx(
             ("❖ រយៈពេល", d["duration"]),
             ("❖ ឯកសារយោង", d["reference"]),
         ],
-        col_widths_in=(1.65, 0.22, 5.23),
+        col_widths_in=(1.62, 0.22, 5.22),
         indent_in=0.10,
-        size_pt=10.0,
+        size_pt=9.8,
     )
 
-    # --- 1. វត្ថុបំណង ---
-    _docx_add_p(
-        doc,
-        "1. វត្ថុបំណង",
-        font_name="Khmer OS Battambang",
-        size_pt=10.5,
-        bold=True,
-        space_before=4.0,
-        space_after=1.0,
-    )
+    # 1. វត្ថុបំណង
+    _docx_add_p(doc, "1. វត្ថុបំណង", size_pt=10.2, bold=True, space_before=3.0, space_after=1.0, keep_with_next=True)
     _docx_add_kv_rows(
         doc,
         [
@@ -1285,21 +1738,13 @@ def generate_science_lesson_docx(
             ("➢ បំណិនសម្បទា", obj["skills"]),
             ("➢ ចរិយាសម្បទា", obj["attitude"]),
         ],
-        col_widths_in=(1.42, 0.22, 5.16),
-        indent_in=0.30,
-        size_pt=10.0,
+        col_widths_in=(1.40, 0.22, 5.24),
+        indent_in=0.28,
+        size_pt=9.8,
     )
 
-    # --- 2. សម្ភារឧបទ្ទេស ---
-    _docx_add_p(
-        doc,
-        "2. សម្ភារឧបទ្ទេស",
-        font_name="Khmer OS Battambang",
-        size_pt=10.5,
-        bold=True,
-        space_before=4.0,
-        space_after=1.0,
-    )
+    # 2. សម្ភារឧបទ្ទេស
+    _docx_add_p(doc, "2. សម្ភារឧបទ្ទេស", size_pt=10.2, bold=True, space_before=3.0, space_after=1.0, keep_with_next=True)
     _docx_add_kv_rows(
         doc,
         [
@@ -1307,30 +1752,22 @@ def generate_science_lesson_docx(
             ("➢ ចំពោះសិស្ស", mat["student"]),
             ("➢ វិធីសាស្ត្របង្រៀន", mat["method"]),
         ],
-        col_widths_in=(1.42, 0.22, 5.16),
-        indent_in=0.30,
-        size_pt=10.0,
+        col_widths_in=(1.40, 0.22, 5.24),
+        indent_in=0.28,
+        size_pt=9.8,
     )
 
-    # --- 3. ដំណើរការបង្រៀន ---
-    _docx_add_p(
-        doc,
-        "3. ដំណើរការបង្រៀន",
-        font_name="Khmer OS Battambang",
-        size_pt=10.5,
-        bold=True,
-        space_before=4.0,
-        space_after=3.0,
-    )
+    # 3. ដំណើរការបង្រៀន
+    _docx_add_p(doc, "3. ដំណើរការបង្រៀន", size_pt=10.2, bold=True, space_before=3.0, space_after=2.0, keep_with_next=True)
 
-    # 3-Column Table (28% | 44% | 28% = 1.99" | 3.12" | 1.99" -> 7.10")
-    col_w = (1.99, 3.12, 1.99)
+    # 3-Column Table (28% | 44% | 28% = 2.00" | 3.16" | 2.00" = 7.16")
+    col_w = (2.00, 3.16, 2.00)
     tbl = doc.add_table(rows=1, cols=3)
     tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
     tbl.autofit = False
     _docx_set_table_borders(tbl, color="222222", sz="6")
 
-    # Header Row (repeating across pages)
+    # Repeating Table Header Row
     hdr_row = tbl.rows[0]
     _docx_set_row_header(hdr_row)
     _docx_set_row_cant_split(hdr_row)
@@ -1338,162 +1775,99 @@ def generate_science_lesson_docx(
         cell = hdr_row.cells[i]
         cell.width = Inches(col_w[i])
         _docx_set_cell_shading(cell, "EEF2F6")
-        _docx_set_cell_margins(cell, top=55, bottom=55, left=70, right=70)
+        _docx_set_cell_margins(cell, top=60, bottom=60, left=100, right=100)
         _docx_clear_first_p(cell)
         _docx_add_p(
             cell,
             htxt,
-            font_name="Khmer OS Battambang",
-            size_pt=10.5,
+            size_pt=10.2,
             bold=True,
             underline=True,
             align=WD_ALIGN_PARAGRAPH.CENTER,
+            space_before=0.0,
             space_after=0.0,
+            keep_with_next=True,
         )
 
-    def _new_3col_row() -> Tuple[Any, Any, Any]:
+    thumb = _make_thumbnail_bytes(textbook_image_bytes) if textbook_image_bytes else None
+    spec_rows = _build_granular_table_rows(d, textbook_thumb=thumb)
+
+    def _render_blocks_into_cell(cell: Any, blocks: List[Dict[str, Any]], keep_next: bool) -> None:
+        if not blocks:
+            _docx_add_p(cell, "", size_pt=4.0, space_before=0.0, space_after=0.0, keep_with_next=keep_next)
+            return
+        for b_idx, blk in enumerate(blocks):
+            if "image_bytes" in blk:
+                p_img = cell.add_paragraph()
+                p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                p_img.paragraph_format.space_before = Pt(1)
+                p_img.paragraph_format.space_after = Pt(1)
+                p_img.paragraph_format.keep_with_next = keep_next
+                p_img.add_run().add_picture(io.BytesIO(blk["image_bytes"]), width=Inches(1.75))
+                continue
+            font_nm = "Khmer OS Moul Light" if blk.get("moul") else "Khmer OS Battambang"
+            sz = 9.4 if blk.get("moul") else 9.6
+            al = WD_ALIGN_PARAGRAPH.CENTER if blk.get("align") == "C" else WD_ALIGN_PARAGRAPH.LEFT
+            is_last = (b_idx == len(blocks) - 1)
+            _docx_add_p(
+                cell,
+                blk["text"],
+                font_name=font_nm,
+                size_pt=sz,
+                bold=bool(blk.get("bold", False)),
+                underline=bool(blk.get("underline", False)),
+                align=al,
+                space_before=0.0,
+                space_after=0.0 if is_last else 2.0,
+                line_spacing=1.12,
+                keep_with_next=keep_next,
+                boxed=bool(blk.get("boxed", False)),
+            )
+
+    for rspec in spec_rows:
         row = tbl.add_row()
         _docx_set_row_cant_split(row)
-        cells = (row.cells[0], row.cells[1], row.cells[2])
-        for ci, c in enumerate(cells):
-            c.width = Inches(col_w[ci])
-            _docx_set_cell_margins(c, top=55, bottom=55, left=75, right=75)
-            _docx_clear_first_p(c)
-        return cells
+        keep_next = bool(rspec.get("keep_with_next", False))
+        step_start = bool(rspec.get("step_start", False))
 
-    def _add_lines(cell: Any, lines: List[str], align: Any = WD_ALIGN_PARAGRAPH.LEFT) -> None:
-        for ln in lines:
-            _docx_add_p(cell, ln, size_pt=9.8, align=align, space_after=3.0)
+        if rspec["kind"] == "banner":
+            merged = row.cells[0].merge(row.cells[2])
+            merged.width = Inches(sum(col_w))
+            _docx_set_cell_shading(merged, "F8FAFC")
+            _docx_set_cell_margins(merged, top=60, bottom=60, left=100, right=100)
+            _docx_set_cell_top_border(merged, color="222222", sz="6")
+            _docx_clear_first_p(merged)
+            _docx_add_p(
+                merged,
+                rspec["title"],
+                size_pt=9.8,
+                bold=True,
+                underline=True,
+                align=WD_ALIGN_PARAGRAPH.CENTER,
+                space_before=0.0,
+                space_after=1.5,
+                keep_with_next=True,
+            )
+            _docx_add_p(
+                merged,
+                rspec["subtitle"],
+                size_pt=10.0,
+                bold=True,
+                align=WD_ALIGN_PARAGRAPH.CENTER,
+                space_before=0.0,
+                space_after=0.0,
+                keep_with_next=True,
+            )
+            continue
 
-    # --- STEP 1: រដ្ឋបាលថ្នាក់ ---
-    c0, c1, c2 = _new_3col_row()
-    _add_lines(c0, ["- ត្រួតពិនិត្យ វត្តមាន អនាម័យ សណ្តាប់ធ្នាប់"])
-    _docx_add_p(c1, "ជំហានទី១ រដ្ឋបាលថ្នាក់", font_name="Khmer OS Moul Light", size_pt=9.5, underline=True, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=2.0)
-    _docx_add_p(c1, "វត្តមាន អនាម័យ សណ្តាប់ធ្នាប់", size_pt=9.8, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=0.0)
-    _add_lines(c2, ["-ប្រធានថ្នាក់រាយការណ៍"])
-
-    # --- STEP 2: កែកិច្ចការចាស់ ---
-    c0, c1, c2 = _new_3col_row()
-    _add_lines(c0, [
-        "-ឱ្យសិស្សប្រមូលសៀវភៅដាក់កែ",
-        "-តើមេរៀនថ្ងៃមុនយើងរៀនពីអ្វី?",
-        f"-{s2['review_q'].lstrip('- ')}",
-        f"- {s2['hook_teacher'].lstrip('- ')}",
-    ])
-    _docx_add_p(c1, "ជំហានទី២ កែកិច្ចការចាស់", font_name="Khmer OS Moul Light", size_pt=9.5, underline=True, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=2.0)
-    _docx_add_p(c1, "កិច្ចការផ្ទះ", size_pt=9.8, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=3.0)
-    _docx_add_p(c1, "រំឭកមេរៀនចាស់", font_name="Khmer OS Battambang", size_pt=9.8, bold=True, underline=True, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=2.0)
-    _docx_add_p(c1, s2["prev_lesson_title"], size_pt=9.8, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=2.0)
-    _docx_add_p(c1, s2["review_answer"], size_pt=9.8, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=5.0)
-    _docx_add_p(c1, "ទំនាក់ទំនងមេរៀនថ្មី", font_name="Khmer OS Battambang", size_pt=9.8, bold=True, underline=True, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=2.0)
-    _docx_add_p(c1, s2["hook_answer"], size_pt=9.8, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=0.0)
-    _add_lines(c2, [
-        "-ប្រមូលដាក់កែ",
-        f"-{s2['prev_lesson_title'].lstrip('- ')}",
-        f"-{s2['review_student_answer'].lstrip('- ')}",
-        f"-{s2['hook_student_answer'].lstrip('- ')}",
-    ])
-
-    # --- STEP 3 (Part 1): មេរៀនថ្មី + សង្កេតរូបភាព ---
-    c0, c1, c2 = _new_3col_row()
-    _add_lines(c0, [
-        "-សរសេរចំណងជើងដាក់លើក្តារខៀន និង ឱ្យសិស្សអានចំណងជើងមេរៀន",
-        "-គ្រូបង្ហាញវត្ថុបំណង និង អានវត្ថុបំណង",
-        "-បង្ហាញរូបភាពឱ្យសិស្សសង្កេត",
-        f"-{s3['image_obs_q'].lstrip('- ')}",
-    ])
-    _docx_add_p(c1, "ជំហានទី៣ មេរៀនថ្មី", font_name="Khmer OS Moul Light", size_pt=9.5, underline=True, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=2.0)
-    _docx_add_p(c1, d["lesson_number_title"], font_name="Khmer OS Battambang", size_pt=9.8, bold=True, underline=True, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=1.0)
-    _docx_add_p(c1, d["sub_title"], font_name="Khmer OS Battambang", size_pt=9.8, bold=True, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=2.0)
-    _docx_add_p(c1, "បិទវត្ថុបំណងលើក្តារខៀន", size_pt=9.6, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=3.0)
-    if textbook_image_bytes:
-        thumb = _make_thumbnail_bytes(textbook_image_bytes, max_w=320, max_h=140)
-        if thumb:
-            p_img = c1.add_paragraph()
-            p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            p_img.paragraph_format.space_before = Pt(2)
-            p_img.paragraph_format.space_after = Pt(3)
-            p_img.add_run().add_picture(io.BytesIO(thumb), width=Inches(1.85))
-    _docx_add_p(c1, s3["image_obs_items"], size_pt=9.8, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=0.0)
-    _add_lines(c2, [
-        "-សង្កេតដោយយកចិត្តទុកដាក់ និង អាន",
-        "-ស្តាប់",
-        "-សង្កេតរូបភាព",
-        f"-{s3['image_obs_items'].lstrip('- ')}",
-    ])
-
-    # --- STEP 3 KEY QUESTION BANNER (Full-width merged row matching Page 2 top) ---
-    banner_row = tbl.add_row()
-    _docx_set_row_cant_split(banner_row)
-    merged_cell = banner_row.cells[0].merge(banner_row.cells[2])
-    merged_cell.width = Inches(sum(col_w))
-    _docx_set_cell_shading(merged_cell, "F8FAFC")
-    _docx_set_cell_margins(merged_cell, top=50, bottom=50, left=80, right=80)
-    _docx_clear_first_p(merged_cell)
-    _docx_add_p(merged_cell, "សំណួរគន្លឹះ៖", font_name="Khmer OS Battambang", size_pt=10.0, bold=True, underline=True, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=2.0)
-    _docx_add_p(merged_cell, s3["key_question"], font_name="Khmer OS Battambang", size_pt=10.2, bold=True, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=0.0)
-
-    # --- STEP 3 (Part 2): ដំណើរការរិះរក (Inquiry Cycle) ---
-    c0, c1, c2 = _new_3col_row()
-    _add_lines(c0, [
-        "-ឱ្យសិស្សអានសំណួរគន្លឹះ ២ ឬ ៣ នាក់",
-        "-ឱ្យសិស្សប៉ាន់ស្មានសំណួរគន្លឹះ",
-        "-គ្រូចែកសិស្សជាបួនក្រុម និង ចែកផ្ទាំងសំណួរដល់ក្រុមសិស្ស",
-        "-ឱ្យក្រុមសិស្សឡើងបិទចម្លើយ និង អានលើក្តារខៀន",
-        "-គ្រូសំយោគចម្លើយក្រុមសិស្ស",
-        "-ឱ្យសិស្សអានសេចក្តីសន្និដ្ឋានឮ ២ ឬ ៣ នាក់",
-    ])
-    _docx_add_p(c1, s3["key_question"], font_name="Khmer OS Battambang", size_pt=9.8, bold=True, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=4.0)
-    _docx_add_p(c1, s3["student_predictions"], size_pt=9.8, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=5.0)
-    _docx_add_p(c1, "សំណួរក្រុម", font_name="Khmer OS Battambang", size_pt=9.8, bold=True, underline=True, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=1.0)
-    _docx_add_p(c1, s3["group_question"], font_name="Khmer OS Battambang", size_pt=9.8, bold=True, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=5.0)
-    _docx_add_p(c1, "ចម្លើយក្រុមសិស្ស", font_name="Khmer OS Battambang", size_pt=9.8, bold=True, underline=True, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=2.0)
-    _docx_add_p(c1, s3["group_answers"], size_pt=9.6, align=WD_ALIGN_PARAGRAPH.LEFT, space_after=6.0)
-    _docx_add_p(c1, "សេចក្តីសន្និដ្ឋាន", font_name="Khmer OS Battambang", size_pt=9.8, bold=True, underline=True, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=2.0)
-    _docx_add_p(c1, s3["teacher_synthesis"], size_pt=9.6, align=WD_ALIGN_PARAGRAPH.LEFT, space_after=6.0, boxed=True)
-    _docx_add_p(c1, "សេចក្តីសន្និដ្ឋាន", font_name="Khmer OS Battambang", size_pt=9.8, bold=True, underline=True, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=2.0)
-    _docx_add_p(c1, s3["conclusion"], size_pt=9.6, align=WD_ALIGN_PARAGRAPH.LEFT, space_after=2.0, boxed=True)
-
-    _add_lines(c2, [
-        "-អាន",
-        f"-{s3['student_predictions'].lstrip('- ')}",
-        "-ចូលក្រុមពិភាក្សា",
-        f"-{s3['group_answers'].lstrip('- ')}",
-        "-ស្តាប់តាមការណែនាំរបស់គ្រូ",
-        "-អានឮ",
-    ])
-
-    # --- STEP 4: ពង្រឹងពុទ្ធិ ---
-    c0, c1, c2 = _new_3col_row()
-    _add_lines(c0, [
-        "-គ្រូនាំសិស្សលេងល្បែង",
-        "-ឱ្យសិស្សអានប្រណាំងគ្នា",
-        "-ឱ្យសិស្សកត់មេរៀន",
-    ])
-    _docx_add_p(c1, "ជំហានទី៤ ពង្រឹងពុទ្ធិ", font_name="Khmer OS Moul Light", size_pt=9.5, underline=True, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=2.0)
-    _docx_add_p(c1, s4["game_activity"], size_pt=9.8, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=2.0)
-    _docx_add_p(c1, s4["read_activity"], size_pt=9.8, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=2.0)
-    _docx_add_p(c1, s4["copy_activity"], size_pt=9.8, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=0.0)
-    _add_lines(c2, [
-        f"-{s4['game_activity'].lstrip('- ')}",
-        "-អានប្រណាំងគ្នា",
-        "-សិស្សកត់មេរៀន",
-    ])
-
-    # --- STEP 5: កិច្ចការផ្ទះ & បណ្តាំផ្ញើ ---
-    c0, c1, c2 = _new_3col_row()
-    _add_lines(c0, [
-        "-គ្រូដាក់កិច្ចការផ្ទះឱ្យសិស្សធ្វើ",
-        s5["advice_teacher"],
-    ])
-    _docx_add_p(c1, "ជំហានទី៥ កិច្ចការផ្ទះ", font_name="Khmer OS Moul Light", size_pt=9.5, underline=True, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=2.0)
-    _docx_add_p(c1, s5["homework_task"], size_pt=9.8, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=4.0)
-    _docx_add_p(c1, "បណ្តាំផ្ញើ", font_name="Khmer OS Battambang", size_pt=9.8, bold=True, underline=True, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=2.0)
-    _docx_add_p(c1, s5["advice_content"], size_pt=9.8, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=0.0)
-    _add_lines(c2, [
-        "-កត់ត្រា",
-        "-បាទ/ចាស!",
-    ])
+        for ci, ckey in enumerate(("c0", "c1", "c2")):
+            cell = row.cells[ci]
+            cell.width = Inches(col_w[ci])
+            _docx_set_cell_margins(cell, top=60, bottom=60, left=100, right=100)
+            if step_start:
+                _docx_set_cell_top_border(cell, color="222222", sz="6")
+            _docx_clear_first_p(cell)
+            _render_blocks_into_cell(cell, rspec[ckey], keep_next=keep_next)
 
     out_buf = io.BytesIO()
     doc.save(out_buf)
@@ -1505,7 +1879,7 @@ def generate_science_lesson_docx(
 
 
 # ---------------------------------------------------------------------------
-# PDF (.pdf) Generator — fpdf2 + uharfbuzz (Khmer Text Shaping 100% Intact)
+# PDF (.pdf) Generator — Granular Row-by-Row fpdf2 + uharfbuzz (Khmer Shaping)
 # ---------------------------------------------------------------------------
 
 def generate_science_lesson_pdf(
@@ -1514,10 +1888,9 @@ def generate_science_lesson_pdf(
     textbook_image_bytes: Optional[bytes] = None,
 ) -> bytes:
     """
-    Generates an A4 PDF matching the Word layout 100% using `fpdf2` + `uharfbuzz`
-    (`pdf.set_text_shaping(True)`) with genuine bundled Khmer OS TTF fonts, Running Header,
-    Running Footer + page number, aligned `៖` Metadata/Objectives/Materials, and 3-column
-    5-step Inquiry table with repeating header row across page breaks & bordered Conclusion boxes.
+    Generates an A4 PDF matching the granular row-by-row Word layout 100% using `fpdf2` + `uharfbuzz`
+    (`pdf.set_text_shaping(True)`), with `keep_with_next` lookahead so headings never orphan at the
+    bottom of a page and Page 1 flows naturally into Page 2 with zero large white space.
     """
     from fpdf import FPDF
 
@@ -1528,42 +1901,38 @@ def generate_science_lesson_pdf(
     d = lesson_data
     obj = d["objectives"]
     mat = d["materials"]
-    s2 = d["step2_review"]
-    s3 = d["step3_new_lesson"]
-    s4 = d["step4_reinforcement"]
-    s5 = d["step5_homework"]
 
     LEFT_M = 14.0
     RIGHT_M = 14.0
-    TOP_M = 20.0
-    BOTTOM_M = 18.0
+    TOP_M = 19.5
+    BOTTOM_M = 16.5
     CONTENT_W = 210.0 - LEFT_M - RIGHT_M  # 182.0 mm
-    COL_W = (CONTENT_W * 0.28, CONTENT_W * 0.44, CONTENT_W * 0.28)  # (50.96, 80.08, 50.96)
+    COL_W = (CONTENT_W * 0.28, CONTENT_W * 0.44, CONTENT_W * 0.28)
+    PAGE_BOTTOM_Y = 297.0 - BOTTOM_M
 
     class _SciencePDF(FPDF):
         def header(self) -> None:
-            self.set_y(7.5)
+            self.set_y(7.0)
             self.set_font("KhMoul", "", 10.5)
             self.set_text_color(15, 15, 15)
             self.set_x(LEFT_M)
-            self.cell(CONTENT_W * 0.60, 6.5, f"កិច្ចតែងការបង្រៀនវិទ្យាសាស្ត្រ{d['grade_label']}", align="L")
-            self.cell(CONTENT_W * 0.40, 6.5, d["school_name"], align="R", new_x="LMARGIN", new_y="NEXT")
-            # Subtle divider line under running header
-            y_line = self.get_y() + 1.0
+            self.cell(CONTENT_W * 0.60, 6.2, f"កិច្ចតែងការបង្រៀនវិទ្យាសាស្ត្រ{d['grade_label']}", align="L")
+            self.cell(CONTENT_W * 0.40, 6.2, d["school_name"], align="R", new_x="LMARGIN", new_y="NEXT")
+            y_line = self.get_y() + 0.8
             self.set_draw_color(140, 140, 140)
-            self.set_line_width(0.25)
+            self.set_line_width(0.24)
             self.line(LEFT_M, y_line, LEFT_M + CONTENT_W, y_line)
             self.set_draw_color(34, 34, 34)
             self.set_y(TOP_M)
 
         def footer(self) -> None:
-            self.set_y(-13.5)
+            self.set_y(-12.5)
             self.set_font("KhMoul", "", 10.0)
             self.set_text_color(15, 15, 15)
             self.set_x(LEFT_M)
-            self.cell(CONTENT_W * 0.85, 6.5, d["teacher_credit"], align="L")
+            self.cell(CONTENT_W * 0.85, 6.0, d["teacher_credit"], align="L")
             self.set_font("KhBat", "", 10.0)
-            self.cell(CONTENT_W * 0.15, 6.5, str(self.page_no()), align="R")
+            self.cell(CONTENT_W * 0.15, 6.0, str(self.page_no()), align="R")
 
     pdf = _SciencePDF(orientation="P", unit="mm", format="A4")
     pdf.set_margins(LEFT_M, TOP_M, RIGHT_M)
@@ -1576,17 +1945,16 @@ def generate_science_lesson_pdf(
     pdf.add_font("KhMoul", "B", fonts["moul_bold"] or fonts["moul"] or fonts["regular"])
 
     pdf.add_page()
-    PAGE_BOTTOM_Y = 297.0 - BOTTOM_M
 
-    # --- Main Title ---
+    # Main Title
     pdf.set_font("KhMoul", "", 12.0)
     pdf.set_x(LEFT_M)
-    pdf.cell(CONTENT_W, 7.5, "កិច្ចតែងការបង្រៀន", align="C", new_x="LMARGIN", new_y="NEXT")
-    pdf.ln(1.2)
+    pdf.cell(CONTENT_W, 7.0, "កិច្ចតែងការបង្រៀន", align="C", new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(0.8)
 
-    def _draw_kv_block(items: List[Tuple[str, str]], x_start: float, label_w: float, colon_w: float = 5.5, font_sz: float = 9.8) -> None:
+    def _draw_kv_block(items: List[Tuple[str, str]], x_start: float, label_w: float, colon_w: float = 5.5, font_sz: float = 9.4) -> None:
         val_w = (LEFT_M + CONTENT_W) - (x_start + label_w + colon_w)
-        line_h = 5.3
+        line_h = 4.9
         pdf.set_font("KhBat", "", font_sz)
         for lbl, val in items:
             y0 = pdf.get_y()
@@ -1595,11 +1963,9 @@ def generate_science_lesson_pdf(
             pdf.set_xy(x_start + label_w, y0)
             pdf.cell(colon_w, line_h, "៖", align="C")
             pdf.set_xy(x_start + label_w + colon_w, y0)
-            pdf.multi_cell(val_w, line_h, val, align="L")
-            y_end = max(y0 + line_h, pdf.get_y())
-            pdf.set_y(y_end + 0.4)
+            pdf.multi_cell(val_w, line_h, clean_khmer_text(val), align="L")
+            pdf.set_y(max(y0 + line_h, pdf.get_y()) + 0.3)
 
-    # --- Metadata ---
     _draw_kv_block(
         [
             ("• កាលបរិច្ឆេទ", d["date_khmer"]),
@@ -1610,333 +1976,235 @@ def generate_science_lesson_pdf(
         ],
         x_start=LEFT_M + 2.0,
         label_w=38.0,
-        font_sz=9.6,
+        font_sz=9.4,
     )
 
-    # --- 1. វត្ថុបំណង ---
-    pdf.ln(1.0)
-    pdf.set_font("KhBat", "B", 10.0)
-    pdf.set_x(LEFT_M + 6.0)
-    pdf.cell(CONTENT_W - 6.0, 5.5, "1. វត្ថុបំណង", new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(0.8)
+    pdf.set_font("KhBat", "B", 9.8)
+    pdf.set_x(LEFT_M + 5.0)
+    pdf.cell(CONTENT_W - 5.0, 5.2, "1. វត្ថុបំណង", new_x="LMARGIN", new_y="NEXT")
     _draw_kv_block(
         [
             ("> វិជ្ជាសម្បទា", obj["knowledge"]),
             ("> បំណិនសម្បទា", obj["skills"]),
             ("> ចរិយាសម្បទា", obj["attitude"]),
         ],
-        x_start=LEFT_M + 10.0,
+        x_start=LEFT_M + 9.0,
         label_w=34.0,
-        font_sz=9.5,
+        font_sz=9.3,
     )
 
-    # --- 2. សម្ភារឧបទ្ទេស ---
-    pdf.ln(0.8)
-    pdf.set_font("KhBat", "B", 10.0)
-    pdf.set_x(LEFT_M + 6.0)
-    pdf.cell(CONTENT_W - 6.0, 5.5, "2. សម្ភារឧបទ្ទេស", new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(0.6)
+    pdf.set_font("KhBat", "B", 9.8)
+    pdf.set_x(LEFT_M + 5.0)
+    pdf.cell(CONTENT_W - 5.0, 5.2, "2. សម្ភារឧបទ្ទេស", new_x="LMARGIN", new_y="NEXT")
     _draw_kv_block(
         [
             ("> ចំពោះគ្រូ", mat["teacher"]),
             ("> ចំពោះសិស្ស", mat["student"]),
             ("> វិធីសាស្ត្របង្រៀន", mat["method"]),
         ],
-        x_start=LEFT_M + 10.0,
+        x_start=LEFT_M + 9.0,
         label_w=34.0,
-        font_sz=9.5,
+        font_sz=9.3,
     )
 
-    # --- 3. ដំណើរការបង្រៀន ---
-    pdf.ln(1.0)
-    pdf.set_font("KhBat", "B", 10.0)
-    pdf.set_x(LEFT_M + 6.0)
-    pdf.cell(CONTENT_W - 6.0, 5.8, "3. ដំណើរការបង្រៀន", new_x="LMARGIN", new_y="NEXT")
-    pdf.ln(0.5)
+    pdf.ln(0.8)
+    pdf.set_font("KhBat", "B", 9.8)
+    pdf.set_x(LEFT_M + 5.0)
+    pdf.cell(CONTENT_W - 5.0, 5.4, "3. ដំណើរការបង្រៀន", new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(0.4)
 
-    # Rich cell block helper: each item is a dict:
-    #   {"text": str, "font": "KhBat"|"KhMoul", "style": ""|"B"|"U"|"BU", "size": float, "align": "L"|"C", "boxed": bool, "gap": float}
-    #   or {"image_bytes": bytes, "img_w": float, "img_h": float, "gap": float}
-    CELL_PAD_X = 2.2
-    CELL_PAD_Y = 2.0
+    # Compact cell padding matching DOCX (3pt top/bottom ≈ 1.1mm, 5pt left/right ≈ 1.8mm)
+    PAD_X = 1.8
+    PAD_Y = 1.2
+    BLOCK_GAP = 0.7
 
-    def _measure_block_height(blocks: List[Dict[str, Any]], cell_w: float) -> float:
-        inner_w = max(10.0, cell_w - 2 * CELL_PAD_X)
-        total_h = CELL_PAD_Y
-        for blk in blocks:
+    def _pdf_font_spec(blk: Dict[str, Any]) -> Tuple[str, str, float, float]:
+        if blk.get("moul"):
+            st = "U" if blk.get("underline") else ""
+            return "KhMoul", st, 8.8, 4.7
+        st = ("B" if blk.get("bold") else "") + ("U" if blk.get("underline") else "")
+        return "KhBat", st, 8.8, 4.35
+
+    def _img_size_mm(img_bytes: bytes, max_w_mm: float = 40.0, max_h_mm: float = 20.0) -> Tuple[float, float]:
+        try:
+            from PIL import Image
+            ti = Image.open(io.BytesIO(img_bytes))
+            aspect = ti.height / float(max(1, ti.width))
+            w = max_w_mm
+            h = w * aspect
+            if h > max_h_mm:
+                h = max_h_mm
+                w = h / max(0.05, aspect)
+            return w, h
+        except Exception:
+            return 34.0, 18.0
+
+    def _measure_blocks(blocks: List[Dict[str, Any]], cell_w: float) -> float:
+        if not blocks:
+            return 2 * PAD_Y + 2.0
+        inner_w = max(8.0, cell_w - 2 * PAD_X)
+        h = PAD_Y
+        for idx_b, blk in enumerate(blocks):
             if "image_bytes" in blk:
-                total_h += float(blk.get("img_h", 20.0)) + float(blk.get("gap", 1.5))
-                continue
-            font_fam = blk.get("font", "KhBat")
-            style = blk.get("style", "")
-            sz = float(blk.get("size", 9.0))
-            lh = float(blk.get("lh", 4.7))
-            boxed = bool(blk.get("boxed", False))
-            txt_w = inner_w - (4.0 if boxed else 0.0)
-            pdf.set_font(font_fam, style, sz)
-            lines = pdf.multi_cell(txt_w, lh, blk.get("text", ""), dry_run=True, output="LINES")
-            n_lines = max(1, len(lines))
-            block_h = n_lines * lh + (3.2 if boxed else 0.0)
-            total_h += block_h + float(blk.get("gap", 1.2))
-        return total_h + CELL_PAD_Y
+                _, ih = _img_size_mm(blk["image_bytes"], max_w_mm=min(inner_w, 42.0), max_h_mm=20.0)
+                h += ih
+            else:
+                fam, st, sz, lh = _pdf_font_spec(blk)
+                boxed = bool(blk.get("boxed", False))
+                txt_w = inner_w - (3.2 if boxed else 0.0)
+                pdf.set_font(fam, st, sz)
+                lines = pdf.multi_cell(txt_w, lh, blk["text"], dry_run=True, output="LINES")
+                h += max(1, len(lines)) * lh + (2.6 if boxed else 0.0)
+            if idx_b < len(blocks) - 1:
+                h += BLOCK_GAP
+        return h + PAD_Y
 
-    def _draw_cell_blocks(blocks: List[Dict[str, Any]], x: float, y: float, cell_w: float) -> None:
-        inner_w = max(10.0, cell_w - 2 * CELL_PAD_X)
-        cur_y = y + CELL_PAD_Y
-        for blk in blocks:
+    def _measure_row(rspec: Dict[str, Any]) -> float:
+        if rspec["kind"] == "banner":
+            blks = [
+                {"text": rspec["title"], "bold": True, "underline": True},
+                {"text": rspec["subtitle"], "bold": True},
+            ]
+            return max(_measure_blocks(blks, CONTENT_W), 9.5)
+        return max(
+            _measure_blocks(rspec["c0"], COL_W[0]),
+            _measure_blocks(rspec["c1"], COL_W[1]),
+            _measure_blocks(rspec["c2"], COL_W[2]),
+            5.8,
+        )
+
+    def _draw_blocks(blocks: List[Dict[str, Any]], x: float, y: float, cell_w: float) -> None:
+        if not blocks:
+            return
+        inner_w = max(8.0, cell_w - 2 * PAD_X)
+        cur_y = y + PAD_Y
+        for idx_b, blk in enumerate(blocks):
             if "image_bytes" in blk:
-                img_w = min(inner_w, float(blk.get("img_w", 36.0)))
-                img_h = float(blk.get("img_h", 20.0))
-                img_x = x + (cell_w - img_w) / 2.0
+                iw, ih = _img_size_mm(blk["image_bytes"], max_w_mm=min(inner_w, 42.0), max_h_mm=20.0)
                 try:
-                    pdf.image(io.BytesIO(blk["image_bytes"]), x=img_x, y=cur_y, w=img_w, h=img_h)
+                    pdf.image(io.BytesIO(blk["image_bytes"]), x=x + (cell_w - iw) / 2.0, y=cur_y, w=iw, h=ih)
                 except Exception:
                     pass
-                cur_y += img_h + float(blk.get("gap", 1.5))
-                continue
-
-            font_fam = blk.get("font", "KhBat")
-            style = blk.get("style", "")
-            sz = float(blk.get("size", 9.0))
-            lh = float(blk.get("lh", 4.7))
-            align = blk.get("align", "L")
-            boxed = bool(blk.get("boxed", False))
-            pdf.set_font(font_fam, style, sz)
-
-            if boxed:
-                box_x = x + CELL_PAD_X + 0.5
-                box_w = inner_w - 1.0
-                txt_w = box_w - 3.0
-                lines = pdf.multi_cell(txt_w, lh, blk.get("text", ""), dry_run=True, output="LINES")
-                box_h = max(1, len(lines)) * lh + 3.0
-                pdf.set_draw_color(40, 40, 40)
-                pdf.set_line_width(0.30)
-                try:
-                    pdf.rect(box_x, cur_y, box_w, box_h, round_corners=True, corner_radius=2.0)
-                except TypeError:
-                    pdf.rect(box_x, cur_y, box_w, box_h)
-                pdf.set_xy(box_x + 1.5, cur_y + 1.5)
-                pdf.multi_cell(txt_w, lh, blk.get("text", ""), align=align)
-                cur_y += box_h + float(blk.get("gap", 1.5))
+                cur_y += ih
             else:
-                pdf.set_xy(x + CELL_PAD_X, cur_y)
-                pdf.multi_cell(inner_w, lh, blk.get("text", ""), align=align)
-                cur_y = pdf.get_y() + float(blk.get("gap", 1.2))
+                fam, st, sz, lh = _pdf_font_spec(blk)
+                align = blk.get("align", "L")
+                boxed = bool(blk.get("boxed", False))
+                pdf.set_font(fam, st, sz)
+                if boxed:
+                    bx = x + PAD_X + 0.4
+                    bw = inner_w - 0.8
+                    tw = bw - 2.4
+                    lines = pdf.multi_cell(tw, lh, blk["text"], dry_run=True, output="LINES")
+                    bh = max(1, len(lines)) * lh + 2.4
+                    pdf.set_draw_color(40, 40, 40)
+                    pdf.set_line_width(0.28)
+                    try:
+                        pdf.rect(bx, cur_y, bw, bh, round_corners=True, corner_radius=1.8)
+                    except TypeError:
+                        pdf.rect(bx, cur_y, bw, bh)
+                    pdf.set_xy(bx + 1.2, cur_y + 1.2)
+                    pdf.multi_cell(tw, lh, blk["text"], align=align)
+                    cur_y += bh
+                else:
+                    pdf.set_xy(x + PAD_X, cur_y)
+                    pdf.multi_cell(inner_w, lh, blk["text"], align=align)
+                    cur_y = pdf.get_y()
+            if idx_b < len(blocks) - 1:
+                cur_y += BLOCK_GAP
 
-    def _draw_table_header_row() -> None:
-        hdr_h = 7.8
+    def _draw_table_header() -> None:
+        hdr_h = 7.2
         y0 = pdf.get_y()
         pdf.set_fill_color(238, 242, 246)
         pdf.set_draw_color(34, 34, 34)
-        pdf.set_line_width(0.30)
-        pdf.set_font("KhBat", "BU", 9.8)
+        pdf.set_line_width(0.28)
+        pdf.set_font("KhBat", "BU", 9.5)
         cx = LEFT_M
         for w, title in zip(COL_W, ("សកម្មភាពគ្រូ", "ខ្លឹមសារមេរៀន", "សកម្មភាពសិស្ស")):
             pdf.rect(cx, y0, w, hdr_h, style="DF")
-            pdf.set_xy(cx, y0 + 1.5)
-            pdf.cell(w, hdr_h - 3.0, title, align="C")
+            pdf.set_xy(cx, y0 + 1.2)
+            pdf.cell(w, hdr_h - 2.4, title, align="C")
             cx += w
         pdf.set_y(y0 + hdr_h)
 
-    def _draw_3col_row(b0: List[Dict[str, Any]], b1: List[Dict[str, Any]], b2: List[Dict[str, Any]]) -> None:
-        h0 = _measure_block_height(b0, COL_W[0])
-        h1 = _measure_block_height(b1, COL_W[1])
-        h2 = _measure_block_height(b2, COL_W[2])
-        row_h = max(h0, h1, h2, 8.0)
+    thumb = _make_thumbnail_bytes(textbook_image_bytes) if textbook_image_bytes else None
+    spec_rows = _build_granular_table_rows(d, textbook_thumb=thumb)
+    row_heights = [_measure_row(r) for r in spec_rows]
 
-        if pdf.get_y() + row_h > PAGE_BOTTOM_Y:
+    # Ensure table header + first 2 rows stay together at start of table
+    if pdf.get_y() + 7.2 + sum(row_heights[:2]) > PAGE_BOTTOM_Y:
+        pdf.add_page()
+    _draw_table_header()
+
+    for r_idx, rspec in enumerate(spec_rows):
+        rh = row_heights[r_idx]
+        # Keep-with-next lookahead: if this heading row + its immediately following row won't fit, break BEFORE heading
+        needed_h = rh
+        if rspec.get("keep_with_next") and (r_idx + 1) < len(row_heights):
+            needed_h += row_heights[r_idx + 1]
+
+        if pdf.get_y() + needed_h > PAGE_BOTTOM_Y:
             pdf.add_page()
-            _draw_table_header_row()
+            _draw_table_header()
 
         y0 = pdf.get_y()
-        pdf.set_draw_color(34, 34, 34)
-        pdf.set_line_width(0.28)
+        is_last_row = (r_idx == len(spec_rows) - 1)
+        next_step_start = (not is_last_row) and bool(spec_rows[r_idx + 1].get("step_start", False))
+
+        if rspec["kind"] == "banner":
+            pdf.set_fill_color(248, 250, 252)
+            pdf.set_draw_color(34, 34, 34)
+            pdf.set_line_width(0.28)
+            pdf.rect(LEFT_M, y0, CONTENT_W, rh, style="DF")
+            _draw_blocks(
+                [
+                    {"text": rspec["title"], "align": "C", "bold": True, "underline": True},
+                    {"text": rspec["subtitle"], "align": "C", "bold": True},
+                ],
+                LEFT_M,
+                y0,
+                CONTENT_W,
+            )
+            pdf.set_y(y0 + rh)
+            continue
+
+        # Draw vertical column borders (solid dark) + outer frame + subtle inner row divider
         cx = LEFT_M
-        for w, blks in zip(COL_W, (b0, b1, b2)):
-            pdf.rect(cx, y0, w, row_h)
-            _draw_cell_blocks(blks, cx, y0, w)
+        for ci, (w, ckey) in enumerate(zip(COL_W, ("c0", "c1", "c2"))):
+            _draw_blocks(rspec[ckey], cx, y0, w)
             cx += w
-        pdf.set_y(y0 + row_h)
 
-    def _draw_merged_banner(title: str, subtitle: str) -> None:
-        blks = [
-            {"text": title, "font": "KhBat", "style": "BU", "size": 9.8, "align": "C", "gap": 1.0},
-            {"text": subtitle, "font": "KhBat", "style": "B", "size": 10.0, "align": "C", "gap": 0.4},
-        ]
-        row_h = max(_measure_block_height(blks, CONTENT_W), 11.0)
-        if pdf.get_y() + row_h > PAGE_BOTTOM_Y:
-            pdf.add_page()
-            _draw_table_header_row()
-        y0 = pdf.get_y()
-        pdf.set_fill_color(248, 250, 252)
+        # Outer left/right & internal vertical column lines (crisp dark)
         pdf.set_draw_color(34, 34, 34)
         pdf.set_line_width(0.28)
-        pdf.rect(LEFT_M, y0, CONTENT_W, row_h, style="DF")
-        _draw_cell_blocks(blks, LEFT_M, y0, CONTENT_W)
-        pdf.set_y(y0 + row_h)
+        for vx in (LEFT_M, LEFT_M + COL_W[0], LEFT_M + COL_W[0] + COL_W[1], LEFT_M + CONTENT_W):
+            pdf.line(vx, y0, vx, y0 + rh)
 
-    def _L(lines: List[str], gap: float = 1.6) -> List[Dict[str, Any]]:
-        return [{"text": ln, "font": "KhBat", "style": "", "size": 8.9, "lh": 4.6, "align": "L", "gap": gap} for ln in lines]
+        # Top edge (dark on step_start, else subtle gray)
+        if rspec.get("step_start"):
+            pdf.set_draw_color(34, 34, 34)
+            pdf.set_line_width(0.28)
+        else:
+            pdf.set_draw_color(208, 215, 222)
+            pdf.set_line_width(0.18)
+        pdf.line(LEFT_M, y0, LEFT_M + CONTENT_W, y0)
 
-    # Draw Table Header
-    _draw_table_header_row()
+        # Bottom edge (dark on last row or before next step/page break, including keep_with_next lookahead)
+        next_needed = 0.0
+        if not is_last_row:
+            next_needed = row_heights[r_idx + 1]
+            if spec_rows[r_idx + 1].get("keep_with_next") and (r_idx + 2) < len(row_heights):
+                next_needed += row_heights[r_idx + 2]
+        will_break_after = (not is_last_row) and (y0 + rh + next_needed > PAGE_BOTTOM_Y)
+        if is_last_row or next_step_start or will_break_after:
+            pdf.set_draw_color(34, 34, 34)
+            pdf.set_line_width(0.28)
+            pdf.line(LEFT_M, y0 + rh, LEFT_M + CONTENT_W, y0 + rh)
 
-    # Step 1
-    _draw_3col_row(
-        _L(["- ត្រួតពិនិត្យ វត្តមាន អនាម័យ សណ្តាប់ធ្នាប់"]),
-        [
-            {"text": "ជំហានទី១ រដ្ឋបាលថ្នាក់", "font": "KhMoul", "style": "U", "size": 9.0, "lh": 5.0, "align": "C", "gap": 1.0},
-            {"text": "វត្តមាន អនាម័យ សណ្តាប់ធ្នាប់", "font": "KhBat", "style": "", "size": 9.0, "lh": 4.6, "align": "C", "gap": 0.4},
-        ],
-        _L(["-ប្រធានថ្នាក់រាយការណ៍"]),
-    )
-
-    # Step 2
-    _draw_3col_row(
-        _L([
-            "-ឱ្យសិស្សប្រមូលសៀវភៅដាក់កែ",
-            "-តើមេរៀនថ្ងៃមុនយើងរៀនពីអ្វី?",
-            f"-{s2['review_q'].lstrip('- ')}",
-            f"- {s2['hook_teacher'].lstrip('- ')}",
-        ], gap=2.0),
-        [
-            {"text": "ជំហានទី២ កែកិច្ចការចាស់", "font": "KhMoul", "style": "U", "size": 9.0, "lh": 5.0, "align": "C", "gap": 0.8},
-            {"text": "កិច្ចការផ្ទះ", "font": "KhBat", "style": "", "size": 9.0, "lh": 4.6, "align": "C", "gap": 1.4},
-            {"text": "រំឭកមេរៀនចាស់", "font": "KhBat", "style": "BU", "size": 9.2, "lh": 4.8, "align": "C", "gap": 0.8},
-            {"text": s2["prev_lesson_title"], "font": "KhBat", "style": "", "size": 9.0, "lh": 4.6, "align": "C", "gap": 0.8},
-            {"text": s2["review_answer"], "font": "KhBat", "style": "", "size": 9.0, "lh": 4.6, "align": "C", "gap": 2.4},
-            {"text": "ទំនាក់ទំនងមេរៀនថ្មី", "font": "KhBat", "style": "BU", "size": 9.2, "lh": 4.8, "align": "C", "gap": 0.8},
-            {"text": s2["hook_answer"], "font": "KhBat", "style": "", "size": 9.0, "lh": 4.6, "align": "C", "gap": 0.4},
-        ],
-        _L([
-            "-ប្រមូលដាក់កែ",
-            f"-{s2['prev_lesson_title'].lstrip('- ')}",
-            f"-{s2['review_student_answer'].lstrip('- ')}",
-            f"-{s2['hook_student_answer'].lstrip('- ')}",
-        ], gap=2.0),
-    )
-
-    # Step 3 Part 1 (New Lesson + Observation)
-    s3_center_p1: List[Dict[str, Any]] = [
-        {"text": "ជំហានទី៣ មេរៀនថ្មី", "font": "KhMoul", "style": "U", "size": 9.0, "lh": 5.0, "align": "C", "gap": 0.8},
-        {"text": d["lesson_number_title"], "font": "KhBat", "style": "BU", "size": 9.2, "lh": 4.8, "align": "C", "gap": 0.6},
-        {"text": d["sub_title"], "font": "KhBat", "style": "B", "size": 9.0, "lh": 4.6, "align": "C", "gap": 1.0},
-        {"text": "បិទវត្ថុបំណងលើក្តារខៀន", "font": "KhBat", "style": "", "size": 8.9, "lh": 4.5, "align": "C", "gap": 1.4},
-    ]
-    if textbook_image_bytes:
-        thumb = _make_thumbnail_bytes(textbook_image_bytes, max_w=300, max_h=140)
-        if thumb:
-            try:
-                from PIL import Image
-                ti = Image.open(io.BytesIO(thumb))
-                tw_mm = 42.0
-                th_mm = min(22.0, tw_mm * (ti.height / float(max(1, ti.width))))
-                s3_center_p1.append({"image_bytes": thumb, "img_w": tw_mm, "img_h": th_mm, "gap": 1.5})
-            except Exception:
-                pass
-    s3_center_p1.append({"text": s3["image_obs_items"], "font": "KhBat", "style": "", "size": 9.0, "lh": 4.6, "align": "C", "gap": 0.4})
-
-    _draw_3col_row(
-        _L([
-            "-សរសេរចំណងជើងដាក់លើក្តារខៀន និង ឱ្យសិស្សអានចំណងជើងមេរៀន",
-            "-គ្រូបង្ហាញវត្ថុបំណង និង អានវត្ថុបំណង",
-            "-បង្ហាញរូបភាពឱ្យសិស្សសង្កេត",
-            f"-{s3['image_obs_q'].lstrip('- ')}",
-        ], gap=2.0),
-        s3_center_p1,
-        _L([
-            "-សង្កេតដោយយកចិត្តទុកដាក់ និង អាន",
-            "-ស្តាប់",
-            "-សង្កេតរូបភាព",
-            f"-{s3['image_obs_items'].lstrip('- ')}",
-        ], gap=2.0),
-    )
-
-    # Step 3 Key Question Full-Width Banner
-    _draw_merged_banner("សំណួរគន្លឹះ៖", s3["key_question"])
-
-    # Step 3 Part 2 (Inquiry Cycle split cleanly into compact sub-rows so every row fits comfortably on A4!)
-    _draw_3col_row(
-        _L([
-            "-ឱ្យសិស្សអានសំណួរគន្លឹះ ២ ឬ ៣ នាក់",
-            "-ឱ្យសិស្សប៉ាន់ស្មានសំណួរគន្លឹះ",
-            "-គ្រូចែកសិស្សជាបួនក្រុម និង ចែកផ្ទាំងសំណួរដល់ក្រុមសិស្ស",
-        ], gap=2.4),
-        [
-            {"text": s3["key_question"], "font": "KhBat", "style": "B", "size": 9.2, "lh": 4.8, "align": "C", "gap": 2.0},
-            {"text": s3["student_predictions"], "font": "KhBat", "style": "", "size": 9.0, "lh": 4.6, "align": "C", "gap": 2.6},
-            {"text": "សំណួរក្រុម", "font": "KhBat", "style": "BU", "size": 9.2, "lh": 4.8, "align": "C", "gap": 0.8},
-            {"text": s3["group_question"], "font": "KhBat", "style": "B", "size": 9.2, "lh": 4.8, "align": "C", "gap": 0.4},
-        ],
-        _L([
-            "-អាន",
-            f"-{s3['student_predictions'].lstrip('- ')}",
-            "-ចូលក្រុមពិភាក្សា",
-        ], gap=2.4),
-    )
-
-    _draw_3col_row(
-        _L(["-ឱ្យក្រុមសិស្សឡើងបិទចម្លើយ និង អានលើក្តារខៀន"]),
-        [
-            {"text": "ចម្លើយក្រុមសិស្ស", "font": "KhBat", "style": "BU", "size": 9.2, "lh": 4.8, "align": "C", "gap": 1.0},
-            {"text": s3["group_answers"], "font": "KhBat", "style": "", "size": 8.9, "lh": 4.6, "align": "L", "gap": 0.4},
-        ],
-        _L([f"-{s3['group_answers'].lstrip('- ')}"]),
-    )
-
-    _draw_3col_row(
-        _L(["-គ្រូសំយោគចម្លើយក្រុមសិស្ស"]),
-        [
-            {"text": "សេចក្តីសន្និដ្ឋាន", "font": "KhBat", "style": "BU", "size": 9.2, "lh": 4.8, "align": "C", "gap": 1.2},
-            {"text": s3["teacher_synthesis"], "font": "KhBat", "style": "", "size": 8.9, "lh": 4.6, "align": "L", "boxed": True, "gap": 0.6},
-        ],
-        _L(["-ស្តាប់តាមការណែនាំរបស់គ្រូ"]),
-    )
-
-    _draw_3col_row(
-        _L(["-ឱ្យសិស្សអានសេចក្តីសន្និដ្ឋានឮ ២ ឬ ៣ នាក់"]),
-        [
-            {"text": "សេចក្តីសន្និដ្ឋាន", "font": "KhBat", "style": "BU", "size": 9.2, "lh": 4.8, "align": "C", "gap": 1.2},
-            {"text": s3["conclusion"], "font": "KhBat", "style": "", "size": 8.9, "lh": 4.6, "align": "L", "boxed": True, "gap": 0.6},
-        ],
-        _L(["-អានឮ"]),
-    )
-
-    # Step 4: Reinforcement
-    _draw_3col_row(
-        _L([
-            "-គ្រូនាំសិស្សលេងល្បែង",
-            "-ឱ្យសិស្សអានប្រណាំងគ្នា",
-            "-ឱ្យសិស្សកត់មេរៀន",
-        ], gap=1.8),
-        [
-            {"text": "ជំហានទី៤ ពង្រឹងពុទ្ធិ", "font": "KhMoul", "style": "U", "size": 9.0, "lh": 5.0, "align": "C", "gap": 1.0},
-            {"text": s4["game_activity"], "font": "KhBat", "style": "", "size": 9.0, "lh": 4.6, "align": "C", "gap": 0.8},
-            {"text": s4["read_activity"], "font": "KhBat", "style": "", "size": 9.0, "lh": 4.6, "align": "C", "gap": 0.8},
-            {"text": s4["copy_activity"], "font": "KhBat", "style": "", "size": 9.0, "lh": 4.6, "align": "C", "gap": 0.4},
-        ],
-        _L([
-            f"-{s4['game_activity'].lstrip('- ')}",
-            "-អានប្រណាំងគ្នា",
-            "-សិស្សកត់មេរៀន",
-        ], gap=1.8),
-    )
-
-    # Step 5: Homework & Advice
-    _draw_3col_row(
-        _L([
-            "-គ្រូដាក់កិច្ចការផ្ទះឱ្យសិស្សធ្វើ",
-            s5["advice_teacher"],
-        ], gap=2.2),
-        [
-            {"text": "ជំហានទី៥ កិច្ចការផ្ទះ", "font": "KhMoul", "style": "U", "size": 9.0, "lh": 5.0, "align": "C", "gap": 1.0},
-            {"text": s5["homework_task"], "font": "KhBat", "style": "", "size": 9.0, "lh": 4.6, "align": "C", "gap": 1.8},
-            {"text": "បណ្តាំផ្ញើ", "font": "KhBat", "style": "BU", "size": 9.2, "lh": 4.8, "align": "C", "gap": 0.8},
-            {"text": s5["advice_content"], "font": "KhBat", "style": "", "size": 9.0, "lh": 4.6, "align": "C", "gap": 0.4},
-        ],
-        _L([
-            "-កត់ត្រា",
-            "-បាទ/ចាស!",
-        ], gap=2.4),
-    )
+        pdf.set_y(y0 + rh)
 
     pdf_bytes = bytes(pdf.output())
     if output_path:
@@ -1946,14 +2214,92 @@ def generate_science_lesson_pdf(
 
 
 # ---------------------------------------------------------------------------
-# Fail-Safe Delivery & Telegram Bot Handlers
+# Fast Keep-Alive Telegram Helpers + Parallel DOCX/PDF Delivery
 # ---------------------------------------------------------------------------
 
-def _build_safe_filename_stem(lesson_data: Dict[str, Any], is_blank: bool = False) -> str:
-    if is_blank:
-        return "គម្រូទទេ_កិច្ចតែងការបង្រៀន_វិទ្យាសាស្ត្រ"
-    grade = re.sub(r"[^\w\u1780-\u17FF]+", "_", str(lesson_data.get("grade_label") or "ថ្នាក់ទី")).strip("_")
-    return f"កិច្ចតែងការបង្រៀន_វិទ្យាសាស្ត្រ_{grade}"
+def _tg_send_status_message(bot: Any, chat_id: int, text: str, reply_to_message_id: Optional[int] = None) -> Optional[int]:
+    """Sends initial status message via shared Keep-Alive session & returns `message_id` for editing."""
+    base_url = (getattr(bot, "base_url", "") or "").rstrip("/")
+    if base_url:
+        try:
+            payload: Dict[str, Any] = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
+            if reply_to_message_id:
+                payload["reply_to_message_id"] = reply_to_message_id
+            resp = _HTTP_SESSION.post(f"{base_url}/sendMessage", json=payload, timeout=12)
+            if resp.status_code == 200:
+                res = resp.json()
+                if res.get("ok"):
+                    return (res.get("result") or {}).get("message_id")
+        except Exception:
+            pass
+    try:
+        bot.send_message(chat_id, text, reply_to_message_id=reply_to_message_id, parse_mode="HTML")
+    except Exception:
+        pass
+    return None
+
+
+def _tg_edit_status_message(bot: Any, chat_id: int, status_msg_id: Optional[int], new_text: str) -> None:
+    if not status_msg_id:
+        return
+    base_url = (getattr(bot, "base_url", "") or "").rstrip("/")
+    if base_url:
+        try:
+            _HTTP_SESSION.post(
+                f"{base_url}/editMessageText",
+                json={"chat_id": chat_id, "message_id": status_msg_id, "text": new_text, "parse_mode": "HTML"},
+                timeout=10,
+            )
+            return
+        except Exception:
+            pass
+    if hasattr(bot, "edit_message_text"):
+        try:
+            bot.edit_message_text(chat_id=chat_id, message_id=status_msg_id, text=new_text, parse_mode="HTML")
+        except Exception:
+            pass
+
+
+def _tg_send_document_fast(
+    bot: Any,
+    chat_id: int,
+    file_bytes: bytes,
+    filename: str,
+    mime_type: str,
+    caption: str,
+    reply_to_message_id: Optional[int] = None,
+) -> bool:
+    """Sends document via shared Keep-Alive session (or falls back to `bot.send_document` for tests)."""
+    base_url = (getattr(bot, "base_url", "") or "").rstrip("/")
+    if base_url:
+        try:
+            data: Dict[str, Any] = {
+                "chat_id": str(chat_id),
+                "caption": caption[:1024],
+                "parse_mode": "HTML",
+            }
+            if reply_to_message_id:
+                data["reply_to_message_id"] = str(reply_to_message_id)
+            resp = _HTTP_SESSION.post(
+                f"{base_url}/sendDocument",
+                data=data,
+                files={"document": (filename, file_bytes, mime_type)},
+                timeout=30,
+            )
+            if resp.status_code == 200 and resp.json().get("ok"):
+                return True
+        except Exception as e:
+            print(f"[ScienceLesson Fast sendDocument Fallback] {e}")
+    return bool(
+        bot.send_document(
+            chat_id,
+            file_bytes,
+            filename=filename,
+            mime_type=mime_type,
+            caption=caption,
+            reply_to_message_id=reply_to_message_id,
+        )
+    )
 
 
 def _send_lesson_files(
@@ -1964,14 +2310,14 @@ def _send_lesson_files(
     textbook_image_bytes: Optional[bytes] = None,
     model_used: str = "",
     is_blank: bool = False,
-) -> None:
+) -> bool:
     """
-    Generates `.docx` and `.pdf` (writing temp files strictly under `/tmp/` if needed and deleting
-    immediately in `finally:`), sending Word FIRST then PDF (fail-safe delivery).
+    Generates `.docx` and `.pdf` IN PARALLEL (`ThreadPoolExecutor(max_workers=2)`), writing
+    temporary files strictly under `/tmp/` and deleting them in `finally:`, then sends Word FIRST
+    and PDF second with full Khmer Unicode filenames intact.
     """
-    stem = _build_safe_filename_stem(lesson_data, is_blank=is_blank)
-    docx_name = f"{stem}.docx"
-    pdf_name = f"{stem}.pdf"
+    docx_name = build_science_filename(lesson_data, ext="docx", is_blank=is_blank)
+    pdf_name = build_science_filename(lesson_data, ext="pdf", is_blank=is_blank)
     tmp_dir = _temp_state_dir()
     uid = f"{chat_id}_{int(time.time() * 1000)}"
     tmp_docx = os.path.join(tmp_dir, f"sci_{uid}.docx")
@@ -1983,43 +2329,40 @@ def _send_lesson_files(
         docx_err = ""
         pdf_err = ""
 
-        try:
-            docx_bytes = generate_science_lesson_docx(
-                lesson_data,
-                output_path=tmp_docx,
-                textbook_image_bytes=textbook_image_bytes,
-            )
-        except Exception as e:
-            docx_err = f"{type(e).__name__}: {e}"
-            print(f"[ScienceLesson DOCX Error] {docx_err}")
+        # Parallel Word & PDF build for ~2x faster turnaround
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_docx = pool.submit(generate_science_lesson_docx, lesson_data, tmp_docx, textbook_image_bytes)
+            fut_pdf = pool.submit(generate_science_lesson_pdf, lesson_data, tmp_pdf, textbook_image_bytes)
 
-        try:
-            pdf_bytes = generate_science_lesson_pdf(
-                lesson_data,
-                output_path=tmp_pdf,
-                textbook_image_bytes=textbook_image_bytes,
-            )
-        except Exception as e:
-            pdf_err = f"{type(e).__name__}: {e}"
-            print(f"[ScienceLesson PDF Error] {pdf_err}")
+            try:
+                docx_bytes = fut_docx.result()
+            except Exception as e:
+                docx_err = f"{type(e).__name__}: {e}"
+                print(f"[ScienceLesson DOCX Error] {docx_err}")
+
+            try:
+                pdf_bytes = fut_pdf.result()
+            except Exception as e:
+                pdf_err = f"{type(e).__name__}: {e}"
+                print(f"[ScienceLesson PDF Error] {pdf_err}")
 
         title_line = f"{lesson_data.get('lesson_number_title', '')} ({lesson_data.get('grade_label', '')})"
         model_note = f"\n🤖 ម៉ូដែលវិភាគ៖ {model_used}" if model_used else ""
 
         sent_any = False
         if docx_bytes:
-            bot.send_chat_action(chat_id, "upload_document")
             cap_docx = (
-                f"📄 <b>គម្រូទទេ កិច្ចតែងការបង្រៀនវិទ្យាសាស្ត្រ (.docx)</b>\n"
-                f"• វិធីសាស្ត្រ៖ តាមបែបរិះរក (អាចកែសម្រួលក្នុង Word បានភ្លាមៗ)"
+                "📄 <b>គម្រូទទេ កិច្ចតែងការបង្រៀនវិទ្យាសាស្ត្រ (.docx)</b>\n"
+                "• វិធីសាស្ត្រ៖ តាមបែបរិះរក (អាចកែសម្រួលក្នុង Word បានភ្លាមៗ)"
                 if is_blank
                 else f"📘 <b>កិច្ចតែងការបង្រៀនវិទ្យាសាស្ត្រ (Word .docx)</b>\n"
                      f"• {title_line}\n"
                      f"• វិធីសាស្ត្រ៖ តាមបែបរិះរក (៥ ជំហានពេញលេញ){model_note}"
             )
-            bot.send_document(
-                chat_id,
-                docx_bytes,
+            _tg_send_document_fast(
+                bot=bot,
+                chat_id=chat_id,
+                file_bytes=docx_bytes,
                 filename=docx_name,
                 mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                 caption=cap_docx,
@@ -2028,18 +2371,18 @@ def _send_lesson_files(
             sent_any = True
 
         if pdf_bytes:
-            bot.send_chat_action(chat_id, "upload_document")
             cap_pdf = (
-                f"📑 <b>គម្រូទទេ កិច្ចតែងការបង្រៀនវិទ្យាសាស្ត្រ (.pdf)</b>\n"
-                f"• រៀបប្លង់ A4 ស្អាត មិនបែកជើងអក្សរខ្មែរ រួចរាល់សម្រាប់ព្រីន"
+                "📑 <b>គម្រូទទេ កិច្ចតែងការបង្រៀនវិទ្យាសាស្ត្រ (.pdf)</b>\n"
+                "• រៀបប្លង់ A4 ស្អាត មិនបែកជើងអក្សរខ្មែរ រួចរាល់សម្រាប់ព្រីន"
                 if is_blank
                 else f"📕 <b>កិច្ចតែងការបង្រៀនវិទ្យាសាស្ត្រ (PDF .pdf)</b>\n"
                      f"• {title_line}\n"
                      f"• រៀបប្លង់ A4 ១០០% ដូចគម្រូដើម រួចរាល់សម្រាប់ព្រីន"
             )
-            bot.send_document(
-                chat_id,
-                pdf_bytes,
+            _tg_send_document_fast(
+                bot=bot,
+                chat_id=chat_id,
+                file_bytes=pdf_bytes,
                 filename=pdf_name,
                 mime_type="application/pdf",
                 caption=cap_pdf,
@@ -2053,6 +2396,7 @@ def _send_lesson_files(
                 f"⚠️ មិនអាចបង្កើតឯកសារកិច្ចតែងការបង្រៀនបានទេ (DOCX: {docx_err} | PDF: {pdf_err})",
                 reply_to_message_id=message_id,
             )
+        return sent_any
     finally:
         for p in (tmp_docx, tmp_pdf):
             try:
@@ -2062,21 +2406,38 @@ def _send_lesson_files(
                 pass
 
 
+def _pick_optimal_photo_file_id(photo_list: Any) -> Optional[str]:
+    """
+    Selects the fastest crisp Telegram photo size (width in 900–1280px instead of huge 4K uploads)
+    to cut Telegram download + Gemini Vision upload latency in half while keeping Khmer OCR crystal clear.
+    """
+    if not isinstance(photo_list, list) or not photo_list:
+        return None
+    in_sweet_spot = [p for p in photo_list if isinstance(p, dict) and 900 <= int(p.get("width") or 0) <= 1280]
+    if in_sweet_spot:
+        in_sweet_spot.sort(key=lambda p: int(p.get("width") or 0), reverse=True)
+        return in_sweet_spot[0].get("file_id")
+    at_least_900 = [p for p in photo_list if isinstance(p, dict) and int(p.get("width") or 0) >= 900]
+    if at_least_900:
+        at_least_900.sort(key=lambda p: int(p.get("width") or 0))
+        return at_least_900[0].get("file_id")
+    return photo_list[-1].get("file_id")
+
+
 def _extract_image_file_id(
     photo: Any = None,
     document: Any = None,
     reply_to_msg: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
-    if isinstance(photo, list) and photo:
-        return photo[-1].get("file_id")
-    if isinstance(document, dict):
-        mime = str(document.get("mime_type") or "").lower()
-        if mime.startswith("image/"):
-            return document.get("file_id")
+    fid = _pick_optimal_photo_file_id(photo)
+    if fid:
+        return fid
+    if isinstance(document, dict) and str(document.get("mime_type") or "").lower().startswith("image/"):
+        return document.get("file_id")
     if isinstance(reply_to_msg, dict):
-        r_photo = reply_to_msg.get("photo")
-        if isinstance(r_photo, list) and r_photo:
-            return r_photo[-1].get("file_id")
+        rfid = _pick_optimal_photo_file_id(reply_to_msg.get("photo"))
+        if rfid:
+            return rfid
         r_doc = reply_to_msg.get("document")
         if isinstance(r_doc, dict) and str(r_doc.get("mime_type") or "").lower().startswith("image/"):
             return r_doc.get("file_id")
@@ -2112,7 +2473,6 @@ def _send_science_prompt_menu(bot: Any, chat_id: int, message_id: Optional[int])
         parse_mode="HTML",
         reply_markup=kb,
     )
-    # Also send a compact ForceReply prompt carrying the stateless marker so user can simply Reply a photo
     bot.send_message(
         chat_id,
         f"{SCIENCE_FORCE_REPLY_MARKER}\n👇 សូម <b>Reply សារនេះដោយរូបភាពទំព័រមេរៀនវិទ្យាសាស្ត្រ</b> (ឬវាយឈ្មោះមេរៀន និងថ្នាក់) ដើម្បីបង្កើត Word (.docx) + PDF (.pdf) ភ្លាមៗ!",
@@ -2171,8 +2531,10 @@ def dispatch_science_command(
     from_force_reply: bool = False,
 ) -> None:
     """
-    Main entry point for `/science` / `/sci` / `/ktk_sci` (both 1-step photo caption,
-    ForceReply photo/text reply, and bare `/science` menu).
+    Main entry point for `/science` / `/sci` / `/ktk_sci` with:
+    - `(chat_id, message_id)` dedup guard (prevents duplicate "កំពុងវិភាគ..." messages on Telegram retry)
+    - Continuous `TypingIndicator` (refreshes `typing...` every 4s until both files are sent)
+    - Single status message edited cleanly to `✅ រួចរាល់! (ប្រើពេល X.X វិនាទី)` upon completion.
     """
     hint = raw_text.strip() if from_force_reply else extract_science_command_args(raw_text)
     file_id = _extract_image_file_id(photo=photo, document=document, reply_to_msg=reply_to_msg)
@@ -2181,51 +2543,64 @@ def dispatch_science_command(
         _send_science_prompt_menu(bot, chat_id, message_id)
         return
 
-    # Clear active session once processing begins so subsequent normal photos stay untouched
-    set_science_session_active(chat_id, False)
-    bot.send_chat_action(chat_id, "typing")
-
-    image_bytes: Optional[bytes] = None
-    if file_id:
-        image_bytes = bot.get_file_bytes(file_id)
-        if not image_bytes:
-            bot.send_message(
-                chat_id,
-                "❌ មិនអាចទាញយករូបភាពមេរៀនបានទេ។ សូមព្យាយាមផ្ញើរូបភាពម្ដងទៀតដោយដាក់ Caption <code>/science</code>។",
-                reply_to_message_id=message_id,
-                parse_mode="HTML",
-            )
-            return
-
-    bot.send_message(
-        chat_id,
-        "🔬 កំពុងវិភាគមេរៀនវិទ្យាសាស្ត្រ និងរៀបចំកិច្ចតែងការបង្រៀនតាមបែបរិះរក ១០០% (.docx + .pdf) សូមរង់ចាំបន្តិច...",
-        reply_to_message_id=message_id,
-    )
-
-    prefs = get_user_science_prefs(chat_id)
-    lesson_data, model_or_err = analyze_science_lesson_with_gemini(
-        image_bytes=image_bytes,
-        hint_text=hint,
-        user_prefs=prefs,
-    )
-    if not lesson_data:
-        bot.send_message(
-            chat_id,
-            f"⚠️ មិនអាចវិភាគមេរៀនវិទ្យាសាស្ត្របានទេនៅពេលនេះ ({model_or_err})។ សូមផ្ញើរូបភាពច្បាស់ជាងមុន ឬព្យាយាមម្ដងទៀត!",
-            reply_to_message_id=message_id,
-        )
+    if not _claim_science_message_once(chat_id, message_id):
+        print(f"[ScienceLesson Dedup] Skipping duplicate retry chat={chat_id} msg={message_id}")
         return
 
-    _send_lesson_files(
-        bot=bot,
-        chat_id=chat_id,
-        message_id=message_id,
-        lesson_data=lesson_data,
-        textbook_image_bytes=image_bytes,
-        model_used=model_or_err,
-        is_blank=False,
-    )
+    t_start = time.monotonic()
+    set_science_session_active(chat_id, False)
+
+    with TypingIndicator(chat_id=chat_id, session=_HTTP_SESSION, bot=bot, interval_sec=4.0):
+        image_bytes: Optional[bytes] = None
+        if file_id:
+            image_bytes = bot.get_file_bytes(file_id)
+            if not image_bytes:
+                bot.send_message(
+                    chat_id,
+                    "❌ មិនអាចទាញយករូបភាពមេរៀនបានទេ។ សូមព្យាយាមផ្ញើរូបភាពម្ដងទៀតដោយដាក់ Caption <code>/science</code>។",
+                    reply_to_message_id=message_id,
+                    parse_mode="HTML",
+                )
+                return
+
+        status_msg_id = _tg_send_status_message(
+            bot,
+            chat_id,
+            "🔬 កំពុងវិភាគមេរៀនវិទ្យាសាស្ត្រ និងរៀបចំកិច្ចតែងការបង្រៀនតាមបែបរិះរក ១០០% (.docx + .pdf) សូមរង់ចាំបន្តិច...",
+            reply_to_message_id=message_id,
+        )
+
+        prefs = get_user_science_prefs(chat_id)
+        lesson_data, model_or_err = analyze_science_lesson_with_gemini(
+            image_bytes=image_bytes,
+            hint_text=hint,
+            user_prefs=prefs,
+        )
+        if not lesson_data:
+            err_txt = f"⚠️ មិនអាចវិភាគមេរៀនវិទ្យាសាស្ត្របានទេនៅពេលនេះ ({model_or_err})។ សូមផ្ញើរូបភាពច្បាស់ជាងមុន ឬព្យាយាមម្ដងទៀត!"
+            if status_msg_id:
+                _tg_edit_status_message(bot, chat_id, status_msg_id, err_txt)
+            else:
+                bot.send_message(chat_id, err_txt, reply_to_message_id=message_id)
+            return
+
+        ok_sent = _send_lesson_files(
+            bot=bot,
+            chat_id=chat_id,
+            message_id=message_id,
+            lesson_data=lesson_data,
+            textbook_image_bytes=image_bytes,
+            model_used=model_or_err,
+            is_blank=False,
+        )
+        elapsed_s = time.monotonic() - t_start
+        if ok_sent and status_msg_id:
+            _tg_edit_status_message(
+                bot,
+                chat_id,
+                status_msg_id,
+                f"✅ រួចរាល់! បានបង្កើតកិច្ចតែងការបង្រៀនវិទ្យាសាស្ត្រ (Word + PDF) ជោគជ័យ (ប្រើពេល {elapsed_s:.1f} វិនាទី)",
+            )
 
 
 def handle_science_callback(
@@ -2240,16 +2615,17 @@ def handle_science_callback(
     action = data[len(SCIENCE_CALLBACK_PREFIX):].strip().lower()
     if action == "blank_template":
         bot.answer_callback_query(cq_id, text="📄 កំពុងបង្កើតគម្រូទទេ (.docx + .pdf)...")
-        prefs = get_user_science_prefs(chat_id)
-        blank_data = get_blank_science_template_data(prefs)
-        _send_lesson_files(
-            bot=bot,
-            chat_id=chat_id,
-            message_id=message_id,
-            lesson_data=blank_data,
-            textbook_image_bytes=None,
-            is_blank=True,
-        )
+        with TypingIndicator(chat_id=chat_id, session=_HTTP_SESSION, bot=bot, interval_sec=4.0):
+            prefs = get_user_science_prefs(chat_id)
+            blank_data = get_blank_science_template_data(prefs)
+            _send_lesson_files(
+                bot=bot,
+                chat_id=chat_id,
+                message_id=message_id,
+                lesson_data=blank_data,
+                textbook_image_bytes=None,
+                is_blank=True,
+            )
         return True
     if action == "start":
         bot.answer_callback_query(cq_id, text="🔬 បើកមុខងារកិច្ចតែងការវិទ្យាសាស្ត្រ")
