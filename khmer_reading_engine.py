@@ -91,6 +91,30 @@ KHMER_CALLBACK_PREFIX = "khmer:"
 KHMER_SESSION_TTL_SECONDS = 5 * 60
 KHMER_DEDUP_TTL_SECONDS = 5 * 60
 
+BOT_CAPABILITIES = [
+    {
+        "category": "lesson",
+        "command": "/khmer",
+        "aliases": ["/kh", "/omnan", "/reading"],
+        "setup_cmd": "/khmer_setup",
+        "short_desc": "បង្កើតកិច្ចតែងការបង្រៀនភាសាខ្មែរ — អំណាន (.docx + .pdf)",
+        "usage": "ផ្ញើរូបភាពអត្ថបទអំណាន ១–២ សន្លឹក + Caption /khmer ថ្នាក់ទី... (លំនាំអំណាន ១០០% + រូបភាពមេរៀន)",
+        "example": "/khmer ថ្នាក់ទី៦ ឬវាយ /khmer ដើម្បីបើកម៉ឺនុយ និងទាញយកគម្រូទទេ",
+        "menu_visible": True,
+        "priority": 22,
+    },
+    {
+        "category": "lesson",
+        "command": "/khmer_setup",
+        "aliases": [],
+        "short_desc": "កំណត់ឈ្មោះសាលា គ្រូ និងរយៈពេលបង្រៀនអំណានភាសាខ្មែរ",
+        "usage": "/khmer_setup សាលា=... | គ្រូ=... | ម៉ោង=...",
+        "example": "/khmer_setup សាលា=សាលាបឋមសិក្សាអនុវត្ត | គ្រូ=សុខ ដារ៉ា",
+        "menu_visible": True,
+        "priority": 23,
+    },
+]
+
 DEFAULT_KHMER_DATE_TEMPLATE = (
     "ថ្ងៃ ...... ខែ ...... ឆ្នាំ ...... ព.ស ...... ត្រូវនឹងថ្ងៃទី ... ខែ ... ឆ្នាំ ..."
 )

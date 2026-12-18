@@ -3498,6 +3498,22 @@ class TelegramBot:
                 self.answer_callback_query(cq_id, text="⚠️ មានបញ្ហាបណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត")
                 return
 
+        if data.startswith("help_cat:"):
+            try:
+                import help_registry as _help_mod
+                if _help_mod.handle_help_callback(
+                    self,
+                    cq_id=cq_id,
+                    data=data,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                ):
+                    return
+            except Exception as e:
+                print(f"[HelpRegistry Callback Error] {e}")
+                self.answer_callback_query(cq_id, text="⚠️ មានបញ្ហាបណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត")
+                return
+
         if data.startswith("restore:"):
             try:
                 import torn_paper_reconstructor as _tpr_mod
@@ -5149,34 +5165,42 @@ class TelegramBot:
                 reply_to_message_id=message_id,
                 reply_markup=start_menu_markup,
             )
+            if getattr(self, "token", "") and not is_requests_mocked():
+                try:
+                    import help_registry as _help_mod
+                    _help_mod.maybe_sync_commands_async(self.token)
+                except Exception:
+                    pass
 
         elif cmd == "/help" or cmd.startswith("/help@"):
-            help_msg = (
-                "📖 *របៀបប្រើប្រាស់ Bot ឲ្យទទួលបានលទ្ធផលល្អបំផុត៖*\n\n"
-                "1️⃣ *ទាញយកវីដេអូគ្មាន Logo (HD):*\n"
-                "• ចម្លង Link ពី TikTok, Facebook (Reels/Watch), YouTube (Shorts/Video), CapCut ឬ Pinterest រួចផ្ញើចូលក្នុងប្រអប់សារ\n"
-                "• Bot នឹងទាញយកវីដេអូ .mp4 គ្មាន Watermark កម្រិត HD ជូនដោយស្វ័យប្រវត្តិ!\n\n"
-                "2️⃣ *ដោះស្រាយតាមរូបភាព (Photo):*\n"
-                "• ថតរូបលំហាត់ឲ្យចំ ត្រង់ និងមានពន្លឺគ្រប់គ្រាន់\n"
-                "• អាចសរសេរ Caption បន្ថែមប្រសិនបើចង់ឲ្យដោះស្រាយតែសំណួរណាជាក់លាក់ (ឧ. «ដោះស្រាយតែលំហាត់លេខ ៣»)\n\n"
-                "3️⃣ *សន្ទនាដោយសំឡេង (Voice-to-Voice):*\n"
-                "• ចុច Record Voice និយាយសំណួរ ឬជជែកលេងជាភាសាខ្មែរ ឬភាសាបរទេស នោះ Bot នឹងឆ្លើយតបជាសំឡេងមនុស្សពិតៗមកវិញ\n\n"
-                "4️⃣ *ដោះស្រាយតាមអត្ថបទ (Text):*\n"
-                "• វាយប្រធានលំហាត់ ឬសំណួរចូលដោយផ្ទាល់\n"
-                "• អាចសួរបញ្ជាក់ចំណុចមិនយល់បន្ថែមបាន\n\n"
-                "5️⃣ *ទម្រង់រូបភាព Rendered HD:*\n"
-                "• Bot នឹង Render ចម្លើយ ១ លំហាត់ = ១ រូបភាពកាតពណ៌សធំច្បាស់ពេញទំព័រ ដោយមានក្បាលលំហាត់ ជំហានដោះស្រាយ និងចម្លើយចុងក្រោយពេញលេញ មិនដាច់ពាក់កណ្តាលទីឡើយ!\n\n"
-                "6️⃣ *ចុះឈ្មោះគណនី VPN ស្វ័យប្រវត្តិ (`/vpn`):*\n"
-                "• វាយ `/vpn <link_server> [username] [password]` ដើម្បីឱ្យ Bot ចូលចុះឈ្មោះគណនី VPN និងស្រង់កូដ Config ជូនងាយ Copy!\n\n"
-                "7️⃣ *អានអត្ថបទ / រូបភាព / PDF / Word ជាសម្លេង (`/read`):*\n"
-                "• ផ្ញើរូបភាព, PDF, Word (`.docx`), ឬ `.txt` ភ្ជាប់ Caption ពាក្យ `អាន` / `អានសង្ខេប` / `អាន ទំព័រទី ២` / `អាន ស្រី` (ឬ Reply ពាក្យ `អាន` លើឯកសារ)\n"
-                "• ឬវាយ `/read <អត្ថបទផ្ទាល់>` ដើម្បីបម្លែងជាសារសម្លេង!\n\n"
-                "8️⃣ *ផ្គុំ និងស្ដារក្រដាសរហែក (`/restore` ឬ `/stitch`):*\n"
-                "• ផ្ញើរូបបំណែកក្រដាស ១ សន្លឹកភ្ជាប់ Caption `ផ្គុំក្រដាស` ឬ `/restore` ដើម្បីផ្គុំភ្លាមៗ\n"
-                "• ឬវាយ `/restore` រួចផ្ញើរូបបំណែកក្រដាស ១–១០ សន្លឹក (Album) ហើយចុច «🧩 ផ្គុំក្រដាសឥឡូវនេះ»!\n\n"
-                "💡 *ចំណាំ:* Bot ត្រូវបានរចនាឡើងដើម្បីពន្យល់ឲ្យយល់ និងជួយសម្រួលដល់ការសិក្សាស្រាវជ្រាវ!"
-            )
-            self.send_message(chat_id, help_msg, reply_to_message_id=message_id)
+            try:
+                import help_registry as _help_mod
+                _help_mod.handle_help_command(
+                    self,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    raw_text=command_text,
+                )
+            except Exception as e:
+                print(f"[HelpRegistry Command Error] {e}")
+                fallback_help = (
+                    "📖 <b>ជំនួយ Telegram Study Bot</b>\n\n"
+                    "• ផ្ញើរូបលំហាត់ ឬសំណួរដើម្បីដោះស្រាយ (KaTeX HD)\n"
+                    "• ផ្ញើរូបមេរៀន + Caption: <code>/science</code>, <code>/khmer</code>, <code>/social</code>, <code>/math</code>\n"
+                    "• <code>/live</code>, <code>/read</code>, <code>/restore</code>, <code>/vpn</code>, <code>/img</code>, <code>/video</code>, <code>/excel</code>"
+                )
+                self.send_message(chat_id, fallback_help, reply_to_message_id=message_id, parse_mode="HTML")
+
+        elif cmd == "/sync_menu" or cmd.startswith("/sync_menu@"):
+            try:
+                import help_registry as _help_mod
+                _help_mod.handle_sync_menu_command(
+                    self,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                )
+            except Exception as e:
+                self.send_message(chat_id, f"⚠️ មិនអាច Sync ម៉ឺនុយបានទេ៖ {e}", reply_to_message_id=message_id)
 
         elif cmd in ["/subjects", "/subjects@yourbot"]:
             subjects_msg = (

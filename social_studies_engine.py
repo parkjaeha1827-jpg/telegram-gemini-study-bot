@@ -84,6 +84,30 @@ SOCIAL_CALLBACK_PREFIX = "social:"
 SOCIAL_SESSION_TTL_SECONDS = 5 * 60
 SOCIAL_DEDUP_TTL_SECONDS = 5 * 60
 
+BOT_CAPABILITIES = [
+    {
+        "category": "lesson",
+        "command": "/social",
+        "aliases": ["/soc", "/sangkom"],
+        "setup_cmd": "/social_setup",
+        "short_desc": "បង្កើតកិច្ចតែងការបង្រៀនសិក្សាសង្គម (Word .docx + PDF)",
+        "usage": "ផ្ញើរូបភាពមេរៀនសិក្សាសង្គម ១–២ សន្លឹក + Caption /social ថ្នាក់ទី... (លំនាំគម្រូ ១០០% + រូបភាពមេរៀន)",
+        "example": "/social ថ្នាក់ទី៤ ឬវាយ /social ដើម្បីបើកម៉ឺនុយ និងទាញយកគម្រូទទេ",
+        "menu_visible": True,
+        "priority": 24,
+    },
+    {
+        "category": "lesson",
+        "command": "/social_setup",
+        "aliases": [],
+        "short_desc": "កំណត់ឈ្មោះសាលា គ្រូ និងរយៈពេលបង្រៀនសិក្សាសង្គម",
+        "usage": "/social_setup សាលា=... | គ្រូ=... | ម៉ោង=...",
+        "example": "/social_setup សាលា=សាលាបឋមសិក្សាអនុវត្ត | គ្រូ=សុខ ដារ៉ា",
+        "menu_visible": True,
+        "priority": 25,
+    },
+]
+
 DEFAULT_SOCIAL_DATE_TEMPLATE = (
     "ថ្ងៃ .......... ខែ .......... ឆ្នាំ .......... ព.ស .......... "
     "ត្រូវនឹងថ្ងៃទី ..... ខែ .......... ឆ្នាំ .........."

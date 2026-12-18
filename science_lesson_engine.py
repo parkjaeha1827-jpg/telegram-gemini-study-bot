@@ -53,6 +53,30 @@ SCIENCE_CALLBACK_PREFIX = "science:"
 SCIENCE_SESSION_TTL_SECONDS = 5 * 60
 SCIENCE_DEDUP_TTL_SECONDS = 5 * 60
 
+BOT_CAPABILITIES = [
+    {
+        "category": "lesson",
+        "command": "/science",
+        "aliases": ["/sci", "/ktk_sci"],
+        "setup_cmd": "/science_setup",
+        "short_desc": "បង្កើតកិច្ចតែងការបង្រៀនវិទ្យាសាស្ត្រ (Word .docx + PDF)",
+        "usage": "ផ្ញើរូបភាពមេរៀន ១–២ សន្លឹក + Caption /science ថ្នាក់ទី... (លំនាំរិះរក ១០០% + កាត់រូបភាពដាក់ក្នុងជំហានទី៣)",
+        "example": "/science ថ្នាក់ទី៥ ឬវាយ /science ដើម្បីបើកម៉ឺនុយ និងទាញយកគម្រូទទេ",
+        "menu_visible": True,
+        "priority": 20,
+    },
+    {
+        "category": "lesson",
+        "command": "/science_setup",
+        "aliases": [],
+        "short_desc": "កំណត់ឈ្មោះសាលា គ្រូ និងរយៈពេលបង្រៀនវិទ្យាសាស្ត្រ",
+        "usage": "/science_setup សាលា=... | គ្រូ=... | ម៉ោង=...",
+        "example": "/science_setup សាលា=សាលាបឋមសិក្សាអនុវត្ត | គ្រូ=សុខ ដារ៉ា | ម៉ោង=៤០ នាទី",
+        "menu_visible": True,
+        "priority": 21,
+    },
+]
+
 GEMINI_API_BASE_V1BETA = "https://generativelanguage.googleapis.com/v1beta"
 MODEL_DISCOVERY_CACHE_TTL_SEC = 6.0 * 3600.0
 MODEL_DISCOVERY_TIMEOUT_SEC = 2.5

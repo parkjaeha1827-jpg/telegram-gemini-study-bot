@@ -85,6 +85,30 @@ MATH_CALLBACK_PREFIX = "math:"
 MATH_SESSION_TTL_SECONDS = 5 * 60
 MATH_DEDUP_TTL_SECONDS = 5 * 60
 
+BOT_CAPABILITIES = [
+    {
+        "category": "lesson",
+        "command": "/math",
+        "aliases": ["/mt", "/konit"],
+        "setup_cmd": "/math_setup",
+        "short_desc": "បង្កើតកិច្ចតែងការបង្រៀនគណិតវិទ្យា (.docx + .pdf ផ្ទៀងផ្ទាត់លេខ ១០០%)",
+        "usage": "ផ្ញើរូបភាពមេរៀនគណិតវិទ្យា ១–២ សន្លឹក + Caption /math ថ្នាក់ទី... (គណនាត្រឹមត្រូវ + កាត់ដ្យាក្រាមដាក់ក្នុងជំហានទី៣)",
+        "example": "/math ថ្នាក់ទី៦ ឬវាយ /math ដើម្បីបើកម៉ឺនុយ និងទាញយកគម្រូទទេ",
+        "menu_visible": True,
+        "priority": 26,
+    },
+    {
+        "category": "lesson",
+        "command": "/math_setup",
+        "aliases": [],
+        "short_desc": "កំណត់ឈ្មោះសាលា គ្រូ និងរយៈពេលបង្រៀនគណិតវិទ្យា",
+        "usage": "/math_setup សាលា=... | គ្រូ=... | ម៉ោង=...",
+        "example": "/math_setup សាលា=សាលាបឋមសិក្សាអនុវត្ត | គ្រូ=សុខ ដារ៉ា",
+        "menu_visible": True,
+        "priority": 27,
+    },
+]
+
 DEFAULT_MATH_DATE_TEMPLATE = (
     "ថ្ងៃ .......... ខែ .......... ឆ្នាំ .......... ព.ស .......... "
     "ត្រូវនឹងថ្ងៃទី ..... ខែ .......... ឆ្នាំ .........."
