@@ -660,12 +660,12 @@ def analyze_khmer_reading_with_gemini(
     user_prefs: Optional[Dict[str, str]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], str]:
     """
-    Analyzes a Khmer Reading textbook page via Parallel 2-Model Racing + Compact JSON extraction
-    (`(5s connect, 22s read)`, `40s` total deadline, `<= 1024px / 150KB` JPEG).
+    Analyzes a Khmer Reading textbook page via Parallel Wave-1 Racing (`3.5-flash-lite` + `3.1-flash-lite`)
+    + SSE Streaming (`(5s connect, 18s read)`, `40s` budget, `<= 800px / 120KB` JPEG).
     """
     parts: List[Dict[str, Any]] = []
     if image_bytes:
-        opt_bytes, mime = _optimize_image_for_vision(image_bytes, max_side=1024)
+        opt_bytes, mime = _optimize_image_for_vision(image_bytes, max_side=800)
         parts.append({
             "inline_data": {
                 "mime_type": mime,
