@@ -167,6 +167,7 @@ _SPECIAL_ALBUM_COMMANDS = frozenset({
     "/social", "/soc", "/sangkom",
     "/math", "/mt", "/konit",
     "/meeting", "/meet", "/minute", "/knh",
+    "/essay", "/somner", "/teng", "/taeng",
     "/lesson", "/ktk",
     "/restore", "/stitch",
 })
@@ -3585,6 +3586,22 @@ class TelegramBot:
                 )
             return
 
+        if data.startswith("essay_doc:"):
+            try:
+                import khmer_essay_engine as _essay_mod
+                if _essay_mod.handle_essay_callback(
+                    self,
+                    cq_id=cq_id,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    data=data,
+                ):
+                    return
+            except Exception as e:
+                print(f"[KhmerEssay Callback Error] {e}")
+                self.answer_callback_query(cq_id, text="⚠️ មុខងារតែងសេចក្ដីមានបញ្ហាបណ្ដោះអាសន្ន")
+            return
+
         if data.startswith("essay:"):
             parts = data.split(":")
             if len(parts) == 3:
@@ -3892,6 +3909,32 @@ class TelegramBot:
                     pass
             return True
 
+        if first_token in {"/essay", "/somner", "/teng", "/taeng"}:
+            try:
+                import khmer_essay_engine as _essay_mod
+                _essay_mod.dispatch_essay_command(
+                    self,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    raw_text=caption,
+                    photo=photo,
+                    document=img_doc,
+                    reply_to_msg=reply_to_msg,
+                    update_id=update_id,
+                    extra_args=extra_args,
+                )
+            except Exception as e:
+                print(f"[KhmerEssay Photo Caption Error] {e}")
+                try:
+                    self.send_message(
+                        chat_id,
+                        f"⚠️ មុខងារបង្កើតតែងសេចក្ដីខ្មែរមានបញ្ហា៖ {type(e).__name__}: {str(e)[:180]}",
+                        reply_to_message_id=message_id,
+                    )
+                except Exception:
+                    pass
+            return True
+
         if reply_to_msg:
             try:
                 import khmer_reading_engine as _kh_mod
@@ -4037,6 +4080,35 @@ class TelegramBot:
                     pass
                 return True
 
+            try:
+                import khmer_essay_engine as _essay_mod
+                if _essay_mod.is_essay_menu_or_force_reply(reply_to_msg):
+                    if mg:
+                        claim_media_group(chat_id, mg, cmd="/essay_reply", msg_date=msg_date)
+                    _essay_mod.dispatch_essay_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=caption,
+                        photo=photo,
+                        document=img_doc,
+                        reply_to_msg=reply_to_msg,
+                        from_force_reply=True,
+                        update_id=update_id,
+                    )
+                    return True
+            except Exception as e:
+                print(f"[KhmerEssay ForceReply Media Error] {e}")
+                try:
+                    self.send_message(
+                        chat_id,
+                        f"⚠️ មុខងារបង្កើតតែងសេចក្ដីខ្មែរមានបញ្ហា៖ {type(e).__name__}: {str(e)[:180]}",
+                        reply_to_message_id=message_id,
+                    )
+                except Exception:
+                    pass
+                return True
+
         # Uncaptioned album photo (`media_group_id` set, `caption == ""`):
         # Check Claim Guard immediately, and wait 0.35s (<= 0.4s) once if not found (in case Photo #2 arrived first).
         if mg and not caption:
@@ -4115,9 +4187,24 @@ class TelegramBot:
             if lower_cmd.startswith("/carestatus"):
                 self._handle_carestatus_command(chat_id, message_id)
                 return
-            if lower_cmd.startswith("/essay"):
-                self._handle_essay_command(chat_id, message_id, raw_text=text)
-                return
+            if lower_cmd in ("/essay", "/somner", "/teng", "/taeng") or lower_cmd.startswith(("/essay@", "/somner@", "/teng@", "/taeng@")):
+                try:
+                    import khmer_essay_engine as _essay_mod
+                    _essay_mod.dispatch_essay_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=text,
+                        photo=photo,
+                        document=document,
+                        reply_to_msg=reply_to_msg,
+                        update_id=update_id,
+                    )
+                    return
+                except Exception as e:
+                    print(f"[KhmerEssay Command Error] {e}")
+                    self._handle_essay_command(chat_id, message_id, raw_text=text)
+                    return
             if lower_cmd.startswith("/health"):
                 self._handle_health_command(chat_id, message_id, raw_text=text)
                 return
@@ -4587,6 +4674,21 @@ class TelegramBot:
                         update_id=update_id,
                     )
                     return
+                import khmer_essay_engine as _essay_mod
+                if _essay_mod.is_essay_session_active(chat_id):
+                    mg_sess = str(message.get("media_group_id") or "").strip()
+                    if mg_sess:
+                        claim_media_group(chat_id, mg_sess, cmd="/essay_session", msg_date=message.get("date"))
+                    _essay_mod.dispatch_essay_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=caption,
+                        document=document,
+                        from_force_reply=True,
+                        update_id=update_id,
+                    )
+                    return
             except Exception as e:
                 print(f"[LessonEngine Session Document Error] {e}")
 
@@ -4930,6 +5032,21 @@ class TelegramBot:
                             update_id=update_id,
                         )
                         return
+                    import khmer_essay_engine as _essay_mod
+                    if _essay_mod.is_essay_session_active(chat_id):
+                        mg_sess = str(message.get("media_group_id") or "").strip()
+                        if mg_sess:
+                            claim_media_group(chat_id, mg_sess, cmd="/essay_session", msg_date=message.get("date"))
+                        _essay_mod.dispatch_essay_command(
+                            self,
+                            chat_id=chat_id,
+                            message_id=message_id,
+                            raw_text=caption,
+                            photo=photo,
+                            from_force_reply=True,
+                            update_id=update_id,
+                        )
+                        return
                 except Exception as e:
                     print(f"[LessonEngine Session Photo Error] {e}")
                     return
@@ -5137,6 +5254,23 @@ class TelegramBot:
                     return
             except Exception as e:
                 print(f"[MeetingMinutes ForceReply Text Error] {e}")
+
+            # 2f. ForceReply / Active Session text topic for Khmer Essay (/essay)
+            try:
+                import khmer_essay_engine as _essay_mod
+                if (reply_to_msg and _essay_mod.is_essay_menu_or_force_reply(reply_to_msg)) or _essay_mod.is_essay_session_active(chat_id):
+                    _essay_mod.dispatch_essay_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=text,
+                        reply_to_msg=reply_to_msg,
+                        from_force_reply=True,
+                        update_id=update_id,
+                    )
+                    return
+            except Exception as e:
+                print(f"[KhmerEssay ForceReply Text Error] {e}")
 
             # 3. Natural Intent: Save Home Address ("ខ្ញុំរស់នៅភូមិ... ឃុំ... ស្រុក... ខេត្ត...", "ផ្ទះខ្ញុំនៅ...")
             if "parse_home_address_intent" in globals() or _FAST_ADDR_HINT_RE.search(text):
