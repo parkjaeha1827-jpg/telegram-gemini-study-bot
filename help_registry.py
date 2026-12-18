@@ -952,7 +952,7 @@ def _format_overview_block(
         for cap in grouped[ck]:
             if ck == "live" and cap["command"] in ("/setvoice", "/say", "/clone"):
                 continue
-            if ck == "media" and cap["command"] in ("/excelclear",):
+            if ck == "media" and cap["command"] in ("/excelclear", "/meeting_setup"):
                 continue
             if ck == "system" and cap["command"] in ("/setaddress", "/carestatus", "/myid"):
                 continue
