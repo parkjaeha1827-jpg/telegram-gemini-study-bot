@@ -1,0 +1,495 @@
+"""
+tests/test_regression_all.py - Permanent Zero-Regression Verification Suite
+------------------------------------------------------------------------
+Runs 100% offline in < 5 seconds using Python's standard `unittest` + mocks:
+1. Syntax (`py_compile`) & clean imports for all bot, API, and userbot scripts
+2. Cold-start lazy isolation (`api.index` & `bot_core` avoid heavy imports)
+3. Text command routing coverage (`/start`, `/help`, `/sync_menu`, `/vpn`, `/live`,
+   `/model`, `/mode`, `/restore`, `/keystatus`, `/lesson`, `/lesson_setup`,
+   `/science`, `/khmer`, `/social`, `/math`, `/meeting`, `/essay`, `/ppt`,
+   `/ppt_templates`, `/read`, `/health`, `/mp3`, `/excel`, etc.)
+4. Photo caption routing, `media_group_id` Claim Guard, and KaTeX Photo Solver
+5. Callback query prefix isolation (`audit_route_integrity`) & Error Boundaries
+6. Vercel HTTP & API routes (`GET /live` w/ `no-store`, `POST /api/live-khmer-turn`,
+   `GET /health-check`, `POST /api/health-ocr`, `POST /api/health-analyze`,
+   `POST /api/webhook`) + `vercel.json` rewrite rules
+7. Required fonts, all 5 `.pptx` templates + `template_catalog.json`, and
+   `/help` HTML integrity (< 3800 chars, balanced tags)
+"""
+
+from __future__ import annotations
+
+import glob
+import importlib
+import io
+import json
+import os
+import py_compile
+import re
+import subprocess
+import sys
+import time
+import unittest
+from email.parser import BytesParser
+from unittest.mock import patch
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+
+
+def _run_api_request(method: str, path: str, body: bytes = b"", headers: dict | None = None):
+    """Drives `api.index.handler` completely in-memory without binding a TCP socket."""
+    import api.index as api_index
+
+    hdr_lines = [f"{k}: {v}" for k, v in (headers or {}).items()]
+    if body and "Content-Length" not in (headers or {}):
+        hdr_lines.append(f"Content-Length: {len(body)}")
+    raw_req = (
+        f"{method} {path} HTTP/1.1\r\nHost: localhost\r\n"
+        + ("\r\n".join(hdr_lines) + "\r\n" if hdr_lines else "")
+        + "\r\n"
+    ).encode("utf-8") + body
+
+    rfile = io.BytesIO(body)
+    wfile = io.BytesIO()
+
+    class _FakeSocket:
+        def makefile(self, mode, *a, **kw):
+            return rfile if "r" in mode else wfile
+
+        def sendall(self, data):
+            wfile.write(data)
+
+        def close(self):
+            pass
+
+    h = object.__new__(api_index.handler)
+    h.rfile = rfile
+    h.wfile = wfile
+    h.connection = _FakeSocket()
+    h.client_address = ("127.0.0.1", 0)
+    h.server = type("_Srv", (), {"server_name": "localhost", "server_port": 80})()
+    h.request_version = "HTTP/1.1"
+    h.close_connection = True
+    h.requestline = f"{method} {path} HTTP/1.1"
+    h.raw_requestline = (h.requestline + "\r\n").encode("utf-8")
+    h.command = method
+    h.path = path
+    raw_hdr_block = raw_req.split(b"\r\n\r\n", 1)[0].split(b"\r\n", 1)[1] if b"\r\n" in raw_req else b""
+    h.headers = BytesParser().parsebytes(raw_hdr_block)
+    if method == "GET":
+        h.do_GET()
+    else:
+        h.do_POST()
+
+    raw_resp = wfile.getvalue()
+    head_bytes, _, resp_body = raw_resp.partition(b"\r\n\r\n")
+    head_lines = head_bytes.decode("latin-1").split("\r\n")
+    status_code = int(head_lines[0].split()[1]) if head_lines else 0
+    resp_headers = {}
+    for ln in head_lines[1:]:
+        if ":" in ln:
+            k, v = ln.split(":", 1)
+            resp_headers[k.strip().lower()] = v.strip()
+    return status_code, resp_headers, resp_body
+
+
+def _make_mock_bot():
+    import bot_core
+
+    bot = bot_core.TelegramBot(token="test_regression_tok")
+    sent_messages = []
+    edited_messages = []
+    answers = []
+    katex_calls = []
+
+    bot.send_message = lambda *a, **kw: sent_messages.append((a[0] if a else kw.get("chat_id"), a[1] if len(a) > 1 else kw.get("text", ""), kw)) or {"message_id": 900 + len(sent_messages)}
+    bot.edit_message_text = lambda *a, **kw: edited_messages.append((a[0] if a else kw.get("chat_id"), a[1] if len(a) > 1 else kw.get("message_id"), a[2] if len(a) > 2 else kw.get("text", ""), kw)) or True
+    bot.answer_callback_query = lambda cq_id, **kw: answers.append((cq_id, kw)) or True
+    bot.send_chat_action = lambda *a, **k: True
+    bot.send_photo = lambda *a, **k: True
+    bot.send_document = lambda *a, **k: True
+    bot.get_file_bytes = lambda fid: b"\xff\xd8\xff\xe0MOCK_JPEG"
+    bot._send_rendered_solution_or_text = lambda *a, **k: True
+    bot.solver.solve = lambda **kw: katex_calls.append(kw) or (True, "**ចម្លើយត្រឹមត្រូវ គឺ ក**")
+    return bot, sent_messages, edited_messages, answers, katex_calls
+
+
+class TestZeroRegressionAll(unittest.TestCase):
+    def test_01_syntax_imports_and_cold_start(self):
+        py_files = sorted(
+            glob.glob(os.path.join(ROOT_DIR, "*.py"))
+            + glob.glob(os.path.join(ROOT_DIR, "api", "*.py"))
+            + glob.glob(os.path.join(ROOT_DIR, "tests", "*.py"))
+        )
+        self.assertGreaterEqual(len(py_files), 25)
+        for fpath in py_files:
+            with open(fpath, "rb") as fh:
+                compile(fh.read(), fpath, "exec")
+
+        core_mods = [
+            "api.index",
+            "api.webhook",
+            "bot_core",
+            "feature_router",
+            "gemini_key_manager",
+            "gemini_solver",
+            "help_registry",
+            "khmer_reading_engine",
+            "science_lesson_engine",
+            "social_studies_engine",
+            "math_lesson_engine",
+            "meeting_minutes_engine",
+            "khmer_essay_engine",
+            "ppt_slide_engine",
+            "torn_paper_reconstructor",
+            "voice_reader_service",
+            "live_service",
+            "health_service",
+            "video_service",
+            "vpn_registrar",
+            "excel_engine",
+            "voice_clone",
+            "weather_service",
+            "media_gen_service",
+            "preview_service",
+            "proactive_service",
+            "persona_service",
+            "renderer",
+            "http_client",
+        ]
+        for m in core_mods:
+            importlib.import_module(m)
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys, api.index, bot_core; "
+                    "heavy=[m for m in ('ppt_slide_engine','khmer_essay_engine','meeting_minutes_engine',"
+                    "'khmer_reading_engine','science_lesson_engine','social_studies_engine','math_lesson_engine',"
+                    "'health_service','live_service','pptx','docx','PIL','fpdf') if m in sys.modules]; "
+                    "assert not heavy, f'Cold-start polluted: {heavy}'; print('COLD_OK')"
+                ),
+            ],
+            cwd=ROOT_DIR,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn("COLD_OK", proc.stdout)
+
+    def test_02_text_command_routing_no_collisions(self):
+        bot, sent, _ed, _ans, _kx = _make_mock_bot()
+        dispatched = []
+
+        def _rec(name):
+            return lambda *a, **kw: dispatched.append(name) or True
+
+        with (
+            patch("khmer_reading_engine.dispatch_khmer_command", side_effect=_rec("khmer")),
+            patch("khmer_reading_engine.dispatch_khmer_setup_command", side_effect=_rec("khmer_setup")),
+            patch("science_lesson_engine.dispatch_science_command", side_effect=_rec("science")),
+            patch("science_lesson_engine.dispatch_science_setup_command", side_effect=_rec("science_setup")),
+            patch("social_studies_engine.dispatch_social_command", side_effect=_rec("social")),
+            patch("social_studies_engine.dispatch_social_setup_command", side_effect=_rec("social_setup")),
+            patch("math_lesson_engine.dispatch_math_command", side_effect=_rec("math")),
+            patch("math_lesson_engine.dispatch_math_setup_command", side_effect=_rec("math_setup")),
+            patch("meeting_minutes_engine.dispatch_meeting_command", side_effect=_rec("meeting")),
+            patch("meeting_minutes_engine.dispatch_meeting_setup_command", side_effect=_rec("meeting_setup")),
+            patch("khmer_essay_engine.dispatch_essay_command", side_effect=_rec("essay")),
+            patch("ppt_slide_engine.dispatch_ppt_command", side_effect=_rec("ppt")),
+            patch("ppt_slide_engine.send_ppt_templates_list", side_effect=_rec("ppt_templates")),
+            patch("torn_paper_reconstructor.dispatch_restore_command", side_effect=_rec("restore")),
+            patch("voice_reader_service.dispatch_read_aloud_request", side_effect=_rec("read")),
+            patch("vpn_registrar.dispatch_vpn_command", side_effect=_rec("vpn")),
+            patch("help_registry.handle_sync_menu_command", side_effect=_rec("sync_menu")),
+            patch("gemini_key_manager.get_masked_key_status", return_value="Keys: MOCK_OK"),
+        ):
+            route_cases = [
+                ("/start", "start"),
+                ("/help", "help"),
+                ("/sync_menu", "sync_menu"),
+                ("/vpn", "vpn"),
+                ("/live", "live"),
+                ("/model", "model"),
+                ("/mode", "mode"),
+                ("/restore", "restore"),
+                ("/keystatus", "keystatus"),
+                ("/lesson", "lesson"),
+                ("/lesson_setup", "lesson_setup"),
+                ("/science", "science"),
+                ("/science_setup", "science_setup"),
+                ("/khmer", "khmer"),
+                ("/khmer_setup", "khmer_setup"),
+                ("/social", "social"),
+                ("/social_setup", "social_setup"),
+                ("/math", "math"),
+                ("/math_setup", "math_setup"),
+                ("/meeting", "meeting"),
+                ("/meeting_setup", "meeting_setup"),
+                ("/essay", "essay"),
+                ("/ppt", "ppt"),
+                ("/ppt_templates", "ppt_templates"),
+                ("/read", "read"),
+                ("/health", "health"),
+                ("/clear", "clear"),
+                ("/about", "about"),
+                ("/subjects", "subjects"),
+                ("/myid", "myid"),
+                ("/autochat", "autochat"),
+                ("/excel", "excel"),
+            ]
+            uid = int(time.time() * 1000) + 1000
+            for idx, (cmd_txt, label) in enumerate(route_cases):
+                sent.clear()
+                bot.handle_update({
+                    "update_id": uid + idx,
+                    "message": {"chat": {"id": 91000 + idx}, "message_id": 100 + idx, "text": cmd_txt},
+                })
+                for _cid, body, _kw in sent:
+                    self.assertNotIn("មិនស្គាល់ពាក្យបញ្ជានេះទេ", body, f"{cmd_txt} fell through to unknown command!")
+
+            expected_engine_hits = {
+                "khmer", "khmer_setup", "science", "science_setup",
+                "social", "social_setup", "math", "math_setup",
+                "meeting", "meeting_setup", "essay", "ppt",
+                "ppt_templates", "restore", "read", "vpn", "sync_menu",
+            }
+            self.assertTrue(expected_engine_hits.issubset(set(dispatched)), dispatched)
+
+            # Verify truly unknown command hits unknown fallback cleanly
+            sent.clear()
+            bot.handle_update({
+                "update_id": uid + 999,
+                "message": {"chat": {"id": 91999}, "message_id": 999, "text": "/nonexistent_cmd_xyz"},
+            })
+            self.assertTrue(any("មិនស្គាល់ពាក្យបញ្ជានេះទេ" in b for _c, b, _k in sent))
+
+    def test_03_photo_caption_album_guard_and_katex_solver(self):
+        bot, _sent, _ed, _ans, katex_calls = _make_mock_bot()
+        hits = []
+        uid = int(time.time() * 1000) + 2000
+        now_ts = int(time.time())
+
+        patch_targets = [
+            ("khmer_reading_engine.dispatch_khmer_command", "khmer", "/khmer ថ្នាក់ទី៦"),
+            ("science_lesson_engine.dispatch_science_command", "science", "/science ថ្នាក់ទី៥"),
+            ("social_studies_engine.dispatch_social_command", "social", "/social ថ្នាក់ទី៤"),
+            ("math_lesson_engine.dispatch_math_command", "math", "/math ថ្នាក់ទី៦"),
+            ("meeting_minutes_engine.dispatch_meeting_command", "meeting", "/meeting កិច្ចប្រជុំ"),
+            ("khmer_essay_engine.dispatch_essay_command", "essay", "/essay ប្រធានទី១"),
+            ("ppt_slide_engine.dispatch_ppt_command", "ppt", "/ppt t2 8 Solar System"),
+            ("torn_paper_reconstructor.dispatch_restore_command", "restore", "/restore"),
+        ]
+
+        with (
+            patch("khmer_reading_engine.dispatch_khmer_command", side_effect=lambda *a, **k: hits.append("khmer")),
+            patch("science_lesson_engine.dispatch_science_command", side_effect=lambda *a, **k: hits.append("science")),
+            patch("social_studies_engine.dispatch_social_command", side_effect=lambda *a, **k: hits.append("social")),
+            patch("math_lesson_engine.dispatch_math_command", side_effect=lambda *a, **k: hits.append("math")),
+            patch("meeting_minutes_engine.dispatch_meeting_command", side_effect=lambda *a, **k: hits.append("meeting")),
+            patch("khmer_essay_engine.dispatch_essay_command", side_effect=lambda *a, **k: hits.append("essay")),
+            patch("ppt_slide_engine.dispatch_ppt_command", side_effect=lambda *a, **k: hits.append("ppt")),
+            patch("torn_paper_reconstructor.dispatch_restore_command", side_effect=lambda *a, **k: hits.append("restore") or True),
+        ):
+            for idx, (_target, tag, cap) in enumerate(patch_targets):
+                mg_id = f"mg_reg_{uid}_{idx}"
+                bot.handle_update({
+                    "update_id": uid + idx * 2,
+                    "message": {
+                        "chat": {"id": 92000 + idx},
+                        "message_id": 200 + idx * 2,
+                        "date": now_ts,
+                        "media_group_id": mg_id,
+                        "caption": cap,
+                        "photo": [{"file_id": f"p_{idx}_1"}],
+                    },
+                })
+                # Secondary uncaptioned album photo must be silently skipped by media_group_id Claim Guard
+                bot.handle_update({
+                    "update_id": uid + idx * 2 + 1,
+                    "message": {
+                        "chat": {"id": 92000 + idx},
+                        "message_id": 200 + idx * 2 + 1,
+                        "date": now_ts,
+                        "media_group_id": mg_id,
+                        "photo": [{"file_id": f"p_{idx}_2"}],
+                    },
+                })
+
+        self.assertEqual(hits, [tag for _, tag, _ in patch_targets])
+        self.assertEqual(len(katex_calls), 0, "Special command or album photo leaked to KaTeX Solver!")
+
+        # Plain homework photo without special caption MUST go to KaTeX Photo Solver 100%
+        bot.handle_update({
+            "update_id": uid + 500,
+            "message": {"chat": {"id": 92999}, "message_id": 999, "photo": [{"file_id": "hw_plain"}]},
+        })
+        self.assertEqual(len(katex_calls), 1, "Plain homework photo did not reach KaTeX Solver!")
+
+    def test_04_callbacks_isolation_and_error_boundaries(self):
+        import feature_router
+
+        audit = feature_router.audit_route_integrity()
+        self.assertEqual(audit["duplicate_callbacks"], [])
+        self.assertEqual(audit["shadow_conflicts"], [])
+        self.assertEqual(audit["media_cmd_conflicts"], [])
+
+        bot, sent, _ed, answers, katex_calls = _make_mock_bot()
+        cb_hits = []
+        with (
+            patch("khmer_reading_engine.handle_khmer_callback", side_effect=lambda *a, **k: cb_hits.append("khmer:") or True),
+            patch("science_lesson_engine.handle_science_callback", side_effect=lambda *a, **k: cb_hits.append("science:") or True),
+            patch("social_studies_engine.handle_social_callback", side_effect=lambda *a, **k: cb_hits.append("social:") or True),
+            patch("math_lesson_engine.handle_math_callback", side_effect=lambda *a, **k: cb_hits.append("math:") or True),
+            patch("meeting_minutes_engine.handle_meeting_callback", side_effect=lambda *a, **k: cb_hits.append("meeting:") or True),
+            patch("help_registry.handle_help_callback", side_effect=lambda *a, **k: cb_hits.append("help_cat:") or True),
+            patch("torn_paper_reconstructor.handle_restore_callback", side_effect=lambda *a, **k: cb_hits.append("restore:") or True),
+            patch("ppt_slide_engine.handle_ppt_template_callback", side_effect=lambda *a, **k: cb_hits.append("ppt_tpl:") or True),
+            patch("khmer_essay_engine.handle_essay_callback", side_effect=lambda *a, **k: cb_hits.append("essay_doc:") or True),
+            patch("voice_clone.handle_voice_clone_callback", side_effect=lambda *a, **k: cb_hits.append("vc:") or True),
+        ):
+            for idx, sample_data in enumerate((
+                "khmer:new", "science:new", "social:new", "math:new", "meeting:new",
+                "lesson_hub:khmer", "help_cat:all", "restore:start", "ppt_tpl:cancel",
+                "essay_doc:g12", "essay:grade:12", "set_model:auto", "autochat:off", "vc:list",
+            )):
+                bot.handle_update({
+                    "update_id": 95000 + idx,
+                    "callback_query": {
+                        "id": f"cq_{idx}",
+                        "data": sample_data,
+                        "message": {"chat": {"id": 93001}, "message_id": 300 + idx},
+                    },
+                })
+        self.assertGreaterEqual(len(cb_hits), 10)
+
+        # Error boundary isolation: one crashing feature must NOT crash webhook or break sibling engines
+        sent.clear()
+        with (
+            patch("ppt_slide_engine.dispatch_ppt_command", side_effect=RuntimeError("PPT crash simulated")),
+            patch("khmer_reading_engine.is_khmer_session_active", side_effect=RuntimeError("Khmer check boom")),
+            patch("science_lesson_engine.is_science_session_active", return_value=True),
+            patch("science_lesson_engine.dispatch_science_command") as mock_sci,
+        ):
+            bot.handle_update({
+                "update_id": 96001,
+                "message": {"chat": {"id": 93100}, "message_id": 10, "text": "/ppt t2 8 Topic"},
+            })
+            self.assertTrue(any("PowerPoint" in body for _c, body, _k in sent))
+
+            # Even when Khmer session check crashes, Science session STILL intercepts photo cleanly!
+            bot.handle_update({
+                "update_id": 96002,
+                "message": {"chat": {"id": 93100}, "message_id": 11, "photo": [{"file_id": "sci_p"}]},
+            })
+            self.assertEqual(mock_sci.call_count, 1)
+            self.assertEqual(len(katex_calls), 0)
+
+        # ForceReply text error on a plugin must NOT fall through into normal AI solver chat
+        sent.clear()
+        with (
+            patch("science_lesson_engine.is_science_force_reply", return_value=True),
+            patch("science_lesson_engine.dispatch_science_command", side_effect=RuntimeError("ForceReply boom")),
+        ):
+            bot.handle_update({
+                "update_id": 96003,
+                "message": {
+                    "chat": {"id": 93101},
+                    "message_id": 12,
+                    "text": "មេរៀនរុក្ខជាតិ",
+                    "reply_to_message": {"message_id": 9, "text": "Science ForceReply prompt"},
+                },
+            })
+            self.assertTrue(any("មានបញ្ហា" in body for _c, body, _k in sent))
+            self.assertEqual(len(katex_calls), 0)
+
+    def test_05_web_and_api_routes_and_vercel_config(self):
+        with open(os.path.join(ROOT_DIR, "vercel.json"), "r", encoding="utf-8") as fh:
+            vcfg = json.load(fh)
+        sources = {r.get("source") for r in vcfg.get("rewrites") or []}
+        for required in ("/live", "/api/live-token", "/api/live-khmer-turn", "/health-check", "/api/health-analyze", "/api/health-ocr"):
+            self.assertIn(required, sources, f"Missing rewrite for {required} in vercel.json")
+
+        st_root, _hdr_r, body_r = _run_api_request("GET", "/")
+        self.assertEqual(st_root, 200)
+        self.assertEqual(json.loads(body_r.decode("utf-8")).get("status"), "online")
+
+        st_live, hdr_live, body_live = _run_api_request("GET", "/live")
+        self.assertEqual(st_live, 200)
+        self.assertIn("no-store", hdr_live.get("cache-control", ""))
+        self.assertIn(b"<html", body_live.lower())
+
+        st_hc, _hdr_hc, body_hc = _run_api_request("GET", "/health-check")
+        self.assertEqual(st_hc, 200)
+        self.assertIn(b"<html", body_hc.lower())
+
+        with patch("live_service.create_live_ephemeral_token", return_value=(200, {"ok": True, "token": "mock_tok"})):
+            st_tok, _h_tok, b_tok = _run_api_request("POST", "/api/live-token", body=b"{}")
+            self.assertEqual(st_tok, 200)
+            self.assertTrue(json.loads(b_tok.decode("utf-8")).get("ok"))
+
+        st_sol, _h_sol, b_sol = _run_api_request("GET", "/solution")
+        self.assertEqual(st_sol, 200)
+        self.assertIn(b"<html", b_sol.lower())
+
+        with patch("live_service.process_live_khmer_turn", return_value=(200, {"ok": True, "reply_khmer": "សួស្ដី"})):
+            st_turn, _h_t, b_t = _run_api_request("POST", "/api/live-khmer-turn", body=b"{}")
+            self.assertEqual(st_turn, 200)
+            self.assertTrue(json.loads(b_t.decode("utf-8")).get("ok"))
+
+        with patch("health_service.ocr_lab_sheet_with_gemini", return_value={"ok": True, "fields": {}, "extracted_count": 0}):
+            st_ocr, _h_o, b_o = _run_api_request("POST", "/api/health-ocr", body=b'{"image_base64":"abc"}')
+            self.assertEqual(st_ocr, 200)
+            self.assertTrue(json.loads(b_o.decode("utf-8")).get("ok"))
+
+        with patch("health_service.analyze_health_metrics_and_advice", return_value={"ok": True, "who_items": []}):
+            st_ha, _h_ha, b_ha = _run_api_request("POST", "/api/health-analyze", body=b"{}")
+            self.assertEqual(st_ha, 200)
+            self.assertTrue(json.loads(b_ha.decode("utf-8")).get("ok"))
+
+        handled_updates = []
+        with patch.dict(os.environ, {"WEBHOOK_SECRET": ""}, clear=False):
+            with patch("bot_core.TelegramBot.handle_update", side_effect=lambda upd: handled_updates.append(upd)):
+                st_wh, _h_w, b_w = _run_api_request("POST", "/api/webhook", body=b'{"update_id": 12345}')
+                self.assertEqual(st_wh, 200)
+                self.assertEqual(json.loads(b_w.decode("utf-8")), {"ok": True})
+                self.assertEqual(len(handled_updates), 1)
+
+    def test_06_assets_templates_and_help_integrity(self):
+        fonts_dir = os.path.join(ROOT_DIR, "assets", "fonts")
+        self.assertTrue(os.path.isdir(fonts_dir))
+        font_files = [f for f in os.listdir(fonts_dir) if f.lower().endswith((".ttf", ".otf"))]
+        self.assertTrue(any("battambang" in f.lower() for f in font_files), font_files)
+
+        cat_path = os.path.join(ROOT_DIR, "assets", "templates", "template_catalog.json")
+        self.assertTrue(os.path.isfile(cat_path))
+        with open(cat_path, "r", encoding="utf-8") as fh:
+            cat = json.load(fh)
+        tpls = cat.get("templates") or []
+        self.assertGreaterEqual(len(tpls), 5)
+        for t in tpls:
+            fpath = os.path.join(ROOT_DIR, "assets", "templates", t["filename"])
+            self.assertTrue(os.path.isfile(fpath), f"Missing template file: {fpath}")
+
+        import help_registry
+
+        help_all = help_registry.build_help_message(category="all")
+        help_sys = help_registry.build_help_message(category="system")
+        for help_txt in (help_all, help_sys):
+            self.assertLess(len(help_txt), 3800, f"/help message too long: {len(help_txt)}")
+            for tag in ("b", "code", "i"):
+                opens = len(re.findall(rf"<{tag}>", help_txt, flags=re.IGNORECASE))
+                closes = len(re.findall(rf"</{tag}>", help_txt, flags=re.IGNORECASE))
+                self.assertEqual(opens, closes, f"Unbalanced <{tag}> tags in /help HTML")
+        combined_help = help_all + "\n" + help_sys
+        for expected_cmd in ("/lesson", "/science", "/khmer", "/social", "/math", "/meeting", "/essay", "/ppt", "/ppt_templates", "/restore", "/live", "/health", "/vpn"):
+            self.assertIn(expected_cmd, combined_help, f"Missing {expected_cmd} in /help")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

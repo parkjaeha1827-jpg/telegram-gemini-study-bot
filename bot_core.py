@@ -3436,230 +3436,103 @@ class TelegramBot:
         chat_id: int,
         message_id: Any,
     ) -> None:
-
-        if data.startswith("khmer:"):
-            try:
-                import khmer_reading_engine as _kh_mod
-                if _kh_mod.handle_khmer_callback(
-                    self,
-                    cq_id=cq_id,
-                    data=data,
-                    chat_id=chat_id,
-                    message_id=message_id,
-                ):
-                    return
-            except Exception as e:
-                print(f"[KhmerReading Callback Error] {e}")
-                self.answer_callback_query(cq_id, text="⚠️ មានបញ្ហាបណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត")
+        try:
+            import feature_router as _feature_router
+            if _feature_router.dispatch_callback(
+                self,
+                cq_id=cq_id,
+                data=data,
+                msg=msg,
+                chat_id=chat_id,
+                message_id=message_id,
+            ):
                 return
-
-        if data.startswith("science:"):
-            try:
-                import science_lesson_engine as _sci_mod
-                if _sci_mod.handle_science_callback(
-                    self,
-                    cq_id=cq_id,
-                    data=data,
-                    chat_id=chat_id,
-                    message_id=message_id,
-                ):
-                    return
-            except Exception as e:
-                print(f"[ScienceLesson Callback Error] {e}")
-                self.answer_callback_query(cq_id, text="⚠️ មានបញ្ហាបណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត")
-                return
-
-        if data.startswith("social:"):
-            try:
-                import social_studies_engine as _soc_mod
-                if _soc_mod.handle_social_callback(
-                    self,
-                    cq_id=cq_id,
-                    data=data,
-                    chat_id=chat_id,
-                    message_id=message_id,
-                ):
-                    return
-            except Exception as e:
-                print(f"[SocialStudies Callback Error] {e}")
-                self.answer_callback_query(cq_id, text="⚠️ មានបញ្ហាបណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត")
-                return
-
-        if data.startswith("math:"):
-            try:
-                import math_lesson_engine as _mt_mod
-                if _mt_mod.handle_math_callback(
-                    self,
-                    cq_id=cq_id,
-                    data=data,
-                    chat_id=chat_id,
-                    message_id=message_id,
-                ):
-                    return
-            except Exception as e:
-                print(f"[MathLesson Callback Error] {e}")
-                self.answer_callback_query(cq_id, text="⚠️ មានបញ្ហាបណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត")
-                return
-
-        if data.startswith("meeting:"):
-            try:
-                import meeting_minutes_engine as _mtg_mod
-                if _mtg_mod.handle_meeting_callback(
-                    self,
-                    cq_id=cq_id,
-                    data=data,
-                    chat_id=chat_id,
-                    message_id=message_id,
-                ):
-                    return
-            except Exception as e:
-                print(f"[MeetingMinutes Callback Error] {e}")
-                self.answer_callback_query(cq_id, text="⚠️ មានបញ្ហាបណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត")
-                return
-
-        if data.startswith("help_cat:"):
-            try:
-                import help_registry as _help_mod
-                if _help_mod.handle_help_callback(
-                    self,
-                    cq_id=cq_id,
-                    data=data,
-                    chat_id=chat_id,
-                    message_id=message_id,
-                ):
-                    return
-            except Exception as e:
-                print(f"[HelpRegistry Callback Error] {e}")
-                self.answer_callback_query(cq_id, text="⚠️ មានបញ្ហាបណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត")
-                return
-
-        if data.startswith("restore:"):
-            try:
-                import torn_paper_reconstructor as _tpr_mod
-                if _tpr_mod.handle_restore_callback(
-                    self,
-                    cq_id=cq_id,
-                    data=data,
-                    chat_id=chat_id,
-                    message_id=message_id,
-                ):
-                    return
-            except Exception as e:
-                print(f"[TornPaper Callback Error] {e}")
-                self.answer_callback_query(cq_id, text="⚠️ មានបញ្ហាបណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត")
-                return
+        except Exception as e:
+            print(f"[FeatureRouter Callback Bridge Error] {e}")
 
         if data.startswith("set_model:"):
-            chosen_mode = data.split(":", 1)[1].strip().lower()
-            if chosen_mode not in _lazy("VALID_MODEL_MODES"):
-                chosen_mode = "auto"
-            saved_mode = self.solver.model_pref_store.set_mode(chat_id, chosen_mode)
-            label = _lazy("MODEL_MODE_LABELS")[saved_mode]
-            self.answer_callback_query(cq_id, text=f"✅ បានប្ដូរទៅ {label}")
-            if message_id:
-                ok_edit = self.edit_message_text(
-                    chat_id=chat_id,
-                    message_id=message_id,
-                    text=self._format_model_menu_text(saved_mode),
-                    reply_markup=self._build_model_keyboard(saved_mode),
-                    parse_mode="HTML"
-                )
-                if not ok_edit:
-                    self.send_message(
-                        chat_id,
-                        f"✅ បានប្ដូរម៉ូដែល AI ទៅ៖ <b>{html.escape(label)}</b>",
+            try:
+                chosen_mode = data.split(":", 1)[1].strip().lower()
+                if chosen_mode not in _lazy("VALID_MODEL_MODES"):
+                    chosen_mode = "auto"
+                saved_mode = self.solver.model_pref_store.set_mode(chat_id, chosen_mode)
+                label = _lazy("MODEL_MODE_LABELS")[saved_mode]
+                self.answer_callback_query(cq_id, text=f"✅ បានប្ដូរទៅ {label}")
+                if message_id:
+                    ok_edit = self.edit_message_text(
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        text=self._format_model_menu_text(saved_mode),
+                        reply_markup=self._build_model_keyboard(saved_mode),
                         parse_mode="HTML"
                     )
+                    if not ok_edit:
+                        self.send_message(
+                            chat_id,
+                            f"✅ បានប្ដូរម៉ូដែល AI ទៅ៖ <b>{html.escape(label)}</b>",
+                            parse_mode="HTML"
+                        )
+            except Exception as e:
+                print(f"[SetModel Callback Error] {e}")
+                self.answer_callback_query(cq_id, text="⚠️ មានបញ្ហាបណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត")
             return
 
         if data.startswith("autochat:"):
-            action = data.split(":", 1)[1].strip().lower()
-            enabled = self.autochat_store.set_enabled(chat_id, action == "on")
-            status_lbl = "🔔 បានបើកការឆាតប្រចាំថ្ងៃ" if enabled else "🔕 បានបិទការឆាតប្រចាំថ្ងៃ"
-            self.answer_callback_query(cq_id, text=status_lbl)
-            if message_id:
-                self.edit_message_text(
-                    chat_id=chat_id,
-                    message_id=message_id,
-                    text=self._format_autochat_text(enabled),
-                    reply_markup=self._build_autochat_keyboard(enabled),
-                    parse_mode="HTML",
-                )
-            return
-
-        if data.startswith("ppt_tpl:"):
             try:
-                import ppt_slide_engine as _ppt_mod
-                if _ppt_mod.handle_ppt_template_callback(
-                    self,
-                    cq_id=cq_id,
-                    chat_id=chat_id,
-                    message_id=message_id,
-                    data=data,
-                    callback_query={"message": msg},
-                ):
-                    return
-            except Exception as e:
-                print(f"[PPTSlide Callback Error] {e}")
-                self.answer_callback_query(cq_id, text="⚠️ មុខងារបង្កើតស្លាយ PowerPoint មានបញ្ហាបណ្ដោះអាសន្ន")
-            return
-
-        if data.startswith("essay_doc:"):
-            try:
-                import khmer_essay_engine as _essay_mod
-                if _essay_mod.handle_essay_callback(
-                    self,
-                    cq_id=cq_id,
-                    chat_id=chat_id,
-                    message_id=message_id,
-                    data=data,
-                ):
-                    return
-            except Exception as e:
-                print(f"[KhmerEssay Callback Error] {e}")
-                self.answer_callback_query(cq_id, text="⚠️ មុខងារតែងសេចក្ដីមានបញ្ហាបណ្ដោះអាសន្ន")
-            return
-
-        if data.startswith("essay:"):
-            parts = data.split(":")
-            if len(parts) == 3:
-                kind, val = parts[1], parts[2]
-                if kind == "grade":
-                    pref = self.essay_pref_store.set_grade(chat_id, val)
-                else:
-                    pref = self.essay_pref_store.set_type(chat_id, val)
-                self.answer_callback_query(cq_id, text=f"✅ ថ្នាក់ទី{pref['grade']} • {_lazy('ESSAY_TYPE_LABELS').get(pref['essay_type'], '')}")
+                action = data.split(":", 1)[1].strip().lower()
+                enabled = self.autochat_store.set_enabled(chat_id, action == "on")
+                status_lbl = "🔔 បានបើកការឆាតប្រចាំថ្ងៃ" if enabled else "🔕 បានបិទការឆាតប្រចាំថ្ងៃ"
+                self.answer_callback_query(cq_id, text=status_lbl)
                 if message_id:
                     self.edit_message_text(
                         chat_id=chat_id,
                         message_id=message_id,
-                        text=self._format_essay_menu_text(pref["grade"], pref["essay_type"]),
-                        reply_markup=self._build_essay_keyboard(pref["grade"], pref["essay_type"]),
+                        text=self._format_autochat_text(enabled),
+                        reply_markup=self._build_autochat_keyboard(enabled),
                         parse_mode="HTML",
                     )
+            except Exception as e:
+                print(f"[AutoChat Callback Error] {e}")
+                self.answer_callback_query(cq_id, text="⚠️ មានបញ្ហាបណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត")
+            return
+
+        if data.startswith("essay:"):
+            try:
+                parts = data.split(":")
+                if len(parts) == 3:
+                    kind, val = parts[1], parts[2]
+                    if kind == "grade":
+                        pref = self.essay_pref_store.set_grade(chat_id, val)
+                    else:
+                        pref = self.essay_pref_store.set_type(chat_id, val)
+                    self.answer_callback_query(cq_id, text=f"✅ ថ្នាក់ទី{pref['grade']} • {_lazy('ESSAY_TYPE_LABELS').get(pref['essay_type'], '')}")
+                    if message_id:
+                        self.edit_message_text(
+                            chat_id=chat_id,
+                            message_id=message_id,
+                            text=self._format_essay_menu_text(pref["grade"], pref["essay_type"]),
+                            reply_markup=self._build_essay_keyboard(pref["grade"], pref["essay_type"]),
+                            parse_mode="HTML",
+                        )
+                    return
+            except Exception as e:
+                print(f"[EssayMenu Callback Error] {e}")
+                self.answer_callback_query(cq_id, text="⚠️ មានបញ្ហាបណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត")
                 return
 
         if data.startswith("yt_mp3:") or data.startswith("ytmp3:"):
-            vid_part = data.split(":", 1)[1] if ":" in data else ""
-            self._handle_yt_mp3_callback(
-                cq_id=cq_id,
-                chat_id=chat_id,
-                message_id=message_id,
-                video_id=vid_part,
-            )
-            return
-
-        if data.startswith("vc:"):
             try:
-                import voice_clone as _vc_mod
-                if _vc_mod.handle_voice_clone_callback(
-                    self, cq_id=cq_id, chat_id=chat_id, message_id=message_id, data=data
-                ):
-                    return
+                vid_part = data.split(":", 1)[1] if ":" in data else ""
+                self._handle_yt_mp3_callback(
+                    cq_id=cq_id,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    video_id=vid_part,
+                )
             except Exception as e:
-                print(f"[VoiceClone Callback Error] {e}")
-                self.answer_callback_query(cq_id, text="⚠️ មុខងារសំឡេងកំពុងរវល់")
-                return
+                print(f"[YTMP3 Callback Error] {e}")
+                self.answer_callback_query(cq_id, text="⚠️ មានបញ្ហាទាញយក MP3 បណ្ដោះអាសន្ន")
+            return
 
         self.answer_callback_query(cq_id)
 
@@ -3799,388 +3672,26 @@ class TelegramBot:
         if mg and first_token in _SPECIAL_ALBUM_COMMANDS:
             claim_media_group(chat_id, mg, cmd=first_token, msg_date=msg_date)
 
-        if first_token in {"/khmer", "/kh", "/omnan", "/reading"}:
-            try:
-                import khmer_reading_engine as _kh_mod
-                _kh_mod.dispatch_khmer_command(
-                    self,
-                    chat_id=chat_id,
-                    message_id=message_id,
-                    raw_text=caption,
-                    photo=photo,
-                    document=img_doc,
-                    reply_to_msg=reply_to_msg,
-                    update_id=update_id,
-                    extra_args=extra_args,
-                )
-            except Exception as e:
-                print(f"[KhmerReading Photo Caption Error] {e}")
-                try:
-                    self.send_message(
-                        chat_id,
-                        f"⚠️ មុខងារបង្កើតកិច្ចតែងការអំណានមានបញ្ហា៖ {type(e).__name__}: {str(e)[:180]}",
-                        reply_to_message_id=message_id,
-                    )
-                except Exception:
-                    pass
-            return True
-
-        if first_token in {"/science", "/sci", "/ktk_sci"}:
-            try:
-                import science_lesson_engine as _sci_mod
-                _sci_mod.dispatch_science_command(
-                    self,
-                    chat_id=chat_id,
-                    message_id=message_id,
-                    raw_text=caption,
-                    photo=photo,
-                    document=img_doc,
-                    reply_to_msg=reply_to_msg,
-                )
-            except Exception as e:
-                print(f"[ScienceLesson Photo Caption Error] {e}")
-                try:
-                    self.send_message(
-                        chat_id,
-                        f"⚠️ មុខងារបង្កើតកិច្ចតែងការវិទ្យាសាស្ត្រមានបញ្ហា៖ {type(e).__name__}: {str(e)[:180]}",
-                        reply_to_message_id=message_id,
-                    )
-                except Exception:
-                    pass
-            return True
-
-        if first_token in {"/social", "/soc", "/sangkom"}:
-            try:
-                import social_studies_engine as _soc_mod
-                _soc_mod.dispatch_social_command(
-                    self,
-                    chat_id=chat_id,
-                    message_id=message_id,
-                    raw_text=caption,
-                    photo=photo,
-                    document=img_doc,
-                    reply_to_msg=reply_to_msg,
-                    update_id=update_id,
-                    extra_args=extra_args,
-                )
-            except Exception as e:
-                print(f"[SocialStudies Photo Caption Error] {e}")
-                try:
-                    self.send_message(
-                        chat_id,
-                        f"⚠️ មុខងារបង្កើតកិច្ចតែងការសិក្សាសង្គមមានបញ្ហា៖ {type(e).__name__}: {str(e)[:180]}",
-                        reply_to_message_id=message_id,
-                    )
-                except Exception:
-                    pass
-            return True
-
-        if first_token in {"/math", "/mt", "/konit"}:
-            try:
-                import math_lesson_engine as _mt_mod
-                _mt_mod.dispatch_math_command(
-                    self,
-                    chat_id=chat_id,
-                    message_id=message_id,
-                    raw_text=caption,
-                    photo=photo,
-                    document=img_doc,
-                    reply_to_msg=reply_to_msg,
-                    update_id=update_id,
-                    extra_args=extra_args,
-                )
-            except Exception as e:
-                print(f"[MathLesson Photo Caption Error] {e}")
-                try:
-                    self.send_message(
-                        chat_id,
-                        f"⚠️ មុខងារបង្កើតកិច្ចតែងការគណិតវិទ្យាមានបញ្ហា៖ {type(e).__name__}: {str(e)[:180]}",
-                        reply_to_message_id=message_id,
-                    )
-                except Exception:
-                    pass
-            return True
-
-        if first_token in {"/meeting", "/meet", "/minute", "/knh"}:
-            try:
-                import meeting_minutes_engine as _mtg_mod
-                _mtg_mod.dispatch_meeting_command(
-                    self,
-                    chat_id=chat_id,
-                    message_id=message_id,
-                    raw_text=caption,
-                    photo=photo,
-                    document=img_doc,
-                    reply_to_msg=reply_to_msg,
-                    update_id=update_id,
-                    extra_args=extra_args,
-                )
-            except Exception as e:
-                print(f"[MeetingMinutes Photo Caption Error] {e}")
-                try:
-                    self.send_message(
-                        chat_id,
-                        f"⚠️ មុខងារបង្កើតកំណត់ហេតុប្រជុំមានបញ្ហា៖ {type(e).__name__}: {str(e)[:180]}",
-                        reply_to_message_id=message_id,
-                    )
-                except Exception:
-                    pass
-            return True
-
-        if first_token in {"/ppt", "/slide", "/slides", "/pptx"}:
-            try:
-                import ppt_slide_engine as _ppt_mod
-                _ppt_mod.dispatch_ppt_command(
-                    self,
-                    chat_id=chat_id,
-                    message_id=message_id,
-                    raw_text=caption,
-                    photo=photo,
-                    document=img_doc,
-                    reply_to_msg=reply_to_msg,
-                    update_id=update_id,
-                    extra_args=extra_args,
-                )
-            except Exception as e:
-                print(f"[PPTSlide Photo Caption Error] {e}")
-                try:
-                    self.send_message(
-                        chat_id,
-                        f"⚠️ មុខងារបង្កើតស្លាយ PowerPoint មានបញ្ហា៖ {type(e).__name__}: {str(e)[:180]}",
-                        reply_to_message_id=message_id,
-                    )
-                except Exception:
-                    pass
-            return True
-
-        if first_token in {"/essay", "/somner", "/teng", "/taeng"}:
-            try:
-                import khmer_essay_engine as _essay_mod
-                _essay_mod.dispatch_essay_command(
-                    self,
-                    chat_id=chat_id,
-                    message_id=message_id,
-                    raw_text=caption,
-                    photo=photo,
-                    document=img_doc,
-                    reply_to_msg=reply_to_msg,
-                    update_id=update_id,
-                    extra_args=extra_args,
-                )
-            except Exception as e:
-                print(f"[KhmerEssay Photo Caption Error] {e}")
-                try:
-                    self.send_message(
-                        chat_id,
-                        f"⚠️ មុខងារបង្កើតតែងសេចក្ដីខ្មែរមានបញ្ហា៖ {type(e).__name__}: {str(e)[:180]}",
-                        reply_to_message_id=message_id,
-                    )
-                except Exception:
-                    pass
-            return True
-
-        if reply_to_msg:
-            try:
-                import khmer_reading_engine as _kh_mod
-                if _kh_mod.is_khmer_force_reply(reply_to_msg):
-                    if mg:
-                        claim_media_group(chat_id, mg, cmd="/khmer_reply", msg_date=msg_date)
-                    _kh_mod.dispatch_khmer_command(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        raw_text=caption,
-                        photo=photo,
-                        document=img_doc,
-                        reply_to_msg=reply_to_msg,
-                        from_force_reply=True,
-                        update_id=update_id,
-                    )
-                    return True
-            except Exception as e:
-                print(f"[KhmerReading ForceReply Media Error] {e}")
-                try:
-                    self.send_message(
-                        chat_id,
-                        f"⚠️ មុខងារបង្កើតកិច្ចតែងការអំណានមានបញ្ហា៖ {type(e).__name__}: {str(e)[:180]}",
-                        reply_to_message_id=message_id,
-                    )
-                except Exception:
-                    pass
+        try:
+            import feature_router as _feature_router
+            if _feature_router.dispatch_photo_or_doc_caption_or_reply(
+                self,
+                chat_id=chat_id,
+                message_id=message_id,
+                caption=caption,
+                photo=photo,
+                img_doc=img_doc,
+                reply_to_msg=reply_to_msg,
+                first_token=first_token,
+                extra_args=extra_args,
+                claim_media_fn=claim_media_group,
+                media_group_id=mg,
+                msg_date=msg_date,
+                update_id=update_id,
+            ):
                 return True
-
-            try:
-                import science_lesson_engine as _sci_mod
-                if _sci_mod.is_science_force_reply(reply_to_msg):
-                    if mg:
-                        claim_media_group(chat_id, mg, cmd="/science_reply", msg_date=msg_date)
-                    _sci_mod.dispatch_science_command(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        raw_text=caption,
-                        photo=photo,
-                        document=img_doc,
-                        reply_to_msg=reply_to_msg,
-                        from_force_reply=True,
-                    )
-                    return True
-            except Exception as e:
-                print(f"[ScienceLesson ForceReply Media Error] {e}")
-                try:
-                    self.send_message(
-                        chat_id,
-                        f"⚠️ មុខងារបង្កើតកិច្ចតែងការវិទ្យាសាស្ត្រមានបញ្ហា៖ {type(e).__name__}: {str(e)[:180]}",
-                        reply_to_message_id=message_id,
-                    )
-                except Exception:
-                    pass
-                return True
-
-            try:
-                import social_studies_engine as _soc_mod
-                if _soc_mod.is_social_force_reply(reply_to_msg):
-                    if mg:
-                        claim_media_group(chat_id, mg, cmd="/social_reply", msg_date=msg_date)
-                    _soc_mod.dispatch_social_command(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        raw_text=caption,
-                        photo=photo,
-                        document=img_doc,
-                        reply_to_msg=reply_to_msg,
-                        from_force_reply=True,
-                        update_id=update_id,
-                    )
-                    return True
-            except Exception as e:
-                print(f"[SocialStudies ForceReply Media Error] {e}")
-                try:
-                    self.send_message(
-                        chat_id,
-                        f"⚠️ មុខងារបង្កើតកិច្ចតែងការសិក្សាសង្គមមានបញ្ហា៖ {type(e).__name__}: {str(e)[:180]}",
-                        reply_to_message_id=message_id,
-                    )
-                except Exception:
-                    pass
-                return True
-
-            try:
-                import math_lesson_engine as _mt_mod
-                if _mt_mod.is_math_force_reply(reply_to_msg):
-                    if mg:
-                        claim_media_group(chat_id, mg, cmd="/math_reply", msg_date=msg_date)
-                    _mt_mod.dispatch_math_command(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        raw_text=caption,
-                        photo=photo,
-                        document=img_doc,
-                        reply_to_msg=reply_to_msg,
-                        from_force_reply=True,
-                        update_id=update_id,
-                    )
-                    return True
-            except Exception as e:
-                print(f"[MathLesson ForceReply Media Error] {e}")
-                try:
-                    self.send_message(
-                        chat_id,
-                        f"⚠️ មុខងារបង្កើតកិច្ចតែងការគណិតវិទ្យាមានបញ្ហា៖ {type(e).__name__}: {str(e)[:180]}",
-                        reply_to_message_id=message_id,
-                    )
-                except Exception:
-                    pass
-                return True
-
-            try:
-                import meeting_minutes_engine as _mtg_mod
-                if _mtg_mod.is_meeting_force_reply(reply_to_msg):
-                    if mg:
-                        claim_media_group(chat_id, mg, cmd="/meeting_reply", msg_date=msg_date)
-                    _mtg_mod.dispatch_meeting_command(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        raw_text=caption,
-                        photo=photo,
-                        document=img_doc,
-                        reply_to_msg=reply_to_msg,
-                        from_force_reply=True,
-                        update_id=update_id,
-                    )
-                    return True
-            except Exception as e:
-                print(f"[MeetingMinutes ForceReply Media Error] {e}")
-                try:
-                    self.send_message(
-                        chat_id,
-                        f"⚠️ មុខងារបង្កើតកំណត់ហេតុប្រជុំមានបញ្ហា៖ {type(e).__name__}: {str(e)[:180]}",
-                        reply_to_message_id=message_id,
-                    )
-                except Exception:
-                    pass
-                return True
-
-            try:
-                import khmer_essay_engine as _essay_mod
-                if _essay_mod.is_essay_menu_or_force_reply(reply_to_msg):
-                    if mg:
-                        claim_media_group(chat_id, mg, cmd="/essay_reply", msg_date=msg_date)
-                    _essay_mod.dispatch_essay_command(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        raw_text=caption,
-                        photo=photo,
-                        document=img_doc,
-                        reply_to_msg=reply_to_msg,
-                        from_force_reply=True,
-                        update_id=update_id,
-                    )
-                    return True
-            except Exception as e:
-                print(f"[KhmerEssay ForceReply Media Error] {e}")
-                try:
-                    self.send_message(
-                        chat_id,
-                        f"⚠️ មុខងារបង្កើតតែងសេចក្ដីខ្មែរមានបញ្ហា៖ {type(e).__name__}: {str(e)[:180]}",
-                        reply_to_message_id=message_id,
-                    )
-                except Exception:
-                    pass
-                return True
-
-            try:
-                import ppt_slide_engine as _ppt_mod
-                if _ppt_mod.is_ppt_force_reply(reply_to_msg):
-                    if mg:
-                        claim_media_group(chat_id, mg, cmd="/ppt_reply", msg_date=msg_date)
-                    _ppt_mod.dispatch_ppt_command(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        raw_text=caption,
-                        photo=photo,
-                        document=img_doc,
-                        reply_to_msg=reply_to_msg,
-                        from_force_reply=True,
-                        update_id=update_id,
-                    )
-                    return True
-            except Exception as e:
-                print(f"[PPTSlide ForceReply Media Error] {e}")
-                try:
-                    self.send_message(
-                        chat_id,
-                        f"⚠️ មុខងារបង្កើតស្លាយ PowerPoint មានបញ្ហា៖ {type(e).__name__}: {str(e)[:180]}",
-                        reply_to_message_id=message_id,
-                    )
-                except Exception:
-                    pass
-                return True
+        except Exception as e:
+            print(f"[FeatureRouter Photo Route Error] {e}")
 
         # Uncaptioned album photo (`media_group_id` set, `caption == ""`):
         # Check Claim Guard immediately, and wait 0.35s (<= 0.4s) once if not found (in case Photo #2 arrived first).
@@ -4236,7 +3747,7 @@ class TelegramBot:
                 w_intent = _lazy("parse_weather_intent")(text) or {"location_query": None}
                 self._handle_weather_request(chat_id, message_id, location_query=w_intent.get("location_query"))
                 return
-            if lower_cmd.startswith("/model"):
+            if lower_cmd in ("/model", "/mode") or lower_cmd.startswith(("/model@", "/mode@")):
                 self._handle_model_command(chat_id, message_id)
                 return
             if lower_cmd.startswith("/live"):
@@ -4260,362 +3771,28 @@ class TelegramBot:
             if lower_cmd.startswith("/carestatus"):
                 self._handle_carestatus_command(chat_id, message_id)
                 return
-            if lower_cmd in ("/ppt_templates", "/slides_list", "/ppt_list", "/templates") or lower_cmd.startswith(("/ppt_templates@", "/slides_list@", "/ppt_list@", "/templates@")):
-                try:
-                    import ppt_slide_engine as _ppt_mod
-                    _ppt_mod.send_ppt_templates_list(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                    )
-                    return
-                except Exception as e:
-                    print(f"[PPTSlide List Command Error] {e}")
-                    self.send_message(
-                        chat_id,
-                        f"⚠️ មិនអាចបង្ហាញបញ្ជីគម្រូស្លាយបានទេ៖ {type(e).__name__}: {str(e)[:160]}",
-                        reply_to_message_id=message_id,
-                    )
-                    return
-            if lower_cmd in ("/ppt", "/slide", "/slides", "/pptx") or lower_cmd.startswith(("/ppt@", "/slide@", "/slides@", "/pptx@")):
-                try:
-                    import ppt_slide_engine as _ppt_mod
-                    _ppt_mod.dispatch_ppt_command(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        raw_text=text,
-                        photo=photo,
-                        document=document,
-                        reply_to_msg=reply_to_msg,
-                        update_id=update_id,
-                    )
-                    return
-                except Exception as e:
-                    print(f"[PPTSlide Command Error] {e}")
-                    self.send_message(
-                        chat_id,
-                        f"⚠️ មុខងារបង្កើតស្លាយ PowerPoint កំពុងរវល់បណ្ដោះអាសន្ន៖ {type(e).__name__}: {str(e)[:160]}",
-                        reply_to_message_id=message_id,
-                    )
-                    return
-            if lower_cmd in ("/essay", "/somner", "/teng", "/taeng") or lower_cmd.startswith(("/essay@", "/somner@", "/teng@", "/taeng@")):
-                try:
-                    import khmer_essay_engine as _essay_mod
-                    _essay_mod.dispatch_essay_command(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        raw_text=text,
-                        photo=photo,
-                        document=document,
-                        reply_to_msg=reply_to_msg,
-                        update_id=update_id,
-                    )
-                    return
-                except Exception as e:
-                    print(f"[KhmerEssay Command Error] {e}")
-                    self._handle_essay_command(chat_id, message_id, raw_text=text)
-                    return
             if lower_cmd.startswith("/health"):
                 self._handle_health_command(chat_id, message_id, raw_text=text)
                 return
             if lower_cmd.startswith("/mp3"):
                 self._handle_mp3_command(chat_id, message_id, raw_text=text)
                 return
-            if lower_cmd == "/keystatus" or lower_cmd.startswith("/keystatus@"):
-                try:
-                    import gemini_key_manager as _gkm
-                    self.send_message(
-                        chat_id,
-                        _gkm.get_masked_key_status(),
-                        reply_to_message_id=message_id,
-                    )
-                except Exception as e:
-                    self.send_message(
-                        chat_id,
-                        f"⚠️ មិនអាចពិនិត្យស្ថានភាព API Keys បានទេ៖ {e}",
-                        reply_to_message_id=message_id,
-                    )
-                return
-            if lower_cmd == "/vpn" or lower_cmd.startswith("/vpn@"):
-                try:
-                    import vpn_registrar as _vpn_mod
-                    _vpn_mod.dispatch_vpn_command(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        raw_text=text,
-                    )
+            try:
+                import feature_router as _feature_router
+                if _feature_router.dispatch_slash_command(
+                    self,
+                    lower_cmd=lower_cmd,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=text,
+                    photo=photo,
+                    document=document,
+                    reply_to_msg=reply_to_msg,
+                    update_id=update_id,
+                ):
                     return
-                except Exception as e:
-                    print(f"[VPN Command Error] {e}")
-                    self.send_message(
-                        chat_id,
-                        f"⚠️ មុខងារចុះឈ្មោះ VPN មានបញ្ហាបណ្ដោះអាសន្ន៖ {e}",
-                        reply_to_message_id=message_id,
-                    )
-                    return
-            if lower_cmd == "/khmer_setup" or lower_cmd.startswith("/khmer_setup@"):
-                try:
-                    import khmer_reading_engine as _kh_mod
-                    _kh_mod.dispatch_khmer_setup_command(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        raw_text=text,
-                    )
-                    return
-                except Exception as e:
-                    print(f"[KhmerReading Setup Error] {e}")
-                    self.send_message(
-                        chat_id,
-                        "⚠️ មុខងារកំណត់កិច្ចតែងការអំណានមានបញ្ហាបណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត។",
-                        reply_to_message_id=message_id,
-                    )
-                    return
-            if lower_cmd in ("/khmer", "/kh", "/omnan", "/reading") or lower_cmd.startswith(("/khmer@", "/kh@", "/omnan@", "/reading@")):
-                try:
-                    import khmer_reading_engine as _kh_mod
-                    _kh_mod.dispatch_khmer_command(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        raw_text=text,
-                        photo=photo,
-                        document=document,
-                        reply_to_msg=reply_to_msg,
-                        update_id=update_id,
-                    )
-                    return
-                except Exception as e:
-                    print(f"[KhmerReading Command Error] {e}")
-                    self.send_message(
-                        chat_id,
-                        "⚠️ មុខងារបង្កើតកិច្ចតែងការអំណានកំពុងរវល់បណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀតនៅបន្តិចទៀត។",
-                        reply_to_message_id=message_id,
-                    )
-                    return
-            if lower_cmd == "/science_setup" or lower_cmd.startswith("/science_setup@"):
-                try:
-                    import science_lesson_engine as _sci_mod
-                    _sci_mod.dispatch_science_setup_command(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        raw_text=text,
-                    )
-                    return
-                except Exception as e:
-                    print(f"[ScienceLesson Setup Error] {e}")
-                    self.send_message(
-                        chat_id,
-                        "⚠️ មុខងារកំណត់កិច្ចតែងការវិទ្យាសាស្ត្រមានបញ្ហាបណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត។",
-                        reply_to_message_id=message_id,
-                    )
-                    return
-            if lower_cmd in ("/science", "/sci", "/ktk_sci") or lower_cmd.startswith(("/science@", "/sci@", "/ktk_sci@")):
-                try:
-                    import science_lesson_engine as _sci_mod
-                    _sci_mod.dispatch_science_command(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        raw_text=text,
-                        photo=photo,
-                        document=document,
-                        reply_to_msg=reply_to_msg,
-                    )
-                    return
-                except Exception as e:
-                    print(f"[ScienceLesson Command Error] {e}")
-                    self.send_message(
-                        chat_id,
-                        "⚠️ មុខងារបង្កើតកិច្ចតែងការវិទ្យាសាស្ត្រកំពុងរវល់បណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀតនៅបន្តិចទៀត។",
-                        reply_to_message_id=message_id,
-                    )
-                    return
-            if lower_cmd == "/social_setup" or lower_cmd.startswith("/social_setup@"):
-                try:
-                    import social_studies_engine as _soc_mod
-                    _soc_mod.dispatch_social_setup_command(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        raw_text=text,
-                    )
-                    return
-                except Exception as e:
-                    print(f"[SocialStudies Setup Error] {e}")
-                    self.send_message(
-                        chat_id,
-                        "⚠️ មុខងារកំណត់កិច្ចតែងការសិក្សាសង្គមមានបញ្ហាបណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត។",
-                        reply_to_message_id=message_id,
-                    )
-                    return
-            if lower_cmd in ("/social", "/soc", "/sangkom") or lower_cmd.startswith(("/social@", "/soc@", "/sangkom@")):
-                try:
-                    import social_studies_engine as _soc_mod
-                    _soc_mod.dispatch_social_command(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        raw_text=text,
-                        photo=photo,
-                        document=document,
-                        reply_to_msg=reply_to_msg,
-                        update_id=update_id,
-                    )
-                    return
-                except Exception as e:
-                    print(f"[SocialStudies Command Error] {e}")
-                    self.send_message(
-                        chat_id,
-                        "⚠️ មុខងារបង្កើតកិច្ចតែងការសិក្សាសង្គមកំពុងរវល់បណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀតនៅបន្តិចទៀត។",
-                        reply_to_message_id=message_id,
-                    )
-                    return
-            if lower_cmd == "/math_setup" or lower_cmd.startswith("/math_setup@"):
-                try:
-                    import math_lesson_engine as _mt_mod
-                    _mt_mod.dispatch_math_setup_command(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        raw_text=text,
-                    )
-                    return
-                except Exception as e:
-                    print(f"[MathLesson Setup Error] {e}")
-                    self.send_message(
-                        chat_id,
-                        "⚠️ មុខងារកំណត់កិច្ចតែងការគណិតវិទ្យាមានបញ្ហាបណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត។",
-                        reply_to_message_id=message_id,
-                    )
-                    return
-            if lower_cmd in ("/math", "/mt", "/konit") or lower_cmd.startswith(("/math@", "/mt@", "/konit@")):
-                try:
-                    import math_lesson_engine as _mt_mod
-                    _mt_mod.dispatch_math_command(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        raw_text=text,
-                        photo=photo,
-                        document=document,
-                        reply_to_msg=reply_to_msg,
-                        update_id=update_id,
-                    )
-                    return
-                except Exception as e:
-                    print(f"[MathLesson Command Error] {e}")
-                    self.send_message(
-                        chat_id,
-                        "⚠️ មុខងារបង្កើតកិច្ចតែងការគណិតវិទ្យាកំពុងរវល់បណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀតនៅបន្តិចទៀត។",
-                        reply_to_message_id=message_id,
-                    )
-                    return
-            if lower_cmd == "/meeting_setup" or lower_cmd.startswith("/meeting_setup@"):
-                try:
-                    import meeting_minutes_engine as _mtg_mod
-                    _mtg_mod.dispatch_meeting_setup_command(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        raw_text=text,
-                    )
-                    return
-                except Exception as e:
-                    print(f"[MeetingMinutes Setup Error] {e}")
-                    self.send_message(
-                        chat_id,
-                        "⚠️ មុខងារកំណត់កំណត់ហេតុប្រជុំមានបញ្ហាបណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត។",
-                        reply_to_message_id=message_id,
-                    )
-                    return
-            if lower_cmd in ("/meeting", "/meet", "/minute", "/knh") or lower_cmd.startswith(("/meeting@", "/meet@", "/minute@", "/knh@")):
-                try:
-                    import meeting_minutes_engine as _mtg_mod
-                    _mtg_mod.dispatch_meeting_command(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        raw_text=text,
-                        photo=photo,
-                        document=document,
-                        reply_to_msg=reply_to_msg,
-                        update_id=update_id,
-                    )
-                    return
-                except Exception as e:
-                    print(f"[MeetingMinutes Command Error] {e}")
-                    self.send_message(
-                        chat_id,
-                        "⚠️ មុខងារបង្កើតកំណត់ហេតុប្រជុំកំពុងរវល់បណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀតនៅបន្តិចទៀត។",
-                        reply_to_message_id=message_id,
-                    )
-                    return
-            if lower_cmd in ("/restore", "/stitch") or lower_cmd.startswith(("/restore@", "/stitch@")):
-                try:
-                    import torn_paper_reconstructor as _tpr_mod
-                    _tpr_mod.dispatch_restore_command(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        raw_text=text,
-                        photo=photo,
-                        document=document,
-                        reply_to_msg=reply_to_msg,
-                    )
-                    return
-                except Exception as e:
-                    print(f"[TornPaper Command Error] {e}")
-                    self.send_message(
-                        chat_id,
-                        "⚠️ មុខងារផ្គុំក្រដាសរហែកកំពុងរវល់បណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀតនៅបន្តិចទៀត។",
-                        reply_to_message_id=message_id,
-                    )
-                    return
-            if lower_cmd in ("/read", "/voice") or lower_cmd.startswith(("/read@", "/voice@")):
-                try:
-                    import voice_reader_service as _vread_mod
-                    _vread_mod.dispatch_read_aloud_request(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        instruction_text=text,
-                        photo=photo,
-                        document=document,
-                        reply_to_msg=reply_to_msg,
-                    )
-                    return
-                except Exception as e:
-                    print(f"[VoiceReader Command Error] {e}")
-                    self.send_message(
-                        chat_id,
-                        "⚠️ សូមអភ័យទោស ប្រព័ន្ធអានអត្ថបទកំពុងមមាញឹកខ្លាំងមួយភ្លែត សូមព្យាយាមផ្ញើម្ដងទៀតនៅបន្តិចទៀត។",
-                        reply_to_message_id=message_id,
-                    )
-                    return
-            if lower_cmd.startswith(("/setvoice", "/voices", "/say", "/clone")):
-                try:
-                    import voice_clone as _vc_mod
-                    if _vc_mod.dispatch_voice_clone_command(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        raw_text=text,
-                        reply_to_msg=reply_to_msg,
-                    ):
-                        return
-                except Exception as e:
-                    print(f"[VoiceClone Command Error] {e}")
-                    self.send_message(
-                        chat_id,
-                        "⚠️ មុខងារ Clone សំឡេងកំពុងរវល់បណ្ដោះអាសន្ន សូមសាកល្បងម្ដងទៀត។",
-                        reply_to_message_id=message_id,
-                    )
-                    return
+            except Exception as e:
+                print(f"[FeatureRouter Command Bridge Error] {e}")
 
             if lower_cmd.startswith(("/excelclear", "/exceldone")):
                 self.excel_state_store.clear_state(chat_id)
@@ -4709,115 +3886,24 @@ class TelegramBot:
         ):
             return
 
-        # Handle Active /khmer, /science or /social Session for Uncaptioned Image Document
+        # Handle Active Plugin Sessions for Uncaptioned Image Document (isolated per engine)
         if document and str(document.get("mime_type") or "").startswith("image/") and not caption:
             try:
-                import khmer_reading_engine as _kh_mod
-                import science_lesson_engine as _sci_mod
-                import social_studies_engine as _soc_mod
-                if _kh_mod.is_khmer_session_active(chat_id):
-                    mg_sess = str(message.get("media_group_id") or "").strip()
-                    if mg_sess:
-                        claim_media_group(chat_id, mg_sess, cmd="/khmer_session", msg_date=message.get("date"))
-                    _kh_mod.dispatch_khmer_command(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        raw_text=caption,
-                        document=document,
-                        from_force_reply=True,
-                        update_id=update_id,
-                    )
-                    return
-                if _sci_mod.is_science_session_active(chat_id):
-                    mg_sess = str(message.get("media_group_id") or "").strip()
-                    if mg_sess:
-                        claim_media_group(chat_id, mg_sess, cmd="/science_session", msg_date=message.get("date"))
-                    _sci_mod.dispatch_science_command(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        raw_text=caption,
-                        document=document,
-                        from_force_reply=True,
-                    )
-                    return
-                if _soc_mod.is_social_session_active(chat_id):
-                    mg_sess = str(message.get("media_group_id") or "").strip()
-                    if mg_sess:
-                        claim_media_group(chat_id, mg_sess, cmd="/social_session", msg_date=message.get("date"))
-                    _soc_mod.dispatch_social_command(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        raw_text=caption,
-                        document=document,
-                        from_force_reply=True,
-                        update_id=update_id,
-                    )
-                    return
-                import math_lesson_engine as _mt_mod
-                if _mt_mod.is_math_session_active(chat_id):
-                    mg_sess = str(message.get("media_group_id") or "").strip()
-                    if mg_sess:
-                        claim_media_group(chat_id, mg_sess, cmd="/math_session", msg_date=message.get("date"))
-                    _mt_mod.dispatch_math_command(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        raw_text=caption,
-                        document=document,
-                        from_force_reply=True,
-                        update_id=update_id,
-                    )
-                    return
-                import meeting_minutes_engine as _mtg_mod
-                if _mtg_mod.is_meeting_session_active(chat_id):
-                    mg_sess = str(message.get("media_group_id") or "").strip()
-                    if mg_sess:
-                        claim_media_group(chat_id, mg_sess, cmd="/meeting_session", msg_date=message.get("date"))
-                    _mtg_mod.dispatch_meeting_command(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        raw_text=caption,
-                        document=document,
-                        from_force_reply=True,
-                        update_id=update_id,
-                    )
-                    return
-                import khmer_essay_engine as _essay_mod
-                if _essay_mod.is_essay_session_active(chat_id):
-                    mg_sess = str(message.get("media_group_id") or "").strip()
-                    if mg_sess:
-                        claim_media_group(chat_id, mg_sess, cmd="/essay_session", msg_date=message.get("date"))
-                    _essay_mod.dispatch_essay_command(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        raw_text=caption,
-                        document=document,
-                        from_force_reply=True,
-                        update_id=update_id,
-                    )
-                    return
-                import ppt_slide_engine as _ppt_mod
-                if _ppt_mod.is_ppt_session_active(chat_id):
-                    mg_sess = str(message.get("media_group_id") or "").strip()
-                    if mg_sess:
-                        claim_media_group(chat_id, mg_sess, cmd="/ppt_session", msg_date=message.get("date"))
-                    _ppt_mod.dispatch_ppt_command(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        raw_text=caption,
-                        document=document,
-                        from_force_reply=True,
-                        update_id=update_id,
-                    )
+                import feature_router as _feature_router
+                if _feature_router.dispatch_active_session_media(
+                    self,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    caption=caption,
+                    document=document,
+                    claim_media_fn=claim_media_group,
+                    media_group_id=str(message.get("media_group_id") or "").strip(),
+                    msg_date=message.get("date"),
+                    update_id=update_id,
+                ):
                     return
             except Exception as e:
-                print(f"[LessonEngine Session Document Error] {e}")
+                print(f"[FeatureRouter Session Document Error] {e}")
 
         # Handle Torn Paper Image Document (instant caption or active /restore session)
         if document and str(document.get("mime_type") or "").startswith("image/"):
@@ -5082,116 +4168,24 @@ class TelegramBot:
                 self._handle_ai_video_generation(chat_id, message_id, caption_video_prompt, image_bytes=image_bytes)
                 return
 
-            # Mode 2 (Active uncaptioned `/khmer`, `/science` or `/social` session)
+            # Mode 2: Active uncaptioned session across isolated feature engines
             if not caption:
                 try:
-                    import khmer_reading_engine as _kh_mod
-                    import science_lesson_engine as _sci_mod
-                    import social_studies_engine as _soc_mod
-                    if _kh_mod.is_khmer_session_active(chat_id):
-                        mg_sess = str(message.get("media_group_id") or "").strip()
-                        if mg_sess:
-                            claim_media_group(chat_id, mg_sess, cmd="/khmer_session", msg_date=message.get("date"))
-                        _kh_mod.dispatch_khmer_command(
-                            self,
-                            chat_id=chat_id,
-                            message_id=message_id,
-                            raw_text=caption,
-                            photo=photo,
-                            from_force_reply=True,
-                            update_id=update_id,
-                        )
-                        return
-                    if _sci_mod.is_science_session_active(chat_id):
-                        mg_sess = str(message.get("media_group_id") or "").strip()
-                        if mg_sess:
-                            claim_media_group(chat_id, mg_sess, cmd="/science_session", msg_date=message.get("date"))
-                        _sci_mod.dispatch_science_command(
-                            self,
-                            chat_id=chat_id,
-                            message_id=message_id,
-                            raw_text=caption,
-                            photo=photo,
-                            from_force_reply=True,
-                        )
-                        return
-                    if _soc_mod.is_social_session_active(chat_id):
-                        mg_sess = str(message.get("media_group_id") or "").strip()
-                        if mg_sess:
-                            claim_media_group(chat_id, mg_sess, cmd="/social_session", msg_date=message.get("date"))
-                        _soc_mod.dispatch_social_command(
-                            self,
-                            chat_id=chat_id,
-                            message_id=message_id,
-                            raw_text=caption,
-                            photo=photo,
-                            from_force_reply=True,
-                            update_id=update_id,
-                        )
-                        return
-                    import math_lesson_engine as _mt_mod
-                    if _mt_mod.is_math_session_active(chat_id):
-                        mg_sess = str(message.get("media_group_id") or "").strip()
-                        if mg_sess:
-                            claim_media_group(chat_id, mg_sess, cmd="/math_session", msg_date=message.get("date"))
-                        _mt_mod.dispatch_math_command(
-                            self,
-                            chat_id=chat_id,
-                            message_id=message_id,
-                            raw_text=caption,
-                            photo=photo,
-                            from_force_reply=True,
-                            update_id=update_id,
-                        )
-                        return
-                    import meeting_minutes_engine as _mtg_mod
-                    if _mtg_mod.is_meeting_session_active(chat_id):
-                        mg_sess = str(message.get("media_group_id") or "").strip()
-                        if mg_sess:
-                            claim_media_group(chat_id, mg_sess, cmd="/meeting_session", msg_date=message.get("date"))
-                        _mtg_mod.dispatch_meeting_command(
-                            self,
-                            chat_id=chat_id,
-                            message_id=message_id,
-                            raw_text=caption,
-                            photo=photo,
-                            from_force_reply=True,
-                            update_id=update_id,
-                        )
-                        return
-                    import khmer_essay_engine as _essay_mod
-                    if _essay_mod.is_essay_session_active(chat_id):
-                        mg_sess = str(message.get("media_group_id") or "").strip()
-                        if mg_sess:
-                            claim_media_group(chat_id, mg_sess, cmd="/essay_session", msg_date=message.get("date"))
-                        _essay_mod.dispatch_essay_command(
-                            self,
-                            chat_id=chat_id,
-                            message_id=message_id,
-                            raw_text=caption,
-                            photo=photo,
-                            from_force_reply=True,
-                            update_id=update_id,
-                        )
-                        return
-                    import ppt_slide_engine as _ppt_mod
-                    if _ppt_mod.is_ppt_session_active(chat_id):
-                        mg_sess = str(message.get("media_group_id") or "").strip()
-                        if mg_sess:
-                            claim_media_group(chat_id, mg_sess, cmd="/ppt_session", msg_date=message.get("date"))
-                        _ppt_mod.dispatch_ppt_command(
-                            self,
-                            chat_id=chat_id,
-                            message_id=message_id,
-                            raw_text=caption,
-                            photo=photo,
-                            from_force_reply=True,
-                            update_id=update_id,
-                        )
+                    import feature_router as _feature_router
+                    if _feature_router.dispatch_active_session_media(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        caption=caption,
+                        photo=photo,
+                        claim_media_fn=claim_media_group,
+                        media_group_id=str(message.get("media_group_id") or "").strip(),
+                        msg_date=message.get("date"),
+                        update_id=update_id,
+                    ):
                         return
                 except Exception as e:
-                    print(f"[LessonEngine Session Photo Error] {e}")
-                    return
+                    print(f"[FeatureRouter Session Photo Error] {e}")
 
             # Mode 2 (Multi-Photo / Album Restore Session): collect up to 10 torn paper photos
             if not caption:
@@ -5303,133 +4297,20 @@ class TelegramBot:
                     self._handle_ai_video_generation(chat_id, message_id, vid_intent_prompt, image_bytes=ref_bytes)
                     return
 
-            # 2a. Stateless ForceReply text topic for Inquiry-Based Khmer Reading Lesson Plan (/khmer)
-            if reply_to_msg:
-                try:
-                    import khmer_reading_engine as _kh_mod
-                    if _kh_mod.is_khmer_force_reply(reply_to_msg):
-                        _kh_mod.dispatch_khmer_command(
-                            self,
-                            chat_id=chat_id,
-                            message_id=message_id,
-                            raw_text=text,
-                            reply_to_msg=reply_to_msg,
-                            from_force_reply=True,
-                            update_id=update_id,
-                        )
-                        return
-                except Exception as e:
-                    print(f"[KhmerReading ForceReply Text Error] {e}")
-                    self.send_message(
-                        chat_id,
-                        f"⚠️ មុខងារបង្កើតកិច្ចតែងការអំណានមានបញ្ហា៖ {type(e).__name__}: {str(e)[:180]}",
-                        reply_to_message_id=message_id,
-                    )
-                    return
-
-            # 2b. Stateless ForceReply text topic for Inquiry-Based Science Lesson Plan (/science)
-            if reply_to_msg:
-                try:
-                    import science_lesson_engine as _sci_mod
-                    if _sci_mod.is_science_force_reply(reply_to_msg):
-                        _sci_mod.dispatch_science_command(
-                            self,
-                            chat_id=chat_id,
-                            message_id=message_id,
-                            raw_text=text,
-                            reply_to_msg=reply_to_msg,
-                            from_force_reply=True,
-                        )
-                        return
-                except Exception as e:
-                    print(f"[ScienceLesson ForceReply Text Error] {e}")
-
-            # 2c. Stateless ForceReply text topic for Social Studies Lesson Plan (/social)
-            if reply_to_msg:
-                try:
-                    import social_studies_engine as _soc_mod
-                    if _soc_mod.is_social_force_reply(reply_to_msg):
-                        _soc_mod.dispatch_social_command(
-                            self,
-                            chat_id=chat_id,
-                            message_id=message_id,
-                            raw_text=text,
-                            reply_to_msg=reply_to_msg,
-                            from_force_reply=True,
-                            update_id=update_id,
-                        )
-                        return
-                except Exception as e:
-                    print(f"[SocialStudies ForceReply Text Error] {e}")
-
-            # 2d. Stateless ForceReply text topic for Math Lesson Plan (/math)
-            if reply_to_msg:
-                try:
-                    import math_lesson_engine as _mt_mod
-                    if _mt_mod.is_math_force_reply(reply_to_msg):
-                        _mt_mod.dispatch_math_command(
-                            self,
-                            chat_id=chat_id,
-                            message_id=message_id,
-                            raw_text=text,
-                            reply_to_msg=reply_to_msg,
-                            from_force_reply=True,
-                            update_id=update_id,
-                        )
-                        return
-                except Exception as e:
-                    print(f"[MathLesson ForceReply Text Error] {e}")
-
-            # 2e. ForceReply / Active Session text topic for Meeting Minutes (/meeting)
+            # 2a-2g. ForceReply / Active Session text replies across isolated feature engines
             try:
-                import meeting_minutes_engine as _mtg_mod
-                if (reply_to_msg and _mtg_mod.is_meeting_force_reply(reply_to_msg)) or _mtg_mod.is_meeting_session_active(chat_id):
-                    _mtg_mod.dispatch_meeting_command(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        raw_text=text,
-                        reply_to_msg=reply_to_msg,
-                        from_force_reply=True,
-                        update_id=update_id,
-                    )
+                import feature_router as _feature_router
+                if _feature_router.dispatch_force_reply_text(
+                    self,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=text,
+                    reply_to_msg=reply_to_msg,
+                    update_id=update_id,
+                ):
                     return
             except Exception as e:
-                print(f"[MeetingMinutes ForceReply Text Error] {e}")
-
-            # 2f. ForceReply / Active Session text topic for Khmer Essay (/essay)
-            try:
-                import khmer_essay_engine as _essay_mod
-                if (reply_to_msg and _essay_mod.is_essay_menu_or_force_reply(reply_to_msg)) or _essay_mod.is_essay_session_active(chat_id):
-                    _essay_mod.dispatch_essay_command(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        raw_text=text,
-                        reply_to_msg=reply_to_msg,
-                        from_force_reply=True,
-                        update_id=update_id,
-                    )
-                    return
-            except Exception as e:
-                print(f"[KhmerEssay ForceReply Text Error] {e}")
-
-            # 2g. ForceReply / Active Session text topic for PowerPoint Slides (/ppt)
-            try:
-                import ppt_slide_engine as _ppt_mod
-                if (reply_to_msg and _ppt_mod.is_ppt_force_reply(reply_to_msg)) or _ppt_mod.is_ppt_session_active(chat_id):
-                    _ppt_mod.dispatch_ppt_command(
-                        self,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        raw_text=text,
-                        reply_to_msg=reply_to_msg,
-                        from_force_reply=True,
-                        update_id=update_id,
-                    )
-                    return
-            except Exception as e:
-                print(f"[PPTSlide ForceReply Text Error] {e}")
+                print(f"[FeatureRouter ForceReply Text Error] {e}")
 
             # 3. Natural Intent: Save Home Address ("ខ្ញុំរស់នៅភូមិ... ឃុំ... ស្រុក... ខេត្ត...", "ផ្ទះខ្ញុំនៅ...")
             if "parse_home_address_intent" in globals() or _FAST_ADDR_HINT_RE.search(text):

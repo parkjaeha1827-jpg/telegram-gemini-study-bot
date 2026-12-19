@@ -2106,11 +2106,15 @@ def _populate_template_slide(
         return
 
     # 4. Subtitle Fill Everywhere (`Insert the title...` / `Insert the Sub Title...` across shapes & groups)
+    # Track underlying XML elements (`_element`) rather than transient `id(wrapper)` addresses so GC reuse never collides.
+    def _el(sh: Any) -> Any:
+        return getattr(sh, "_element", sh)
+
     consumed_ids: set = set()
     for _p, sh in iter_all_shapes(slide):
         if sh.has_text_frame and "insert the" in (sh.text or "").lower():
             _set_shape_text(sh, subtitle, fixed_pt=12.5, is_big_title=False)
-            consumed_ids.add(id(sh))
+            consumed_ids.add(_el(sh))
 
     # 5. Main Slide Header Title Fill (Placeholder or top title box across t1-t5)
     main_title_done = False
@@ -2119,7 +2123,7 @@ def _populate_template_slide(
             s
             for _p, s in iter_all_shapes(slide)
             if s.has_text_frame
-            and id(s) not in consumed_ids
+            and _el(s) not in consumed_ids
             and getattr(s, "is_placeholder", False)
             and s.placeholder_format.type.name != "PICTURE"
         ],
@@ -2130,27 +2134,27 @@ def _populate_template_slide(
         if ("name" in low and "here" in low) or low in ("content", "contents"):
             continue
         _set_shape_text(sh, title, max_chars_before_shrink=36, is_big_title=True)
-        consumed_ids.add(id(sh))
+        consumed_ids.add(_el(sh))
         main_title_done = True
         break
 
     if not main_title_done:
         top_cands = sorted(
-            [s for _p, s in iter_all_shapes(slide) if s.has_text_frame and id(s) not in consumed_ids and s.top < 1.35 * 914400],
+            [s for _p, s in iter_all_shapes(slide) if s.has_text_frame and _el(s) not in consumed_ids and s.top < 1.35 * 914400],
             key=lambda x: (x.top, x.left),
         )
         for sh in top_cands:
             low = re.sub(r"\s+", " ", (sh.text or "")).strip().lower()
             if any(k in low for k in ("portfolio", "modern", "agenda", "style", "infographic", "timeline", "section", "our team")):
                 _set_shape_text(sh, title, max_chars_before_shrink=36, is_big_title=True)
-                consumed_ids.add(id(sh))
+                consumed_ids.add(_el(sh))
                 main_title_done = True
                 break
         if not main_title_done and top_cands:
             for sh in top_cands:
                 if _is_forbidden_placeholder_text(sh.text):
                     _set_shape_text(sh, title, max_chars_before_shrink=36, is_big_title=True)
-                    consumed_ids.add(id(sh))
+                    consumed_ids.add(_el(sh))
                     main_title_done = True
                     break
 
@@ -2160,7 +2164,7 @@ def _populate_template_slide(
             if sh.has_text_frame and "powerpoint" in (sh.text or "").lower():
                 focal = (items[0].get("heading") if items else "") or title
                 _set_shape_text(sh, _clamp_str(focal, 28), fixed_pt=14.5, bold=True, align=PP_ALIGN.CENTER)
-                consumed_ids.add(id(sh))
+                consumed_ids.add(_el(sh))
 
     # 7. Tables (Slide 20 9x4 comparison table & Slide 15 pricing cards)
     tables = [sh.table for sh in slide.shapes if getattr(sh, "has_table", False)]
@@ -2287,7 +2291,7 @@ def _populate_template_slide(
             tier_boxes = sorted(
                 [
                     s for _p, s in iter_all_shapes(slide)
-                    if s.has_text_frame and id(s) not in consumed_ids
+                    if s.has_text_frame and _el(s) not in consumed_ids
                     and re.sub(r"\s+", " ", (s.text or "")).strip().lower() in {"basic", "reguler", "pro", "ultimate"}
                 ],
                 key=lambda s: s.left,
@@ -2295,11 +2299,11 @@ def _populate_template_slide(
             for idx, tb in enumerate(tier_boxes):
                 it = items[idx] if idx < len(items) else {"heading": f"0{idx+1}"}
                 _set_shape_text(tb, _clamp_str(it.get("heading") or f"0{idx+1}", 18), fixed_pt=11.5, bold=True, align=PP_ALIGN.CENTER)
-                consumed_ids.add(id(tb))
+                consumed_ids.add(_el(tb))
             price_boxes = sorted(
                 [
                     s for _p, s in iter_all_shapes(slide)
-                    if s.has_text_frame and id(s) not in consumed_ids
+                    if s.has_text_frame and _el(s) not in consumed_ids
                     and _PRICE_PLACEHOLDER_RE.fullmatch((s.text or "").strip())
                 ],
                 key=lambda s: s.left,
@@ -2307,18 +2311,18 @@ def _populate_template_slide(
             for idx, pb in enumerate(price_boxes):
                 it = items[idx] if idx < len(items) else {}
                 _set_shape_text(pb, _clamp_str(it.get("label") or f"0{idx+1}", 10), fixed_pt=12.0, bold=True, align=PP_ALIGN.CENTER)
-                consumed_ids.add(id(pb))
+                consumed_ids.add(_el(pb))
 
     # 8. KPI Percentages (across shapes & groups: t1 Slides 9/17/19, t2 24, t3 5/9, t4 22, t5 15) -> single-line centered
     pct_boxes = sorted(
-        [sh for _p, sh in iter_all_shapes(slide) if sh.has_text_frame and id(sh) not in consumed_ids and "%" in (sh.text or "")],
+        [sh for _p, sh in iter_all_shapes(slide) if sh.has_text_frame and _el(sh) not in consumed_ids and "%" in (sh.text or "")],
         key=lambda s: (s.top // 457200, s.left),
     )
     for idx, pbox in enumerate(pct_boxes):
         val = (stats[idx].get("value") if idx < len(stats) else "") or (items[idx].get("label") if idx < len(items) else "") or f"{min(95, 45 + idx * 15)}%"
         sz_pct = 12.5 if len(val) > 5 else 14.0
         _set_shape_text(pbox, val, fixed_pt=sz_pct, bold=True, align=PP_ALIGN.CENTER, v_anchor=MSO_ANCHOR.MIDDLE)
-        consumed_ids.add(id(pbox))
+        consumed_ids.add(_el(pbox))
 
     # 9. t1 Slide 9 Special Groups (`Group 53`: 4 left bar labels; `Group 58`: 4-point right summary)
     if is_t1 and tpl_num == 9:
@@ -2344,20 +2348,20 @@ def _populate_template_slide(
                 for idx_c, ch_box in enumerate(sub_txts[:4]):
                     lbl = s_list[idx_c].get("label") or f"#{idx_c+1}"
                     _set_shape_text(ch_box, _clamp_str(lbl, 20), fixed_pt=10.0, align=PP_ALIGN.RIGHT)
-                    consumed_ids.add(id(ch_box))
+                    consumed_ids.add(_el(ch_box))
             elif "this text can be replaced" in joined_low or "your text" in joined_low:
                 sub_txts.sort(key=lambda c: c.top)
                 if sub_txts:
                     sum_head = "សង្ខេបទិន្នន័យសំខាន់ៗ" if lang == "kh" else "Key Data Highlights"
                     _set_shape_text(sub_txts[0], sum_head, fixed_pt=13.0, bold=True)
-                    consumed_ids.add(id(sub_txts[0]))
+                    consumed_ids.add(_el(sub_txts[0]))
                 if len(sub_txts) >= 2:
                     bullets = [
                         f"• {st.get('label', '')} ({st.get('value', '')}): {st.get('detail') or subtitle}"
                         for st in s_list[:4]
                     ]
                     _set_shape_text(sub_txts[1], "\n".join(bullets), fixed_pt=10.5)
-                    consumed_ids.add(id(sub_txts[1]))
+                    consumed_ids.add(_el(sub_txts[1]))
 
     # 10. t1 Slide 6 (`photo_cards`) -> fill ALL 4 `Name Here`, ALL 4 descriptions, ALL 4 `Content` pill buttons
     if is_t1 and tpl_num == 6:
@@ -2405,7 +2409,7 @@ def _populate_template_slide(
 
     groups_filled_count = 0
     for g_idx, (head_sh, body_sh) in enumerate(groups):
-        if (head_sh and id(head_sh) in consumed_ids) or (body_sh and id(body_sh) in consumed_ids):
+        if (head_sh and _el(head_sh) in consumed_ids) or (body_sh and _el(body_sh) in consumed_ids):
             continue
         if g_idx < len(group_items):
             src = group_items[g_idx]
@@ -2419,21 +2423,21 @@ def _populate_template_slide(
         if src is not None:
             if head_sh is not None:
                 _set_shape_text(head_sh, src.get("heading") or "", max_chars_before_shrink=34, bold=True)
-                consumed_ids.add(id(head_sh))
+                consumed_ids.add(_el(head_sh))
             if body_sh is not None:
                 _set_shape_text(body_sh, src.get("detail") or "", max_chars_before_shrink=95)
-                consumed_ids.add(id(body_sh))
+                consumed_ids.add(_el(body_sh))
 
     # Prune excess empty groups + matching icon circles on t1 6-card slides (5, 29) when fewer than 6 items provided
     if is_t1 and tpl_num in (5, 29) and len(group_items) < 6:
         all_groups = sorted(
-            [s for s in slide.shapes if s.shape_type.name == "GROUP" and any("your text" in (c.text or "").lower() or not any(id(c) in consumed_ids for c in _iter_group_text_shapes(s)) for c in _iter_group_text_shapes(s))],
+            [s for s in slide.shapes if s.shape_type.name == "GROUP" and any("your text" in (c.text or "").lower() or not any(_el(c) in consumed_ids for c in _iter_group_text_shapes(s)) for c in _iter_group_text_shapes(s))],
             key=lambda s: (s.top // 457200, s.left),
         )
         # Filter to ONLY groups not consumed
         unused_groups = [
             g for g in all_groups
-            if not any(id(c) in consumed_ids for c in _iter_group_text_shapes(g))
+            if not any(_el(c) in consumed_ids for c in _iter_group_text_shapes(g))
         ]
         for ug in unused_groups:
             ug_top, ug_left = ug.top, ug.left
@@ -2459,21 +2463,21 @@ def _populate_template_slide(
         for idx, yb in enumerate(yr_boxes):
             lbl = (items[idx].get("label") if idx < len(items) else "") or f"{idx+1}"
             _set_shape_text(yb, lbl, fixed_pt=14.0, bold=True)
-            consumed_ids.add(id(yb))
+            consumed_ids.add(_el(yb))
     elif is_t1 and tpl_num == 11:
         top_lbls = sorted(
-            [s for s in slide.shapes if s.has_text_frame and id(s) not in consumed_ids and "your text" in (s.text or "").lower()],
+            [s for s in slide.shapes if s.has_text_frame and _el(s) not in consumed_ids and "your text" in (s.text or "").lower()],
             key=lambda s: s.left,
         )
         for idx, lb in enumerate(top_lbls):
             _set_shape_text(lb, (items[idx].get("label") if idx < len(items) else "") or f"0{idx+1}", fixed_pt=11.5, bold=True)
-            consumed_ids.add(id(lb))
+            consumed_ids.add(_el(lb))
     else:
         unconsumed_card_heads = sorted(
             [
                 s for _p, s in iter_all_shapes(slide)
                 if s.has_text_frame
-                and id(s) not in consumed_ids
+                and _el(s) not in consumed_ids
                 and any(
                     k in re.sub(r"\s+", " ", (s.text or "")).strip().lower()
                     for k in (
@@ -2489,13 +2493,13 @@ def _populate_template_slide(
         for idx, c_sh in enumerate(unconsumed_card_heads):
             it = items[idx] if idx < len(items) else {"heading": subtitle}
             _set_shape_text(c_sh, it.get("heading") or "", max_chars_before_shrink=34, bold=True)
-            consumed_ids.add(id(c_sh))
+            consumed_ids.add(_el(c_sh))
 
         body_cands = sorted(
             [
                 s for _p, s in iter_all_shapes(slide)
                 if s.has_text_frame
-                and id(s) not in consumed_ids
+                and _el(s) not in consumed_ids
                 and any(
                     k in re.sub(r"\s+", " ", (s.text or "")).strip().lower()
                     for k in ("modern", "impress", "beautifully", "replaced", "example text", "lorem ipsum", "easy to change", "get a powerpoint")
@@ -2510,7 +2514,7 @@ def _populate_template_slide(
                 for it in (items[:3] if items else [{"heading": title, "detail": subtitle}])
             ]
             _set_shape_text(body_cands[0], "\n".join(pts), fixed_pt=11.0)
-            consumed_ids.add(id(body_cands[0]))
+            consumed_ids.add(_el(body_cands[0]))
         else:
             for idx, b_sh in enumerate(body_cands):
                 if idx < len(items):
@@ -2520,7 +2524,7 @@ def _populate_template_slide(
                 else:
                     txt = ""
                 _set_shape_text(b_sh, txt, max_chars_before_shrink=140)
-                consumed_ids.add(id(b_sh))
+                consumed_ids.add(_el(b_sh))
 
     _scrub_watermarks_and_unused_dummy(slide)
 

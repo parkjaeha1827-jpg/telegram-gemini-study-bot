@@ -460,7 +460,7 @@ BASE_CAPABILITIES: List[Dict[str, Any]] = [
     {
         "category": "system",
         "command": "/model",
-        "aliases": [],
+        "aliases": ["/mode"],
         "short_desc": "ប្ដូរម៉ូដែល AI (Auto / Flash / Thinking Pro)",
         "usage": "/model",
         "example": "/model",

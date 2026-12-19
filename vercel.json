@@ -21,6 +21,10 @@
       "destination": "/api/index?route=live-token"
     },
     {
+      "source": "/api/live-khmer-turn",
+      "destination": "/api/index?route=live-khmer-turn"
+    },
+    {
       "source": "/api/chat-stream",
       "destination": "/api/index?route=chat-stream"
     },
@@ -35,6 +39,14 @@
     {
       "source": "/api/health-check",
       "destination": "/api/index?route=health-check"
+    },
+    {
+      "source": "/api/health-analyze",
+      "destination": "/api/index?route=health-analyze"
+    },
+    {
+      "source": "/api/health-ocr",
+      "destination": "/api/index?route=health-ocr"
     },
     {
       "source": "/solution",
