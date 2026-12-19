@@ -138,18 +138,24 @@ _DUMMY_PLACEHOLDER_PATTERNS = (
     "this text can be replaced",
     "simple portfolio",
     "portfolio | presentation",
+    "simple powerpoint",
     "modern powerpoint presentation",
     "modern  powerpoint  presentation",
+    "powerpoint presentation",
+    "powerpoint  presentation",
     "contents a",
     "contents b",
     "contents c",
     "contents d",
     "name | here",
+    "name here",
     "content here",
+    "content h",
     "text here",
     "a title",
     "b title",
     "c title",
+    "$10.00",
     "our services",
     "our team layout",
     "timeline style",
@@ -164,6 +170,7 @@ _DUMMY_PLACEHOLDER_PATTERNS = (
     "thank you",
     "free ppt templates",
 )
+_STANDALONE_PLACEHOLDER_TOKENS = frozenset({"content", "title", "text", "name here", "your text", "name"})
 
 _MEM_LOCK = threading.Lock()
 _PPT_SESSIONS_MEM: Dict[str, float] = {}
@@ -550,17 +557,17 @@ def _build_deck_prompt(topic: str, slide_count: int, lang: str, extra_notes: str
         else "Write ALL slide titles, subtitles, items, labels, and closing text in crisp, natural professional English (no Markdown). Keep bullets concise for presentation cards."
     )
     roles_desc = (
-        "Valid `template_role` values:\n"
-        '- "cover" (MUST be slide 1)\n'
+        "Valid `template_role` values & exact item counts:\n"
+        '- "cover" (MUST be slide 1; 1 concise title + subtitle)\n'
         '- "agenda" (recommended slide 2 if slide_count >= 5; 4 items)\n'
         '- "welcome_intro" (intro overview)\n'
         '- "section" (short section divider)\n'
-        '- "photo_split" (key explanation paired with 1-2 real internet photos)\n'
-        '- "photo_cards" (3-4 visual showcase cards with real photos)\n'
-        '- "cards_grid" (4-6 structured concept cards)\n'
-        '- "timeline" (4-5 chronological steps or milestones with short year/step labels)\n'
-        '- "stats_chart" (4 key percentage/metric highlights like "75%")\n'
-        '- "table" (comparison table with columns + 4-6 short rows)\n'
+        '- "photo_split" (key explanation paired with 1-2 real photos; 3-4 items + 1-2 specific English `image_queries`)\n'
+        '- "photo_cards" (4 visual cards; MUST include 4 `items` where `label` is a 1-2 word badge/tag & `heading` is 1-3 words, PLUS 4 DISTINCT specific English `image_queries` — one for each card!)\n'
+        '- "cards_grid" (MUST include 6 structured `items` so all 6 icon cards fill completely)\n'
+        '- "timeline" (4-5 chronological steps with short year/step `label`)\n'
+        '- "stats_chart" (MUST include 4 `stats` objects each with short `value` e.g. "99.8%", short `label` 1-3 words, and `detail` 1 concise sentence)\n'
+        '- "table" (MUST include `table.headers` [4 cols], `table.rows` [4 full rows of 4 short cells], and 3 short summary `items`)\n'
         '- "columns" (1-2 column synthesis)\n'
         f'- "closing" (MUST be slide {slide_count}: "សូមអរគុណ" for Khmer or "Thank You" for English)\n'
     )
@@ -571,11 +578,10 @@ def _build_deck_prompt(topic: str, slide_count: int, lang: str, extra_notes: str
         f"{notes_block}\n"
         f"{lang_rule}\n"
         "CRITICAL RULES:\n"
-        f"1. `slides` array MUST contain EXACTLY {slide_count} objects (slide 1 = `cover`, slide {slide_count} = `closing`).\n"
-        "2. For every slide (`cover`, `photo_split`, `photo_cards`), supply 1-2 specific ENGLISH photography search strings in `image_queries` "
-        '(e.g., ["solar system planets astronomy photo"]) — ALWAYS write `image_queries` in English even when slides are in Khmer!\n'
-        "3. COMPACT JSON RULE: Keep slide titles <= 10 words, 3-4 short bullets per slide (heading <= 6 words, detail <= 16 words). "
-        'NEVER put unescaped double-quotes `"` inside Khmer/English text values (use `«...»` or single quotes instead). Output ONLY valid pure JSON.\n'
+        f"1. `slides` array MUST contain EXACTLY {slide_count} objects (slide 1 = `cover`, slide {slide_count} = `closing`). EVERY slide MUST include a non-empty concise `subtitle`.\n"
+        "2. For `photo_cards`, supply 4 DISTINCT English photography search queries matching the 4 items (e.g., [\"Mercury planet NASA\", \"Venus planet NASA\", \"Earth planet space\", \"Mars red planet NASA\"]). ALWAYS write `image_queries` in English!\n"
+        "3. COMPACT JSON RULE: Keep slide titles <= 10 words, concise headings <= 6 words, details <= 16 words. "
+        'NEVER put unescaped double-quotes `"` inside Khmer/English text values (use `«...»` or single quotes). Output ONLY valid pure JSON.\n'
         "4. Include varied `template_role` layouts across middle slides (`photo_split`, `photo_cards`, `cards_grid`, `timeline`, `stats_chart`, `table`, `columns`).\n\n"
         f"{roles_desc}\n"
         "Output ONLY a single JSON object:\n"
@@ -588,7 +594,7 @@ def _build_deck_prompt(topic: str, slide_count: int, lang: str, extra_notes: str
         '      "title": "...",\n'
         '      "subtitle": "...",\n'
         '      "items": [{"label": "01", "heading": "...", "detail": "..."}],\n'
-        '      "stats": [{"value": "75%", "label": "..."}],\n'
+        '      "stats": [{"value": "75%", "label": "...", "detail": "..."}],\n'
         '      "table": {"headers": ["...", "...", "...", "..."], "rows": [["...", "...", "...", "..."]]},\n'
         '      "image_queries": ["specific english photo search query"]\n'
         "    }\n"
@@ -632,7 +638,8 @@ def _normalize_slides_spec(
             if isinstance(st, dict):
                 stats_clean.append({
                     "value": _clamp_str(_clean_slide_text(st.get("value"), lang=lang), 14),
-                    "label": _clamp_str(_clean_slide_text(st.get("label"), lang=lang), 45),
+                    "label": _clamp_str(_clean_slide_text(st.get("label"), lang=lang), 36),
+                    "detail": _clamp_str(_clean_slide_text(st.get("detail") or "", lang=lang), 95),
                 })
 
         tbl_raw = s.get("table") if isinstance(s.get("table"), dict) else {}
@@ -648,10 +655,15 @@ def _normalize_slides_spec(
             for q in (s.get("image_queries") or [])
             if isinstance(q, str) and q.strip()
         ]
+        raw_sub = _clean_slide_text(s.get("subtitle") or "", lang=lang)
+        raw_title = _clean_slide_text(s.get("title") or deck_title, lang=lang) or deck_title
+        if not raw_sub:
+            raw_sub = f"{deck_title} — {raw_title}" if raw_title != deck_title else ("សេចក្ដីសង្ខេបខ្លឹមសារ" if lang == "kh" else "Key Highlights & Overview")
+
         cleaned_slides.append({
             "template_role": role,
-            "title": _clamp_str(_clean_slide_text(s.get("title") or deck_title, lang=lang), 72),
-            "subtitle": _clamp_str(_clean_slide_text(s.get("subtitle") or "", lang=lang), 110),
+            "title": _clamp_str(raw_title, 72),
+            "subtitle": _clamp_str(raw_sub, 110),
             "items": items_clean,
             "stats": stats_clean,
             "table": {"headers": tbl_headers, "rows": tbl_rows},
@@ -1120,11 +1132,13 @@ def fetch_real_internet_photo(
     query: str,
     target_w: int = 1200,
     target_h: int = 750,
+    used_urls: Optional[set] = None,
+    url_lock: Optional[threading.Lock] = None,
 ) -> Optional[bytes]:
     """
     Fetches a real landscape/subject photograph from Pexels/Unsplash (if env keys configured)
-    or zero-key Openverse -> Wikimedia Commons -> Wikipedia PageImages, and smart-crops it
-    with Pillow LANCZOS to exact `(target_w, target_h)`.
+    or zero-key Openverse -> Wikimedia Commons -> Wikipedia PageImages, deduplicates URLs across
+    the presentation (`used_urls`), and smart-crops with Pillow LANCZOS to exact `(target_w, target_h)`.
     """
     q = re.sub(r"\s+", " ", (query or "").strip())
     if not q:
@@ -1140,9 +1154,17 @@ def fetch_real_internet_photo(
     tried_urls: set = set()
     for src_fn in sources:
         urls = src_fn(q)
-        for u in urls[:3]:
+        for u in urls[:8]:
             if not u or u in tried_urls:
                 continue
+            if used_urls is not None:
+                if url_lock is not None:
+                    with url_lock:
+                        already = u in used_urls
+                else:
+                    already = u in used_urls
+                if already:
+                    continue
             tried_urls.add(u)
             try:
                 resp = _vision_http_get(
@@ -1157,6 +1179,14 @@ def fetch_real_internet_photo(
                     continue
                 cropped = _validate_and_crop_photo(resp.content, target_w=target_w, target_h=target_h)
                 if cropped:
+                    if used_urls is not None:
+                        if url_lock is not None:
+                            with url_lock:
+                                if u in used_urls:
+                                    continue
+                                used_urls.add(u)
+                        else:
+                            used_urls.add(u)
                     return cropped
             except Exception:
                 continue
@@ -1211,17 +1241,26 @@ def _fetch_all_deck_photos_parallel(
     tpl_indices: List[int],
 ) -> Dict[Tuple[int, int], bytes]:
     """
-    Builds per-slot `(slide_pos, slot_idx) -> (query, target_px_w, target_px_h)` jobs and
-    downloads all photos concurrently inside `PHOTO_FETCH_TOTAL_BUDGET_SEC`.
+    Builds distinct per-slot `(slide_pos, slot_idx) -> (query, target_px_w, target_px_h)` jobs
+    and downloads unique photos concurrently inside `PHOTO_FETCH_TOTAL_BUDGET_SEC`.
     """
     jobs: Dict[Tuple[int, int], Tuple[str, int, int]] = {}
+    used_queries: set = set()
     for pos, (s_spec, tpl_num) in enumerate(zip(slides_spec, tpl_indices)):
         slots = SLIDE_PHOTO_SLOT_COUNT.get(tpl_num, 0)
         if slots <= 0:
             continue
-        queries = s_spec.get("image_queries") or ["education concept landscape photo"]
+        base_queries = [str(q).strip() for q in (s_spec.get("image_queries") or []) if str(q).strip()]
+        items = s_spec.get("items") or []
         for slot_idx in range(slots):
-            q = queries[slot_idx % len(queries)]
+            if slot_idx < len(base_queries):
+                q = base_queries[slot_idx]
+            elif slot_idx < len(items) and (items[slot_idx].get("heading") or "").isascii():
+                q = f"{items[slot_idx]['heading']} {base_queries[0] if base_queries else ''}".strip()
+            else:
+                q_seed = base_queries[0] if base_queries else "science education photography"
+                q = f"{q_seed} view {slot_idx + 1}" if q_seed in used_queries else q_seed
+            used_queries.add(q)
             if tpl_num in (1, 27):
                 tw, th = 1400, 788
             elif tpl_num in (8, 10, 25):
@@ -1235,11 +1274,19 @@ def _fetch_all_deck_photos_parallel(
     if not jobs:
         return {}
 
+    used_urls: set = set()
+    url_lock = threading.Lock()
     results: Dict[Tuple[int, int], bytes] = {}
     pool = ThreadPoolExecutor(max_workers=5)
     try:
+        def _run_fetch(q: str, tw: int, th: int) -> Optional[bytes]:
+            try:
+                return fetch_real_internet_photo(q, tw, th, used_urls=used_urls, url_lock=url_lock)
+            except TypeError:
+                return fetch_real_internet_photo(q, tw, th)
+
         fut_map = {
-            key: pool.submit(fetch_real_internet_photo, q, tw, th)
+            key: pool.submit(_run_fetch, q, tw, th)
             for key, (q, tw, th) in jobs.items()
         }
         futures_wait(fut_map.values(), timeout=PHOTO_FETCH_TOTAL_BUDGET_SEC)
@@ -1256,23 +1303,58 @@ def _fetch_all_deck_photos_parallel(
     return results
 
 
-def _apply_font_to_run(run: Any, text: str, font_sz_pt: Optional[float] = None, is_big_title: bool = False) -> None:
+def iter_all_shapes(container: Any):
+    """
+    Recursively yields `(parent_group_or_none, shape)` across top-level shapes and nested
+    `MSO_SHAPE_TYPE.GROUP` containers.
+    """
+    shapes = getattr(container, "shapes", None)
+    if shapes is None:
+        return
+    parent = container if getattr(container, "shape_type", None) and container.shape_type.name == "GROUP" else None
+    for sh in shapes:
+        yield parent, sh
+        if getattr(sh, "shape_type", None) and sh.shape_type.name == "GROUP":
+            yield from iter_all_shapes(sh)
+
+
+def _apply_font_to_run(
+    run: Any,
+    text: str,
+    font_sz_pt: Optional[float] = None,
+    is_big_title: bool = False,
+    bold: Optional[bool] = None,
+    color_rgb: Optional[Tuple[int, int, int]] = None,
+) -> None:
+    from lxml import etree
+    from pptx.dml.color import RGBColor
     from pptx.oxml.ns import qn
     from pptx.util import Pt
 
-    has_khmer = bool(_KHMER_CHAR_RE.search(text))
+    has_khmer = bool(_KHMER_CHAR_RE.search(text or ""))
     if font_sz_pt:
         run.font.size = Pt(font_sz_pt)
-    if has_khmer:
-        kh_font = "Khmer OS Moul Light" if is_big_title else "Khmer OS Battambang"
-        run.font.name = kh_font
-        rPr = run._r.get_or_add_rPr()
-        for tag in ("a:latin", "a:ea", "a:cs"):
-            el = rPr.find(qn(tag))
-            if el is None:
-                from lxml import etree
-                el = etree.SubElement(rPr, qn(tag))
-            el.set("typeface", kh_font)
+    if bold is not None:
+        run.font.bold = bold
+    if color_rgb is not None:
+        run.font.color.rgb = RGBColor(*color_rgb)
+
+    kh_font = "Khmer OS Moul Light" if is_big_title else "Khmer OS Battambang"
+    en_font = "Times New Roman"
+
+    # English & Latin letters/digits ALWAYS use `Times New Roman` (`a:latin`),
+    # while Khmer Complex Script uses `Khmer OS Moul Light` / `Khmer OS Battambang` (`a:cs`).
+    run.font.name = kh_font if has_khmer else en_font
+    rPr = run._r.get_or_add_rPr()
+    for tag, typeface in (
+        ("a:latin", en_font),
+        ("a:ea", kh_font if has_khmer else en_font),
+        ("a:cs", kh_font if has_khmer else en_font),
+    ):
+        el = rPr.find(qn(tag))
+        if el is None:
+            el = etree.SubElement(rPr, qn(tag))
+        el.set("typeface", typeface)
 
 
 def _set_shape_text(
@@ -1280,12 +1362,36 @@ def _set_shape_text(
     new_text: str,
     max_chars_before_shrink: int = 85,
     is_big_title: bool = False,
+    fixed_pt: Optional[float] = None,
+    bold: Optional[bool] = None,
+    align: Any = None,
+    color_rgb: Optional[Tuple[int, int, int]] = None,
+    v_anchor: Any = None,
 ) -> None:
-    if not getattr(shape, "has_text_frame", False):
+    if hasattr(shape, "paragraphs"):
+        tf = shape
+    elif hasattr(shape, "has_text_frame"):
+        if not shape.has_text_frame:
+            return
+        tf = shape.text_frame
+    elif hasattr(shape, "text_frame"):
+        tf = shape.text_frame
+    else:
         return
-    tf = shape.text_frame
+    from pptx.util import Pt
+
     try:
         tf.word_wrap = True
+        if v_anchor is not None:
+            if hasattr(shape, "vertical_anchor"):
+                shape.vertical_anchor = v_anchor
+            else:
+                tf.vertical_anchor = v_anchor
+        elif is_big_title:
+            from pptx.enum.text import MSO_ANCHOR
+            tf.vertical_anchor = MSO_ANCHOR.MIDDLE
+            tf.margin_top = Pt(1)
+            tf.margin_bottom = Pt(1)
     except Exception:
         pass
     clean = (new_text or "").strip()
@@ -1293,7 +1399,6 @@ def _set_shape_text(
         tf.text = clean
         return
 
-    # Capture original size/style of first paragraph's first run cleanly
     p0 = tf.paragraphs[0]
     base_pt: Optional[float] = None
     for p in tf.paragraphs:
@@ -1304,36 +1409,140 @@ def _set_shape_text(
         if base_pt:
             break
 
-    # Gentle auto-shrink for longer Khmer/English content so box never overflows
-    adj_pt = base_pt
-    if adj_pt and clean and len(clean) > max_chars_before_shrink:
-        scale = max(0.74, min(0.92, max_chars_before_shrink / float(len(clean) + 12)))
-        adj_pt = round(max(9.0, adj_pt * scale), 1)
-    elif adj_pt and _KHMER_CHAR_RE.search(clean) and adj_pt > 28.0:
-        adj_pt = round(adj_pt * 0.85, 1)
+    has_khmer = bool(_KHMER_CHAR_RE.search(clean))
+    if fixed_pt is not None:
+        adj_pt = fixed_pt
+    elif is_big_title:
+        # Auto-fit big header titles so Khmer Moul Light never overflows top edge or overlaps subtitle
+        if has_khmer:
+            if len(clean) > 32:
+                adj_pt = 17.0
+            elif len(clean) > 22:
+                adj_pt = 19.0
+            else:
+                adj_pt = 22.0
+        else:
+            max_en = min(base_pt or 30.0, 30.0)
+            if len(clean) > 34:
+                adj_pt = min(max_en, 21.0)
+            elif len(clean) > 24:
+                adj_pt = min(max_en, 24.0)
+            else:
+                adj_pt = max_en
+    else:
+        adj_pt = base_pt
+        if adj_pt and clean and len(clean) > max_chars_before_shrink:
+            scale = max(0.74, min(0.92, max_chars_before_shrink / float(len(clean) + 12)))
+            adj_pt = round(max(9.0, adj_pt * scale), 1)
+        elif adj_pt and has_khmer and adj_pt > 24.0:
+            adj_pt = 22.0
 
+    lines = [ln.strip() for ln in clean.split("\n")] if "\n" in clean else [clean]
     if p0.runs:
-        p0.runs[0].text = clean
-        _apply_font_to_run(p0.runs[0], clean, font_sz_pt=adj_pt, is_big_title=is_big_title)
+        p0.runs[0].text = lines[0]
+        _apply_font_to_run(p0.runs[0], lines[0], font_sz_pt=adj_pt, is_big_title=is_big_title, bold=bold, color_rgb=color_rgb)
         for extra_r in p0.runs[1:]:
             extra_r.text = ""
     else:
         r0 = p0.add_run()
-        r0.text = clean
-        _apply_font_to_run(r0, clean, font_sz_pt=adj_pt, is_big_title=is_big_title)
+        r0.text = lines[0]
+        _apply_font_to_run(r0, lines[0], font_sz_pt=adj_pt, is_big_title=is_big_title, bold=bold, color_rgb=color_rgb)
+    if align is not None:
+        try:
+            p0.alignment = align
+        except Exception:
+            pass
 
-    # Clear extra template paragraphs (like forced multi-line breaks in placeholders)
-    for extra_p in tf.paragraphs[1:]:
-        for r in extra_p.runs:
-            r.text = ""
+    # Support optional multi-line bullets cleanly when explicitly separated by \n
+    for idx_l in range(1, len(tf.paragraphs)):
+        ep = tf.paragraphs[idx_l]
+        if idx_l < len(lines):
+            val_l = lines[idx_l]
+            if ep.runs:
+                ep.runs[0].text = val_l
+                _apply_font_to_run(ep.runs[0], val_l, font_sz_pt=adj_pt, is_big_title=False, bold=bold, color_rgb=color_rgb)
+                for er in ep.runs[1:]:
+                    er.text = ""
+            else:
+                nr = ep.add_run()
+                nr.text = val_l
+                _apply_font_to_run(nr, val_l, font_sz_pt=adj_pt, is_big_title=False, bold=bold, color_rgb=color_rgb)
+            if align is not None:
+                try:
+                    ep.alignment = align
+                except Exception:
+                    pass
+        else:
+            for r in ep.runs:
+                r.text = ""
+    # Append extra paragraphs if multi-line summary exceeds existing paragraph slots
+    for idx_l in range(len(tf.paragraphs), len(lines)):
+        np = tf.add_paragraph()
+        if align is not None:
+            try:
+                np.alignment = align
+            except Exception:
+                pass
+        nr = np.add_run()
+        nr.text = lines[idx_l]
+        _apply_font_to_run(nr, lines[idx_l], font_sz_pt=adj_pt, is_big_title=False, bold=bold, color_rgb=color_rgb)
+
+
+def _is_forbidden_placeholder_text(txt: str) -> bool:
+    norm = re.sub(r"\s+", " ", (txt or "")).strip().lower()
+    if not norm:
+        return False
+    if norm in _STANDALONE_PLACEHOLDER_TOKENS:
+        return True
+    if any(wm in norm for wm in _WATERMARK_EXACT_REMOVE):
+        return True
+    if any(dm in norm for dm in _DUMMY_PLACEHOLDER_PATTERNS):
+        return True
+    return False
+
+
+def _enforce_all_runs_fonts(slide: Any) -> None:
+    """Walks every text run (including Groups & Table cells) to enforce `Times New Roman` on Latin/English."""
+    from lxml import etree
+    from pptx.oxml.ns import qn
+
+    def _fix_tf(tf: Any) -> None:
+        for p in tf.paragraphs:
+            for r in p.runs:
+                t = r.text or ""
+                if not t:
+                    continue
+                has_kh = bool(_KHMER_CHAR_RE.search(t))
+                sz = float(r.font.size.pt) if r.font.size else 12.0
+                if not has_kh:
+                    r.font.name = "Times New Roman"
+                rPr = r._r.get_or_add_rPr()
+                for tag, tf_name in (
+                    ("a:latin", "Times New Roman"),
+                    ("a:cs", ("Khmer OS Moul Light" if sz >= 20.0 else "Khmer OS Battambang") if has_kh else "Times New Roman"),
+                ):
+                    el = rPr.find(qn(tag))
+                    if el is None:
+                        el = etree.SubElement(rPr, qn(tag))
+                    if not has_kh or tag == "a:latin" or "khmer" not in (el.get("typeface") or "").lower():
+                        el.set("typeface", tf_name)
+
+    for _parent, sh in iter_all_shapes(slide):
+        if sh.has_text_frame:
+            _fix_tf(sh.text_frame)
+        if getattr(sh, "has_table", False):
+            for row in sh.table.rows:
+                for cell in row.cells:
+                    if not getattr(cell, "is_spanned", False):
+                        _fix_tf(cell.text_frame)
 
 
 def _scrub_watermarks_and_unused_dummy(slide: Any) -> None:
-    """Removes known template watermarks/logos and blanks out unreplaced placeholder prompts."""
+    """Removes known template watermarks/logos and blanks out unreplaced placeholder prompts recursively."""
     to_remove: List[Any] = []
-    for sh in slide.shapes:
+    for parent, sh in iter_all_shapes(slide):
         # Top-right LogoType PNG on cover slide (8.6, 0.24, 1.03, 0.25)
-        if sh.shape_type.name == "PICTURE":
+        if parent is None and sh.shape_type.name == "PICTURE":
             left_in = sh.left / 914400.0
             top_in = sh.top / 914400.0
             w_in = sh.width / 914400.0
@@ -1341,24 +1550,51 @@ def _scrub_watermarks_and_unused_dummy(slide: Any) -> None:
             if left_in >= 7.5 and top_in <= 0.7 and w_in <= 1.6 and h_in <= 0.6:
                 to_remove.append(sh)
                 continue
-        if sh.has_text_frame:
+        if sh.has_text_frame and _is_forbidden_placeholder_text(sh.text):
             low = re.sub(r"\s+", " ", (sh.text or "")).strip().lower()
-            if any(wm in low for wm in _WATERMARK_EXACT_REMOVE):
+            if parent is None and any(wm in low for wm in _WATERMARK_EXACT_REMOVE):
                 to_remove.append(sh)
-                continue
-            if any(dm in low for dm in _DUMMY_PLACEHOLDER_PATTERNS):
+            else:
                 _set_shape_text(sh, "")
-        elif sh.shape_type.name == "GROUP":
-            for sub in _iter_group_text_shapes(sh):
-                low = re.sub(r"\s+", " ", (sub.text or "")).strip().lower()
-                if any(wm in low for wm in _WATERMARK_EXACT_REMOVE) or any(dm in low for dm in _DUMMY_PLACEHOLDER_PATTERNS):
-                    _set_shape_text(sub, "")
+        if getattr(sh, "has_table", False):
+            for row in sh.table.rows:
+                for cell in row.cells:
+                    if not getattr(cell, "is_spanned", False) and _is_forbidden_placeholder_text(cell.text):
+                        _set_shape_text(cell, "")
     for sh in to_remove:
         try:
             sp = sh._element
             sp.getparent().remove(sp)
         except Exception:
             pass
+
+
+def sweep_remaining_placeholders(prs: Any, slides_spec: List[Dict[str, Any]], lang: str) -> int:
+    """
+    Final audit pass across EVERY Slide, Shape, GroupShape, and TableCell:
+    replaces/removes any stray template dummy text (`Insert the title`, `Name Here`, `Content`, etc.)
+    and enforces bilingual font rules (`Times New Roman` for English) — guarantees 0% leftover dummy text.
+    """
+    cleared = 0
+    for idx, slide in enumerate(prs.slides):
+        spec = slides_spec[idx] if idx < len(slides_spec) else {}
+        sub_fallback = spec.get("subtitle") or ("សង្ខេបខ្លឹមសារ" if lang == "kh" else "Overview")
+        for _parent, sh in iter_all_shapes(slide):
+            if sh.has_text_frame and _is_forbidden_placeholder_text(sh.text):
+                low = (sh.text or "").strip().lower()
+                if "insert the title" in low:
+                    _set_shape_text(sh, sub_fallback, fixed_pt=12.5)
+                else:
+                    _set_shape_text(sh, "")
+                cleared += 1
+            if getattr(sh, "has_table", False):
+                for row in sh.table.rows:
+                    for cell in row.cells:
+                        if not getattr(cell, "is_spanned", False) and _is_forbidden_placeholder_text(cell.text):
+                            _set_shape_text(cell, "—", fixed_pt=10.5)
+                            cleared += 1
+        _enforce_all_runs_fonts(slide)
+    return cleared
 
 
 def _iter_group_text_shapes(group_shape: Any) -> List[Any]:
@@ -1421,21 +1657,23 @@ def _populate_template_slide(
     slide_pos: int,
     lang: str,
 ) -> None:
+    from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
+
     title = spec.get("title") or ""
-    subtitle = spec.get("subtitle") or ""
+    subtitle = spec.get("subtitle") or ("សង្ខេបខ្លឹមសារ" if lang == "kh" else "Overview")
     items = spec.get("items") or []
     stats = spec.get("stats") or []
     tbl_data = spec.get("table") or {}
 
     # 1. Cover Slide (1)
     if tpl_num == 1:
-        for sh in slide.shapes:
+        for _p, sh in iter_all_shapes(slide):
             if sh.has_text_frame:
                 low = (sh.text or "").lower()
                 if "free ppt" in low:
-                    _set_shape_text(sh, title, max_chars_before_shrink=45, is_big_title=True)
+                    _set_shape_text(sh, title, max_chars_before_shrink=40, is_big_title=True)
                 elif "insert the title" in low:
-                    _set_shape_text(sh, subtitle, max_chars_before_shrink=70, is_big_title=False)
+                    _set_shape_text(sh, subtitle, fixed_pt=13.5, is_big_title=False)
                 elif "free-powerpoint-templates" in low:
                     _set_shape_text(sh, "")
         cov_pic = photo_map.get((slide_pos, 0))
@@ -1450,175 +1688,377 @@ def _populate_template_slide(
         for sh in slide.shapes
         if getattr(sh, "is_placeholder", False) and sh.placeholder_format.type.name == "PICTURE"
     ]
-    # Sort predictably left-to-right, top-to-bottom
     pic_phs.sort(key=lambda s: (s.top // 457200, s.left))
-    fallback_any_photo = next(iter(photo_map.values()), None)
+    fallback_photos = list(photo_map.values())
     for slot_idx, ph in enumerate(pic_phs):
-        img_bytes = photo_map.get((slide_pos, slot_idx)) or fallback_any_photo
+        img_bytes = photo_map.get((slide_pos, slot_idx))
+        if not img_bytes and fallback_photos:
+            img_bytes = fallback_photos[slot_idx % len(fallback_photos)]
         if img_bytes:
             try:
                 ph.insert_picture(io.BytesIO(img_bytes))
             except Exception as e:
                 print(f"[PPT insert_picture skip] slide={slide_pos+1} slot={slot_idx}: {e}")
 
-    # 3. Fill Main Slide Title & Subtitle Placeholders
-    main_title_done = False
-    sub_done = False
-    # Identify explicit header placeholders sorted top-to-bottom
-    top_text_shapes = [
-        sh
-        for sh in slide.shapes
-        if sh.has_text_frame and getattr(sh, "is_placeholder", False) and sh.placeholder_format.type.name != "PICTURE"
-    ]
-    top_text_shapes.sort(key=lambda s: (s.top, s.left))
-
-    # Closing slide (33)
+    # 3. Closing Slide (33)
     if tpl_num == 33:
-        if top_text_shapes:
-            _set_shape_text(top_text_shapes[0], title, max_chars_before_shrink=36, is_big_title=True)
-        if len(top_text_shapes) >= 2:
-            _set_shape_text(top_text_shapes[1], subtitle, max_chars_before_shrink=70)
+        phs = sorted(
+            [s for s in slide.shapes if s.has_text_frame and getattr(s, "is_placeholder", False)],
+            key=lambda s: s.top,
+        )
+        if phs:
+            _set_shape_text(phs[0], title, max_chars_before_shrink=30, is_big_title=True)
+        if len(phs) >= 2:
+            _set_shape_text(phs[1], subtitle, fixed_pt=13.5)
         _scrub_watermarks_and_unused_dummy(slide)
         return
 
-    # Slides where Title is a TextBox instead of Placeholder (Slides 10, 30)
-    extra_card_titles: List[Any] = []
-    for sh in top_text_shapes:
-        low = (sh.text or "").lower()
-        if not main_title_done and ("insert the title" not in low) and ("name | here" not in low) and ("content" not in low):
-            _set_shape_text(sh, title, max_chars_before_shrink=45, is_big_title=True)
-            main_title_done = True
-        elif not sub_done and ("insert the title" in low or sh.top < 1.2 * 914400):
-            _set_shape_text(sh, subtitle, max_chars_before_shrink=85)
+    # 4. Subtitle Fill Everywhere (`Insert the title of your subtitle Here` by text content!)
+    sub_done = False
+    consumed_ids: set = set()
+    for _p, sh in iter_all_shapes(slide):
+        if sh.has_text_frame and "insert the title" in (sh.text or "").lower():
+            _set_shape_text(sh, subtitle, fixed_pt=12.5, is_big_title=False)
+            consumed_ids.add(id(sh))
             sub_done = True
-        else:
-            extra_card_titles.append(sh)
 
-    # Handle Slide 10 / 30 non-placeholder title box (`Simple Portfolio Presentation` / `Modern PowerPoint Presentation`)
+    # 5. Main Slide Header Title Fill (Placeholder or Slide 10/30 Title Box)
+    main_title_done = False
+    header_cands = sorted(
+        [
+            s
+            for s in slide.shapes
+            if s.has_text_frame
+            and id(s) not in consumed_ids
+            and getattr(s, "is_placeholder", False)
+            and s.placeholder_format.type.name != "PICTURE"
+        ],
+        key=lambda s: (s.top, s.left),
+    )
+    for sh in header_cands:
+        low = (sh.text or "").lower()
+        if ("name" in low and "here" in low) or low.strip() == "content":
+            continue
+        _set_shape_text(sh, title, max_chars_before_shrink=36, is_big_title=True)
+        consumed_ids.add(id(sh))
+        main_title_done = True
+        break
+
     if not main_title_done:
-        for sh in sorted([s for s in slide.shapes if s.has_text_frame], key=lambda x: x.top):
+        for sh in sorted([s for s in slide.shapes if s.has_text_frame and id(s) not in consumed_ids], key=lambda x: x.top):
             low = (sh.text or "").lower()
             if "portfolio" in low or "modern" in low or "agenda" in low:
-                _set_shape_text(sh, title, max_chars_before_shrink=42, is_big_title=True)
+                _set_shape_text(sh, title, max_chars_before_shrink=36, is_big_title=True)
+                consumed_ids.add(id(sh))
                 main_title_done = True
                 break
 
-    # 4. Fill Tables (Slides 20 & 15)
+    # 6. Special Focus Box: Slide 5 (`PowerPoint Presentation` under left red circle)
+    if tpl_num == 5:
+        for sh in slide.shapes:
+            if sh.has_text_frame and "powerpoint" in (sh.text or "").lower():
+                focal = (items[0].get("heading") if items else "") or title
+                _set_shape_text(sh, _clamp_str(focal, 28), fixed_pt=14.5, bold=True, align=PP_ALIGN.CENTER)
+                consumed_ids.add(id(sh))
+
+    # 7. Tables (Slide 20 9x4 comparison table & Slide 15 pricing cards)
     tables = [sh.table for sh in slide.shapes if getattr(sh, "has_table", False)]
     if tables:
         if len(tables) == 1:
             t = tables[0]
-            headers = tbl_data.get("headers") or ([it.get("heading", "") for it in items[:4]] or [title])
+            headers = list(tbl_data.get("headers") or [])
+            default_hdrs = (
+                ["លក្ខណៈ", "ទិន្នន័យសំខាន់", "ការប្រៀបធៀប", "សម្គាល់"]
+                if lang == "kh"
+                else ["Feature", "Aspect A", "Aspect B", "Highlight"]
+            )
+            while len(headers) < len(t.columns):
+                headers.append(default_hdrs[len(headers) % len(default_hdrs)])
             for c_idx in range(len(t.columns)):
-                hdr = headers[c_idx] if c_idx < len(headers) else ""
-                _set_shape_text(t.cell(0, c_idx), hdr, max_chars_before_shrink=24, is_big_title=False)
-            rows_in = tbl_data.get("rows") or [
-                [it.get("label") or f"{idx+1}", it.get("heading") or "", it.get("detail") or "", ""]
-                for idx, it in enumerate(items[: len(t.rows) - 1])
-            ]
-            for r_idx in range(1, len(t.rows)):
-                row_vals = rows_in[r_idx - 1] if (r_idx - 1) < len(rows_in) else []
-                for c_idx in range(len(t.columns)):
-                    val = row_vals[c_idx] if c_idx < len(row_vals) else ""
-                    _set_shape_text(t.cell(r_idx, c_idx), val, max_chars_before_shrink=32)
-        else:
-            # Slide 15: 4 comparison cards made of tables
-            for t_idx, t in enumerate(tables):
-                it = items[t_idx] if t_idx < len(items) else {}
-                _set_shape_text(t.cell(0, 0), it.get("heading") or f"0{t_idx+1}", max_chars_before_shrink=22)
-                det = it.get("detail") or ""
-                parts = [p.strip() for p in re.split(r"[,;។•]", det) if p.strip()]
-                for r_idx in range(2, len(t.rows)):
-                    val = parts[r_idx - 2] if (r_idx - 2) < len(parts) else ""
-                    for c_idx in range(len(t.columns)):
-                        if (t.cell(r_idx, c_idx).text or "").strip():
-                            _set_shape_text(t.cell(r_idx, c_idx), val, max_chars_before_shrink=24)
-                            val = ""
+                _set_shape_text(
+                    t.cell(0, c_idx),
+                    headers[c_idx],
+                    fixed_pt=11.0,
+                    bold=True,
+                    align=PP_ALIGN.CENTER,
+                    color_rgb=(255, 255, 255),
+                    v_anchor=MSO_ANCHOR.MIDDLE,
+                )
 
-    # 5. Fill KPI Percentages (Slides 9, 17, 19)
+            raw_rows = list(tbl_data.get("rows") or [])
+            # Build 4 complete row blocks matching Slide 20's merged pairs (r1+r2, r3+r4, r5+r6, r7+r8)
+            for idx_it, it in enumerate(items):
+                if len(raw_rows) >= 4:
+                    break
+                raw_rows.append([
+                    it.get("heading") or f"{idx_it+1}",
+                    it.get("label") or ("សំខាន់" if lang == "kh" else "Key"),
+                    _clamp_str(it.get("detail") or title, 28),
+                    "✓",
+                ])
+            while len(raw_rows) < 4:
+                r_i = len(raw_rows) + 1
+                raw_rows.append([f"#{r_i}", _clamp_str(title, 18), "✓", "—"])
+
+            if len(t.rows) >= 9:
+                for g_idx in range(4):
+                    r_top = 1 + g_idx * 2
+                    r_sub = r_top + 1
+                    row_vals = raw_rows[g_idx]
+                    _set_shape_text(
+                        t.cell(r_top, 0),
+                        row_vals[0] if len(row_vals) > 0 else f"#{g_idx+1}",
+                        fixed_pt=10.5,
+                        bold=True,
+                        align=PP_ALIGN.CENTER,
+                        v_anchor=MSO_ANCHOR.MIDDLE,
+                    )
+                    for c_idx in range(1, len(t.columns)):
+                        main_v = row_vals[c_idx] if c_idx < len(row_vals) and row_vals[c_idx] else "—"
+                        _set_shape_text(
+                            t.cell(r_top, c_idx),
+                            main_v,
+                            fixed_pt=10.5,
+                            align=PP_ALIGN.CENTER,
+                            v_anchor=MSO_ANCHOR.MIDDLE,
+                        )
+                        sub_txt = headers[c_idx][:14] if c_idx < len(headers) else "—"
+                        _set_shape_text(
+                            t.cell(r_sub, c_idx),
+                            sub_txt,
+                            fixed_pt=9.5,
+                            align=PP_ALIGN.CENTER,
+                            v_anchor=MSO_ANCHOR.MIDDLE,
+                        )
+            else:
+                for r_idx in range(1, len(t.rows)):
+                    row_vals = raw_rows[(r_idx - 1) % len(raw_rows)]
+                    for c_idx in range(len(t.columns)):
+                        if not getattr(t.cell(r_idx, c_idx), "is_spanned", False):
+                            val = row_vals[c_idx] if c_idx < len(row_vals) else "—"
+                            _set_shape_text(t.cell(r_idx, c_idx), val, fixed_pt=10.5, align=PP_ALIGN.CENTER, v_anchor=MSO_ANCHOR.MIDDLE)
+        else:
+            # Slide 15: 4 table cards (fill title row 0, 4 point rows 2..5, footer badge row 7)
+            for t_idx, t in enumerate(tables):
+                it = items[t_idx] if t_idx < len(items) else {"heading": f"0{t_idx+1}", "detail": subtitle, "label": f"0{t_idx+1}"}
+                _set_shape_text(t.cell(0, 0), it.get("heading") or f"0{t_idx+1}", fixed_pt=12.0, bold=True, align=PP_ALIGN.CENTER, color_rgb=(255, 255, 255))
+                det = it.get("detail") or subtitle
+                parts = [p.strip() for p in re.split(r"[,;។•]", det) if p.strip()]
+                while len(parts) < 4:
+                    parts.append(_clamp_str(it.get("heading") or title, 22))
+                for r_idx in range(2, min(6, len(t.rows))):
+                    val = parts[r_idx - 2]
+                    for c_idx in range(len(t.columns)):
+                        cell = t.cell(r_idx, c_idx)
+                        if not getattr(cell, "is_spanned", False) and (cell.text or "").strip():
+                            _set_shape_text(cell, val, fixed_pt=10.0, align=PP_ALIGN.CENTER)
+                            break
+                if len(t.rows) > 7 and not getattr(t.cell(7, 0), "is_spanned", False):
+                    _set_shape_text(t.cell(7, 0), it.get("label") or f"0{t_idx+1}", fixed_pt=12.5, bold=True, align=PP_ALIGN.CENTER)
+
+    # 8. KPI Percentages (Slides 9, 17, 19) -> keep single-line centered 13.5-14pt
     pct_boxes = sorted(
         [sh for sh in slide.shapes if sh.has_text_frame and "%" in (sh.text or "")],
         key=lambda s: s.left,
     )
     for idx, pbox in enumerate(pct_boxes):
-        val = (stats[idx].get("value") if idx < len(stats) else "") or (items[idx].get("label") if idx < len(items) else "") or ""
-        if not val and idx < len(items):
-            val = f"{min(95, 45 + idx * 15)}%"
-        _set_shape_text(pbox, val, max_chars_before_shrink=10)
+        val = (stats[idx].get("value") if idx < len(stats) else "") or (items[idx].get("label") if idx < len(items) else "") or f"{min(95, 45 + idx * 15)}%"
+        sz_pct = 12.5 if len(val) > 5 else 14.0
+        _set_shape_text(pbox, val, fixed_pt=sz_pct, bold=True, align=PP_ALIGN.CENTER, v_anchor=MSO_ANCHOR.MIDDLE)
+        consumed_ids.add(id(pbox))
 
-    # 6. Fill Grouped `(Heading, Body)` Cards (Slides 2, 5, 7, 9, 10, 11, 12, 14, 17, 18, 22, 25, 26, 27, 28, 29, 30, 31, 32)
-    groups = _collect_content_groups(slide)
-    for g_idx, (head_sh, body_sh) in enumerate(groups):
-        src = items[g_idx] if g_idx < len(items) else (
-            {"heading": stats[g_idx].get("label", ""), "detail": ""} if g_idx < len(stats) else {}
-        )
-        if head_sh is not None:
-            h_txt = src.get("heading") or ""
-            _set_shape_text(head_sh, h_txt, max_chars_before_shrink=36)
-        if body_sh is not None:
-            b_txt = src.get("detail") or ""
-            _set_shape_text(body_sh, b_txt, max_chars_before_shrink=95)
+    # 9. Slide 9 Special Groups (`Group 53`: 4 left bar labels; `Group 58`: 4-point right summary)
+    if tpl_num == 9:
+        s_list = stats[:4] or [
+            {"value": f"{25*(i+1)}%", "label": it.get("heading") or f"#{i+1}", "detail": it.get("detail") or ""}
+            for i, it in enumerate(items[:4])
+        ]
+        while len(s_list) < 4:
+            k = len(s_list)
+            fallback_it = items[k] if k < len(items) else {}
+            s_list.append({
+                "value": fallback_it.get("label") or f"#{k+1}",
+                "label": fallback_it.get("heading") or title[:18],
+                "detail": fallback_it.get("detail") or subtitle,
+            })
+        for sh in slide.shapes:
+            if sh.shape_type.name != "GROUP":
+                continue
+            sub_txts = [c for c in _iter_group_text_shapes(sh)]
+            joined_low = " ".join((c.text or "").lower() for c in sub_txts)
+            if "contents a" in joined_low:
+                sub_txts.sort(key=lambda c: c.top)
+                for idx_c, ch_box in enumerate(sub_txts[:4]):
+                    lbl = s_list[idx_c].get("label") or f"#{idx_c+1}"
+                    _set_shape_text(ch_box, _clamp_str(lbl, 20), fixed_pt=10.0, align=PP_ALIGN.RIGHT)
+                    consumed_ids.add(id(ch_box))
+            elif "this text can be replaced" in joined_low or "your text" in joined_low:
+                sub_txts.sort(key=lambda c: c.top)
+                if sub_txts:
+                    sum_head = "សង្ខេបទិន្នន័យសំខាន់ៗ" if lang == "kh" else "Key Data Highlights"
+                    _set_shape_text(sub_txts[0], sum_head, fixed_pt=13.0, bold=True)
+                    consumed_ids.add(id(sub_txts[0]))
+                if len(sub_txts) >= 2:
+                    bullets = [
+                        f"• {st.get('label', '')} ({st.get('value', '')}): {st.get('detail') or subtitle}"
+                        for st in s_list[:4]
+                    ]
+                    _set_shape_text(sub_txts[1], "\n".join(bullets), fixed_pt=10.5)
+                    consumed_ids.add(id(sub_txts[1]))
 
-    # 7. Fill remaining non-grouped content TextBoxes (e.g., Slide 4 Welcome body, Slide 6 4x Name+Desc, Slide 8/16/19/20/23/24 bodies, Slide 13 2 captions)
+    # 10. Slide 6 (`photo_cards`) -> fill ALL 4 `Name Here`, ALL 4 descriptions, ALL 4 `Content` pill buttons
     if tpl_num == 6:
-        # Slide 6 has 4 card titles (`extra_card_titles` sorted left-to-right), 4 descriptions (`TextBox`), and 4 pill tags (`Content`)
-        name_phs = sorted([s for s in extra_card_titles if "name" in (s.text or "").lower()], key=lambda s: s.left)
-        tag_phs = sorted([s for s in extra_card_titles if "content" in (s.text or "").lower()], key=lambda s: s.left)
+        name_boxes = sorted(
+            [s for s in slide.shapes if s.has_text_frame and "name" in (s.text or "").lower() and "here" in (s.text or "").lower()],
+            key=lambda s: s.left,
+        )
+        pill_boxes = sorted(
+            [s for s in slide.shapes if s.has_text_frame and (s.text or "").strip().lower() == "content"],
+            key=lambda s: s.left,
+        )
         desc_boxes = sorted(
-            [s for s in slide.shapes if s.has_text_frame and not getattr(s, "is_placeholder", False) and "impress" in (s.text or "").lower()],
+            [s for s in slide.shapes if s.has_text_frame and "impress" in (s.text or "").lower()],
             key=lambda s: s.left,
         )
         for idx in range(4):
-            it = items[idx] if idx < len(items) else {}
-            if idx < len(name_phs):
-                _set_shape_text(name_phs[idx], it.get("heading") or "", max_chars_before_shrink=24)
+            it = items[idx] if idx < len(items) else {"heading": f"0{idx+1}", "detail": subtitle, "label": title[:14]}
+            card_title = it.get("heading") or f"0{idx+1}"
+            card_detail = it.get("detail") or subtitle
+            card_tag = it.get("label") or (card_title.split()[0] if card_title else f"0{idx+1}")
+            if idx < len(name_boxes):
+                _set_shape_text(name_boxes[idx], _clamp_str(card_title, 22), fixed_pt=12.5, bold=True, align=PP_ALIGN.CENTER, color_rgb=(255, 255, 255), v_anchor=MSO_ANCHOR.MIDDLE)
+                consumed_ids.add(id(name_boxes[idx]))
             if idx < len(desc_boxes):
-                _set_shape_text(desc_boxes[idx], it.get("detail") or "", max_chars_before_shrink=70)
-            if idx < len(tag_phs):
-                lbl = it.get("label") or f"0{idx+1}"
-                _set_shape_text(tag_phs[idx], lbl, max_chars_before_shrink=14)
-    elif tpl_num == 7:
-        # Timeline Slide 7 years (2014..2018) match grouped cards
+                _set_shape_text(desc_boxes[idx], _clamp_str(card_detail, 95), fixed_pt=10.5)
+                consumed_ids.add(id(desc_boxes[idx]))
+            if idx < len(pill_boxes):
+                _set_shape_text(pill_boxes[idx], _clamp_str(card_tag, 16), fixed_pt=10.5, bold=True, align=PP_ALIGN.CENTER, color_rgb=(255, 255, 255), v_anchor=MSO_ANCHOR.MIDDLE)
+                consumed_ids.add(id(pill_boxes[idx]))
+        _scrub_watermarks_and_unused_dummy(slide)
+        return
+
+    # 11. Fill Grouped `(Heading, Body)` Cards across Slides 2, 5, 7, 10, 11, 12, 14, 17, 18, 22, 25, 26, 27, 28, 29, 30, 31, 32
+    groups = _collect_content_groups(slide)
+    group_items: List[Dict[str, str]] = list(items)
+    if tpl_num in (17, 26) and stats:
+        group_items = [
+            {"heading": f"{st.get('label', '')} ({st.get('value', '')})".strip(), "detail": st.get("detail") or subtitle}
+            for st in stats
+        ]
+        if len(group_items) < len(groups) and items:
+            for extra_it in items:
+                if len(group_items) < len(groups):
+                    group_items.append(extra_it)
+
+    groups_filled_count = 0
+    for g_idx, (head_sh, body_sh) in enumerate(groups):
+        if (head_sh and id(head_sh) in consumed_ids) or (body_sh and id(body_sh) in consumed_ids):
+            continue
+        if g_idx < len(group_items):
+            src = group_items[g_idx]
+            groups_filled_count += 1
+        elif tpl_num in (5, 29) and len(group_items) > 0:
+            # Remove unused excess groups + matching icons rather than leaving blank empty icons!
+            src = None
+        else:
+            src = {"heading": f"0{g_idx+1}", "detail": subtitle}
+
+        if src is not None:
+            if head_sh is not None:
+                _set_shape_text(head_sh, src.get("heading") or "", max_chars_before_shrink=34, bold=True)
+                consumed_ids.add(id(head_sh))
+            if body_sh is not None:
+                _set_shape_text(body_sh, src.get("detail") or "", max_chars_before_shrink=95)
+                consumed_ids.add(id(body_sh))
+
+    # Prune excess empty groups + matching icon circles on 6-card slides (5, 29) when fewer than 6 items provided
+    if tpl_num in (5, 29) and len(group_items) < 6:
+        all_groups = sorted(
+            [s for s in slide.shapes if s.shape_type.name == "GROUP" and any("your text" in (c.text or "").lower() or not any(id(c) in consumed_ids for c in _iter_group_text_shapes(s)) for c in _iter_group_text_shapes(s))],
+            key=lambda s: (s.top // 457200, s.left),
+        )
+        # Filter to ONLY groups not consumed
+        unused_groups = [
+            g for g in all_groups
+            if not any(id(c) in consumed_ids for c in _iter_group_text_shapes(g))
+        ]
+        for ug in unused_groups:
+            ug_top, ug_left = ug.top, ug.left
+            try:
+                ug._element.getparent().remove(ug._element)
+            except Exception:
+                pass
+            for deco in list(slide.shapes):
+                if not deco.has_text_frame or (deco.text or "").strip():
+                    continue
+                if deco.width < 0.7 * 914400 and abs(deco.top - ug_top) < 0.65 * 914400 and 0 <= (ug_left - deco.left) < 1.1 * 914400:
+                    try:
+                        deco._element.getparent().remove(deco._element)
+                    except Exception:
+                        pass
+
+    # 12. Remaining slide-specific shapes (Timeline labels, Table summary, Slide 13/16/19/23 headings & bodies)
+    if tpl_num == 7:
         yr_boxes = sorted(
             [s for s in slide.shapes if s.has_text_frame and re.fullmatch(r"\d{4}", (s.text or "").strip())],
             key=lambda s: s.left,
         )
         for idx, yb in enumerate(yr_boxes):
             lbl = (items[idx].get("label") if idx < len(items) else "") or f"{idx+1}"
-            _set_shape_text(yb, lbl, max_chars_before_shrink=10)
+            _set_shape_text(yb, lbl, fixed_pt=14.0, bold=True)
+            consumed_ids.add(id(yb))
     elif tpl_num == 11:
-        # Timeline top labels `Your Text Here`
         top_lbls = sorted(
-            [s for s in slide.shapes if s.has_text_frame and not getattr(s, "is_placeholder", False) and "your text" in (s.text or "").lower()],
+            [s for s in slide.shapes if s.has_text_frame and id(s) not in consumed_ids and "your text" in (s.text or "").lower()],
             key=lambda s: s.left,
         )
         for idx, lb in enumerate(top_lbls):
-            _set_shape_text(lb, (items[idx].get("label") if idx < len(items) else "") or f"0{idx+1}", max_chars_before_shrink=20)
+            _set_shape_text(lb, (items[idx].get("label") if idx < len(items) else "") or f"0{idx+1}", fixed_pt=11.5, bold=True)
+            consumed_ids.add(id(lb))
     else:
-        # Fill remaining non-placeholder long body textboxes & ungrouped card headings cleanly
+        unconsumed_card_heads = sorted(
+            [
+                s for s in slide.shapes
+                if s.has_text_frame
+                and id(s) not in consumed_ids
+                and s.shape_type.name != "GROUP"
+                and any(k in (s.text or "").lower() for k in ("simple portfolio", "portfolio | presentation"))
+            ],
+            key=lambda s: (s.top, s.left),
+        )
+        for idx, c_sh in enumerate(unconsumed_card_heads):
+            it = items[idx] if idx < len(items) else {"heading": subtitle}
+            _set_shape_text(c_sh, it.get("heading") or "", max_chars_before_shrink=34, bold=True)
+            consumed_ids.add(id(c_sh))
+
         body_cands = sorted(
             [
-                s
-                for s in slide.shapes
+                s for s in slide.shapes
                 if s.has_text_frame
-                and not getattr(s, "is_placeholder", False)
+                and id(s) not in consumed_ids
                 and s.shape_type.name != "GROUP"
                 and any(k in (s.text or "").lower() for k in ("modern", "impress", "beautifully", "replaced"))
             ],
             key=lambda s: (s.top, s.left),
         )
-        # Assign unconsumed extra card title placeholders first (`Simple Portfolio Presentation` on 13, 16, 19, 23)
-        for idx, c_sh in enumerate(extra_card_titles):
-            it = items[idx] if idx < len(items) else {}
-            _set_shape_text(c_sh, it.get("heading") or "", max_chars_before_shrink=36)
-        for idx, b_sh in enumerate(body_cands):
-            if idx < len(items):
-                txt = items[idx].get("detail") or items[idx].get("heading") or ""
-            elif idx == 0 and subtitle:
-                txt = subtitle
-            else:
-                txt = ""
-            _set_shape_text(b_sh, txt, max_chars_before_shrink=140)
+        if tpl_num == 20 and body_cands:
+            # Right-hand block under 3 icons on Slide 20: synthesize 3 clean summary points!
+            pts = [
+                f"• {it.get('heading', '')}: {it.get('detail', '')}" if it.get("detail") else f"• {it.get('heading', '')}"
+                for it in (items[:3] if items else [{"heading": title, "detail": subtitle}])
+            ]
+            _set_shape_text(body_cands[0], "\n".join(pts), fixed_pt=11.0)
+            consumed_ids.add(id(body_cands[0]))
+        else:
+            for idx, b_sh in enumerate(body_cands):
+                if idx < len(items):
+                    txt = items[idx].get("detail") or items[idx].get("heading") or ""
+                elif idx == 0:
+                    txt = "\n".join(f"• {it.get('heading', '')}: {it.get('detail', '')}" for it in items[:3]) if items else subtitle
+                else:
+                    txt = ""
+                _set_shape_text(b_sh, txt, max_chars_before_shrink=140)
+                consumed_ids.add(id(b_sh))
 
     _scrub_watermarks_and_unused_dummy(slide)
 
@@ -1631,7 +2071,8 @@ def generate_pptx_from_template(
     """
     Loads `assets/templates/Typing-on-a-Laptop-PowerPoint-Template.pptx`, keeps/reorders the
     exact `N` chosen template slides, cleanly drops unused slides via `prs.part.drop_rel(rId)`,
-    populates text + real internet photos + scrubs watermarks, and returns `.pptx` bytes.
+    populates text + real internet photos + runs `sweep_remaining_placeholders` (0% leftovers),
+    and returns `.pptx` bytes.
     """
     from pptx import Presentation
 
@@ -1674,6 +2115,9 @@ def generate_pptx_from_template(
         el = orig_sld_ids.get(num)
         if el is not None:
             sld_id_lst.append(el)
+
+    # Final Zero-Placeholder Audit & Bilingual Font (`Times New Roman` for English) Pass
+    sweep_remaining_placeholders(prs, slides_spec, lang)
 
     buf = io.BytesIO()
     prs.save(buf)
@@ -1788,14 +2232,29 @@ def generate_deck_pdf(
         tmp_imgs.append(p)
         return p
 
+    def _is_latin1_only(text: str) -> bool:
+        try:
+            (text or "").encode("latin-1")
+            return True
+        except UnicodeEncodeError:
+            return False
+
     def _set_title_font(text: str, sz: float, bold: bool = True) -> None:
         if _KHMER_CHAR_RE.search(text or ""):
-            pdf.set_font("KhMoul" if sz >= 16 else "KhBat", "B" if bold else "", sz)
+            pdf.set_font("KhMoul" if sz >= 16 else "KhBat", "B" if bold else "", min(sz, 20.0))
+        elif _is_latin1_only(text):
+            pdf.set_font("Times", "B" if bold else "", sz)
         else:
             pdf.set_font("KhBat", "B" if bold else "", sz)
 
-    def _set_body_font(sz: float, bold: bool = False) -> None:
-        pdf.set_font("KhBat", "B" if bold else "", sz)
+    def _set_body_font(sz: float, bold: bool = False, text: str = "") -> None:
+        if text:
+            if _KHMER_CHAR_RE.search(text) or not _is_latin1_only(text):
+                pdf.set_font("KhBat", "B" if bold else "", sz)
+            else:
+                pdf.set_font("Times", "B" if bold else "", sz)
+        else:
+            pdf.set_font("KhBat" if lang == "kh" else "Times", "B" if bold else "", sz)
 
     try:
         fallback_photo = next(iter(photo_map.values()), None)
@@ -1922,17 +2381,24 @@ def generate_deck_pdf(
                         ty = body_top + 6.0
                     it = items[idx] if idx < len(items) else {}
                     pdf.set_text_color(*CORAL)
-                    _set_body_font(10.5, bold=True)
+                    _set_body_font(10.5, bold=True, text=it.get("heading") or "")
                     pdf.set_xy(cx + 3.0, ty)
                     pdf.multi_cell(cw - 6.0, 5.5, _clamp_str(it.get("heading") or "", 36), align="L")
                     pdf.set_text_color(*MUTED)
-                    _set_body_font(9.2)
+                    _set_body_font(9.2, text=it.get("detail") or "")
                     pdf.set_xy(cx + 3.0, pdf.get_y() + 1.5)
                     pdf.multi_cell(cw - 6.0, 4.8, _clamp_str(it.get("detail") or "", 90), align="L")
+                    pill_lbl = it.get("label") or f"0{idx+1}"
+                    pdf.set_fill_color(*DARK)
+                    pdf.rect(cx + 6.0, body_top + body_h - 13.0, cw - 12.0, 7.0, style="F")
+                    pdf.set_text_color(255, 255, 255)
+                    _set_body_font(8.8, bold=True, text=pill_lbl)
+                    pdf.set_xy(cx + 6.0, body_top + body_h - 12.2)
+                    pdf.cell(cw - 12.0, 5.5, _clamp_str(pill_lbl, 18), align="C")
 
             # 4) STATS CHART
             elif role == "stats_chart":
-                s_items = stats[:4] or [{"value": it.get("label") or f"{(i+1)*20}%", "label": it.get("heading") or ""} for i, it in enumerate(items[:4])]
+                s_items = stats[:4] or [{"value": it.get("label") or f"{(i+1)*20}%", "label": it.get("heading") or "", "detail": it.get("detail") or ""} for i, it in enumerate(items[:4])]
                 cnt = max(1, len(s_items))
                 gap = 6.0
                 bw = (W - 28.0 - gap * (cnt - 1)) / cnt
@@ -1940,40 +2406,43 @@ def generate_deck_pdf(
                     bx = 14.0 + idx * (bw + gap)
                     pdf.set_fill_color(255, 255, 255)
                     pdf.set_draw_color(*CARD_BORDER)
-                    pdf.rect(bx, body_top + 4.0, bw, 48.0, style="DF")
+                    pdf.rect(bx, body_top + 4.0, bw, 46.0, style="DF")
                     pdf.set_fill_color(*CORAL)
                     pdf.rect(bx, body_top + 4.0, bw, 3.0, style="F")
                     pdf.set_text_color(*CORAL)
-                    _set_title_font(st.get("value") or "", 21.0)
-                    pdf.set_xy(bx + 2.0, body_top + 14.0)
-                    pdf.cell(bw - 4.0, 11.0, _clamp_str(st.get("value") or "", 12), align="C")
+                    _set_title_font(st.get("value") or "", 18.0)
+                    pdf.set_xy(bx + 2.0, body_top + 13.0)
+                    pdf.cell(bw - 4.0, 10.0, _clamp_str(st.get("value") or "", 12), align="C")
                     pdf.set_text_color(*DARK)
-                    _set_body_font(10.0, bold=True)
-                    pdf.set_xy(bx + 3.0, body_top + 30.0)
+                    _set_body_font(10.0, bold=True, text=st.get("label") or "")
+                    pdf.set_xy(bx + 3.0, body_top + 28.0)
                     pdf.multi_cell(bw - 6.0, 5.2, _clamp_str(st.get("label") or "", 45), align="C")
-                # Key takeaway details below
-                y_det = body_top + 58.0
-                for it in items[:2]:
+                # All 4 key breakdown rows below
+                y_det = body_top + 54.0
+                bullet_char = "-" if lang == "en" else "•"
+                for st in s_items[:4]:
+                    line_txt = f"{bullet_char} {st.get('label', '')} ({st.get('value', '')}): {st.get('detail') or subtitle}"
                     pdf.set_text_color(*MUTED)
-                    _set_body_font(9.8)
+                    _set_body_font(9.5, text=line_txt)
                     pdf.set_xy(14.0, y_det)
-                    pdf.multi_cell(W - 28.0, 5.2, f"• {it.get('heading', '')}: {it.get('detail', '')}", align="L")
-                    y_det = pdf.get_y() + 2.0
+                    pdf.multi_cell(W - 28.0, 5.0, line_txt, align="L")
+                    y_det = pdf.get_y() + 1.5
 
             # 5) TABLE
             elif role == "table":
                 headers = tbl.get("headers") or ["ចំណុច", "ពិពណ៌នា", "សារៈសំខាន់", "កំណត់សម្គាល់"]
-                rows = tbl.get("rows") or [[it.get("label") or f"0{i+1}", it.get("heading") or "", it.get("detail") or "", "✓"] for i, it in enumerate(items[:5])]
+                rows = tbl.get("rows") or [[it.get("label") or f"0{i+1}", it.get("heading") or "", it.get("detail") or "", "OK"] for i, it in enumerate(items[:5])]
                 ncols = max(2, min(4, len(headers)))
                 col_w = (W - 28.0) / ncols
                 pdf.set_fill_color(*CORAL)
                 pdf.set_text_color(255, 255, 255)
-                _set_body_font(10.0, bold=True)
                 y_t = body_top + 2.0
                 for ci in range(ncols):
+                    h_txt = _clamp_str(headers[ci], 26)
+                    _set_body_font(10.0, bold=True, text=h_txt)
                     pdf.rect(14.0 + ci * col_w, y_t, col_w, 9.5, style="F")
                     pdf.set_xy(15.0 + ci * col_w, y_t + 1.8)
-                    pdf.cell(col_w - 2.0, 6.0, _clamp_str(headers[ci], 26), align="C")
+                    pdf.cell(col_w - 2.0, 6.0, h_txt, align="C")
                 y_t += 9.5
                 for ri, row in enumerate(rows[:6]):
                     if y_t > H - 18.0:
@@ -1982,12 +2451,12 @@ def generate_deck_pdf(
                     pdf.set_fill_color(*bg)
                     pdf.set_draw_color(*CARD_BORDER)
                     pdf.set_text_color(*INK)
-                    _set_body_font(9.5)
                     for ci in range(ncols):
-                        val = row[ci] if ci < len(row) else ""
+                        val = _clamp_str(row[ci] if ci < len(row) else "", 40)
+                        _set_body_font(9.5, text=val)
                         pdf.rect(14.0 + ci * col_w, y_t, col_w, 12.0, style="DF")
                         pdf.set_xy(15.5 + ci * col_w, y_t + 2.0)
-                        pdf.multi_cell(col_w - 3.0, 4.6, _clamp_str(val, 40), align="L")
+                        pdf.multi_cell(col_w - 3.0, 4.6, val, align="L")
                     y_t += 12.0
 
             # 6) TIMELINE / AGENDA / CARDS GRID / COLUMNS / SECTION
