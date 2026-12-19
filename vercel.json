@@ -25,6 +25,10 @@
       "destination": "/api/index?route=live-khmer-turn"
     },
     {
+      "source": "/api/live-tts",
+      "destination": "/api/index?route=live-tts"
+    },
+    {
       "source": "/api/chat-stream",
       "destination": "/api/index?route=chat-stream"
     },

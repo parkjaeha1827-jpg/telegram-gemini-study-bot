@@ -695,16 +695,21 @@ class TestZeroRegressionAll(unittest.TestCase):
         # Ensure real Khmer word containing 'ខា' substring (e.g. ខាង / សាខា) is NOT corrupted
         self.assertEqual(live_service.enforce_pure_khmer("ខាងលិច និង សាខាទី១"), "ខាងលិច និង សាខាទី១")
 
-        # 2) GET /live serves v3.5 Pure-KH, HD default mode, auto-fallback CTA, WAV fallback, and no-store
+        # 2) GET /live serves v4.0 Fast-KH, HD default mode, auto-fallback CTA, normalized 16kHz WAV, and no-store
         st_live, hdr_live, body_live = _run_api_request("GET", "/live")
         self.assertEqual(st_live, 200)
         self.assertIn("no-store", hdr_live.get("cache-control", ""))
         html_txt = body_live.decode("utf-8")
-        self.assertIn("v3.5 Pure-KH", html_txt)
+        self.assertIn("v4.0 Fast-KH", html_txt)
         self.assertIn('id="btn-engine-hd" class="engine-pill active"', html_txt)
         self.assertIn("switchEngineMode('hd', true)", html_txt)
         self.assertIn("btn-fallback-hd-now", html_txt)
-        self.assertIn("encodePcmChunksToWavBlob", html_txt)
+        self.assertIn("encodeNormalized16kWav", html_txt)
+        self.assertIn("analyzePcmStats", html_txt)
+        self.assertIn("splitKhmerTextForTts", html_txt)
+        self.assertIn("cleanSubtitleTextJs", html_txt)
+        self.assertIn("thinkingBudget: 0", html_txt)
+        self.assertIn("part.thought === true", html_txt)
 
         # 3) LIVE_WS_MODELS prioritizes reliable Live WS models & 1007/1008 errors NEVER mark keys as quota-exhausted
         self.assertEqual(model_config.LIVE_WS_MODELS[0], "gemini-2.5-flash-native-audio-preview-12-2025")
@@ -773,6 +778,90 @@ class TestZeroRegressionAll(unittest.TestCase):
                     self.assertEqual(mock_tts.call_count, 3)
 
         self.assertEqual(captured_mimes, ["audio/mp4", "audio/webm", "audio/wav"])
+
+    def test_10_live_v40_fast_kh_thinking_and_tts_pipeline(self):
+        import live_service
+        import api.index as _api_index_mod
+
+        # 1) Conditional Google Search gating: fast/short/greetings skip search; deep substantive queries enable it
+        self.assertFalse(live_service.should_use_google_search("fast", "តើអាកាសធាតុថ្ងៃនេះយ៉ាងម៉េច?"))
+        self.assertFalse(live_service.should_use_google_search("short", "តើភ្នំពេញនៅឯណា?"))
+        self.assertFalse(live_service.should_use_google_search("deep", "សួស្ដី សុខសប្បាយទេ"))
+        self.assertTrue(live_service.should_use_google_search("deep", "តើតម្លៃមាសថ្ងៃនេះឡើងប៉ុន្មាន?"))
+
+        # 2) POST /api/live-khmer-turn with skip_tts=True strips thought parts, sets thinkingBudget=0, skips inline TTS
+        _api_index_mod.__dict__.pop("process_live_khmer_turn", None)
+        _api_index_mod.__dict__.pop("process_live_tts", None)
+        captured_payloads = []
+
+        class _FakeThoughtTurnResp:
+            status_code = 200
+            text = ""
+
+            def json(self):
+                return {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {"thought": True, "text": "**Crafting a warm Khmer greeting**"},
+                                    {"text": "[[HEARD]]\nសួស្ដីបង\n[[REPLY]]\nសួស្ដី! តើខ្ញុំអាចជួយអ្វីបានដែរ?"},
+                                ]
+                            }
+                        }
+                    ]
+                }
+
+        def _fake_fast_post(url, json=None, **kw):
+            captured_payloads.append((url, json or {}))
+            return _FakeThoughtTurnResp()
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake_fast_k1"}, clear=False):
+            with patch("live_service.requests.post", side_effect=_fake_fast_post):
+                with patch("live_service._synthesize_hd_tts_safe") as mock_inline_tts:
+                    st_f, _hf, b_f = _run_api_request(
+                        "POST",
+                        "/api/live-khmer-turn",
+                        body=json.dumps({
+                            "audio_base64": "AQID" * 40,
+                            "mime_type": "audio/wav",
+                            "depth": "fast",
+                            "skip_tts": True,
+                        }).encode("utf-8"),
+                    )
+                    self.assertEqual(st_f, 200)
+                    res_f = json.loads(b_f.decode("utf-8"))
+                    self.assertTrue(res_f.get("ok"))
+                    self.assertEqual(res_f.get("heard_khmer"), "សួស្ដីបង")
+                    self.assertNotIn("Crafting", res_f.get("reply_khmer", ""))
+                    self.assertEqual(res_f.get("audio_base64"), "")
+                    self.assertIn("turn_ms", res_f)
+                    mock_inline_tts.assert_not_called()
+
+        self.assertTrue(captured_payloads)
+        first_url, first_body = captured_payloads[0]
+        if "-lite" not in first_url.lower():
+            self.assertEqual(
+                (first_body.get("generationConfig") or {}).get("thinkingConfig", {}).get("thinkingBudget"),
+                0,
+            )
+        self.assertNotIn("tools", first_body)
+
+        # 3) POST /api/live-tts enforces pure Khmer and returns audio/mpeg
+        with patch("live_service._synthesize_hd_tts_safe", return_value=("MP3B64", "audio/mpeg", "edge-tts:km-KH-SreymomNeural", "")) as mock_tts_ep:
+            st_tts, _ht, b_tts = _run_api_request(
+                "POST",
+                "/api/live-tts",
+                body=json.dumps({"text": "សួស្ដីครับ អូន ណាខា", "voice": "Aoede"}).encode("utf-8"),
+            )
+            self.assertEqual(st_tts, 200)
+            res_tts = json.loads(b_tts.decode("utf-8"))
+            self.assertTrue(res_tts.get("ok"))
+            self.assertEqual(res_tts.get("audio_base64"), "MP3B64")
+            self.assertEqual(res_tts.get("audio_mime"), "audio/mpeg")
+            called_text = mock_tts_ep.call_args[0][0]
+            self.assertNotRegex(called_text, r"[\u0E00-\u0E7F]")
+            self.assertNotIn("ណាខា", called_text)
 
 
 if __name__ == "__main__":

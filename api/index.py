@@ -36,6 +36,7 @@ _LAZY_EXPORTS = {
     "get_gemini_live_html": "live_service",
     "iter_web_chat_sse_events": "live_service",
     "process_live_khmer_turn": "live_service",
+    "process_live_tts": "live_service",
     "flush_background_tasks": "gemini_solver",
     "is_authorized_proactive_request": "proactive_service",
     "run_proactive_broadcast": "proactive_service",
@@ -322,6 +323,27 @@ class handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
 
+    def _serve_live_tts(self):
+        """Fast lightweight Khmer TTS endpoint (/api/live-tts) for 2-step async playback."""
+        try:
+            content_length = int(self.headers.get("Content-Length", 0) or 0)
+            body = self.rfile.read(content_length) if (0 < content_length <= 1048576) else b"{}"
+            req = json.loads(body.decode("utf-8")) if body else {}
+        except Exception:
+            req = {}
+
+        try:
+            status_code, result = _lazy("process_live_tts")(req if isinstance(req, dict) else {})
+        except Exception as exc:
+            status_code = 500
+            result = {"ok": False, "audio_base64": "", "audio_mime": "", "error": f"{type(exc).__name__}: {str(exc)[:100]}"}
+
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.end_headers()
+        self.wfile.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+
     def do_GET(self):
         """Health check endpoint, Gemini Live Mini App (/live), /api/live-token, Live Preview, and KaTeX renderer."""
         parsed = urllib.parse.urlparse(self.path)
@@ -339,6 +361,10 @@ class handler(BaseHTTPRequestHandler):
 
         if self._is_route("live-khmer-turn", ("/api/live-khmer-turn", "/live-khmer-turn")):
             self._serve_live_khmer_turn()
+            return
+
+        if self._is_route("live-tts", ("/api/live-tts", "/live-tts")):
+            self._serve_live_tts()
             return
 
         # 3. Handle /health-check (PPG Camera Heart Rate & WHO Biometrics Mini App UI)
@@ -462,6 +488,10 @@ class handler(BaseHTTPRequestHandler):
 
         if self._is_route("live-khmer-turn", ("/api/live-khmer-turn", "/live-khmer-turn")):
             self._serve_live_khmer_turn()
+            return
+
+        if self._is_route("live-tts", ("/api/live-tts", "/live-tts")):
+            self._serve_live_tts()
             return
 
         if self._is_route("chat-stream", ("/api/chat-stream", "/chat-stream")):

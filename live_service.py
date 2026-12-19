@@ -349,7 +349,13 @@ def create_live_ephemeral_token(
     }
 
 
-HD_KHMER_MODELS: Tuple[str, ...] = tuple(_MC_SMART_MODELS)
+HD_KHMER_MODELS: Tuple[str, ...] = tuple(
+    dict.fromkeys([
+        *(m for m in _MC_SMART_MODELS if not _mc_is_lite_model(m)),
+        "gemini-2.5-flash",
+        *(m for m in _MC_SMART_MODELS if _mc_is_lite_model(m)),
+    ])
+)
 
 HD_UNCLEAR_REPLY_KH = "សូមអភ័យទោស ខ្ញុំស្ដាប់ដាច់ប្រធានបទដើម សូមជួយបញ្ជាក់ប្រធានបទម្ដងទៀតបានទេ?"
 
@@ -454,11 +460,31 @@ def _clean_hd_spoken_reply(text: str) -> str:
     return t
 
 
+_SIMPLE_GREETING_RE = re.compile(
+    r"^(?:(?:សួស្ដី|សួស្តី|បាទ|ចាស|អរគុណ|សុខសប្បាយទេ|សុខសប្បាយ|តើសុខសប្បាយទេ|hi|hello|hey|ok|thanks|thank you)(?:[!?.។\s]+|$))+$",
+    re.IGNORECASE,
+)
+
+
+def should_use_google_search(depth: str, text_prompt: str = "") -> bool:
+    """
+    Smart Conditional Google Search:
+    - Disabled completely in `fast` / `short` mode so normal turns finish in ~1.8-3.0s.
+    - Enabled only in `deep` mode when query isn't a trivial short greeting.
+    """
+    if str(depth or "fast").strip().lower() != "deep":
+        return False
+    t = (text_prompt or "").strip()
+    if t and _SIMPLE_GREETING_RE.fullmatch(t):
+        return False
+    return True
+
+
 def _build_hd_khmer_turn_prompt(
     role: str,
     voice: str,
     history: List[Dict[str, Any]],
-    depth: str = "deep",
+    depth: str = "fast",
     has_image: bool = False,
     text_prompt: str = "",
 ) -> str:
@@ -484,15 +510,20 @@ def _build_hd_khmer_turn_prompt(
 
     if depth == "short":
         depth_rule = (
-            "   - បើស្ដាប់ច្បាស់ ត្រូវឆ្លើយឱ្យចំសំណួរ ១០០% ជាភាសាខ្មែរធម្មជាតិ ខ្លីសង្ខេបច្បាស់ ១ ទៅ ៣ ប្រយោគ "
+            "   - ត្រូវឆ្លើយឱ្យចំសំណួរ ១០០% ជាភាសាខ្មែរធម្មជាតិ ខ្លីសង្ខេបច្បាស់ ១ ទៅ ៣ ប្រយោគ "
             "(ហាមចាកប្រធានបទ ហាមប្រើ Markdown ** ឬ #)។"
         )
-    else:
+    elif depth == "deep":
         depth_rule = (
-            "   - បើស្ដាប់ច្បាស់ ត្រូវឆ្លើយឱ្យ **ចំប្រធានបទ ១០០% ប្រកបដោយការវិភាគស៊ីជម្រៅ ក្បោះក្បាយ និងមានរចនាសម្ព័ន្ធច្បាស់លាស់**៖ "
+            "   - ត្រូវឆ្លើយឱ្យ **ចំប្រធានបទ ១០០% ប្រកបដោយការវិភាគស៊ីជម្រៅ ក្បោះក្បាយ និងមានរចនាសម្ព័ន្ធច្បាស់លាស់**៖ "
             "ពន្យល់មូលហេតុ (ហេតុអ្វី), យន្តការឬដំណើរការ (យ៉ាងដូចម្ដេច), និងលើកទិន្នន័យ/ឧទាហរណ៍ជាក់ស្ដែងពី Google Search បើពាក់ព័ន្ធ។ "
             "ប្រសិនបើអ្នកប្រើសុំប៉ុន្មានចំណុច (ឧ. ៥ ចំណុច) ត្រូវរៀបរាប់ពន្យល់ឱ្យគ្រប់ទាំងអស់ជាភាសាខ្មែរធម្មជាតិងាយស្ដាប់ "
             "(ហាមប្រើ Markdown ** ឬ # ឬ URL តំណភ្ជាប់ក្នុងខ្លឹមសារ ដើម្បីឱ្យសំឡេងអានរលូន)។"
+        )
+    else:
+        depth_rule = (
+            "   - ត្រូវឆ្លើយឱ្យ **ចំសំណួរ ១០០% រហ័ស ច្បាស់ និងងាយស្ដាប់ (៣ ទៅ ៥ ប្រយោគជាភាសាខ្មែរធម្មជាតិ)** "
+            "ព្រមទាំងហាមប្រើ Markdown **, #, ឬ URL តំណភ្ជាប់ ដើម្បីឱ្យសំឡេងអានរលូនទាន់ចិត្ត។"
         )
 
     return (
@@ -500,17 +531,17 @@ def _build_hd_khmer_turn_prompt(
         "- ត្រូវស្ដាប់ និងឆ្លើយតបជា ភាសាខ្មែរស្តង់ដារកម្ពុជាសុទ្ធ ១០០% (Pure Cambodian Khmer, km-KH) តែប៉ុណ្ណោះ។\n"
         "- ហាមដាច់ខាត ០%៖ ហាមប្រើពាក្យថៃ, អក្សរថៃ, ពាក្យបន្ទរថៃ (ដូចជា ครับ, ค่ะ, คะ, นะ, นะครับ, นะคะ, ขอบคุณ, สวัสดี, เข้าใจ, โอเค, ខាប់, ខា, ណាខា, ណាខាប់, សាវ៉ាត់ឌី), ភាសាឡាវ, ឬហិណ្ឌី លាយឡំជាមួយភាសាខ្មែរដាច់ខាត!\n"
         "- ទោះបី Google Search រកឃើញប្រភពជាភាសាថៃ ឬអង់គ្លេស ក៏ត្រូវបកប្រែខ្លឹមសារទាំងស្រុងមកជា ភាសាខ្មែរសុទ្ធត្រឹមត្រូវតាមវចនានុក្រមខ្មែរ មុនឆ្លើយ។ ប្រើតែពាក្យគួរសមខ្មែរពិត (បាទ, ចាស, សួស្ដី, អរគុណ)។\n\n"
-        "អ្នកគឺជាជំនួយការ AI ភាសាខ្មែរដ៏ឆ្លាតវៃកម្រិតខ្ពស់ ដែលស្ដាប់សំឡេងខ្មែរ មើលកាមេរ៉ា និងស្រាវជ្រាវព័ត៌មានពិតពីអ៊ីនធឺណិតបានយ៉ាងច្បាស់។\n"
+        "អ្នកគឺជាជំនួយការ AI ភាសាខ្មែរដ៏ឆ្លាតវៃ ដែលស្ដាប់សំឡេងខ្មែរ មើលកាមេរ៉ា និងឆ្លើយសំណួរបានលឿនច្បាស់។\n"
         f"- តួនាទី៖ {_HD_ROLE_GUIDES[role_key]}\n"
         f"- ភេទសំឡេង៖ {gender_tag}{cam_note}{txt_note}{hist_block}\n\n"
         "សូមឆ្លើយតបតែតាមទម្រង់ Delimiter ខាងក្រោមនេះគត់៖\n"
         "[[HEARD]]\n"
-        "<អត្ថបទភាសាខ្មែរពិតដែលអ្នកប្រើទើបនិយាយ ១០០% ឬពាក្យ UNCLEAR បើស្ដាប់ដាច់ប្រធានបទ>\n"
+        "<អត្ថបទភាសាខ្មែរពិតដែលអ្នកប្រើទើបនិយាយ ឬពាក្យ UNCLEAR តែបើគ្មានសម្ដីមនុស្សសោះ>\n"
         "[[REPLY]]\n"
-        "<ចម្លើយភាសាខ្មែរសុទ្ធស៊ីជម្រៅ ចំប្រធានបទ ១០០%>\n\n"
-        "ច្បាប់ដាច់ខាត (Deep Analytical Grounding)៖\n"
-        "1) ជំហានទី ១ ([[HEARD]])៖ ស្ដាប់សំឡេងអ្នកប្រើ (និងអានសារអក្សរបើមាន) ឱ្យច្បាស់ ១០០%។ "
-        "ប្រសិនបើសំឡេងស្ងាត់ ឮតែខ្យល់/សំឡេងរំខាន ឬដាច់ក្បាលប្រយោគរហូតមិនដឹងប្រធានបទដើម ត្រូវដាក់ត្រឹមពាក្យ UNCLEAR ហើយហាមស្មានប្រធានបទផ្ដេសផ្ដាសដាច់ខាត!\n"
+        "<ចម្លើយភាសាខ្មែរសុទ្ធ ចំប្រធានបទ ១០០%>\n\n"
+        "ច្បាប់ស្ដាប់ និងឆ្លើយ (High-Accuracy Khmer ASR)៖\n"
+        "1) ជំហានទី ១ ([[HEARD]])៖ ត្រូវព្យាយាមស្ដាប់ និងយល់ចេតនាភាសាខ្មែររបស់អ្នកប្រើឱ្យអស់ពីសមត្ថភាព ទោះនិយាយលឿន ឬមានសំឡេងរំខានតិចតួចក្ដី។ "
+        "ដាក់ UNCLEAR តែពេលសំឡេងពិតជាស្ងាត់ឈឹង ឬគ្មានពាក្យមនុស្សនិយាយសោះប៉ុណ្ណោះ — ហាមដាក់ UNCLEAR ពេលស្ដាប់យល់ ៧០%–១០០% ឡើយ!\n"
         "2) ជំហានទី ២ ([[REPLY]])៖\n"
         f"   - បើ [[HEARD]] គឺ UNCLEAR ត្រូវសរសេរតែ៖ {HD_UNCLEAR_REPLY_KH}\n"
         f"{depth_rule}"
@@ -565,16 +596,41 @@ def _synthesize_hd_tts_safe(reply_kh: str, voice_gender: str) -> Tuple[str, str,
         return "", "", "", f"{type(e).__name__}: {str(e)[:60]}"
 
 
+def process_live_tts(req_data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    """
+    Fast Lightweight Pure-Khmer TTS Endpoint (`POST /api/live-tts`) for 2-Step Async HD Mode:
+    Synthesizes Cambodian `km-KH-SreymomNeural` / `km-KH-PisethNeural` MP3 right after text arrives.
+    """
+    t0 = time.monotonic()
+    text = str(req_data.get("text") or "").strip()[:1600]
+    voice = str(req_data.get("voice") or "Aoede").strip()
+    if not text:
+        return 200, {"ok": False, "audio_base64": "", "audio_mime": "", "tts_engine": "", "error": "empty text"}
+    pure_text = _clean_hd_spoken_reply(enforce_pure_khmer(text))
+    voice_gender = "female" if voice in _HD_FEMALE_VOICES else "male"
+    tts_b64, tts_mime, tts_engine, tts_err = _synthesize_hd_tts_safe(pure_text, voice_gender)
+    tts_ms = int(round((time.monotonic() - t0) * 1000))
+    return 200, {
+        "ok": bool(tts_b64),
+        "audio_base64": tts_b64,
+        "audio_mime": tts_mime,
+        "tts_engine": tts_engine,
+        "tts_error": tts_err,
+        "tts_ms": tts_ms,
+    }
+
+
 def process_live_khmer_turn(req_data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
     """
-    Deep Multimodal Khmer HD Voice Turn (`POST /api/live-khmer-turn`):
-    - Accepts audio_base64 (optional text_prompt) + optional live camera image_base64 + depth (`deep`/`short`)
-    - Calls Gemini Flash with live Google Search Grounding (`tools: [{"google_search": {}}]`,
-      Auto-Healing HTTP 400 fallback, NO `thinkingConfig` on `*-lite`, `[[HEARD]]`/`[[REPLY]]` delimiters)
-    - Synthesizes multi-sentence MP3 voice chunks via `voice_reader_service.py` (10s fail-safe cap).
+    Fast Multimodal Khmer HD Voice Turn (`POST /api/live-khmer-turn`):
+    - Accepts audio_base64 (`audio/wav` 16kHz normalized PCM or mobile m4a/webm) + camera image + depth
+    - Uses full multimodal Flash models with `thinkingBudget: 0` + Conditional Google Search (`deep` only)
+    - When `skip_tts=True` (2-Step Fast Pipeline), returns text immediately (~1.8-3s) so frontend renders
+      subtitles at once and fetches `/api/live-tts` asynchronously!
     """
     import gemini_key_manager as _gkm
 
+    t_start = time.monotonic()
     audio_b64 = str(req_data.get("audio_base64") or "").strip()
     if audio_b64.startswith("data:") and "," in audio_b64:
         audio_b64 = audio_b64.split(",", 1)[1].strip()
@@ -583,11 +639,13 @@ def process_live_khmer_turn(req_data: Dict[str, Any]) -> Tuple[int, Dict[str, An
         image_b64 = image_b64.split(",", 1)[1].strip()
     text_prompt = str(req_data.get("text_prompt") or "").strip()[:800]
 
-    mime_type = _normalize_audio_mime_for_gemini(str(req_data.get("mime_type") or "audio/webm"))
+    mime_type = _normalize_audio_mime_for_gemini(str(req_data.get("mime_type") or "audio/wav"))
     image_mime = _normalize_image_mime_for_gemini(str(req_data.get("image_mime") or "image/jpeg"))
     role = str(req_data.get("role") or "auto").strip().lower()
     voice = str(req_data.get("voice") or "Aoede").strip()
-    depth = "short" if str(req_data.get("depth") or "deep").strip().lower() == "short" else "deep"
+    raw_depth = str(req_data.get("depth") or "fast").strip().lower()
+    depth = raw_depth if raw_depth in ("fast", "deep", "short") else "fast"
+    skip_tts = bool(req_data.get("skip_tts", False))
     history = req_data.get("history") if isinstance(req_data.get("history"), list) else []
 
     if len(audio_b64) < 64 and not text_prompt:
@@ -599,6 +657,7 @@ def process_live_khmer_turn(req_data: Dict[str, Any]) -> Tuple[int, Dict[str, An
             "audio_mime": "",
             "sources": [],
             "model_used": "",
+            "turn_ms": 0,
         }
 
     all_keys = _gkm.get_all_gemini_keys()
@@ -615,6 +674,7 @@ def process_live_khmer_turn(req_data: Dict[str, Any]) -> Tuple[int, Dict[str, An
 
     ordered_keys = _gkm.filter_healthy_keys(all_keys, advance_rotation=True)
     has_image = len(image_b64) >= 64
+    use_search = should_use_google_search(depth, text_prompt=text_prompt)
     prompt = _build_hd_khmer_turn_prompt(
         role=role,
         voice=voice,
@@ -637,23 +697,31 @@ def process_live_khmer_turn(req_data: Dict[str, Any]) -> Tuple[int, Dict[str, An
         user_parts.append({"inlineData": {"mimeType": image_mime, "data": image_b64}})
     user_parts.append({"text": prompt})
 
-    t_deadline = time.monotonic() + 26.0
+    t_deadline = time.monotonic() + (16.0 if depth == "fast" else 22.0)
     parsed_result: Optional[Dict[str, str]] = None
     grounding_sources: List[str] = []
     used_model = ""
     errors: List[str] = []
 
-    hd_models = _mc_get_smart_models() if (os.environ.get("GEMINI_SMART_MODELS") or "").strip() else HD_KHMER_MODELS
+    raw_smart = _mc_get_smart_models() if (os.environ.get("GEMINI_SMART_MODELS") or "").strip() else HD_KHMER_MODELS
+    hd_models = tuple(
+        dict.fromkeys([
+            *(m for m in raw_smart if not _mc_is_lite_model(m)),
+            *(m for m in raw_smart if _mc_is_lite_model(m)),
+        ])
+    )
+    max_tokens_cap = 900 if depth == "fast" else (600 if depth == "short" else 1800)
+
     for model_name in hd_models:
-        if parsed_result or time.monotonic() >= t_deadline - 2.0:
+        if parsed_result or time.monotonic() >= t_deadline - 1.5:
             break
         is_lite = _mc_is_lite_model(model_name)
         for api_key in ordered_keys[:2]:
-            if parsed_result or time.monotonic() >= t_deadline - 2.0:
+            if parsed_result or time.monotonic() >= t_deadline - 1.5:
                 break
             gen_cfg: Dict[str, Any] = {
-                "temperature": 0.35,
-                "maxOutputTokens": 2048 if depth == "deep" else 700,
+                "temperature": 0.3,
+                "maxOutputTokens": max_tokens_cap,
             }
             if not is_lite:
                 gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
@@ -663,14 +731,14 @@ def process_live_khmer_turn(req_data: Dict[str, Any]) -> Tuple[int, Dict[str, An
                 "generationConfig": gen_cfg,
                 "safetySettings": safety_settings,
             }
-            if not is_lite:
+            if use_search and not is_lite:
                 payload["tools"] = [{"google_search": {}}]
 
             url = f"{GEMINI_API_BASE_V1BETA}/models/{model_name}:generateContent?key={api_key}"
             headers = {"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": api_key}
             try:
-                rem = max(4.0, min(14.0, t_deadline - time.monotonic()))
-                resp = requests.post(url, json=payload, headers=headers, timeout=(4.5, rem))
+                rem = max(3.5, min(10.0 if depth == "fast" else 12.0, t_deadline - time.monotonic()))
+                resp = requests.post(url, json=payload, headers=headers, timeout=(3.5, rem))
                 # Auto-Healing HTTP 400 Retries (strip `tools`, then `thinkingConfig` if unsupported)
                 for container_kind, cfg_key in (("root", "tools"), ("cfg", "thinkingConfig")):
                     if resp.status_code != 400:
@@ -687,7 +755,7 @@ def process_live_khmer_turn(req_data: Dict[str, Any]) -> Tuple[int, Dict[str, An
                         changed = True
                     if not changed:
                         continue
-                    resp = requests.post(url, json=payload, headers=headers, timeout=(4.0, max(3.5, rem - 1.5)))
+                    resp = requests.post(url, json=payload, headers=headers, timeout=(3.5, max(3.0, rem - 1.5)))
 
                 if resp.status_code == 200:
                     data = resp.json() or {}
@@ -699,7 +767,7 @@ def process_live_khmer_turn(req_data: Dict[str, Any]) -> Tuple[int, Dict[str, An
                             if w_title and w_title not in grounding_sources:
                                 grounding_sources.append(w_title)
                         for part in ((cand.get("content") or {}).get("parts") or []):
-                            if isinstance(part, dict) and part.get("text"):
+                            if isinstance(part, dict) and part.get("text") and not part.get("thought"):
                                 text_parts.append(str(part["text"]))
                     raw_out = "\n".join(text_parts).strip()
                     parsed_obj = _parse_hd_delimiter_response(raw_out)
@@ -718,6 +786,7 @@ def process_live_khmer_turn(req_data: Dict[str, Any]) -> Tuple[int, Dict[str, An
             except Exception as exc:
                 errors.append(f"{model_name}:{type(exc).__name__}")
 
+    turn_ms = int(round((time.monotonic() - t_start) * 1000))
     if not parsed_result:
         return 200, {
             "ok": False,
@@ -727,6 +796,7 @@ def process_live_khmer_turn(req_data: Dict[str, Any]) -> Tuple[int, Dict[str, An
             "audio_mime": "",
             "sources": [],
             "model_used": "",
+            "turn_ms": turn_ms,
             "error": " | ".join(errors[:4]),
         }
 
@@ -742,8 +812,10 @@ def process_live_khmer_turn(req_data: Dict[str, Any]) -> Tuple[int, Dict[str, An
     elif not reply_kh:
         reply_kh = HD_UNCLEAR_REPLY_KH
 
-    voice_gender = "female" if (voice or "Aoede").strip() in _HD_FEMALE_VOICES else "male"
-    tts_b64, tts_mime, tts_engine, tts_err = _synthesize_hd_tts_safe(reply_kh, voice_gender)
+    tts_b64, tts_mime, tts_engine, tts_err = ("", "", "", "")
+    if not skip_tts:
+        voice_gender = "female" if (voice or "Aoede").strip() in _HD_FEMALE_VOICES else "male"
+        tts_b64, tts_mime, tts_engine, tts_err = _synthesize_hd_tts_safe(reply_kh, voice_gender)
 
     return 200, {
         "ok": True,
@@ -755,6 +827,7 @@ def process_live_khmer_turn(req_data: Dict[str, Any]) -> Tuple[int, Dict[str, An
         "tts_error": tts_err,
         "sources": grounding_sources[:4],
         "model_used": used_model,
+        "turn_ms": turn_ms,
     }
 
 
@@ -1701,8 +1774,9 @@ def get_gemini_live_html() -> str:
           <option value="Fenrir">👨 សំឡេងប្រុស (Fenrir)</option>
         </select>
         <select id="depth-select" class="persona-pill" title="កម្រិតចម្លើយ" aria-label="កម្រិតចម្លើយ">
-          <option value="deep" selected>🧠 វិភាគស៊ីជម្រៅ (លម្អិត)</option>
-          <option value="short">⚡ ឆ្លើយខ្លីសង្ខេប</option>
+          <option value="fast" selected>⚡ លឿន &amp; ច្បាស់ (២វិនាទី)</option>
+          <option value="deep">🧠 វិភាគស៊ីជម្រៅ (លម្អិត)</option>
+          <option value="short">✨ ឆ្លើយខ្លីសង្ខេប</option>
         </select>
       </div>
       <div class="drawer-toggle-row">
@@ -1723,8 +1797,8 @@ def get_gemini_live_html() -> str:
     </div>
 
     <div class="telemetry-bar">
-      <div class="model-badge" id="model-badge">🎯 v3.5 Pure-KH</div>
-      <button type="button" id="depth-pill" class="mode-pill active" style="padding:3px 9px;font-size:10.5px;" title="ប្ដូរកម្រិតវិភាគ">🧠 ស៊ីជម្រៅ</button>
+      <div class="model-badge" id="model-badge">🎯 v4.0 Fast-KH</div>
+      <button type="button" id="depth-pill" class="mode-pill active" style="padding:3px 9px;font-size:10.5px;" title="ប្ដូរកម្រិតវិភាគ">⚡ លឿន &amp; ច្បាស់</button>
       <div class="timer-badge" id="session-timer-badge">⏱ 00:00:00</div>
       <div class="latency-badge" id="latency-badge">⚡ Turn: --- ms</div>
       <div class="cam-stream-badge" id="cam-stream-badge">🟢 AI កំពុងមើលឃើញកាមេរ៉ា</div>
@@ -1751,7 +1825,7 @@ def get_gemini_live_html() -> str:
     </div>
 
     <div class="status-area">
-      <div class="status-title" id="status-text">ស្ដាប់ខ្មែរច្បាស់ 100% (v3.5 Pure-KH)</div>
+      <div class="status-title" id="status-text">ស្ដាប់ខ្មែរច្បាស់ 100% (v4.0 Fast-KH)</div>
       <div class="status-sub" id="status-sub">ចុច «🎙️ ចុចនិយាយ» ដើម្បីសួរ ឬ «📷 កាមេរ៉ា» ដើម្បីបង្ហាញរូបភាពឱ្យ AI វិភាគ</div>
       <div class="mic-meter-wrap" title="កម្រិតសំឡេងមីក្រូហ្វូនផ្ទាល់">
         <div class="mic-level-fill" id="mic-level-fill"></div>
@@ -1894,10 +1968,12 @@ def get_gemini_live_html() -> str:
           ? 'សំឡេងរបស់អ្នកគឺជាសំឡេងមនុស្សស្រី (' + (voiceName || 'Aoede') + ') — ត្រូវប្រើពាក្យបញ្ចប់ប្រយោគ «ចាស» និងសព្វនាមស្ត្រីឱ្យត្រូវតាមសំឡេង ១០០%។'
           : 'សំឡេងរបស់អ្នកគឺជាសំឡេងមនុស្សប្រុស (' + (voiceName || 'Puck') + ') — ត្រូវប្រើពាក្យបញ្ចប់ប្រយោគ «បាទ» និងសព្វនាមបុរសឱ្យត្រូវតាមសំឡេង ១០០%។';
 
-        const depthMode = (typeof depthSelect !== 'undefined' && depthSelect && depthSelect.value === 'short') ? 'short' : 'deep';
+        const depthMode = (typeof depthSelect !== 'undefined' && depthSelect) ? depthSelect.value : 'fast';
         const depthRule = (depthMode === 'short')
           ? 'ឆ្លើយឱ្យចំសំណួរ ១–៣ ប្រយោគខ្លីច្បាស់។'
-          : 'ឆ្លើយឱ្យចំប្រធានបទ ១០០% ប្រកបដោយការវិភាគស៊ីជម្រៅ ក្បោះក្បាយ មូលហេតុ ដំណើរការ និងឧទាហរណ៍ជាក់ស្ដែង (បើអ្នកប្រើសុំប៉ុន្មានចំណុច ត្រូវរៀបរាប់ឱ្យគ្រប់ទាំងអស់ជាភាសាខ្មែរធម្មជាតិងាយស្ដាប់)។';
+          : (depthMode === 'deep')
+            ? 'ឆ្លើយឱ្យចំប្រធានបទ ១០០% ប្រកបដោយការវិភាគស៊ីជម្រៅ ក្បោះក្បាយ មូលហេតុ ដំណើរការ និងឧទាហរណ៍ជាក់ស្ដែង។'
+            : 'ឆ្លើយឱ្យចំសំណួរ ១០០% រហ័ស ច្បាស់ និងងាយស្ដាប់ (៣–៥ ប្រយោគជាភាសាខ្មែរធម្មជាតិ)។';
 
         const groundingCore =
           '\\n\\n[ច្បាប់គោលសម្រាប់ការសន្ទនាភាសាខ្មែរចំប្រធានបទ]:\\n' +
@@ -2133,7 +2209,8 @@ def get_gemini_live_html() -> str:
 
       let compressionMode = 'target'; // 'target' (targetTokens=6000) -> 'bare' (empty slidingWindow) -> 'off'
       let enableSessionResumption = true;
-      let setupSchemaFlags = {{ temperature: true, transcriptions: true, vadConfig: true, googleSearch: true }};
+      let setupSchemaFlags = {{ thinkingZero: true, temperature: true, transcriptions: true, vadConfig: true, googleSearch: true }};
+      let usedOutputTranscriptionThisTurn = false;
       let noiseFloorRms = 0.004;
       let lastNonZeroMicTs = performance.now();
       let speakerBargeInMs = 0;
@@ -2406,6 +2483,13 @@ def get_gemini_live_html() -> str:
           .replace(/ណា(?:ក់)?ខា/g, 'ចាស')
           .replace(/[ \\t]{{2,}}/g, ' ')
           .trim();
+      }}
+
+      function cleanSubtitleTextJs(txt) {{
+        let s = String(txt || '');
+        // Remove leaked English Chain-of-Thought blocks such as **Crafting a warm Khmer greeting**
+        s = s.replace(/\\*\\*[A-Za-z0-9\\s,'".:;!?()-]{{2,140}}\\*\\*/g, ' ');
+        return stripThaiLaoHindiJs(s).replace(/[ \\t]{{2,}}/g, ' ').trim();
       }}
 
       function showAlert(msg, withFallbackBtn) {{
@@ -3134,13 +3218,15 @@ def get_gemini_live_html() -> str:
                 this.hasPrev = true;
               }}
 
-              // Forward Linear Interpolation Resampler (actualSampleRate -> exact 16000Hz)
+              // Forward Linear Interpolation Resampler (actualSampleRate -> exact 16000Hz) + Soft-Clip Protection
               while (this.readPos < len) {{
                 const i0 = Math.floor(this.readPos);
                 const frac = this.readPos - i0;
                 const s0 = ch[i0];
                 const s1 = (i0 + 1 < len) ? ch[i0 + 1] : s0;
-                const raw = s0 + (s1 - s0) * frac;
+                let raw = s0 + (s1 - s0) * frac;
+                if (raw > 0.88) raw = 0.88 + 0.12 * Math.tanh((raw - 0.88) * 3.0);
+                else if (raw < -0.88) raw = -0.88 - 0.12 * Math.tanh((-raw - 0.88) * 3.0);
                 const s = Math.max(-1, Math.min(1, raw || 0));
                 this.sumSq += s * s;
                 this.count++;
@@ -3173,6 +3259,9 @@ def get_gemini_live_html() -> str:
         }}
 
         const micSource = captureCtx.createMediaStreamSource(micStream);
+        // Hardware-safe Pre-Gain (2.2x) so quiet mobile mics register clearly without clipping
+        const micGainNode = captureCtx.createGain();
+        micGainNode.gain.value = 2.2;
         // Anti-Aliasing Low-Pass Filter before 16kHz resampling (eliminates high-frequency folding distortion on Khmer vowels/consonants)
         const antiAliasFilter = captureCtx.createBiquadFilter();
         antiAliasFilter.type = 'lowpass';
@@ -3188,7 +3277,8 @@ def get_gemini_live_html() -> str:
         // Zero-gain sink keeps AudioWorklet active on mobile WebViews without echoing mic to speaker
         const zeroGain = captureCtx.createGain();
         zeroGain.gain.value = 0;
-        micSource.connect(antiAliasFilter);
+        micSource.connect(micGainNode);
+        micGainNode.connect(antiAliasFilter);
         antiAliasFilter.connect(captureWorklet);
         captureWorklet.connect(zeroGain);
         zeroGain.connect(captureCtx.destination);
@@ -3198,14 +3288,14 @@ def get_gemini_live_html() -> str:
           const rms = ev.data.rms || 0;
           const nowPerf = performance.now();
 
-          // Live Mic Level Meter & 5s zero-RMS warning
+          // Live Mic Level Meter (post-GainNode 2.2x) & genuine zero-mic warning
           if (micLevelFillEl) {{
-            micLevelFillEl.style.width = (isMuted ? 0 : Math.min(100, Math.round(rms * 550))) + '%';
+            micLevelFillEl.style.width = (isMuted ? 0 : Math.min(100, Math.round(rms * 650))) + '%';
           }}
-          if (rms > 0.0005 || isMuted) {{
+          if (rms > 0.004 || isMuted) {{
             lastNonZeroMicTs = nowPerf;
             if (micSilentHintEl) micSilentHintEl.classList.remove('visible');
-          }} else if (!isMuted && (nowPerf - lastNonZeroMicTs) >= 5000) {{
+          }} else if (!isMuted && (nowPerf - lastNonZeroMicTs) >= 6000) {{
             if (micSilentHintEl) micSilentHintEl.classList.add('visible');
           }}
 
@@ -3389,6 +3479,13 @@ def get_gemini_live_html() -> str:
         if (setupSchemaFlags.temperature) {{
           genCfg.temperature = 0.3;
         }}
+        if (setupSchemaFlags.thinkingZero) {{
+          if (String(fullModel || '').indexOf('gemini-4-live') !== -1) {{
+            genCfg.thinkingConfig = {{ thinkingLevel: 'MINIMAL' }};
+          }} else {{
+            genCfg.thinkingConfig = {{ thinkingBudget: 0 }};
+          }}
+        }}
         const setupObj = {{
           model: fullModel,
           generationConfig: genCfg,
@@ -3400,8 +3497,8 @@ def get_gemini_live_html() -> str:
           setupObj.realtimeInputConfig = {{
             automaticActivityDetection: {{
               disabled: false,
-              prefixPaddingMs: 500,
-              silenceDurationMs: 1400
+              prefixPaddingMs: 300,
+              silenceDurationMs: 650
             }},
             activityHandling: 'START_OF_ACTIVITY_INTERRUPTS'
           }};
@@ -3431,7 +3528,7 @@ def get_gemini_live_html() -> str:
       }}
 
       function updateSubtitleDisplay(role, txt) {{
-        const clean = stripThaiLaoHindiJs(String(txt || '').replace(/[ \t]+/g, ' ').trim());
+        const clean = cleanSubtitleTextJs(txt);
         if (!clean) return;
         if (role === 'user' && subUserEl) {{
           subUserEl.textContent = '🎤 អ្នកសួរ៖ ' + clean;
@@ -3471,6 +3568,11 @@ def get_gemini_live_html() -> str:
         }}
         const outTr = sc.outputTranscription || msg.outputTranscription;
         if (outTr && outTr.text) {{
+          if (!usedOutputTranscriptionThisTurn) {{
+            // Discard any internal thought text that arrived prior to true outputTranscription
+            usedOutputTranscriptionThisTurn = true;
+            curTurnAiText = '';
+          }}
           curTurnAiText = (curTurnAiText + ' ' + outTr.text).trim();
           updateSubtitleDisplay('ai', curTurnAiText);
         }}
@@ -3483,23 +3585,32 @@ def get_gemini_live_html() -> str:
 
         if (sc.modelTurn && Array.isArray(sc.modelTurn.parts)) {{
           for (const part of sc.modelTurn.parts) {{
+            if (part.thought === true) {{
+              continue; // Strictly skip internal chain-of-thought text chunks
+            }}
             if (part.inlineData && part.inlineData.data) {{
               const mt = (part.inlineData.mimeType || '').toLowerCase();
               if (!mt || mt.startsWith('audio/pcm') || mt.startsWith('audio/')) {{
                 enqueuePcm24k(part.inlineData.data);
               }}
-            }} else if (part.text && !outTr) {{
-              curTurnAiText = (curTurnAiText + part.text).trim();
-              updateSubtitleDisplay('ai', curTurnAiText);
+            }} else if (part.text && !outTr && !usedOutputTranscriptionThisTurn) {{
+              const pTxt = String(part.text).trim();
+              if (pTxt && !/^\\*\\*[A-Za-z]/.test(pTxt)) {{
+                curTurnAiText = (curTurnAiText + ' ' + pTxt).trim();
+                updateSubtitleDisplay('ai', curTurnAiText);
+              }}
             }}
           }}
         }}
 
         if (sc.turnComplete === true) {{
-          if (curTurnUserText || curTurnAiText) {{
+          usedOutputTranscriptionThisTurn = false;
+          const cleanU = cleanSubtitleTextJs(curTurnUserText);
+          const cleanA = cleanSubtitleTextJs(curTurnAiText);
+          if (cleanU || cleanA) {{
             conversationTurns.push({{
-              user: curTurnUserText.slice(-180),
-              ai: curTurnAiText.slice(-220)
+              user: cleanU.slice(-180),
+              ai: cleanA.slice(-220)
             }});
             while (conversationTurns.length > 6) {{
               conversationTurns.shift();
@@ -3819,6 +3930,12 @@ def get_gemini_live_html() -> str:
         // 1) Close 1007 (Invalid Argument — unsupported field): strip optional fields on SAME API key & SAME model
         const isInvalidArg = (code === 1007 || /invalid.?argument|unsupported.*tool|unknown name/i.test(reason));
         if (!wasReady && isInvalidArg) {{
+          if (setupSchemaFlags.thinkingZero) {{
+            setupSchemaFlags.thinkingZero = false;
+            pushLiveDiag('1007 -> retry same key without thinkingConfig');
+            reconnectTimer = setTimeout(function() {{ connectLiveSession({{ soft: true }}); }}, 180);
+            return;
+          }}
           if (setupSchemaFlags.googleSearch) {{
             setupSchemaFlags.googleSearch = false;
             pushLiveDiag('1007 -> retry same key without tools.googleSearch');
@@ -3887,7 +4004,7 @@ def get_gemini_live_html() -> str:
           consecutiveModelErrors = 0;
           compressionMode = 'target';
           enableSessionResumption = true;
-          setupSchemaFlags = {{ temperature: true, transcriptions: true, vadConfig: true, googleSearch: true }};
+          setupSchemaFlags = {{ thinkingZero: true, temperature: true, transcriptions: true, vadConfig: true, googleSearch: true }};
           sessionResumptionHandle = null;
           updateModelBadge(modelsList[modelIdx]);
           pushLiveDiag('1008/ModelErr -> switched immediately to ' + modelsList[modelIdx] + ' (same key)');
@@ -3936,7 +4053,7 @@ def get_gemini_live_html() -> str:
           consecutiveModelErrors = 0;
           compressionMode = 'target';
           enableSessionResumption = true;
-          setupSchemaFlags = {{ temperature: true, transcriptions: true, vadConfig: true, googleSearch: true }};
+          setupSchemaFlags = {{ thinkingZero: true, temperature: true, transcriptions: true, vadConfig: true, googleSearch: true }};
           sessionResumptionHandle = null;
           updateModelBadge(modelsList[modelIdx]);
           pushLiveDiag('Escalation -> switched Live model to ' + modelsList[modelIdx]);
@@ -4525,9 +4642,15 @@ def get_gemini_live_html() -> str:
         }}
       }}
 
+      let hdPlaybackSeq = 0;
+      let hdGainNode = null;
+
       function stopHdPlayback() {{
+        hdPlaybackSeq++;
         try {{
           if (hdAudioPlayer) {{
+            hdAudioPlayer.onended = null;
+            hdAudioPlayer.onerror = null;
             hdAudioPlayer.pause();
             hdAudioPlayer.currentTime = 0;
             hdAudioPlayer.removeAttribute('src');
@@ -4551,6 +4674,10 @@ def get_gemini_live_html() -> str:
           hdWavProcessor.onaudioprocess = null;
           hdWavProcessor = null;
         }}
+        if (hdGainNode) {{
+          try {{ hdGainNode.disconnect(); }} catch (e) {{}}
+          hdGainNode = null;
+        }}
         if (hdWavSource) {{
           try {{ hdWavSource.disconnect(); }} catch (e) {{}}
           hdWavSource = null;
@@ -4573,9 +4700,65 @@ def get_gemini_live_html() -> str:
         if (micSilentHintEl) micSilentHintEl.classList.remove('visible');
       }}
 
-      function encodePcmChunksToWavBlob(floatChunks, sampleRate) {{
-        let totalLen = 0;
-        for (let i = 0; i < floatChunks.length; i++) totalLen += floatChunks[i].length;
+      function analyzePcmStats(floatChunks, inputRate) {{
+        let totalSamples = 0;
+        let maxPeak = 0;
+        for (let i = 0; i < floatChunks.length; i++) {{
+          const ch = floatChunks[i];
+          totalSamples += ch.length;
+          for (let j = 0; j < ch.length; j++) {{
+            const a = Math.abs(ch[j] || 0);
+            if (a > maxPeak) maxPeak = a;
+          }}
+        }}
+        const sr = inputRate || 16000;
+        return {{
+          totalSamples: totalSamples,
+          durationSec: totalSamples / sr,
+          maxPeak: maxPeak
+        }};
+      }}
+
+      function encodeNormalized16kWav(floatChunks, inputRate) {{
+        const inRate = inputRate || 16000;
+        const outRate = 16000;
+        let totalIn = 0;
+        let maxPeak = 0;
+        for (let i = 0; i < floatChunks.length; i++) {{
+          const ch = floatChunks[i];
+          totalIn += ch.length;
+          for (let j = 0; j < ch.length; j++) {{
+            const a = Math.abs(ch[j] || 0);
+            if (a > maxPeak) maxPeak = a;
+          }}
+        }}
+        // Flatten & normalize quiet mobile microphones (target peak 0.85, max gain 12x)
+        const flat = new Float32Array(totalIn);
+        let pos = 0;
+        const normGain = (maxPeak > 0.002 && maxPeak < 0.85) ? Math.min(12.0, 0.85 / maxPeak) : 1.0;
+        for (let i = 0; i < floatChunks.length; i++) {{
+          const ch = floatChunks[i];
+          for (let j = 0; j < ch.length; j++) {{
+            let s = (ch[j] || 0) * normGain;
+            if (s > 0.98) s = 0.98;
+            else if (s < -0.98) s = -0.98;
+            flat[pos++] = s;
+          }}
+        }}
+        let resampled = flat;
+        if (inRate !== outRate && totalIn > 1) {{
+          const ratio = inRate / outRate;
+          const outLen = Math.max(1, Math.floor(totalIn / ratio));
+          resampled = new Float32Array(outLen);
+          for (let k = 0; k < outLen; k++) {{
+            const srcIdx = k * ratio;
+            const i0 = Math.floor(srcIdx);
+            const i1 = Math.min(totalIn - 1, i0 + 1);
+            const frac = srcIdx - i0;
+            resampled[k] = flat[i0] * (1 - frac) + flat[i1] * frac;
+          }}
+        }}
+        const totalLen = resampled.length;
         const buffer = new ArrayBuffer(44 + totalLen * 2);
         const view = new DataView(buffer);
         const writeStr = function(off, str) {{
@@ -4588,20 +4771,17 @@ def get_gemini_live_html() -> str:
         view.setUint32(16, 16, true);
         view.setUint16(20, 1, true);
         view.setUint16(22, 1, true);
-        view.setUint32(24, sampleRate || 16000, true);
-        view.setUint32(28, (sampleRate || 16000) * 2, true);
+        view.setUint32(24, outRate, true);
+        view.setUint32(28, outRate * 2, true);
         view.setUint16(32, 2, true);
         view.setUint16(34, 16, true);
         writeStr(36, 'data');
         view.setUint32(40, totalLen * 2, true);
         let offset = 44;
-        for (let c = 0; c < floatChunks.length; c++) {{
-          const ch = floatChunks[c];
-          for (let k = 0; k < ch.length; k++) {{
-            const s = Math.max(-1, Math.min(1, ch[k] || 0));
-            view.setInt16(offset, s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7FFF), true);
-            offset += 2;
-          }}
+        for (let k = 0; k < totalLen; k++) {{
+          const s = Math.max(-1, Math.min(1, resampled[k] || 0));
+          view.setInt16(offset, s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7FFF), true);
+          offset += 2;
         }}
         return new Blob([buffer], {{ type: 'audio/wav' }});
       }}
@@ -4630,9 +4810,17 @@ def get_gemini_live_html() -> str:
         if (wasWav) {{
           cleanupHdRecorderHardware();
           if (!isCallActive || isEnded || callEngineMode !== 'hd' || wavChunksCopy.length === 0) return;
-          const wavBlob = encodePcmChunksToWavBlob(wavChunksCopy, wavRate);
+          const stats = analyzePcmStats(wavChunksCopy, wavRate);
+          // 0ms Local Silence Guard: avoid wasteful 3-8s network calls on empty/too-short clicks
+          if (stats.durationSec < 0.35 || stats.maxPeak < 0.008) {{
+            setStatus('ស្ដាប់ខ្មែរច្បាស់ 100%', '⚠️ សំឡេងខ្លី ឬខ្សោយពេក — សូមចុច «🎙️ ចុចនិយាយ» និយាយឱ្យច្បាស់ជិតមីក្រូហ្វូនបន្តិច', 'state-listening');
+            if (btnHdTalk) btnHdTalk.textContent = '🎙️ ចុចនិយាយ';
+            return;
+          }}
+          const wavBlob = encodeNormalized16kWav(wavChunksCopy, wavRate);
           if (wavBlob.size < 1600) {{
-            setStatus('ស្ដាប់ខ្មែរច្បាស់ 100%', 'សំឡេងខ្លីពេក — សូមចុច «🎙️ ចុចនិយាយ» និយាយឱ្យច្បាស់បន្តិច');
+            setStatus('ស្ដាប់ខ្មែរច្បាស់ 100%', '⚠️ សំឡេងខ្លីពេក — សូមចុច «🎙️ ចុចនិយាយ» និយាយម្ដងទៀត', 'state-listening');
+            if (btnHdTalk) btnHdTalk.textContent = '🎙️ ចុចនិយាយ';
             return;
           }}
           submitHdAudioBlob(wavBlob, 'audio/wav');
@@ -4670,33 +4858,85 @@ def get_gemini_live_html() -> str:
         }} catch (e) {{}}
       }}
 
+      function splitKhmerTextForTts(fullText) {{
+        const txt = String(fullText || '').trim();
+        if (!txt) return [];
+        if (txt.length <= 240) return [txt];
+        const chunks = [];
+        let rest = txt;
+        let firstLimit = 220;
+        while (rest.length > 0) {{
+          const maxLen = (chunks.length === 0) ? firstLimit : 420;
+          if (rest.length <= maxLen) {{
+            chunks.push(rest);
+            break;
+          }}
+          let cut = -1;
+          const slice = rest.slice(0, maxLen);
+          const marks = ['។', '!', '?', '\\n', ' ', '៖', '។'];
+          for (let m = 0; m < marks.length; m++) {{
+            const idx = slice.lastIndexOf(marks[m]);
+            if (idx >= Math.floor(maxLen * 0.45)) {{
+              cut = idx + 1;
+              break;
+            }}
+          }}
+          if (cut <= 0) cut = maxLen;
+          chunks.push(rest.slice(0, cut).trim());
+          rest = rest.slice(cut).trim();
+        }}
+        return chunks.filter(Boolean);
+      }}
+
+      async function fetchHdTtsAudio(chunkText, voiceName) {{
+        try {{
+          const resp = await fetch('/api/live-tts', {{
+            method: 'POST',
+            headers: {{ 'Content-Type': 'application/json' }},
+            body: JSON.stringify({{ text: chunkText, voice: voiceName || 'Aoede' }})
+          }});
+          return await resp.json();
+        }} catch (e) {{
+          return null;
+        }}
+      }}
+
       async function submitHdAudioBlob(blob, mimeType, optionalText) {{
         if (!isCallActive || isEnded || callEngineMode !== 'hd') return;
         const mySeq = ++hdTurnSeq;
+        const myPlaySeq = ++hdPlaybackSeq;
         hdIsThinking = true;
         if (btnHdTalk) {{
           btnHdTalk.classList.add('thinking');
-          btnHdTalk.textContent = '⏳ កំពុងវិភាគស៊ីជម្រៅ...';
+          btnHdTalk.textContent = '⏳ កំពុងវិភាគ...';
         }}
-        setStatus('កំពុងស្ដាប់ និងស្រាវជ្រាវ...', '🧠 កំពុងវិភាគសំណួរខ្មែរ + កាមេរ៉ា + Google Search...', 'state-listening');
+        const curDepth = (depthSelect && depthSelect.value) ? depthSelect.value : 'fast';
+        setStatus(
+          curDepth === 'deep' ? 'កំពុងស្ដាប់ និងស្រាវជ្រាវ...' : 'កំពុងស្ដាប់ និងឆ្លើយភ្លាមៗ...',
+          curDepth === 'deep' ? '🧠 កំពុងវិភាគសំណួរខ្មែរ + កាមេរ៉ា + Google Search...' : '⚡ កំពុងស្ដាប់សំឡេងខ្មែរ 16kHz + បង្ហាញចម្លើយរហ័ស...',
+          'state-listening'
+        );
 
         try {{
           const audioB64 = blob ? await blobToBase64(blob) : '';
           const imageB64 = isCameraOn ? await captureCameraJpegBase64(720, 0.82) : '';
           if (mySeq !== hdTurnSeq || !isCallActive || isEnded || callEngineMode !== 'hd') return;
           const t0 = performance.now();
+          const cleanMime = String(mimeType || 'audio/wav').split(';')[0].trim() || 'audio/wav';
+          const selectedVoice = (voiceSelect && voiceSelect.value) ? voiceSelect.value : 'Aoede';
           const resp = await fetch('/api/live-khmer-turn', {{
             method: 'POST',
             headers: {{ 'Content-Type': 'application/json' }},
             body: JSON.stringify({{
               audio_base64: audioB64,
-              mime_type: mimeType || 'audio/webm',
+              mime_type: cleanMime,
               image_base64: imageB64,
               image_mime: imageB64 ? 'image/jpeg' : '',
               text_prompt: optionalText || '',
-              depth: (depthSelect && depthSelect.value) ? depthSelect.value : 'deep',
+              depth: curDepth,
               role: (personaSelect && personaSelect.value) ? personaSelect.value : 'auto',
-              voice: (voiceSelect && voiceSelect.value) ? voiceSelect.value : 'Aoede',
+              voice: selectedVoice,
+              skip_tts: true,
               history: hdTurns.slice(-8)
             }})
           }});
@@ -4709,8 +4949,8 @@ def get_gemini_live_html() -> str:
             modelBadgeEl.textContent = '🎯 ' + data.model_used;
           }}
 
-          const heard = stripThaiLaoHindiJs(String((data && data.heard_khmer) || optionalText || '').trim());
-          const reply = stripThaiLaoHindiJs(String((data && data.reply_khmer) || '').trim()) || 'សូមអភ័យទោស ខ្ញុំស្ដាប់ដាច់ប្រធានបទដើម សូមជួយបញ្ជាក់ប្រធានបទម្ដងទៀតបានទេ?';
+          const heard = stripThaiLaoHindiJs(cleanSubtitleTextJs(String((data && data.heard_khmer) || optionalText || '').trim()));
+          const reply = stripThaiLaoHindiJs(cleanSubtitleTextJs(String((data && data.reply_khmer) || '').trim())) || 'សូមអភ័យទោស ខ្ញុំស្ដាប់មិនទាន់ច្បាស់ សូមជួយនិយាយម្ដងទៀតបានទេ?';
           if (subUserEl) subUserEl.textContent = '🎤 អ្នកសួរ៖ ' + (heard || '(ស្ដាប់មិនច្បាស់)');
           if (subAiEl) subAiEl.textContent = '🤖 ចម្លើយ៖ ' + reply;
           if (subSourcesEl) {{
@@ -4719,42 +4959,69 @@ def get_gemini_live_html() -> str:
           }}
           if (subBodyEl) subBodyEl.scrollTop = subBodyEl.scrollHeight;
 
-          if (heard) {{
+          if (heard && heard !== '(ស្ដាប់មិនច្បាស់)') {{
             hdTurns.push({{ user: heard.slice(-200), ai: reply.slice(-320) }});
             while (hdTurns.length > 8) hdTurns.shift();
           }}
 
+          // Clear thinking lock immediately once text appears so user can barge in anytime
+          hdIsThinking = false;
+          if (btnHdTalk) {{
+            btnHdTalk.classList.remove('thinking');
+            btnHdTalk.textContent = '🎙️ ចុចនិយាយ';
+          }}
+
           const onFinishAudio = function() {{
+            if (myPlaySeq !== hdPlaybackSeq) return;
             animateOrbLevel(0.04);
-            if (isCallActive && !isEnded && callEngineMode === 'hd' && !hdIsRecording) {{
+            if (isCallActive && !isEnded && callEngineMode === 'hd' && !hdIsRecording && !hdIsThinking) {{
               if (chkAutoListen && chkAutoListen.checked) {{
                 setStatus('កំពុងបើកមីក្រូបន្ត...', '🔄 និយាយសំណួរបន្ទាប់បានភ្លាមៗ...', 'state-listening');
                 setTimeout(function() {{
-                  if (isCallActive && !isEnded && callEngineMode === 'hd' && !hdIsRecording && !hdIsThinking) {{
+                  if (myPlaySeq === hdPlaybackSeq && isCallActive && !isEnded && callEngineMode === 'hd' && !hdIsRecording && !hdIsThinking) {{
                     startHdRecording();
                   }}
-                }}, 300);
+                }}, 250);
               }} else {{
-                setStatus('ស្ដាប់ខ្មែរច្បាស់ 100%', 'ចុចប៊ូតុង «🎙️ ចុចនិយាយ» ដើម្បីសួរសំណួរបន្ទាប់', 'state-listening');
+                setStatus('ស្ដាប់ខ្មែរច្បាស់ 100% (v4.0 Fast-KH)', 'ចុចប៊ូតុង «🎙️ ចុចនិយាយ» ដើម្បីសួរសំណួរបន្ទាប់', 'state-listening');
               }}
             }}
           }};
 
-          setStatus('កំពុងឆ្លើយតប...', '🔊 ចុច «🔇 ផ្អាកសំឡេង» បើចង់ឈប់ស្ដាប់មុនចប់', 'state-speaking');
-          if (data && data.audio_base64) {{
-            try {{
-              unlockHdAudioOnGesture();
-              hdAudioPlayer.src = 'data:' + (data.audio_mime || 'audio/mpeg') + ';base64,' + data.audio_base64;
-              hdAudioPlayer.onended = onFinishAudio;
-              await hdAudioPlayer.play();
-            }} catch (playErr) {{
-              speakFallbackKhmer(reply);
-              onFinishAudio();
-            }}
-          }} else {{
-            speakFallbackKhmer(reply);
+          // Step 2: Fetch Cambodian TTS asynchronously by chunks (Chunk 1 starts fast while pre-fetching the rest)
+          const ttsChunks = splitKhmerTextForTts(reply);
+          if (ttsChunks.length === 0) {{
             onFinishAudio();
+            return;
           }}
+          setStatus('កំពុងបង្កើតសំឡេង...', '🔊 អត្ថបទរួចរាល់ (' + elapsedMs + ' ms) — កំពុងផ្ទុកសំឡេងខ្មែរ...', 'state-speaking');
+          const chunkPromises = ttsChunks.map(function(cText) {{
+            return fetchHdTtsAudio(cText, selectedVoice);
+          }});
+
+          async function playChunkAt(idx) {{
+            if (myPlaySeq !== hdPlaybackSeq || mySeq !== hdTurnSeq || !isCallActive || isEnded || callEngineMode !== 'hd') return;
+            if (idx >= ttsChunks.length) {{
+              onFinishAudio();
+              return;
+            }}
+            const ttsData = await chunkPromises[idx];
+            if (myPlaySeq !== hdPlaybackSeq || mySeq !== hdTurnSeq || !isCallActive || isEnded || callEngineMode !== 'hd') return;
+            if (ttsData && ttsData.audio_base64) {{
+              try {{
+                unlockHdAudioOnGesture();
+                setStatus('កំពុងឆ្លើយតប...', '🔊 ចុច «🔇 ផ្អាកសំឡេង» បើចង់ឈប់ស្ដាប់មុនចប់', 'state-speaking');
+                hdAudioPlayer.src = 'data:' + (ttsData.audio_mime || 'audio/mpeg') + ';base64,' + ttsData.audio_base64;
+                hdAudioPlayer.onended = function() {{ playChunkAt(idx + 1); }};
+                hdAudioPlayer.onerror = function() {{ playChunkAt(idx + 1); }};
+                await hdAudioPlayer.play();
+                return;
+              }} catch (playErr) {{}}
+            }}
+            speakFallbackKhmer(ttsChunks[idx]);
+            playChunkAt(idx + 1);
+          }}
+          await playChunkAt(0);
         }} catch (err) {{
           if (mySeq === hdTurnSeq && isCallActive && !isEnded) {{
             setStatus('មានបញ្ហាបណ្ដោះអាសន្ន', 'សូមចុច «🎙️ ចុចនិយាយ» ម្ដងទៀត');
@@ -4824,10 +5091,40 @@ def get_gemini_live_html() -> str:
           return;
         }}
 
+        // Primary Path: Standardized 16kHz Mono PCM WAV with Software Mic Boost (works universally on iOS/Android/Desktop & avoids codec decode overhead)
+        let wavRecorderReady = false;
+        if (hdMonitorCtx && typeof hdMonitorCtx.createScriptProcessor === 'function') {{
+          try {{
+            hdUsingWavFallback = true;
+            hdWavBuffers = [];
+            if (hdMonitorCtx.state === 'suspended') {{
+              await hdMonitorCtx.resume().catch(function() {{}});
+            }}
+            hdWavSource = hdMonitorCtx.createMediaStreamSource(hdMediaStream);
+            hdGainNode = hdMonitorCtx.createGain();
+            hdGainNode.gain.value = 2.0; // Boost quiet mobile mics before capture & peak normalization
+            hdWavProcessor = hdMonitorCtx.createScriptProcessor(4096, 1, 1);
+            const silentNode = hdMonitorCtx.createGain();
+            silentNode.gain.value = 0;
+            hdWavProcessor.onaudioprocess = function(ev) {{
+              if (!hdIsRecording || isEnded || !isCallActive) return;
+              const chData = ev.inputBuffer.getChannelData(0);
+              hdWavBuffers.push(new Float32Array(chData));
+            }};
+            hdWavSource.connect(hdGainNode);
+            hdGainNode.connect(hdWavProcessor);
+            hdWavProcessor.connect(silentNode);
+            silentNode.connect(hdMonitorCtx.destination);
+            wavRecorderReady = true;
+          }} catch (wavErr) {{
+            hdUsingWavFallback = false;
+          }}
+        }}
+
         let chosenMime = '';
         let mediaRecorderOk = false;
         hdMediaRecorder = null;
-        if (window.MediaRecorder) {{
+        if (!wavRecorderReady && window.MediaRecorder) {{
           try {{
             if (typeof MediaRecorder.isTypeSupported === 'function') {{
               const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus', 'audio/aac'];
@@ -4849,9 +5146,11 @@ def get_gemini_live_html() -> str:
           }}
         }}
 
-        if (mediaRecorderOk && hdMediaRecorder) {{
+        if (wavRecorderReady) {{
+          // Standard 16kHz PCM WAV path ready
+        }} else if (mediaRecorderOk && hdMediaRecorder) {{
           hdUsingWavFallback = false;
-          const actualMime = hdMediaRecorder.mimeType || chosenMime || 'audio/webm';
+          const actualMime = String(hdMediaRecorder.mimeType || chosenMime || 'audio/webm').split(';')[0].trim() || 'audio/webm';
           hdMediaRecorder.ondataavailable = function(ev) {{
             if (ev.data && ev.data.size > 0) {{
               hdAudioChunks.push(ev.data);
@@ -4869,25 +5168,6 @@ def get_gemini_live_html() -> str:
             }}
             submitHdAudioBlob(fullBlob, actualMime);
           }};
-        }} else if (hdMonitorCtx && typeof hdMonitorCtx.createScriptProcessor === 'function') {{
-          // Universal Mobile WebView WAV Fallback (when MediaRecorder is missing or unsupported)
-          hdUsingWavFallback = true;
-          hdWavBuffers = [];
-          if (hdMonitorCtx.state === 'suspended') {{
-            await hdMonitorCtx.resume().catch(function() {{}});
-          }}
-          hdWavSource = hdMonitorCtx.createMediaStreamSource(hdMediaStream);
-          hdWavProcessor = hdMonitorCtx.createScriptProcessor(4096, 1, 1);
-          const silentNode = hdMonitorCtx.createGain();
-          silentNode.gain.value = 0;
-          hdWavProcessor.onaudioprocess = function(ev) {{
-            if (!hdIsRecording || isEnded || !isCallActive) return;
-            const chData = ev.inputBuffer.getChannelData(0);
-            hdWavBuffers.push(new Float32Array(chData));
-          }};
-          hdWavSource.connect(hdWavProcessor);
-          hdWavProcessor.connect(silentNode);
-          silentNode.connect(hdMonitorCtx.destination);
         }} else {{
           cleanupHdRecorderHardware();
           showAlert('⚠️ WebView នេះមិនគាំទ្រការថតសំឡេងផ្ទាល់ទេ សូមប្រើប្រអប់វាយសំណួរខាងលើ។');
@@ -4903,15 +5183,15 @@ def get_gemini_live_html() -> str:
           btnHdTalk.classList.add('recording');
           btnHdTalk.textContent = '⏹️ ផ្ញើសំណួរ';
         }}
-        setStatus('កំពុងថតសំឡេងខ្មែរ...', '🎙️ និយាយឱ្យច្បាស់ រួចចុច «⏹️ ផ្ញើសំណួរ» (ឬឈប់និយាយ 3.0s ផ្ញើស្វ័យប្រវត្តិ)', 'state-listening');
+        setStatus('កំពុងថតសំឡេងខ្មែរ...', '🎙️ និយាយឱ្យច្បាស់ រួចចុច «⏹️ ផ្ញើសំណួរ» (ឬឈប់និយាយ 2.5s ផ្ញើស្វ័យប្រវត្តិ)', 'state-listening');
 
-        // Live meter + 3.0s post-speech auto-stop watcher (never cuts short pauses or sentence starts!)
+        // Live meter + 2.5s post-speech auto-stop watcher (snappy yet never cuts short pauses!)
         try {{
           if (hdMonitorCtx) {{
             if (hdMonitorCtx.state === 'suspended') {{
               hdMonitorCtx.resume().catch(function() {{}});
             }}
-            const src = hdWavSource || hdMonitorCtx.createMediaStreamSource(hdMediaStream);
+            const src = hdGainNode || hdWavSource || hdMonitorCtx.createMediaStreamSource(hdMediaStream);
             const analyser = hdMonitorCtx.createAnalyser();
             analyser.fftSize = 512;
             src.connect(analyser);
@@ -4925,7 +5205,7 @@ def get_gemini_live_html() -> str:
               if (micLevelFillEl) micLevelFillEl.style.width = Math.min(100, Math.round(rms * 550)) + '%';
               animateOrbLevel(Math.min(1, rms * 5.0));
               const nowP = performance.now();
-              if (rms > 0.0005) {{
+              if (rms > 0.002) {{
                 lastHdNonZeroTs = nowP;
                 if (micSilentHintEl) micSilentHintEl.classList.remove('visible');
               }} else if ((nowP - lastHdNonZeroTs) >= 4000) {{
@@ -4934,7 +5214,7 @@ def get_gemini_live_html() -> str:
               if (rms >= 0.012) {{
                 hdDetectedSpeech = true;
                 hdLastSpeechTs = nowP;
-              }} else if (hdDetectedSpeech && (nowP - hdLastSpeechTs) >= 3000 && (nowP - hdRecordStartTs) >= 800) {{
+              }} else if (hdDetectedSpeech && (nowP - hdLastSpeechTs) >= 2500 && (nowP - hdRecordStartTs) >= 800) {{
                 stopHdRecording(true);
               }} else if ((nowP - hdRecordStartTs) >= 28000) {{
                 stopHdRecording(true);
@@ -4990,9 +5270,9 @@ def get_gemini_live_html() -> str:
           setConnectionDot('connected');
           setReconnectVisible(false);
           if (hdQuickTextBar) hdQuickTextBar.style.display = 'flex';
-          if (modelBadgeEl) modelBadgeEl.textContent = '🎯 v3.5 Pure-KH';
+          if (modelBadgeEl) modelBadgeEl.textContent = '🎯 v4.0 Fast-KH';
           if (latencyBadgeEl) latencyBadgeEl.textContent = '⚡ Turn: --- ms';
-          setStatus('ស្ដាប់ខ្មែរច្បាស់ 100% (v3.5 Pure-KH)', 'ចុច «🎙️ ចុចនិយាយ» ដើម្បីសួរ ឬ «📷 កាមេរ៉ា» ដើម្បីបង្ហាញរូបភាពឱ្យ AI វិភាគ', 'state-listening');
+          setStatus('ស្ដាប់ខ្មែរច្បាស់ 100% (v4.0 Fast-KH)', 'ចុច «🎙️ ចុចនិយាយ» ដើម្បីសួរ ឬ «📷 កាមេរ៉ា» ដើម្បីបង្ហាញរូបភាពឱ្យ AI វិភាគ', 'state-listening');
           syncBottomControlsVisibility();
         }} else {{
           stopHdRecording(false);
@@ -5141,10 +5421,16 @@ def get_gemini_live_html() -> str:
         btnHdCamera.addEventListener('click', toggleCamera);
       }}
       function syncDepthUI(val) {{
-        const modeVal = (val === 'short') ? 'short' : 'deep';
+        const modeVal = (val === 'deep' || val === 'short') ? val : 'fast';
         if (depthSelect) depthSelect.value = modeVal;
         if (depthPill) {{
-          depthPill.textContent = (modeVal === 'deep') ? '🧠 ស៊ីជម្រៅ' : '⚡ ខ្លីសង្ខេប';
+          if (modeVal === 'deep') {{
+            depthPill.textContent = '🧠 ស៊ីជម្រៅ';
+          }} else if (modeVal === 'short') {{
+            depthPill.textContent = '⚡ ខ្លីសង្ខេប';
+          }} else {{
+            depthPill.textContent = '⚡ លឿន & ច្បាស់';
+          }}
           depthPill.classList.toggle('active', modeVal === 'deep');
         }}
       }}
@@ -5159,7 +5445,8 @@ def get_gemini_live_html() -> str:
       }}
       if (depthPill) {{
         depthPill.addEventListener('click', function() {{
-          const nextV = (depthSelect && depthSelect.value === 'deep') ? 'short' : 'deep';
+          const curV = depthSelect ? depthSelect.value : 'fast';
+          const nextV = (curV === 'deep') ? 'fast' : 'deep';
           syncDepthUI(nextV);
           if (callEngineMode === 'ws' && isCallActive && !isEnded) {{
             sessionResumptionHandle = null;
@@ -5194,8 +5481,9 @@ def get_gemini_live_html() -> str:
         }});
       }}
 
-      // Clear any stale engine preference so /live ALWAYS boots cleanly into 🎯 ស្ដាប់ខ្មែរច្បាស់ (HD) v3.5 Pure-KH
+      // Clear any stale engine preference so /live ALWAYS boots cleanly into 🎯 ស្ដាប់ខ្មែរច្បាស់ (HD) v4.0 Fast-KH
       try {{ localStorage.removeItem('gemini_live_engine_mode'); }} catch (e) {{}}
+      syncDepthUI((depthSelect && depthSelect.value) || 'fast');
       switchEngineMode('hd', true);
     }})();
   </script>
