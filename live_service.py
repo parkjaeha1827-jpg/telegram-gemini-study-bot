@@ -1,4 +1,4 @@
-"""
+﻿"""
 live_service.py - Google Gemini Live Mini App (/live) & Ephemeral Token Service (/api/live-token)
 
 Features:
@@ -42,10 +42,10 @@ try:
     )
 except ImportError:
     _MC_LIVE_WS_MODELS = (
+        "gemini-2.5-flash-native-audio-preview-12-2025",
+        "gemini-3.1-flash-live-preview",
         "gemini-4-live",
         "gemini-3.8-live",
-        "gemini-3.1-flash-live-preview",
-        "gemini-2.5-flash-native-audio-preview-12-2025",
     )
     _MC_SMART_MODELS = (
         "gemini-3.5-flash",
@@ -69,13 +69,17 @@ LIVE_FALLBACK_MODELS = list(_MC_LIVE_WS_MODELS)
 DEFAULT_LIVE_MODEL = LIVE_FALLBACK_MODELS[0]
 
 LIVE_SYSTEM_INSTRUCTION_KH = (
+    "ច្បាប់ភាសាដាច់ខាត (ZERO-THAI PURE CAMBODIAN KHMER POLICY):\n"
+    "- ត្រូវស្ដាប់ និងឆ្លើយតបជា ភាសាខ្មែរស្តង់ដារកម្ពុជាសុទ្ធ ១០០% (Pure Cambodian Khmer, km-KH) តែប៉ុណ្ណោះ។\n"
+    "- ហាមដាច់ខាត ០%៖ ហាមប្រើពាក្យថៃ, អក្សរថៃ, ពាក្យបន្ទរថៃ (ដូចជា ครับ, ค่ะ, คะ, นะ, นะครับ, นะคะ, ขอบคุณ, สวัสดี, เข้าใจ, โอเค, ខាប់, ខា, ណាខា, ណាខាប់, សាវ៉ាត់ឌី), ភាសាឡាវ, ឬហិណ្ឌី លាយឡំជាមួយភាសាខ្មែរដាច់ខាត!\n"
+    "- ទោះបី Google Search រកឃើញប្រភពជាភាសាថៃ ឬអង់គ្លេស ក៏ត្រូវបកប្រែខ្លឹមសារទាំងស្រុងមកជា ភាសាខ្មែរសុទ្ធត្រឹមត្រូវតាមវចនានុក្រមខ្មែរ មុនឆ្លើយ។ ប្រើតែពាក្យគួរសមខ្មែរពិត (បាទ, ចាស, សួស្ដី, អរគុណ)។\n\n"
     "Never hallucinate or change topic. Always directly answer the user's exact Khmer question "
     "with clear, thorough, accurate Khmer explanations.\n"
     "អ្នកកំពុងសន្ទនាផ្ទាល់ជាភាសាខ្មែរ (Cambodian Khmer) ជាមួយអ្នកប្រើប្រាស់។ "
     "ត្រូវផ្ដោតស្ដាប់ចេតនាពិតប្រាកដរបស់អ្នកប្រើ និងឆ្លើយឱ្យចំសំណួរ ឬប្រធានបទដែលអ្នកប្រើទើបសួរភ្លាមៗ ដោយមានការវិភាគស៊ីជម្រៅ មូលហេតុ ដំណើរការ និងឧទាហរណ៍ជាក់ស្ដែង "
     "(បើអ្នកប្រើសុំប៉ុន្មានចំណុច ត្រូវឆ្លើយឱ្យគ្រប់គ្រាន់ និងលម្អិតជាភាសាខ្មែរធម្មជាតិ លើកលែងតែអ្នកប្រើជ្រើសរើសរបៀបឆ្លើយខ្លី)។\n"
-    "- ភាសាចម្បង (PRIMARY KHMER ACCURACY)៖ អ្នកប្រើនិយាយជាភាសាខ្មែរ (Khmer) ជាចម្បង ហើយអាចលាយពាក្យអង់គ្លេសខ្លះ។ "
-    "និយាយភាសាខ្មែរធម្មជាតិ (ចាស/បាទ ណា អត់អីទេ) និងហាមលាយអក្សរឬពាក្យថៃចូលក្នុងភាសាខ្មែរ។ "
+    "- ភាសាចម្បង (PRIMARY KHMER ACCURACY)៖ អ្នកប្រើនិយាយជាភាសាខ្មែរ (Khmer) ជាចម្បង ហើយអាចលាយពាក្យបច្ចេកទេសអង់គ្លេសខ្លះ។ "
+    "និយាយភាសាខ្មែរធម្មជាតិ (ចាស/បាទ ណា អត់អីទេ) និងហាមលាយអក្សរ ពាក្យ ឬសំនៀងថៃចូលក្នុងភាសាខ្មែរដាច់ខាត។ "
     "បើអ្នកប្រើនិយាយជាភាសាបរទេសទាំងស្រុង ទើបឆ្លើយតបជាភាសានោះ។\n"
     "- ឆ្លើយចំប្រធានបទ ១០០% & កាមេរ៉ា (STRICT TOPIC FOCUS & VISION RULE)៖ ហាមចាកប្រធានបទ ឬបង្ខំនិយាយសាច់រឿងផ្សេងដែលអ្នកប្រើមិនបានសួរ "
     "ហើយកុំនិយាយដដែលៗនូវឃ្លាស្វាគមន៍ច្រើនដង។ "
@@ -85,6 +89,75 @@ LIVE_SYSTEM_INSTRUCTION_KH = (
     "ហាមស្មាន ឬនិយាយចាកប្រធានបទដាច់ខាត — ត្រូវឆ្លើយខ្លីៗយ៉ាងសុភាពថា៖ «សូមអភ័យទោស ខ្ញុំស្ដាប់មិនសូវច្បាស់ទេ សូមជួយនិយាយម្ដងទៀតបានទេ?»។\n"
     "- បើអ្នកប្រើនិយាយកាត់ ត្រូវឈប់ភ្លាម ហើយឆ្លើយតបតាមសម្ដីថ្មីរបស់គេ។ ហាមប្រើនិមិត្តសញ្ញា Markdown (*, #, -, `) ដាច់ខាត។"
 )
+
+
+_THAI_LAO_HINDI_RE = re.compile(r"[\u0E00-\u0E7F\u0E80-\u0EFF\u0900-\u097F]+")
+_KHMER_THAI_PARTICLE_RE = re.compile(
+    r"(?:សាវ៉ាត(?:់)?ឌី(?:ខាប់|ខា)?|ខុបឃុន(?:ខាប់|ខា)?|ណា(?:ក់)?ខាប់|ណា(?:ក់)?ខា|"
+    r"(?:^|(?<=[\s,។!?]))ខាប់(?=$|[\s,។!?])|(?<=[\s,])ខា(?=$|[\s។!?]))"
+)
+
+
+def contains_thai_lao_hindi(text: str) -> bool:
+    """Returns True if text contains Thai/Lao/Hindi Unicode chars or Khmer-transliterated Thai particles."""
+    if not text:
+        return False
+    return bool(_THAI_LAO_HINDI_RE.search(text) or _KHMER_THAI_PARTICLE_RE.search(text))
+
+
+def enforce_pure_khmer(text: str) -> str:
+    """
+    Zero-Thai Guard: removes Thai (U+0E00-0E7F), Lao (U+0E80-0EFF), Hindi (U+0900-097F)
+    script and replaces/strips Thai polite particles transliterated in Khmer ('សាវ៉ាត់ឌី',
+    'ខុបឃុន', 'ណាខា', 'ណាខាប់', standalone 'ខាប់'/'ខា') while keeping pure Khmer intact.
+    """
+    if not text:
+        return ""
+    s = str(text)
+    s = _THAI_LAO_HINDI_RE.sub("", s)
+    s = re.sub(r"សាវ៉ាត(?:់)?ឌី(?:ខាប់|ខា)?", "សួស្ដី", s)
+    s = re.sub(r"ខុបឃុន(?:ខាប់|ខា)?", "អរគុណ", s)
+    s = re.sub(r"ណា(?:ក់)?ខាប់", "បាទ", s)
+    s = re.sub(r"ណា(?:ក់)?ខា", "ចាស", s)
+    s = re.sub(r"(?:^|(?<=[\s,។!?]))ខាប់(?=$|[\s,។!?])", "បាទ", s)
+    s = re.sub(r"(?<=[\s,])ខា(?=$|[\s។!?])", "", s)
+    s = re.sub(r"[ \t]{2,}", " ", s)
+    s = re.sub(r"\s+([។!?,\.])", r"\1", s)
+    s = re.sub(r"\n{3,}", "\n\n", s)
+    return s.strip()
+
+
+def _rewrite_to_pure_khmer_fast(text: str, api_keys: List[str]) -> Optional[str]:
+    """Fast lite rewrite if Gemini accidentally outputs Thai/Lao mixed words despite prompt rules."""
+    if not text or not api_keys:
+        return None
+    rewrite_prompt = (
+        "បកប្រែ និងកែសម្រួលអត្ថបទខាងក្រោមនេះឱ្យទៅជា ភាសាខ្មែរស្តង់ដារកម្ពុជាសុទ្ធ ១០០% (km-KH)៖\n"
+        "- លុបចោល ឬបកប្រែរាល់ពាក្យថៃ ឡាវ ហិណ្ឌី ឬពាក្យបន្ទរថៃ (ครับ, ค่ะ, นะ, ខាប់, ខា, ណាខា, សាវ៉ាត់ឌី) "
+        "មកជាភាសាខ្មែរធម្មជាតិសុទ្ធ (បាទ/ចាស, សួស្ដី, អរគុណ)។\n"
+        "- រក្សាអត្ថន័យដើមទាំងស្រុង កុំបន្ថែមអធិប្បាយ និងហាមប្រើអក្សរថៃដាច់ខាត។\n\n"
+        f"អត្ថបទ៖\n{text[:1800]}"
+    )
+    for k in api_keys[:2]:
+        try:
+            r = requests.post(
+                f"{GEMINI_API_BASE_V1BETA}/models/gemini-3.1-flash-lite:generateContent?key={k}",
+                headers={"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": k},
+                json={
+                    "contents": [{"role": "user", "parts": [{"text": rewrite_prompt}]}],
+                    "generationConfig": {"temperature": 0.1, "maxOutputTokens": 1024},
+                },
+                timeout=(3.0, 4.5),
+            )
+            if r.status_code == 200:
+                parts = (((r.json() or {}).get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+                out = " ".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
+                out = re.sub(r"\[\[(?:HEARD|REPLY)\]\]", "", out).strip()
+                if out:
+                    return enforce_pure_khmer(out)
+        except Exception:
+            continue
+    return None
 
 
 def get_configured_live_model() -> str:
@@ -120,27 +193,33 @@ def create_live_ephemeral_token(
             "error": "មិនទាន់បានកំណត់ GEMINI_API_KEY ឬ GEMINI_API_KEYS នៅក្នុង Vercel Environment Variables ទេ។",
         }
 
-    # If Frontend reported a key failure (WS 1008 / 1011 / quota / 429), put matching key into cooldown first
+    # Classify failed_key strictly: NEVER burn API keys on 1007 (invalid arg), 1008 (model not found), or transient network drops
+    quota_or_auth_report = False
     if failed_key:
         fk_clean = str(failed_key).strip()
-        matched_key = None
-        for k in all_keys:
-            if k == fk_clean or _gkm._key_hash(k) == fk_clean:
-                matched_key = k
-                break
-        if matched_key:
-            low_reason = (fail_reason or "").lower()
-            err_code = 403 if any(w in low_reason for w in ("403", "invalid", "permission")) else 429
-            _gkm.report_key_error(matched_key, status_code=err_code, error_text=fail_reason or "live_ws_quota")
+        low_reason = (fail_reason or "").lower()
+        is_quota_err = any(w in low_reason for w in ("429", "quota", "resource_exhausted", "rate_limit", "rate limit", "exceeded"))
+        is_auth_err = any(w in low_reason for w in ("403", "401", "invalid", "api_key_invalid", "permission"))
+        is_model_or_arg_err = any(w in low_reason for w in ("1007", "1008", "not found", "unsupported", "invalid_argument", "bidigeneratecontent"))
+        if (is_quota_err or is_auth_err) and not is_model_or_arg_err:
+            quota_or_auth_report = True
+            matched_key = None
+            for k in all_keys:
+                if k == fk_clean or _gkm._key_hash(k) == fk_clean:
+                    matched_key = k
+                    break
+            if matched_key:
+                err_code = 403 if is_auth_err else 429
+                _gkm.report_key_error(matched_key, status_code=err_code, error_text=fail_reason or "live_ws_quota")
 
     healthy_keys = [k for k in all_keys if not _gkm.is_key_in_cooldown(k)]
-    if failed_key and not healthy_keys:
+    if quota_or_auth_report and not healthy_keys:
         return 429, {
             "ok": False,
             "exhausted": True,
             "healthyCount": 0,
             "totalKeys": len(all_keys),
-            "error": "គ្រប់ Gemini API Keys ទាំងអស់បានអស់កូតាបណ្ដោះអាសន្នហើយ! សូមរង់ចាំ ១–២ នាទី រួចចុច «🔄 ភ្ជាប់ឡើងវិញ»។",
+            "error": "គ្រប់ Gemini API Keys ទាំងអស់បានអស់កូតាបណ្ដោះអាសន្នហើយ! សូមប្ដូរទៅរបៀប «ស្ដាប់ខ្មែរច្បាស់ (HD)» ឬរង់ចាំ ១–២ នាទី។",
         }
 
     ordered_keys = _gkm.filter_healthy_keys(all_keys, advance_rotation=True)
@@ -238,13 +317,13 @@ def create_live_ephemeral_token(
 
     # 3. Direct v1beta BidiGenerateContent fallback using healthiest remaining key
     rem_healthy_list = [k for k in all_keys if not _gkm.is_key_in_cooldown(k)]
-    if failed_key and not rem_healthy_list:
+    if quota_or_auth_report and not rem_healthy_list:
         return 429, {
             "ok": False,
             "exhausted": True,
             "healthyCount": 0,
             "totalKeys": len(all_keys),
-            "error": "គ្រប់ Gemini API Keys ទាំងអស់បានអស់កូតាបណ្ដោះអាសន្នហើយ! សូមរង់ចាំ ១–២ នាទី រួចចុច «🔄 ភ្ជាប់ឡើងវិញ»។",
+            "error": "គ្រប់ Gemini API Keys ទាំងអស់បានអស់កូតាបណ្ដោះអាសន្នហើយ! សូមប្ដូរទៅរបៀប «ស្ដាប់ខ្មែរច្បាស់ (HD)» ឬរង់ចាំ ១–២ នាទី។",
         }
 
     healthy_fallback_key = _gkm.filter_healthy_keys(all_keys, advance_rotation=True)[0]
@@ -292,8 +371,12 @@ _HD_ROLE_GUIDES: Dict[str, str] = {
 
 def _normalize_audio_mime_for_gemini(raw_mime: str) -> str:
     m = (raw_mime or "audio/webm").split(";")[0].strip().lower()
-    if m in ("audio/webm", "audio/mp4", "audio/m4a", "audio/mpeg", "audio/mp3", "audio/ogg", "audio/wav", "audio/x-wav", "audio/aac", "audio/flac"):
-        return "audio/mp4" if m == "audio/m4a" else ("audio/wav" if m == "audio/x-wav" else m)
+    if m in ("audio/webm", "audio/mp4", "audio/m4a", "audio/x-m4a", "audio/mpeg", "audio/mp3", "audio/ogg", "audio/wav", "audio/x-wav", "audio/wave", "audio/aac", "audio/flac", "audio/3gpp"):
+        if m in ("audio/m4a", "audio/x-m4a"):
+            return "audio/mp4"
+        if m in ("audio/x-wav", "audio/wave"):
+            return "audio/wav"
+        return m
     return "audio/webm"
 
 
@@ -413,6 +496,10 @@ def _build_hd_khmer_turn_prompt(
         )
 
     return (
+        "ច្បាប់ភាសាដាច់ខាត (ZERO-THAI PURE CAMBODIAN KHMER POLICY):\n"
+        "- ត្រូវស្ដាប់ និងឆ្លើយតបជា ភាសាខ្មែរស្តង់ដារកម្ពុជាសុទ្ធ ១០០% (Pure Cambodian Khmer, km-KH) តែប៉ុណ្ណោះ។\n"
+        "- ហាមដាច់ខាត ០%៖ ហាមប្រើពាក្យថៃ, អក្សរថៃ, ពាក្យបន្ទរថៃ (ដូចជា ครับ, ค่ะ, คะ, นะ, นะครับ, นะคะ, ขอบคุณ, สวัสดี, เข้าใจ, โอเค, ខាប់, ខា, ណាខា, ណាខាប់, សាវ៉ាត់ឌី), ភាសាឡាវ, ឬហិណ្ឌី លាយឡំជាមួយភាសាខ្មែរដាច់ខាត!\n"
+        "- ទោះបី Google Search រកឃើញប្រភពជាភាសាថៃ ឬអង់គ្លេស ក៏ត្រូវបកប្រែខ្លឹមសារទាំងស្រុងមកជា ភាសាខ្មែរសុទ្ធត្រឹមត្រូវតាមវចនានុក្រមខ្មែរ មុនឆ្លើយ។ ប្រើតែពាក្យគួរសមខ្មែរពិត (បាទ, ចាស, សួស្ដី, អរគុណ)។\n\n"
         "អ្នកគឺជាជំនួយការ AI ភាសាខ្មែរដ៏ឆ្លាតវៃកម្រិតខ្ពស់ ដែលស្ដាប់សំឡេងខ្មែរ មើលកាមេរ៉ា និងស្រាវជ្រាវព័ត៌មានពិតពីអ៊ីនធឺណិតបានយ៉ាងច្បាស់។\n"
         f"- តួនាទី៖ {_HD_ROLE_GUIDES[role_key]}\n"
         f"- ភេទសំឡេង៖ {gender_tag}{cam_note}{txt_note}{hist_block}\n\n"
@@ -420,7 +507,7 @@ def _build_hd_khmer_turn_prompt(
         "[[HEARD]]\n"
         "<អត្ថបទភាសាខ្មែរពិតដែលអ្នកប្រើទើបនិយាយ ១០០% ឬពាក្យ UNCLEAR បើស្ដាប់ដាច់ប្រធានបទ>\n"
         "[[REPLY]]\n"
-        "<ចម្លើយភាសាខ្មែរស៊ីជម្រៅ ចំប្រធានបទ ១០០%>\n\n"
+        "<ចម្លើយភាសាខ្មែរសុទ្ធស៊ីជម្រៅ ចំប្រធានបទ ១០០%>\n\n"
         "ច្បាប់ដាច់ខាត (Deep Analytical Grounding)៖\n"
         "1) ជំហានទី ១ ([[HEARD]])៖ ស្ដាប់សំឡេងអ្នកប្រើ (និងអានសារអក្សរបើមាន) ឱ្យច្បាស់ ១០០%។ "
         "ប្រសិនបើសំឡេងស្ងាត់ ឮតែខ្យល់/សំឡេងរំខាន ឬដាច់ក្បាលប្រយោគរហូតមិនដឹងប្រធានបទដើម ត្រូវដាក់ត្រឹមពាក្យ UNCLEAR ហើយហាមស្មានប្រធានបទផ្ដេសផ្ដាសដាច់ខាត!\n"
@@ -431,13 +518,31 @@ def _build_hd_khmer_turn_prompt(
 
 
 def _synthesize_hd_tts_safe(reply_kh: str, voice_gender: str) -> Tuple[str, str, str, str]:
-    """Synthesizes long/multi-sentence Khmer replies via voice_reader_service inside a 10s safety cap."""
+    """Synthesizes long/multi-sentence Pure Khmer replies strictly via Cambodian `km-KH` neural voice inside a 10s safety cap."""
     try:
+        import asyncio
         from concurrent.futures import ThreadPoolExecutor
         import voice_reader_service as _vrs
 
+        pure_txt = enforce_pure_khmer(reply_kh)
+        cleaned = _vrs.clean_text_for_tts(pure_txt)
+        if not cleaned:
+            return "", "", "", "empty_tts_text"
+
+        is_female = (voice_gender or "female").strip().lower() == "female"
+        kh_voice = "km-KH-SreymomNeural" if is_female else "km-KH-PisethNeural"
+        chunks, _trunc = _vrs.split_text_for_voice_chunks(cleaned, max_chars=360, max_chunks=4)
+        if not chunks:
+            chunks = [cleaned[:360]]
+
         def _run():
-            return _vrs.synthesize_voice_chunks(reply_kh, gender=voice_gender, max_chars=360, max_chunks=4)
+            try:
+                mp3_list, eng, diag = asyncio.run(
+                    _vrs._synthesize_chunks_async(chunks, kh_voice, lang_code="km")
+                )
+                return {"ok": bool(mp3_list), "chunks_bytes": mp3_list, "engine": f"{eng}:{kh_voice}", "diag": diag}
+            except Exception:
+                return _vrs.synthesize_voice_chunks(cleaned, gender=voice_gender, max_chars=360, max_chunks=4)
 
         pool = ThreadPoolExecutor(max_workers=1)
         try:
@@ -452,7 +557,7 @@ def _synthesize_hd_tts_safe(reply_kh: str, voice_gender: str) -> Tuple[str, str,
                 return (
                     base64.b64encode(raw_mp3).decode("ascii"),
                     "audio/mpeg",
-                    str(tts_res.get("engine") or ""),
+                    str(tts_res.get("engine") or kh_voice),
                     "",
                 )
         return "", "", "", str(tts_res.get("diag") or tts_res.get("error") or "")[:80]
@@ -625,8 +730,13 @@ def process_live_khmer_turn(req_data: Dict[str, Any]) -> Tuple[int, Dict[str, An
             "error": " | ".join(errors[:4]),
         }
 
-    heard_kh = (parsed_result.get("heard_khmer") or "").strip() or text_prompt
+    heard_kh = enforce_pure_khmer((parsed_result.get("heard_khmer") or "").strip()) or text_prompt
     reply_kh = _clean_hd_spoken_reply(parsed_result.get("reply_khmer") or "")
+    if contains_thai_lao_hindi(reply_kh):
+        rewritten = _rewrite_to_pure_khmer_fast(reply_kh, ordered_keys)
+        reply_kh = rewritten if rewritten else enforce_pure_khmer(reply_kh)
+    else:
+        reply_kh = enforce_pure_khmer(reply_kh)
     if not heard_kh and not text_prompt:
         reply_kh = HD_UNCLEAR_REPLY_KH
     elif not reply_kh:
@@ -1165,6 +1275,19 @@ def get_gemini_live_html() -> str:
     .alert-box.visible {{
       display: block;
     }}
+    .alert-fallback-btn {{
+      display: inline-block;
+      margin-top: 8px;
+      padding: 8px 14px;
+      border-radius: 999px;
+      border: 1px solid rgba(52, 211, 153, 0.7);
+      background: linear-gradient(135deg, rgba(16, 185, 129, 0.35), rgba(14, 165, 233, 0.35));
+      color: #ecfdf5;
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }}
 
     /* Live Mic Meter & Compact Subtitles Card */
     .mic-meter-wrap {{
@@ -1600,7 +1723,7 @@ def get_gemini_live_html() -> str:
     </div>
 
     <div class="telemetry-bar">
-      <div class="model-badge" id="model-badge">🎯 v3.0 HD+Cam</div>
+      <div class="model-badge" id="model-badge">🎯 v3.5 Pure-KH</div>
       <button type="button" id="depth-pill" class="mode-pill active" style="padding:3px 9px;font-size:10.5px;" title="ប្ដូរកម្រិតវិភាគ">🧠 ស៊ីជម្រៅ</button>
       <div class="timer-badge" id="session-timer-badge">⏱ 00:00:00</div>
       <div class="latency-badge" id="latency-badge">⚡ Turn: --- ms</div>
@@ -1628,7 +1751,7 @@ def get_gemini_live_html() -> str:
     </div>
 
     <div class="status-area">
-      <div class="status-title" id="status-text">ស្ដាប់ខ្មែរច្បាស់ 100% (v3.0 HD+Cam)</div>
+      <div class="status-title" id="status-text">ស្ដាប់ខ្មែរច្បាស់ 100% (v3.5 Pure-KH)</div>
       <div class="status-sub" id="status-sub">ចុច «🎙️ ចុចនិយាយ» ដើម្បីសួរ ឬ «📷 កាមេរ៉ា» ដើម្បីបង្ហាញរូបភាពឱ្យ AI វិភាគ</div>
       <div class="mic-meter-wrap" title="កម្រិតសំឡេងមីក្រូហ្វូនផ្ទាល់">
         <div class="mic-level-fill" id="mic-level-fill"></div>
@@ -1834,7 +1957,12 @@ def get_gemini_live_html() -> str:
             }}).join('\\n');
         }}
 
-        return SYSTEM_INSTRUCTION + groundingCore + emotionalCore + rolePrompt + contextBlock;
+        const zeroThaiRule =
+          '[ច្បាប់ភាសាដាច់ខាត — ZERO-THAI PURE CAMBODIAN KHMER POLICY]:\\n' +
+          '- ត្រូវស្ដាប់ និងឆ្លើយតបជា ភាសាខ្មែរស្តង់ដារកម្ពុជាសុទ្ធ ១០០% (Pure Cambodian Khmer, km-KH) តែប៉ុណ្ណោះ។\\n' +
+          '- ហាមដាច់ខាត ០%៖ ហាមប្រើពាក្យថៃ, អក្សរថៃ, ពាក្យបន្ទរថៃ (ដូចជា ครับ, ค่ะ, คะ, นะ, นะครับ, นะคะ, ขอบคุณ, สวัสดี, ខាប់, ខា, ណាខា, ណាខាប់, សាវ៉ាត់ឌី), ភាសាឡាវ, ឬហិណ្ឌី លាយឡំជាមួយភាសាខ្មែរដាច់ខាត! ប្រើតែពាក្យគួរសមខ្មែរពិត (បាទ, ចាស, សួស្ដី, អរគុណ)។\\n\\n';
+
+        return zeroThaiRule + SYSTEM_INSTRUCTION + groundingCore + emotionalCore + rolePrompt + contextBlock;
       }}
 
       // Tuned Audio, Anti-Echo & Camera Stream Constants
@@ -1941,6 +2069,12 @@ def get_gemini_live_html() -> str:
       let hdLastSpeechTs = 0;
       let hdRecordStartTs = 0;
       let hdTurnSeq = 0;
+      let hdWavProcessor = null;
+      let hdWavSource = null;
+      let hdWavBuffers = [];
+      let hdUsingWavFallback = false;
+      let wsTriedModelsThisCycle = 0;
+      let autoFallbackHdTimer = null;
       const hdTurns = [];
       let hdAudioPlayer = null;
       let ws = null;
@@ -2256,12 +2390,66 @@ def get_gemini_live_html() -> str:
         if (mode) document.body.classList.add(mode);
       }}
 
-      function showAlert(msg) {{
+      function clearAutoFallbackHdTimer() {{
+        if (autoFallbackHdTimer) {{
+          clearTimeout(autoFallbackHdTimer);
+          autoFallbackHdTimer = null;
+        }}
+      }}
+
+      function stripThaiLaoHindiJs(txt) {{
+        return String(txt || '')
+          .replace(/[\\u0E00-\\u0E7F\\u0E80-\\u0EFF\\u0900-\\u097F]+/g, '')
+          .replace(/សាវ៉ាត(?:់)?ឌី(?:ខាប់|ខា)?/g, 'សួស្ដី')
+          .replace(/ខុបឃុន(?:ខាប់|ខា)?/g, 'អរគុណ')
+          .replace(/ណា(?:ក់)?ខាប់/g, 'បាទ')
+          .replace(/ណា(?:ក់)?ខា/g, 'ចាស')
+          .replace(/[ \\t]{{2,}}/g, ' ')
+          .trim();
+      }}
+
+      function showAlert(msg, withFallbackBtn) {{
         alertBoxEl.textContent = msg;
+        if (withFallbackBtn) {{
+          const btnWrap = document.createElement('div');
+          const fbBtn = document.createElement('button');
+          fbBtn.type = 'button';
+          fbBtn.id = 'btn-fallback-hd-now';
+          fbBtn.className = 'alert-fallback-btn';
+          fbBtn.textContent = '🎯 ប្ដូរទៅរបៀប «ស្ដាប់ខ្មែរច្បាស់ (HD)» ភ្លាម';
+          fbBtn.addEventListener('click', function() {{
+            clearAutoFallbackHdTimer();
+            switchEngineMode('hd', true);
+          }});
+          btnWrap.appendChild(fbBtn);
+          alertBoxEl.appendChild(btnWrap);
+        }}
         alertBoxEl.classList.add('visible');
       }}
 
+      function triggerWsAutoFallbackToHd(reasonMsg) {{
+        clearReconnectTimer();
+        clearHandshakeTimer();
+        clearSoftRefreshTimer();
+        abortStandbyWs();
+        stopHealthWatchdog();
+        clearAutoFallbackHdTimer();
+        setSoftReconnectBadge(false);
+        setConnectionDot('disconnected');
+        setReconnectVisible(true);
+        const msg = (reasonMsg || 'Live WebSocket មិនអាចតភ្ជាប់បានទេ') + ' — កំពុងប្ដូរទៅរបៀប «🎯 ស្ដាប់ខ្មែរច្បាស់ (HD)» ក្នុង 1.5s...';
+        setStatus('ប្ដូរទៅរបៀប «ស្ដាប់ខ្មែរច្បាស់ (HD)»', msg);
+        showAlert('⚠️ ' + msg, true);
+        autoFallbackHdTimer = setTimeout(function() {{
+          autoFallbackHdTimer = null;
+          if (!isEnded && callEngineMode === 'ws') {{
+            switchEngineMode('hd', true);
+          }}
+        }}, 1500);
+      }}
+
       function hideAlert() {{
+        clearAutoFallbackHdTimer();
         alertBoxEl.classList.remove('visible');
       }}
 
@@ -2274,12 +2462,27 @@ def get_gemini_live_html() -> str:
       }}
 
       function resumeAudioContexts() {{
-        if (playbackCtx && playbackCtx.state === 'suspended') {{
-          playbackCtx.resume().catch(function() {{}});
-        }}
-        if (captureCtx && captureCtx.state === 'suspended') {{
-          captureCtx.resume().catch(function() {{}});
-        }}
+        try {{
+          if (playbackCtx && playbackCtx.state === 'suspended') {{
+            playbackCtx.resume().catch(function() {{}});
+          }}
+          if (captureCtx && captureCtx.state === 'suspended') {{
+            captureCtx.resume().catch(function() {{}});
+          }}
+          if (hdMonitorCtx && hdMonitorCtx.state === 'suspended') {{
+            hdMonitorCtx.resume().catch(function() {{}});
+          }}
+        }} catch (e) {{}}
+      }}
+
+      function unlockMobileAudioGestureSync() {{
+        resumeAudioContexts();
+        try {{
+          if (!hdAudioPlayer) {{
+            hdAudioPlayer = new Audio();
+            hdAudioPlayer.setAttribute('playsinline', 'true');
+          }}
+        }} catch (e) {{}}
       }}
 
       function applyPlaybackGain(targetVal) {{
@@ -2850,7 +3053,12 @@ def get_gemini_live_html() -> str:
           if (captureCtx.state === 'suspended') {{
             await captureCtx.resume().catch(function() {{}});
           }}
-          return true;
+          const curTracks = micStream.getAudioTracks();
+          if (curTracks && curTracks.length > 0 && curTracks[0].readyState === 'live' && curTracks[0].enabled) {{
+            return true;
+          }}
+          try {{ curTracks.forEach(function(t) {{ t.stop(); }}); }} catch (e) {{}}
+          micStream = null;
         }}
         try {{
           micStream = await navigator.mediaDevices.getUserMedia({{
@@ -2862,11 +3070,24 @@ def get_gemini_live_html() -> str:
               sampleRate: {{ ideal: 16000 }}
             }}
           }});
+          const aTracks = micStream.getAudioTracks();
+          if (!aTracks || aTracks.length === 0 || aTracks[0].readyState !== 'live' || !aTracks[0].enabled) {{
+            throw new Error('MicTrackNotLive');
+          }}
+          if (aTracks[0].muted) {{
+            await new Promise(function(r) {{ setTimeout(r, 250); }});
+            if (aTracks[0].muted) {{
+              try {{ aTracks.forEach(function(t) {{ t.stop(); }}); }} catch (e) {{}}
+              micStream = null;
+              showAlert('⚠️ មីក្រូហ្វូនត្រូវបានបិទដោយប្រព័ន្ធ! សូមបើកសិទ្ធិ Microphone ក្នុង Telegram App Settings > Permissions ឬប្ដូរទៅរបៀប 🎯 ស្ដាប់ខ្មែរច្បាស់ (HD)។', true);
+              return false;
+            }}
+          }}
           hideAlert();
         }} catch (err) {{
           setConnectionDot('disconnected');
-          setStatus('មិនទាន់អនុញ្ញាតមីក្រូហ្វូន', 'សូមអនុញ្ញាតសិទ្ធិមីក្រូហ្វូន (Microphone Permission) ដើម្បីសន្ទនាផ្ទាល់។');
-          showAlert('⚠️ សូមអនុញ្ញាតសិទ្ធិប្រើប្រាស់មីក្រូហ្វូន (Allow Microphone Permission) នៅក្នុង Telegram ឬ Browser រួចចុច «ភ្ជាប់ឡើងវិញ»!');
+          setStatus('មិនទាន់អនុញ្ញាតមីក្រូហ្វូន', 'សូមបើកសិទ្ធិមីក្រូហ្វូនក្នុង Telegram App Settings ដើម្បីនិយាយ។');
+          showAlert('⚠️ មីក្រូហ្វូនមិនទាន់មានសិទ្ធិ៖ សូមចូល Telegram Settings > Permissions / Privacy > Microphone > Allow រួចចុច «🔄 ភ្ជាប់ឡើងវិញ»!', true);
           setReconnectVisible(true);
           return false;
         }}
@@ -3210,7 +3431,7 @@ def get_gemini_live_html() -> str:
       }}
 
       function updateSubtitleDisplay(role, txt) {{
-        const clean = String(txt || '').replace(/[ \t]+/g, ' ').trim();
+        const clean = stripThaiLaoHindiJs(String(txt || '').replace(/[ \t]+/g, ' ').trim());
         if (!clean) return;
         if (role === 'user' && subUserEl) {{
           subUserEl.textContent = '🎤 អ្នកសួរ៖ ' + clean;
@@ -3313,11 +3534,13 @@ def get_gemini_live_html() -> str:
 
             if (msg.setupComplete) {{
               clearHandshakeTimer();
+              clearAutoFallbackHdTimer();
               isSetupComplete = true;
               activeWsConnectedAtTs = performance.now();
               isSoftReconnecting = false;
               pendingSoftReconnect = false;
               reconnectAttempts = 0;
+              wsTriedModelsThisCycle = 0;
               consecutiveModelErrors = 0;
               tokenRefreshedOnce = false;
               setSoftReconnectBadge(false);
@@ -3593,29 +3816,30 @@ def get_gemini_live_html() -> str:
           pushLiveDiag('Short-lived ' + code + ' (' + Math.round(durationMs) + 'ms) -> cleared resumptionHandle');
         }}
 
-        // Fast 1007 setup-field step-down BEFORE counting against 8 attempts
-        if (!wasReady && code === 1007) {{
+        // 1) Close 1007 (Invalid Argument — unsupported field): strip optional fields on SAME API key & SAME model
+        const isInvalidArg = (code === 1007 || /invalid.?argument|unsupported.*tool|unknown name/i.test(reason));
+        if (!wasReady && isInvalidArg) {{
           if (setupSchemaFlags.googleSearch) {{
             setupSchemaFlags.googleSearch = false;
-            pushLiveDiag('1007 -> retry without tools.googleSearch');
+            pushLiveDiag('1007 -> retry same key without tools.googleSearch');
             reconnectTimer = setTimeout(function() {{ connectLiveSession({{ soft: true }}); }}, 180);
             return;
           }}
           if (setupSchemaFlags.vadConfig) {{
             setupSchemaFlags.vadConfig = false;
-            pushLiveDiag('1007 -> retry without realtimeInputConfig');
+            pushLiveDiag('1007 -> retry same key without realtimeInputConfig');
             reconnectTimer = setTimeout(function() {{ connectLiveSession({{ soft: true }}); }}, 180);
             return;
           }}
           if (setupSchemaFlags.transcriptions) {{
             setupSchemaFlags.transcriptions = false;
-            pushLiveDiag('1007 -> retry without audioTranscription');
+            pushLiveDiag('1007 -> retry same key without audioTranscription');
             reconnectTimer = setTimeout(function() {{ connectLiveSession({{ soft: true }}); }}, 180);
             return;
           }}
           if (setupSchemaFlags.temperature) {{
             setupSchemaFlags.temperature = false;
-            pushLiveDiag('1007 -> retry without generationConfig.temperature');
+            pushLiveDiag('1007 -> retry same key without generationConfig.temperature');
             reconnectTimer = setTimeout(function() {{ connectLiveSession({{ soft: true }}); }}, 180);
             return;
           }}
@@ -3640,41 +3864,74 @@ def get_gemini_live_html() -> str:
           }}
         }}
 
-        const isModelOrQuotaErr = (
-          code === 1008 ||
-          code === 1011 ||
-          code === 4008 ||
-          /404|429|quota|resource_exhausted|rate.?limit|not.?found|unsupported|api.?key|permission/i.test(reason)
+        // 2) Classify Close Code: ONLY true Quota / 429 / Auth errors rotate API keys!
+        const isQuotaOrAuthErr = (
+          /429|resource_exhausted|quota|rate.?limit|exceeded|api.?key|permission|403|401/i.test(reason)
         );
-        if (isModelOrQuotaErr) {{
+        const isModelNotFoundErr = (
+          !isQuotaOrAuthErr && (
+            code === 1008 ||
+            isInvalidArg ||
+            /not.?found|not supported for bidi|unsupported|404/i.test(reason)
+          )
+        );
+
+        // 1008 / Model Not Found -> switch immediately to next Live model on SAME API key (NEVER burn key!)
+        if (isModelNotFoundErr && modelsList.length > 1) {{
+          wsTriedModelsThisCycle++;
+          if (wsTriedModelsThisCycle >= modelsList.length) {{
+            triggerWsAutoFallbackToHd('ម៉ូដែល Live WebSocket ទាំងអស់មិនគាំទ្របណ្ដោះអាសន្ន');
+            return;
+          }}
+          modelIdx = (modelIdx + 1) % modelsList.length;
+          consecutiveModelErrors = 0;
+          compressionMode = 'target';
+          enableSessionResumption = true;
+          setupSchemaFlags = {{ temperature: true, transcriptions: true, vadConfig: true, googleSearch: true }};
+          sessionResumptionHandle = null;
+          updateModelBadge(modelsList[modelIdx]);
+          pushLiveDiag('1008/ModelErr -> switched immediately to ' + modelsList[modelIdx] + ' (same key)');
+          setConnectionDot('connecting');
+          setSoftReconnectBadge(true);
+          reconnectTimer = setTimeout(function() {{
+            reconnectTimer = null;
+            connectLiveSession({{ refreshToken: false, failedKeyHash: '', soft: true }});
+          }}, 220);
+          return;
+        }}
+
+        if (isQuotaOrAuthErr) {{
           consecutiveModelErrors++;
         }}
 
         if (reconnectAttempts >= 8) {{
-          setConnectionDot('disconnected');
-          setReconnectVisible(true);
-          setSoftReconnectBadge(false);
-          setStatus('បានផ្តាច់ការភ្ជាប់', 'ចុចប៊ូតុង «🔄 ភ្ជាប់ឡើងវិញ» ឬ «ភ្ជាប់ថ្មី» ដើម្បីបន្តសន្ទនា');
+          triggerWsAutoFallbackToHd('មិនអាចភ្ជាប់ ⚡ Live ផ្ទាល់បានទេ');
           return;
         }}
 
         reconnectAttempts++;
         const delayMs = RECONNECT_BACKOFF_MS[Math.min(reconnectAttempts - 1, RECONNECT_BACKOFF_MS.length - 1)];
 
-        // Smart Escalation:
-        // - Attempt 1 (500ms): try with resumptionHandle (if not cleared) & current key
-        // - Attempt 2 (1000ms): wipe resumptionHandle=null + report old key & pull fresh healthy key from /api/live-token
-        // - Attempt 3+ (1.5s->2s->3s->5s): fresh healthy key + fallback Live model if 2 consecutive model/quota errors
+        // Only pass `failedKeyHash` to mark key cooldown on genuine Quota / 429 / Auth failures!
         let shouldRefreshToken = false;
         let failedKeyToReport = '';
-        if (reconnectAttempts >= 2) {{
+        if (isQuotaOrAuthErr) {{
           sessionResumptionHandle = null;
           shouldRefreshToken = true;
           if (tokenInfo && tokenInfo.keyHash) {{
             failedKeyToReport = tokenInfo.keyHash;
           }}
+        }} else if (reconnectAttempts >= 2) {{
+          // On transient network drop (1006 / 4008), fetch a fresh healthy session token WITHOUT blacklisting key
+          sessionResumptionHandle = null;
+          shouldRefreshToken = true;
         }}
         if (reconnectAttempts >= 3 && consecutiveModelErrors >= 2 && modelsList.length > 1) {{
+          wsTriedModelsThisCycle++;
+          if (wsTriedModelsThisCycle >= modelsList.length) {{
+            triggerWsAutoFallbackToHd('អស់កូតា Live WebSocket បណ្ដោះអាសន្ន');
+            return;
+          }}
           modelIdx = (modelIdx + 1) % modelsList.length;
           consecutiveModelErrors = 0;
           compressionMode = 'target';
@@ -3740,15 +3997,7 @@ def get_gemini_live_html() -> str:
           setSoftReconnectBadge(false);
           if (err && err.exhausted) {{
             allKeysExhausted = true;
-            clearReconnectTimer();
-            clearHandshakeTimer();
-            clearSoftRefreshTimer();
-            abortStandbyWs();
-            stopHealthWatchdog();
-            setConnectionDot('disconnected');
-            setReconnectVisible(true);
-            setStatus('អស់កូតា API Key បណ្ដោះអាសន្ន', 'សូមរង់ចាំ ១–២ នាទី រួចចុច «🔄 ភ្ជាប់ឡើងវិញ»');
-            showAlert('⚠️ ' + err.message);
+            triggerWsAutoFallbackToHd(err.message);
             return;
           }}
           if (reconnectAttempts > 0 && reconnectAttempts < 8) {{
@@ -3844,7 +4093,8 @@ def get_gemini_live_html() -> str:
       }}
 
       function manualReconnect() {{
-        resumeAudioContexts();
+        unlockMobileAudioGestureSync();
+        clearAutoFallbackHdTimer();
         clearReconnectTimer();
         clearHandshakeTimer();
         clearSoftRefreshTimer();
@@ -3858,6 +4108,7 @@ def get_gemini_live_html() -> str:
         isSoftReconnecting = false;
         swapOnPlaybackEnd = false;
         modelIdx = 0;
+        wsTriedModelsThisCycle = 0;
         consecutiveModelErrors = 0;
         compressionMode = 'target';
         enableSessionResumption = true;
@@ -4295,6 +4546,17 @@ def get_gemini_live_html() -> str:
           clearInterval(hdMonitorInterval);
           hdMonitorInterval = null;
         }}
+        if (hdWavProcessor) {{
+          try {{ hdWavProcessor.disconnect(); }} catch (e) {{}}
+          hdWavProcessor.onaudioprocess = null;
+          hdWavProcessor = null;
+        }}
+        if (hdWavSource) {{
+          try {{ hdWavSource.disconnect(); }} catch (e) {{}}
+          hdWavSource = null;
+        }}
+        hdWavBuffers = [];
+        hdUsingWavFallback = false;
         try {{
           if (hdMediaStream) {{
             hdMediaStream.getTracks().forEach(function(t) {{ try {{ t.stop(); }} catch (e) {{}} }});
@@ -4308,9 +4570,46 @@ def get_gemini_live_html() -> str:
         }} catch (e) {{}}
         hdMonitorCtx = null;
         if (micLevelFillEl) micLevelFillEl.style.width = '0%';
+        if (micSilentHintEl) micSilentHintEl.classList.remove('visible');
+      }}
+
+      function encodePcmChunksToWavBlob(floatChunks, sampleRate) {{
+        let totalLen = 0;
+        for (let i = 0; i < floatChunks.length; i++) totalLen += floatChunks[i].length;
+        const buffer = new ArrayBuffer(44 + totalLen * 2);
+        const view = new DataView(buffer);
+        const writeStr = function(off, str) {{
+          for (let j = 0; j < str.length; j++) view.setUint8(off + j, str.charCodeAt(j));
+        }};
+        writeStr(0, 'RIFF');
+        view.setUint32(4, 36 + totalLen * 2, true);
+        writeStr(8, 'WAVE');
+        writeStr(12, 'fmt ');
+        view.setUint32(16, 16, true);
+        view.setUint16(20, 1, true);
+        view.setUint16(22, 1, true);
+        view.setUint32(24, sampleRate || 16000, true);
+        view.setUint32(28, (sampleRate || 16000) * 2, true);
+        view.setUint16(32, 2, true);
+        view.setUint16(34, 16, true);
+        writeStr(36, 'data');
+        view.setUint32(40, totalLen * 2, true);
+        let offset = 44;
+        for (let c = 0; c < floatChunks.length; c++) {{
+          const ch = floatChunks[c];
+          for (let k = 0; k < ch.length; k++) {{
+            const s = Math.max(-1, Math.min(1, ch[k] || 0));
+            view.setInt16(offset, s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7FFF), true);
+            offset += 2;
+          }}
+        }}
+        return new Blob([buffer], {{ type: 'audio/wav' }});
       }}
 
       function stopHdRecording(submitAudio) {{
+        const wasWav = hdUsingWavFallback;
+        const wavRate = (hdMonitorCtx && hdMonitorCtx.sampleRate) ? hdMonitorCtx.sampleRate : 16000;
+        const wavChunksCopy = wasWav ? hdWavBuffers.slice() : [];
         hdIsRecording = false;
         if (btnHdTalk) {{
           btnHdTalk.classList.remove('recording');
@@ -4326,6 +4625,17 @@ def get_gemini_live_html() -> str:
           hdMediaRecorder = null;
           hdAudioChunks = [];
           cleanupHdRecorderHardware();
+          return;
+        }}
+        if (wasWav) {{
+          cleanupHdRecorderHardware();
+          if (!isCallActive || isEnded || callEngineMode !== 'hd' || wavChunksCopy.length === 0) return;
+          const wavBlob = encodePcmChunksToWavBlob(wavChunksCopy, wavRate);
+          if (wavBlob.size < 1600) {{
+            setStatus('ស្ដាប់ខ្មែរច្បាស់ 100%', 'សំឡេងខ្លីពេក — សូមចុច «🎙️ ចុចនិយាយ» និយាយឱ្យច្បាស់បន្តិច');
+            return;
+          }}
+          submitHdAudioBlob(wavBlob, 'audio/wav');
           return;
         }}
         try {{
@@ -4399,8 +4709,8 @@ def get_gemini_live_html() -> str:
             modelBadgeEl.textContent = '🎯 ' + data.model_used;
           }}
 
-          const heard = String((data && data.heard_khmer) || optionalText || '').trim();
-          const reply = String((data && data.reply_khmer) || '').trim() || 'សូមអភ័យទោស ខ្ញុំស្ដាប់ដាច់ប្រធានបទដើម សូមជួយបញ្ជាក់ប្រធានបទម្ដងទៀតបានទេ?';
+          const heard = stripThaiLaoHindiJs(String((data && data.heard_khmer) || optionalText || '').trim());
+          const reply = stripThaiLaoHindiJs(String((data && data.reply_khmer) || '').trim()) || 'សូមអភ័យទោស ខ្ញុំស្ដាប់ដាច់ប្រធានបទដើម សូមជួយបញ្ជាក់ប្រធានបទម្ដងទៀតបានទេ?';
           if (subUserEl) subUserEl.textContent = '🎤 អ្នកសួរ៖ ' + (heard || '(ស្ដាប់មិនច្បាស់)');
           if (subAiEl) subAiEl.textContent = '🤖 ចម្លើយ៖ ' + reply;
           if (subSourcesEl) {{
@@ -4462,11 +4772,28 @@ def get_gemini_live_html() -> str:
 
       async function startHdRecording() {{
         if (!isCallActive || isEnded || hdIsRecording || hdIsThinking) return;
+        unlockMobileAudioGestureSync();
         unlockHdAudioOnGesture();
         stopHdPlayback(); // 0% Echo: immediately stop any AI audio before mic opens
         hideAlert();
+        if (micSilentHintEl) micSilentHintEl.classList.remove('visible');
+
+        // Pre-warm AudioContext synchronously inside user gesture so mobile WebView never suspends mic monitor/WAV
+        try {{
+          const AudioCtxCls = window.AudioContext || window.webkitAudioContext;
+          if (AudioCtxCls) {{
+            if (hdMonitorCtx) {{ try {{ hdMonitorCtx.close().catch(function() {{}}); }} catch (e) {{}} hdMonitorCtx = null; }}
+            hdMonitorCtx = new AudioCtxCls({{ latencyHint: 'interactive' }});
+            if (hdMonitorCtx.state === 'suspended') {{
+              hdMonitorCtx.resume().catch(function() {{}});
+            }}
+          }}
+        }} catch (e) {{}}
 
         try {{
+          if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {{
+            throw new Error('NoMediaDevices');
+          }}
           hdMediaStream = await navigator.mediaDevices.getUserMedia({{
             audio: {{
               channelCount: 1,
@@ -4475,8 +4802,21 @@ def get_gemini_live_html() -> str:
               autoGainControl: true
             }}
           }});
+          const aTracks = hdMediaStream.getAudioTracks();
+          if (!aTracks || aTracks.length === 0 || aTracks[0].readyState !== 'live' || !aTracks[0].enabled) {{
+            throw new Error('MicTrackNotLive');
+          }}
+          if (aTracks[0].muted) {{
+            await new Promise(function(r) {{ setTimeout(r, 250); }});
+            if (aTracks[0].muted) {{
+              cleanupHdRecorderHardware();
+              showAlert('⚠️ មីក្រូហ្វូនត្រូវបានបិទដោយទូរសព្ទ! សូមបើកសិទ្ធិ Microphone ក្នុង Telegram App Settings > Permissions ឬវាយសំណួរនៅប្រអប់ខាងលើ។');
+              return;
+            }}
+          }}
         }} catch (err) {{
-          showAlert('⚠️ សូមអនុញ្ញាតសិទ្ធិមីក្រូហ្វូន (Allow Microphone Permission) ដើម្បីនិយាយ!');
+          cleanupHdRecorderHardware();
+          showAlert('⚠️ មីក្រូហ្វូនមិនទាន់មានសិទ្ធិ៖ សូមចូល Telegram Settings > Privacy / Permissions > Microphone > Allow រួចចុច «🎙️ ចុចនិយាយ» ម្ដងទៀត!');
           return;
         }}
         if (!isCallActive || isEnded || callEngineMode !== 'hd') {{
@@ -4485,48 +4825,80 @@ def get_gemini_live_html() -> str:
         }}
 
         let chosenMime = '';
-        if (window.MediaRecorder && typeof MediaRecorder.isTypeSupported === 'function') {{
-          const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus'];
-          for (let i = 0; i < candidates.length; i++) {{
-            if (MediaRecorder.isTypeSupported(candidates[i])) {{
-              chosenMime = candidates[i];
-              break;
+        let mediaRecorderOk = false;
+        hdMediaRecorder = null;
+        if (window.MediaRecorder) {{
+          try {{
+            if (typeof MediaRecorder.isTypeSupported === 'function') {{
+              const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus', 'audio/aac'];
+              for (let i = 0; i < candidates.length; i++) {{
+                if (MediaRecorder.isTypeSupported(candidates[i])) {{
+                  chosenMime = candidates[i];
+                  break;
+                }}
+              }}
             }}
+            hdAudioChunks = [];
+            hdMediaRecorder = chosenMime
+              ? new MediaRecorder(hdMediaStream, {{ mimeType: chosenMime }})
+              : new MediaRecorder(hdMediaStream);
+            mediaRecorderOk = true;
+          }} catch (mrErr) {{
+            hdMediaRecorder = null;
+            mediaRecorderOk = false;
           }}
         }}
 
-        hdAudioChunks = [];
-        try {{
-          hdMediaRecorder = chosenMime
-            ? new MediaRecorder(hdMediaStream, {{ mimeType: chosenMime }})
-            : new MediaRecorder(hdMediaStream);
-        }} catch (e) {{
-          hdMediaRecorder = new MediaRecorder(hdMediaStream);
-        }}
-
-        const actualMime = hdMediaRecorder.mimeType || chosenMime || 'audio/webm';
-        hdMediaRecorder.ondataavailable = function(ev) {{
-          if (ev.data && ev.data.size > 0) {{
-            hdAudioChunks.push(ev.data);
+        if (mediaRecorderOk && hdMediaRecorder) {{
+          hdUsingWavFallback = false;
+          const actualMime = hdMediaRecorder.mimeType || chosenMime || 'audio/webm';
+          hdMediaRecorder.ondataavailable = function(ev) {{
+            if (ev.data && ev.data.size > 0) {{
+              hdAudioChunks.push(ev.data);
+            }}
+          }};
+          hdMediaRecorder.onstop = function() {{
+            const blobs = hdAudioChunks.slice();
+            hdAudioChunks = [];
+            cleanupHdRecorderHardware();
+            if (!isCallActive || isEnded || callEngineMode !== 'hd' || blobs.length === 0) return;
+            const fullBlob = new Blob(blobs, {{ type: actualMime }});
+            if (fullBlob.size < 400) {{
+              setStatus('ស្ដាប់ខ្មែរច្បាស់ 100%', 'សំឡេងខ្លីពេក — សូមចុច «🎙️ ចុចនិយាយ» និយាយឱ្យច្បាស់បន្តិច');
+              return;
+            }}
+            submitHdAudioBlob(fullBlob, actualMime);
+          }};
+        }} else if (hdMonitorCtx && typeof hdMonitorCtx.createScriptProcessor === 'function') {{
+          // Universal Mobile WebView WAV Fallback (when MediaRecorder is missing or unsupported)
+          hdUsingWavFallback = true;
+          hdWavBuffers = [];
+          if (hdMonitorCtx.state === 'suspended') {{
+            await hdMonitorCtx.resume().catch(function() {{}});
           }}
-        }};
-        hdMediaRecorder.onstop = function() {{
-          const blobs = hdAudioChunks.slice();
-          hdAudioChunks = [];
+          hdWavSource = hdMonitorCtx.createMediaStreamSource(hdMediaStream);
+          hdWavProcessor = hdMonitorCtx.createScriptProcessor(4096, 1, 1);
+          const silentNode = hdMonitorCtx.createGain();
+          silentNode.gain.value = 0;
+          hdWavProcessor.onaudioprocess = function(ev) {{
+            if (!hdIsRecording || isEnded || !isCallActive) return;
+            const chData = ev.inputBuffer.getChannelData(0);
+            hdWavBuffers.push(new Float32Array(chData));
+          }};
+          hdWavSource.connect(hdWavProcessor);
+          hdWavProcessor.connect(silentNode);
+          silentNode.connect(hdMonitorCtx.destination);
+        }} else {{
           cleanupHdRecorderHardware();
-          if (!isCallActive || isEnded || callEngineMode !== 'hd' || blobs.length === 0) return;
-          const fullBlob = new Blob(blobs, {{ type: actualMime }});
-          if (fullBlob.size < 400) {{
-            setStatus('ស្ដាប់ខ្មែរច្បាស់ 100%', 'សំឡេងខ្លីពេក — សូមចុច «🎙️ ចុចនិយាយ» និយាយឱ្យច្បាស់បន្តិច');
-            return;
-          }}
-          submitHdAudioBlob(fullBlob, actualMime);
-        }};
+          showAlert('⚠️ WebView នេះមិនគាំទ្រការថតសំឡេងផ្ទាល់ទេ សូមប្រើប្រអប់វាយសំណួរខាងលើ។');
+          return;
+        }}
 
         hdIsRecording = true;
         hdDetectedSpeech = false;
         hdRecordStartTs = performance.now();
         hdLastSpeechTs = hdRecordStartTs;
+        let lastHdNonZeroTs = hdRecordStartTs;
         if (btnHdTalk) {{
           btnHdTalk.classList.add('recording');
           btnHdTalk.textContent = '⏹️ ផ្ញើសំណួរ';
@@ -4535,13 +4907,11 @@ def get_gemini_live_html() -> str:
 
         // Live meter + 3.0s post-speech auto-stop watcher (never cuts short pauses or sentence starts!)
         try {{
-          const AudioCtxCls = window.AudioContext || window.webkitAudioContext;
-          if (AudioCtxCls) {{
-            hdMonitorCtx = new AudioCtxCls();
+          if (hdMonitorCtx) {{
             if (hdMonitorCtx.state === 'suspended') {{
               hdMonitorCtx.resume().catch(function() {{}});
             }}
-            const src = hdMonitorCtx.createMediaStreamSource(hdMediaStream);
+            const src = hdWavSource || hdMonitorCtx.createMediaStreamSource(hdMediaStream);
             const analyser = hdMonitorCtx.createAnalyser();
             analyser.fftSize = 512;
             src.connect(analyser);
@@ -4555,6 +4925,12 @@ def get_gemini_live_html() -> str:
               if (micLevelFillEl) micLevelFillEl.style.width = Math.min(100, Math.round(rms * 550)) + '%';
               animateOrbLevel(Math.min(1, rms * 5.0));
               const nowP = performance.now();
+              if (rms > 0.0005) {{
+                lastHdNonZeroTs = nowP;
+                if (micSilentHintEl) micSilentHintEl.classList.remove('visible');
+              }} else if ((nowP - lastHdNonZeroTs) >= 4000) {{
+                if (micSilentHintEl) micSilentHintEl.classList.add('visible');
+              }}
               if (rms >= 0.012) {{
                 hdDetectedSpeech = true;
                 hdLastSpeechTs = nowP;
@@ -4567,7 +4943,9 @@ def get_gemini_live_html() -> str:
           }}
         }} catch (e) {{}}
 
-        hdMediaRecorder.start(250);
+        if (!hdUsingWavFallback && hdMediaRecorder) {{
+          hdMediaRecorder.start(250);
+        }}
       }}
 
       function closeWsQuietly() {{
@@ -4602,6 +4980,7 @@ def get_gemini_live_html() -> str:
       function switchEngineMode(nextMode, forceInit) {{
         const targetMode = (nextMode === 'ws') ? 'ws' : 'hd';
         if (!forceInit && targetMode === callEngineMode && isCallActive && !isEnded) return;
+        clearAutoFallbackHdTimer();
         callEngineMode = targetMode;
         isCallActive = true;
         isEnded = false;
@@ -4611,15 +4990,20 @@ def get_gemini_live_html() -> str:
           setConnectionDot('connected');
           setReconnectVisible(false);
           if (hdQuickTextBar) hdQuickTextBar.style.display = 'flex';
-          if (modelBadgeEl) modelBadgeEl.textContent = '🎯 v3.0 HD+Cam';
+          if (modelBadgeEl) modelBadgeEl.textContent = '🎯 v3.5 Pure-KH';
           if (latencyBadgeEl) latencyBadgeEl.textContent = '⚡ Turn: --- ms';
-          setStatus('ស្ដាប់ខ្មែរច្បាស់ 100% (v3.0 HD+Cam)', 'ចុច «🎙️ ចុចនិយាយ» ដើម្បីសួរ ឬ «📷 កាមេរ៉ា» ដើម្បីបង្ហាញរូបភាពឱ្យ AI វិភាគ', 'state-listening');
+          setStatus('ស្ដាប់ខ្មែរច្បាស់ 100% (v3.5 Pure-KH)', 'ចុច «🎙️ ចុចនិយាយ» ដើម្បីសួរ ឬ «📷 កាមេរ៉ា» ដើម្បីបង្ហាញរូបភាពឱ្យ AI វិភាគ', 'state-listening');
           syncBottomControlsVisibility();
         }} else {{
           stopHdRecording(false);
           stopHdPlayback();
+          allKeysExhausted = false;
+          wsTriedModelsThisCycle = 0;
+          reconnectAttempts = 0;
+          consecutiveModelErrors = 0;
           if (hdQuickTextBar) hdQuickTextBar.style.display = 'none';
-          if (modelBadgeEl) modelBadgeEl.textContent = '🤖 gemini-4-live';
+          const firstWsM = (tokenInfo && tokenInfo.fallbackModels && tokenInfo.fallbackModels[0]) ? tokenInfo.fallbackModels[0] : (DEFAULT_MODEL_CHAIN[0] || 'gemini-2.5-flash-native-audio-preview-12-2025');
+          if (modelBadgeEl) modelBadgeEl.textContent = '🤖 ' + String(firstWsM).replace(/^models\\//, '');
           if (latencyBadgeEl) latencyBadgeEl.textContent = '⚡ TTFA: --- ms';
           syncBottomControlsVisibility();
           connectLiveSession();
@@ -4705,13 +5089,30 @@ def get_gemini_live_html() -> str:
         }});
       }}
       if (btnEngineHd) {{
-        btnEngineHd.addEventListener('click', function() {{ switchEngineMode('hd'); }});
+        btnEngineHd.addEventListener('click', function() {{
+          unlockMobileAudioGestureSync();
+          switchEngineMode('hd');
+        }});
       }}
       if (btnEngineWs) {{
-        btnEngineWs.addEventListener('click', function() {{ switchEngineMode('ws'); }});
+        btnEngineWs.addEventListener('click', function() {{
+          unlockMobileAudioGestureSync();
+          switchEngineMode('ws');
+        }});
+      }}
+      if (chkAutoListen) {{
+        try {{
+          if (localStorage.getItem('gemini_live_auto_listen') === '1') {{
+            chkAutoListen.checked = true;
+          }}
+        }} catch (e) {{}}
+        chkAutoListen.addEventListener('change', function() {{
+          try {{ localStorage.setItem('gemini_live_auto_listen', chkAutoListen.checked ? '1' : '0'); }} catch (e) {{}}
+        }});
       }}
       if (btnHdTalk) {{
         btnHdTalk.addEventListener('click', function() {{
+          unlockMobileAudioGestureSync();
           if (!isCallActive || isEnded) return;
           if (hdIsThinking) return;
           if (hdIsRecording) {{
@@ -4731,6 +5132,7 @@ def get_gemini_live_html() -> str:
       }}
       if (btnReopenCall) {{
         btnReopenCall.addEventListener('click', function() {{
+          unlockMobileAudioGestureSync();
           switchEngineMode(callEngineMode);
         }});
       }}
@@ -4792,7 +5194,8 @@ def get_gemini_live_html() -> str:
         }});
       }}
 
-      // Boot immediately into default Khmer HD Accurate Mode (user can switch to ⚡ Live ផ្ទាល់ in 1 tap)
+      // Clear any stale engine preference so /live ALWAYS boots cleanly into 🎯 ស្ដាប់ខ្មែរច្បាស់ (HD) v3.5 Pure-KH
+      try {{ localStorage.removeItem('gemini_live_engine_mode'); }} catch (e) {{}}
       switchEngineMode('hd', true);
     }})();
   </script>

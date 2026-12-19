@@ -66,10 +66,10 @@ DEFAULT_ESSAY_MODELS: Tuple[str, ...] = (
 )
 
 DEFAULT_LIVE_WS_MODELS: Tuple[str, ...] = (
+    "gemini-2.5-flash-native-audio-preview-12-2025",
+    "gemini-3.1-flash-live-preview",
     "gemini-4-live",
     "gemini-3.8-live",
-    "gemini-3.1-flash-live-preview",
-    "gemini-2.5-flash-native-audio-preview-12-2025",
 )
 
 DEFAULT_SOLVER_FLASH_MODEL: str = "gemini-2.5-flash"

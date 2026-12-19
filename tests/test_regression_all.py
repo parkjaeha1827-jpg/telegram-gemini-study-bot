@@ -1,4 +1,4 @@
-"""
+﻿"""
 tests/test_regression_all.py - Permanent Zero-Regression Verification Suite
 ------------------------------------------------------------------------
 Runs 100% offline in < 5 seconds using Python's standard `unittest` + mocks:
@@ -677,6 +677,102 @@ class TestZeroRegressionAll(unittest.TestCase):
             template_id="t2",
         )
         self.assertTrue(pdf_bytes.startswith(b"%PDF-"))
+
+    def test_09_live_v35_pure_kh_and_error_isolation(self):
+        import live_service
+        import model_config
+        import gemini_key_manager
+
+        # 1) enforce_pure_khmer strips Thai/Lao/Hindi + Khmer-transliterated Thai particles cleanly
+        dirty = "សាវ៉ាត់ឌី สวัสดีครับ ខ្ញុំកំពុងសិក្សាវិទ្យាសាស្ត្រ ណាខា ក៏បានដែរ ค่ะ ខាប"
+        cleaned = live_service.enforce_pure_khmer(dirty)
+        self.assertNotRegex(cleaned, r"[\u0E00-\u0E7F\u0E80-\u0EFF\u0900-\u097F]")
+        self.assertIn("សួស្ដី", cleaned)
+        self.assertIn("កំពុងសិក្សាវិទ្យាសាស្ត្រ", cleaned)
+        self.assertNotIn("ណាខា", cleaned)
+        self.assertIn("ចាស", live_service.enforce_pure_khmer("សួស្ដី ណាខា!"))
+
+        # Ensure real Khmer word containing 'ខា' substring (e.g. ខាង / សាខា) is NOT corrupted
+        self.assertEqual(live_service.enforce_pure_khmer("ខាងលិច និង សាខាទី១"), "ខាងលិច និង សាខាទី១")
+
+        # 2) GET /live serves v3.5 Pure-KH, HD default mode, auto-fallback CTA, WAV fallback, and no-store
+        st_live, hdr_live, body_live = _run_api_request("GET", "/live")
+        self.assertEqual(st_live, 200)
+        self.assertIn("no-store", hdr_live.get("cache-control", ""))
+        html_txt = body_live.decode("utf-8")
+        self.assertIn("v3.5 Pure-KH", html_txt)
+        self.assertIn('id="btn-engine-hd" class="engine-pill active"', html_txt)
+        self.assertIn("switchEngineMode('hd', true)", html_txt)
+        self.assertIn("btn-fallback-hd-now", html_txt)
+        self.assertIn("encodePcmChunksToWavBlob", html_txt)
+
+        # 3) LIVE_WS_MODELS prioritizes reliable Live WS models & 1007/1008 errors NEVER mark keys as quota-exhausted
+        self.assertEqual(model_config.LIVE_WS_MODELS[0], "gemini-2.5-flash-native-audio-preview-12-2025")
+        gemini_key_manager.clear_key_cooldowns(remove_disk_file=False)
+        try:
+            with patch.dict(os.environ, {"GEMINI_API_KEY": "fake_live_k1", "GEMINI_API_KEYS": "fake_live_k1"}, clear=False):
+                with patch("live_service.requests.post", side_effect=RuntimeError("offline")):
+                    code_1008, res_1008 = live_service.create_live_ephemeral_token(
+                        failed_key=gemini_key_manager._key_hash("fake_live_k1"),
+                        fail_reason="WS_1008_model_not_found",
+                    )
+                    self.assertEqual(code_1008, 200)
+                    self.assertTrue(res_1008.get("ok"))
+
+                    code_429, res_429 = live_service.create_live_ephemeral_token(
+                        failed_key=gemini_key_manager._key_hash("fake_live_k1"),
+                        fail_reason="429 RESOURCE_EXHAUSTED quota exceeded",
+                    )
+                    self.assertEqual(code_429, 429)
+                    self.assertTrue(res_429.get("exhausted"))
+        finally:
+            gemini_key_manager.clear_key_cooldowns(remove_disk_file=False)
+
+        # 4) POST /api/live-khmer-turn preserves exact audio/mp4, audio/webm, audio/wav MIME + Pure Khmer + km-KH TTS
+        captured_mimes = []
+        import api.index as _api_index_mod
+        _api_index_mod.__dict__.pop("process_live_khmer_turn", None)  # drop mock cached by test_05 lazy loader
+
+        class _FakeTurnResp:
+            status_code = 200
+            text = ""
+
+            def json(self):
+                return {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": "[[HEARD]]\nសួស្ដីតើថ្ងៃនេះអាកាសធាតុយ៉ាងម៉េចដែរ?\n[[REPLY]]\nសួស្ដីครับ ថ្ងៃនេះអាកាសធាតុល្អប្រសើរណាស់ ណាខា!"
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+
+        def _fake_turn_post(url, json=None, **kw):
+            for p in ((json or {}).get("contents") or [{}])[0].get("parts") or []:
+                if isinstance(p, dict) and "inlineData" in p:
+                    captured_mimes.append(p["inlineData"]["mimeType"])
+            return _FakeTurnResp()
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake_hd_turn_key"}, clear=False):
+            with patch("live_service.requests.post", side_effect=_fake_turn_post):
+                with patch("live_service._synthesize_hd_tts_safe", return_value=("AQID", "audio/mpeg", "edge-tts:km-KH-SreymomNeural", "")) as mock_tts:
+                    for sent_mime in ("audio/mp4;codecs=mp4a.40.2", "audio/webm;codecs=opus", "audio/wav"):
+                        payload = {"audio_base64": "AQID" * 30, "mime_type": sent_mime, "voice": "Aoede"}
+                        st_t, _h_t, b_t = _run_api_request("POST", "/api/live-khmer-turn", body=json.dumps(payload).encode("utf-8"))
+                        self.assertEqual(st_t, 200)
+                        parsed = json.loads(b_t.decode("utf-8"))
+                        self.assertTrue(parsed.get("ok"))
+                        self.assertNotRegex(parsed.get("reply_khmer", ""), r"[\u0E00-\u0E7F]")
+                        self.assertNotIn("ណាខា", parsed.get("reply_khmer", ""))
+                        self.assertEqual(parsed.get("tts_engine"), "edge-tts:km-KH-SreymomNeural", parsed)
+                    self.assertEqual(mock_tts.call_count, 3)
+
+        self.assertEqual(captured_mimes, ["audio/mp4", "audio/webm", "audio/wav"])
 
 
 if __name__ == "__main__":
