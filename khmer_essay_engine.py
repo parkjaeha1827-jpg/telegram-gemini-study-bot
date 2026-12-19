@@ -60,6 +60,7 @@ from science_lesson_engine import (
     _tg_get_file_bytes_fast,
     _tg_send_document_fast,
     _tg_send_status_message,
+    _vision_http_get,
     _vision_http_post,
     call_gemini_vision_json_with_budget,
     clean_khmer_text,
@@ -79,9 +80,12 @@ ESSAY_CALLBACK_PREFIX = "essay_doc:"
 ESSAY_SESSION_TTL_SECONDS = 5 * 60
 ESSAY_DEDUP_TTL_SECONDS = 5 * 60
 
-ESSAY_SSE_TOTAL_BUDGET_SEC = 28.0
-ESSAY_SSE_READ_TIMEOUT_SEC = 25.0
-ESSAY_MAX_OUTPUT_TOKENS = 3500
+ESSAY_SSE_TOTAL_BUDGET_SEC = 36.0
+ESSAY_SSE_READ_TIMEOUT_SEC = 28.0
+ESSAY_SSE_CONNECT_TIMEOUT_SEC = 5.0
+ESSAY_MAX_OUTPUT_TOKENS = 6144
+RESEARCH_TOTAL_TIMEOUT_SEC = 5.0
+RESEARCH_PER_CALL_TIMEOUT_SEC = 3.5
 
 ESSAY_TYPE_LABELS_KH: Dict[str, str] = {
     "explain": "បែបពន្យល់",
@@ -521,35 +525,282 @@ def build_essay_filename(essay_data: Dict[str, Any], ext: str = "docx") -> str:
 # Gemini Vision OCR Extraction + SSE Essay Streaming
 # ---------------------------------------------------------------------------
 
-def _iter_essay_model_key_pairs() -> List[Tuple[str, str]]:
-    """Builds deduplicated `(model, api_key)` rotation order across healthy keys."""
+def _get_healthy_essay_keys() -> List[str]:
     keys: List[str] = []
     try:
         import gemini_key_manager as _gkm
-        healthy = _gkm.get_healthy_keys("free") if hasattr(_gkm, "get_healthy_keys") else []
-        if not healthy and hasattr(_gkm, "get_all_keys"):
-            healthy = _gkm.get_all_keys("free")
-        keys = [str(k).strip() for k in (healthy or []) if str(k).strip()]
+        ordered = _gkm.get_ordered_keys(advance_rotation=True) if hasattr(_gkm, "get_ordered_keys") else []
+        if not ordered and hasattr(_gkm, "get_all_gemini_keys"):
+            ordered = _gkm.get_all_gemini_keys()
+        keys = [str(k).strip() for k in (ordered or []) if str(k).strip()]
     except Exception:
         pass
     if not keys:
         env_k = (os.environ.get("GEMINI_API_KEY") or "").strip()
         if env_k:
             keys = [env_k]
+    return keys
 
-    models = list(PREFERRED_VISION_MODELS)
+
+def _iter_essay_model_key_pairs() -> List[Tuple[str, str]]:
+    """Builds deduplicated `(model, api_key)` rotation order across healthy keys."""
+    keys = _get_healthy_essay_keys()
+    # Prioritize Flash models that support Google Search grounding ahead of lite fallbacks when keys allow
+    ordered_models = [
+        "gemini-3.5-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-flash-lite-latest",
+        "gemini-3.7-flash",
+        "gemini-3-flash-preview",
+        "gemini-flash-latest",
+    ]
+    seen_m = set()
+    models: List[str] = []
+    for m in ordered_models + list(PREFERRED_VISION_MODELS):
+        if m not in seen_m:
+            seen_m.add(m)
+            models.append(m)
     pairs: List[Tuple[str, str]] = []
     for idx_m, m in enumerate(models):
         if not keys:
             break
-        k = keys[idx_m % len(keys)]
-        pairs.append((m, k))
-    # Add second key pass on fast top 2 models for resilience
-    for k in keys[1:3]:
-        for m in models[:2]:
-            if (m, k) not in pairs:
-                pairs.append((m, k))
+        pairs.append((m, keys[idx_m % len(keys)]))
     return pairs
+
+
+# ---------------------------------------------------------------------------
+# Dual-Layer Live Internet Research Engine (Layer 1: Free Web <= 5s)
+# ---------------------------------------------------------------------------
+
+_KH_TO_EN_CONCEPT_HINTS: Dict[str, str] = {
+    "សាមគ្គី": "solidarity unity cooperation",
+    "បច្ចេកវិទ្យា": "educational technology digital learning",
+    "អប់រំ": "education learning students",
+    "ការសិក្សា": "education study learning",
+    "បរិស្ថាន": "environment climate conservation",
+    "ប្រវត្តិសាស្ត្រ": "Cambodia history Angkor independence",
+    "អក្សរសិល្ប៍": "Khmer literature novel",
+    "យុវជន": "youth education society development",
+    "សុខភាព": "health well-being nutrition",
+    "ទ្រព្យ": "wealth economics well-being",
+    "កសិកម្ម": "agriculture farming agronomy",
+    "សេដ្ឋកិច្ច": "economy sustainable development",
+    "ទំនួលខុសត្រូវ": "social responsibility ethics",
+    "សីលធម៌": "morality ethics virtue",
+    "ព្យាយាម": "perseverance determination success",
+    "វិទ្យាសាស្ត្រ": "science innovation technology",
+    "អំណាន": "reading literacy books",
+}
+
+
+def _extract_research_queries(topic_text: str, extra_en_kw: str = "") -> Tuple[str, str]:
+    """Builds concise `(km_query, en_query)` search strings from any Khmer/English essay topic."""
+    raw = _ZW_RE.sub("", topic_text or "").strip()
+    # Extract quoted thesis if present (`«...»` or `“...”` or `"..."`)
+    quoted_parts = re.findall(r'[«“"]([^»”"]+)[»”"]', raw)
+    core = " ".join(quoted_parts).strip() if quoted_parts else raw
+    for prefix in (
+        "មានទស្សនៈមួយបានលើកឡើងថា",
+        "មានទស្សនៈមួយលើកឡើងថា",
+        "មានមតិខ្លះថា",
+        "តែមតិខ្លះទៀតថា",
+        "ចូរពន្យល់",
+        "ចូរពិភាក្សា",
+        "ចូរប្រៀបធៀប",
+        "ដោយលើកយកឧទាហរណ៍",
+        "ក្នុងសង្គម ប្រវត្តិសាស្ត្រ និងអក្សរសិល្ប៍មកបញ្ជាក់",
+        "មកបញ្ជាក់",
+        "ប្រធាន",
+    ):
+        core = core.replace(prefix, " ")
+    km_clean = re.sub(r'[៖។?!,.;«»“”"\'()]+', " ", core)
+    km_clean = re.sub(r"\s+", " ", km_clean).strip()
+    if not km_clean:
+        km_clean = re.sub(r"\s+", " ", raw).strip()
+
+    en_tokens: List[str] = []
+    if extra_en_kw:
+        en_tokens.append(extra_en_kw.strip())
+    ascii_words = re.findall(r"[A-Za-z][A-Za-z0-9\-]{2,}", raw)
+    if ascii_words:
+        en_tokens.append(" ".join(ascii_words[:6]))
+    for kh_kw, en_val in _KH_TO_EN_CONCEPT_HINTS.items():
+        if kh_kw in raw:
+            en_tokens.append(en_val)
+            if len(en_tokens) >= 2:
+                break
+    en_query = re.sub(r"\s+", " ", " ".join(en_tokens)).strip()
+    return km_clean[:100], en_query[:100]
+
+
+def _search_khmer_wikipedia(query: str) -> Tuple[List[str], List[str]]:
+    if not query or not _KHMER_TEXT_RE.search(query):
+        return [], []
+    headers = {"User-Agent": "KhmerStudyBot/1.0 (+https://github.com/parkjaeha1827-jpg)"}
+    try:
+        r = _vision_http_get(
+            "https://km.wikipedia.org/w/api.php",
+            params={
+                "action": "query",
+                "generator": "search",
+                "gsrsearch": query,
+                "gsrlimit": "3",
+                "prop": "extracts",
+                "exintro": "1",
+                "explaintext": "1",
+                "exsentences": "4",
+                "format": "json",
+            },
+            headers=headers,
+            timeout=RESEARCH_PER_CALL_TIMEOUT_SEC,
+        )
+        if r.status_code != 200:
+            return [], []
+        pages = ((r.json() or {}).get("query") or {}).get("pages") or {}
+        facts: List[str] = []
+        sources: List[str] = []
+        for p in pages.values():
+            title = str(p.get("title") or "").strip()
+            ext = re.sub(r"\s+", " ", str(p.get("extract") or "")).strip()
+            if title and ext:
+                facts.append(f"[km.wikipedia - {title}] {ext[:380]}")
+                sources.append(f"Wikipedia KH: {title}")
+        return facts[:3], sources[:3]
+    except Exception:
+        return [], []
+
+
+def _search_english_wikipedia(query: str) -> Tuple[List[str], List[str]]:
+    if not query:
+        return [], []
+    headers = {"User-Agent": "KhmerStudyBot/1.0 (+https://github.com/parkjaeha1827-jpg)"}
+    try:
+        r = _vision_http_get(
+            "https://en.wikipedia.org/w/api.php",
+            params={
+                "action": "query",
+                "generator": "search",
+                "gsrsearch": query,
+                "gsrlimit": "2",
+                "prop": "extracts",
+                "exintro": "1",
+                "explaintext": "1",
+                "exsentences": "3",
+                "format": "json",
+            },
+            headers=headers,
+            timeout=RESEARCH_PER_CALL_TIMEOUT_SEC,
+        )
+        if r.status_code != 200:
+            return [], []
+        pages = ((r.json() or {}).get("query") or {}).get("pages") or {}
+        facts: List[str] = []
+        sources: List[str] = []
+        for p in pages.values():
+            title = str(p.get("title") or "").strip()
+            ext = re.sub(r"\s+", " ", str(p.get("extract") or "")).strip()
+            if title and ext:
+                facts.append(f"[en.wikipedia - {title}] {ext[:340]}")
+                sources.append(f"Wikipedia EN: {title}")
+        return facts[:2], sources[:2]
+    except Exception:
+        return [], []
+
+
+def _search_duckduckgo(query: str) -> Tuple[List[str], List[str]]:
+    if not query:
+        return [], []
+    from urllib.parse import quote_plus
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; KhmerStudyBot/1.0)"}
+    facts: List[str] = []
+    sources: List[str] = []
+    # 1) DuckDuckGo Instant Answer JSON
+    try:
+        r = _vision_http_get(
+            f"https://api.duckduckgo.com/?q={quote_plus(query)}&format=json&no_html=1&skip_disambig=1",
+            headers=headers,
+            timeout=RESEARCH_PER_CALL_TIMEOUT_SEC,
+        )
+        if r.status_code == 200:
+            j = r.json() or {}
+            abs_txt = re.sub(r"\s+", " ", str(j.get("AbstractText") or "")).strip()
+            heading = str(j.get("Heading") or "").strip()
+            if abs_txt:
+                facts.append(f"[DuckDuckGo - {heading or query[:30]}] {abs_txt[:340]}")
+                sources.append(f"DuckDuckGo: {heading or query[:30]}")
+            for rt in (j.get("RelatedTopics") or [])[:2]:
+                if isinstance(rt, dict) and rt.get("Text"):
+                    facts.append(f"[DuckDuckGo] {str(rt['Text'])[:240]}")
+    except Exception:
+        pass
+
+    # 2) Lightweight HTML fallback from DuckDuckGo Lite if Instant Answer empty
+    if not facts:
+        try:
+            r2 = _vision_http_get(
+                f"https://lite.duckduckgo.com/lite/?q={quote_plus(query)}",
+                headers=headers,
+                timeout=RESEARCH_PER_CALL_TIMEOUT_SEC,
+            )
+            if r2.status_code == 200 and r2.text:
+                snippets = re.findall(r'class=["\']result-snippet["\'][^>]*>(.*?)</td>', r2.text, flags=re.DOTALL | re.IGNORECASE)
+                for sn in snippets[:2]:
+                    clean_sn = re.sub(r"<[^>]+>", " ", sn)
+                    clean_sn = re.sub(r"\s+", " ", _html.unescape(clean_sn)).strip()
+                    if len(clean_sn) >= 25:
+                        facts.append(f"[Web Snippet] {clean_sn[:280]}")
+                if facts:
+                    sources.append("DuckDuckGo Search")
+        except Exception:
+            pass
+    return facts[:2], sources[:2]
+
+
+def research_essay_topic(topic: str, extra_en_kw: str = "") -> Dict[str, Any]:
+    """
+    Dual-Layer Layer-1 Free Web Research (`km.wikipedia`, `en.wikipedia`, `DuckDuckGo`)
+    executed concurrently inside `RESEARCH_TOTAL_TIMEOUT_SEC` (5.0s). Never raises on blocked/slow sources.
+    Returns `{ "facts_text": str, "sources_used": List[str], "elapsed": float }`.
+    """
+    t0 = time.perf_counter()
+    km_query, en_query = _extract_research_queries(topic, extra_en_kw=extra_en_kw)
+    all_facts: List[str] = []
+    sources_used: List[str] = []
+
+    pool = ThreadPoolExecutor(max_workers=3)
+    try:
+        f_km = pool.submit(_search_khmer_wikipedia, km_query)
+        f_en = pool.submit(_search_english_wikipedia, en_query)
+        f_ddg = pool.submit(_search_duckduckgo, en_query or km_query)
+
+        futs = [f for f in (f_km, f_en, f_ddg) if f is not None]
+        futures_wait(futs, timeout=RESEARCH_TOTAL_TIMEOUT_SEC)
+
+        for fut in (f_km, f_en, f_ddg):
+            if fut is not None and fut.done():
+                try:
+                    flist, slist = fut.result()
+                    for item in flist:
+                        if item not in all_facts:
+                            all_facts.append(item)
+                    for src in slist:
+                        if src not in sources_used:
+                            sources_used.append(src)
+                except Exception:
+                    pass
+    finally:
+        pool.shutdown(wait=False)
+
+    joined = "\n".join(all_facts).strip()
+    if len(joined) > 2200:
+        joined = joined[:2190].rsplit(" ", 1)[0].strip()
+    return {
+        "facts_text": joined,
+        "sources_used": sources_used[:6],
+        "elapsed": round(time.perf_counter() - t0, 3),
+    }
 
 
 def _extract_json_object_robust(raw_text: str) -> Optional[Dict[str, Any]]:
@@ -574,10 +825,15 @@ def _extract_json_object_robust(raw_text: str) -> Optional[Dict[str, Any]]:
 
 
 def _clean_prose_paragraph(text: str) -> str:
-    """Strips Markdown syntax (`**`, `#`, bullets) while protecting Khmer spacing & orthography."""
+    """
+    Strips Markdown syntax (`**`, `#`, bullets), inline web citations (`[1]`), and raw URLs
+    while protecting Khmer spacing & orthography so `.docx`/`.pdf` render pure literary prose.
+    """
     t = clean_khmer_text(text)
     if not t:
         return ""
+    t = re.sub(r"https?://\S+", "", t)
+    t = re.sub(r"\[\d+(?:\s*,\s*\d+)*\]", "", t)
     t = re.sub(r"(?m)^#{1,6}\s+", "", t)
     t = re.sub(r"(?m)^\s*[-*•]\s+", "", t)
     t = t.replace("*", "").replace("#", "")
@@ -585,13 +841,92 @@ def _clean_prose_paragraph(text: str) -> str:
     return clean_khmer_text(t)
 
 
+def parse_essay_delimiter_response(
+    raw_text: str,
+    topic_text: str,
+    grade_label: str,
+    essay_type: str,
+) -> Optional[Dict[str, Any]]:
+    """
+    Error-proof parser for Gemini essay output (supports `[[TOPIC_BOX]]` / `[[ESSAY_TYPE]]` /
+    `[[PARAGRAPH]]` delimiter format, JSON fallback, or raw double-newline prose fallback).
+    Guaranteed never to fail on `InvalidJSON` when Google Search grounding returns freeform text.
+    """
+    txt = (raw_text or "").strip()
+    if not txt:
+        return None
+
+    # JSON fallback in case model replied in JSON
+    json_obj = _extract_json_object_robust(txt)
+    if json_obj and isinstance(json_obj.get("paragraphs"), list) and len(json_obj["paragraphs"]) >= 3:
+        paras = [_clean_prose_paragraph(p) for p in json_obj["paragraphs"]]
+        paras = [p for p in paras if len(p) >= 12]
+        if len(paras) >= 3:
+            return {
+                "id": f"ai_{int(time.time())}",
+                "source": "gemini_sse",
+                "title_short": clean_khmer_text(json_obj.get("title_short") or topic_text[:45]),
+                "grade_label": clean_khmer_text(json_obj.get("grade_label") or grade_label),
+                "essay_type": str(json_obj.get("essay_type") or essay_type),
+                "topic_box_text": _clean_prose_paragraph(json_obj.get("topic_box_text") or f"ប្រធាន ៖ {topic_text}"),
+                "paragraphs": paras,
+            }
+
+    # Primary Structured Delimiter Format: [[TOPIC_BOX]], [[TITLE_SHORT]], [[ESSAY_TYPE]], [[PARAGRAPH]]
+    topic_box = f"ប្រធាន ៖ {topic_text}"
+    title_short = topic_text[:48]
+    detected_type = essay_type
+
+    m_box = re.search(r"\[\[TOPIC_BOX\]\]\s*(.*?)(?=\[\[(?:TITLE_SHORT|ESSAY_TYPE|PARAGRAPH)\]\]|$)", txt, flags=re.DOTALL | re.IGNORECASE)
+    if m_box and m_box.group(1).strip():
+        topic_box = _clean_prose_paragraph(m_box.group(1))
+
+    m_title = re.search(r"\[\[TITLE_SHORT\]\]\s*(.*?)(?=\[\[(?:TOPIC_BOX|ESSAY_TYPE|PARAGRAPH)\]\]|$)", txt, flags=re.DOTALL | re.IGNORECASE)
+    if m_title and m_title.group(1).strip():
+        title_short = _clean_prose_paragraph(m_title.group(1))[:52]
+
+    m_type = re.search(r"\[\[ESSAY_TYPE\]\]\s*(.*?)(?=\[\[(?:TOPIC_BOX|TITLE_SHORT|PARAGRAPH)\]\]|$)", txt, flags=re.DOTALL | re.IGNORECASE)
+    if m_type and m_type.group(1).strip():
+        t_raw = m_type.group(1).strip().lower()
+        if "ពិភាក្សា" in t_raw or "discuss" in t_raw:
+            detected_type = "discuss"
+        elif "ប្រៀបធៀប" in t_raw or "compare" in t_raw:
+            detected_type = "compare"
+        elif "ពន្យល់" in t_raw or "explain" in t_raw:
+            detected_type = "explain"
+
+    raw_paras = re.findall(r"\[\[PARAGRAPH\]\]\s*(.*?)(?=\[\[PARAGRAPH\]\]|$)", txt, flags=re.DOTALL | re.IGNORECASE)
+    if not raw_paras:
+        # Clean fallback: strip bracket tags if partial, split on blank lines
+        stripped = re.sub(r"\[\[(?:TOPIC_BOX|TITLE_SHORT|ESSAY_TYPE|PARAGRAPH)\]\]", "", txt, flags=re.IGNORECASE)
+        blocks = [b.strip() for b in re.split(r"\n\s*\n+", stripped) if b.strip()]
+        # Filter out national header or closing ornament lines if echoed by model
+        skip_markers = ("ព្រះរាជាណាចក្រកម្ពុជា", "ជាតិ សាសនា", "សេចក្តីអធិប្បាយ", "❖")
+        raw_paras = [b for b in blocks if not any(mk in b for mk in skip_markers) and not b.startswith("ប្រធាន")]
+
+    cleaned_paras = [_clean_prose_paragraph(p) for p in raw_paras]
+    cleaned_paras = [p for p in cleaned_paras if len(p) >= 15]
+    if len(cleaned_paras) < 3:
+        return None
+
+    return {
+        "id": f"ai_{int(time.time())}",
+        "source": "gemini_sse_researched",
+        "title_short": title_short or topic_text[:45],
+        "grade_label": clean_khmer_text(grade_label),
+        "essay_type": detected_type,
+        "topic_box_text": topic_box,
+        "paragraphs": cleaned_paras,
+    }
+
+
 def _extract_topic_from_image(
     image_bytes: bytes,
     hint_text: str = "",
 ) -> Tuple[Optional[Dict[str, Any]], str, str]:
     """
-    Fast Vision call (`max_side=900px`) to transcribe the exact Khmer essay prompt from a photo
-    BEFORE checking `ESSAY_BANK` or generating a full essay.
+    Fast Vision call (`max_side=900px`, `<= 8s` timeout) to transcribe the exact Khmer essay
+    prompt + search keywords from a photo prior to live internet research & fresh writing.
     """
     opt_bytes, _w, _h = _optimize_image_for_vision(image_bytes, max_side=900, quality=84)
     prompt = (
@@ -602,15 +937,16 @@ def _extract_topic_from_image(
         '  "topic_full": "អក្សរប្រធានពេញលេញដូចក្នុងរូបភាព",\n'
         '  "title_short": "ចំណងជើងខ្លីនៃប្រធាន (៣-៨ ពាក្យ)",\n'
         '  "essay_type": "explain ឬ discuss ឬ compare",\n'
-        '  "grade_label": "ថ្នាក់ទី ១០ ១១ និងថ្នាក់ទី១២ ឬ ថ្នាក់ទី ១០ / ១១ / ១២"\n'
+        '  "grade_label": "ថ្នាក់ទី ១០ ១១ និងថ្នាក់ទី១២ ឬ ថ្នាក់ទី ១០ / ១១ / ១២",\n'
+        '  "english_keywords": "2-5 concise English keywords for Wikipedia research"\n'
         "}"
     )
     return call_gemini_vision_json_with_budget(
         opt_bytes,
         prompt=prompt,
         mime_type="image/jpeg",
-        total_budget_sec=18.0,
-        per_attempt_timeout=12.0,
+        total_budget_sec=8.0,
+        per_attempt_timeout=7.5,
     )
 
 
@@ -618,198 +954,279 @@ def _build_essay_generation_prompt(
     topic_text: str,
     grade_label: str,
     essay_type: str,
+    research_facts: str = "",
 ) -> str:
     type_kh = ESSAY_TYPE_LABELS_KH.get(essay_type, "បែបពន្យល់")
     if essay_type == "discuss":
         struct_rules = (
             "គម្រោងតែងសេចក្ដីបែបពិភាក្សា (MoEYS ថ្នាក់ទី១០–១២)៖\n"
-            "១) សេចក្ដីផ្ដើម៖ លំនាំបញ្ហា + ចំណូលបញ្ហា + ចំណោទបញ្ហា (“តើទស្សនៈខាងលើត្រឹមត្រូវដែរឬទេ? / យ៉ាងណា?”)\n"
-            "២) តួសេចក្ដី៖ ពន្យល់ពាក្យគន្លឹះ & អត្ថន័យប្រធាន -> មតិស្រប (ពន្យល់ + ឧទាហរណ៍ពីសង្គម ប្រវត្តិសាស្ត្រ អក្សរសិល្ប៍ខ្មែរ) "
-            "-> មតិផ្ទុយ / ព្រំដែនទស្សនៈ (លើកហេតុផល និងឧទាហរណ៍ជាក់ស្ដែង) -> សំយោគមតិ (ថ្លឹងថ្លែងរកការពិត)\n"
-            "៣) សេចក្ដីបញ្ចប់៖ វាយតម្លៃតម្លៃប្រធាន + មតិផ្ទាល់ខ្លួន និងការប្ដេជ្ញាចិត្តរបស់យុវជន/សិស្ស"
+            "១) សេចក្ដីផ្ដើម (២ កថាខណ្ឌ)៖ លំនាំបញ្ហា + ចំណូលបញ្ហា ➔ កថាខណ្ឌទី២ ជាចំណោទបញ្ហា (“តើទស្សនៈខាងលើត្រឹមត្រូវដែរឬទេ? / យ៉ាងណា?”)\n"
+            "២) តួសេចក្ដី (៧–១០ កថាខណ្ឌ)៖ ពន្យល់ពាក្យគន្លឹះ & អត្ថន័យប្រធាន ➔ មតិស្រប (ពន្យល់ + ឧទាហរណ៍ពីសង្គម ប្រវត្តិសាស្ត្រ អក្សរសិល្ប៍ខ្មែរ) "
+            "➔ មតិផ្ទុយ / ព្រំដែនទស្សនៈ (លើកហេតុផល និងឧទាហរណ៍ជាក់ស្ដែង) ➔ សំយោគមតិ (ថ្លឹងថ្លែងរកការពិត) ➔ សរុបសេចក្ដី\n"
+            "៣) សេចក្ដីបញ្ចប់ (២ កថាខណ្ឌ)៖ វាយតម្លៃប្រធាន ➔ មតិផ្ទាល់ខ្លួនពេញលេញ (“ដូចនេះក្នុងនាមយើងជា...”)"
         )
     elif essay_type == "compare":
         struct_rules = (
             "គម្រោងតែងសេចក្ដីបែបប្រៀបធៀប (MoEYS ថ្នាក់ទី១០–១២)៖\n"
-            "១) សេចក្ដីផ្ដើម៖ លំនាំបញ្ហា + ចំណូលបញ្ហាបង្ហាញតួអង្គ ឬទស្សនៈទាំងពីរ + ចំណោទបញ្ហាប្រៀបធៀប\n"
-            "២) តួសេចក្ដី៖ ពន្យល់គំនិតគោល -> ចំណុចដូចគ្នា (មានឧទាហរណ៍ពីអក្សរសិល្ប៍/ប្រវត្តិសាស្ត្រ) "
-            "-> ចំណុចខុសគ្នា (វិភាគស៊ីជម្រៅតាមតួអង្គ ឬស្ថានភាព) -> សរុបការប្រៀបធៀប\n"
-            "៣) សេចក្ដីបញ្ចប់៖ វាយតម្លៃតម្លៃប្រៀបធៀប + មតិរួមសម្រាប់សិស្សានុសិស្ស"
+            "១) សេចក្ដីផ្ដើម (២ កថាខណ្ឌ)៖ លំនាំបញ្ហា + ចំណូលបញ្ហាបង្ហាញតួអង្គ ឬទស្សនៈទាំងពីរ ➔ កថាខណ្ឌទី២ ជាចំណោទបញ្ហាប្រៀបធៀប\n"
+            "២) តួសេចក្ដី (៧–១០ កថាខណ្ឌ)៖ ពន្យល់គំនិតគោល ➔ ចំណុចដូចគ្នា (មានឧទាហរណ៍ពីអក្សរសិល្ប៍/ប្រវត្តិសាស្ត្រ) "
+            "➔ ចំណុចខុសគ្នា (វិភាគស៊ីជម្រៅ) ➔ សំយោគ & សរុបការប្រៀបធៀប\n"
+            "៣) សេចក្ដីបញ្ចប់ (២ កថាខណ្ឌ)៖ វាយតម្លៃប្រធាន ➔ មតិរួមផ្ទាល់ខ្លួន (“ដូចនេះក្នុងនាមយើងជា...”)"
         )
     else:
         struct_rules = (
             "គម្រោងតែងសេចក្ដីបែបពន្យល់ (MoEYS ថ្នាក់ទី១០–១២)៖\n"
-            "១) សេចក្ដីផ្ដើម៖ លំនាំបញ្ហា + ចំណូលបញ្ហា + ចំណោទបញ្ហា (“តើទស្សនៈដែលបានលើកឡើងខាងលើមានអត្ថន័យយ៉ាងណាខ្លះ ?”)\n"
-            "២) តួសេចក្ដី៖ ពន្យល់ពាក្យពិបាក និងន័យរបស់ប្រធាន -> បកស្រាយទឡ្ហីករណ៍សង្គម -> "
-            "ឧទាហរណ៍ជាក់ស្ដែងពីសង្គមបច្ចុប្បន្ន + ប្រវត្តិសាស្ត្រខ្មែរ (សូមប្រាកដពិតកាលបរិច្ឆេទ ហាមប្រឌិត) + "
-            "អក្សរសិល្ប៍ប្រជាប្រិយ និងអក្សរសិល្ប៍ខេមរនិយម/ទំនើប (ដូចជា កុលាបប៉ៃលិន ទុំទាវ ផ្កាស្រពោន ព្រះអាទិត្យថ្មីរះលើផែនដីចាស់ ភូមិតិរច្ឆាន ឬស្នាដៃសមរម្យ) "
-            "-> សរុបសេចក្ដី\n"
-            "៣) សេចក្ដីបញ្ចប់៖ វាយតម្លៃប្រធាន + មតិផ្ទាល់ខ្លួនរបស់សិស្ស"
+            "១) សេចក្ដីផ្ដើម (២ កថាខណ្ឌ)៖ លំនាំបញ្ហា + ចំណូលបញ្ហា ➔ កថាខណ្ឌទី២ ជាចំណោទបញ្ហា (“តើទស្សនៈដែលបានលើកឡើងខាងលើមានអត្ថន័យយ៉ាងណាខ្លះ ?”)\n"
+            "២) តួសេចក្ដី (៧–១០ កថាខណ្ឌ)៖ ពន្យល់ពាក្យគន្លឹះ & ន័យប្រធាន ➔ បកស្រាយគំនិតសំខាន់ស៊ីជម្រៅ ➔ "
+            "ឧទាហរណ៍ជាក់ស្ដែងពីជីវភាពសង្គមបច្ចុប្បន្ន ➔ ឧទាហរណ៍ប្រវត្តិសាស្ត្រខ្មែរ/ពិភពលោក (ប្រើឆ្នាំ និងព្រឹត្តិការណ៍ពិត) ➔ "
+            "ឧទាហរណ៍អក្សរសិល្ប៍ខ្មែរ ២–៣ ស្នាដៃដែលស៊ីចង្វាក់ផ្ទាល់នឹងប្រធាន (ឈ្មោះរឿង, អ្នកនិពន្ធ, តួអង្គត្រឹមត្រូវ) ➔ សរុបសេចក្ដី (“សរុបសេចក្តីមក...”)\n"
+            "៣) សេចក្ដីបញ្ចប់ (២ កថាខណ្ឌ)៖ វាយតម្លៃប្រធាន (“ឆ្លងតាមការបកស្រាយ...”) ➔ មតិផ្ទាល់ខ្លួនពេញលេញ (“ដូចនេះក្នុងនាមយើងជា...”)"
+        )
+
+    facts_section = ""
+    if research_facts:
+        facts_section = (
+            "\n<RESEARCH_FACTS>\n"
+            f"{research_facts[:2200]}\n"
+            "</RESEARCH_FACTS>\n\n"
         )
 
     return (
         f"អ្នកជាសាស្ត្រាចារ្យអក្សរសាស្ត្រខ្មែរកម្រិតមធ្យមសិក្សាទុតិយភូមិ ({grade_label})។\n"
-        f"សូមសរសេរតែងសេចក្ដីភាសាខ្មែរពេញលេញ ({type_kh}) សម្រាប់ប្រធានខាងក្រោម៖\n"
-        f"ប្រធាន៖ «{topic_text}»\n\n"
+        f"សូមសរសេរសំណេរតែងសេចក្ដីភាសាខ្មែរថ្មីសុទ្ធ ក្បោះក្បាយ ស៊ីជម្រៅ ប្រវែង ៣–៥ ទំព័រ A4 ({type_kh}) សម្រាប់ប្រធានបទ៖\n"
+        f"ប្រធាន៖ «{topic_text}»\n"
+        f"{facts_section}"
         f"{struct_rules}\n\n"
-        "ច្បាប់សរសេរដាច់ខាត (Strict Rules):\n"
-        "- សរសេរជាកថាខណ្ឌតែងសេចក្ដីសុទ្ធសាធ ភាសាខ្មែរអក្សរសាស្ត្រត្រឹមត្រូវ ហូរហែជារចនាបទសៀវភៅគម្រូ (ចាប់ពី ៩ ដល់ ១២ កថាខណ្ឌស៊ីជម្រៅ)។\n"
-        "- ហាមប្រើ Markdown (**, ##, *, - ជាបញ្ជីចំណុច) ក្នុងអត្ថបទតែងសេចក្ដីដាច់ខាត។\n"
-        "- រក្សាដកឃ្លាមុខសញ្ញា « ។ » និង « ៖ » ត្រឹមត្រូវតាមក្បួនអក្ខរាវិរុទ្ធខ្មែរ និងហាមប្រឌិតកាលបរិច្ឆេទប្រវត្តិសាស្ត្រ ឬឈ្មោះតួអង្គខុសពីការពិត។\n"
-        "- ឆ្លើយតបជា JSON object តែមួយប៉ុណ្ណោះ តាមទម្រង់ខាងក្រោម៖\n"
-        "{\n"
-        '  "topic_box_text": "ប្រធាន ៖ ... (សរសេរប្រធានពេញលេញជាមួយ “... ” និង ។)",\n'
-        '  "title_short": "ចំណងជើងខ្លីសម្រាប់ឈ្មោះឯកសារ",\n'
-        '  "essay_type": "explain ឬ discuss ឬ compare",\n'
-        '  "grade_label": "' + grade_label + '",\n'
-        '  "paragraphs": [\n'
-        '    "កថាខណ្ឌទី១ (សេចក្ដីផ្ដើម៖ លំនាំបញ្ហា + ចំណូលបញ្ហា)...",\n'
-        '    "កថាខណ្ឌទី២ (ចំណោទបញ្ហា៖ តើ...) ?",\n'
-        '    "កថាខណ្ឌទី៣ (ពន្យល់ពាក្យ និងន័យប្រធាន)...",\n'
-        '    "កថាខណ្ឌទី៤-៩ (បកស្រាយ + ឧទាហរណ៍សង្គម ប្រវត្តិសាស្ត្រ និងអក្សរសិល្ប៍ខ្មែរ / មតិស្រប-ផ្ទុយ-សំយោគ)...",\n'
-        '    "កថាខណ្ឌសរុបសេចក្ដី...",\n'
-        '    "កថាខណ្ឌវាយតម្លៃប្រធាន...",\n'
-        '    "កថាខណ្ឌចុងក្រោយ (ដូចនេះក្នុងនាមយើងជាសិស្សានុសិស្ស...)"\n'
-        '  ]\n'
-        "}"
+        "ច្បាប់សុក្រឹត្យដាច់ខាត (Strict Grounding & Literary Rules):\n"
+        "- ប្រើព័ត៌មានពិតក្នុង `<RESEARCH_FACTS>` និងចំណេះដឹងផ្ទៀងផ្ទាត់ (រួមទាំង Google Search បើបើក) ដើម្បីលើកឧទាហរណ៍សង្គម ឆ្នាំប្រវត្តិសាស្ត្រ និងស្នាដៃអក្សរសិល្ប៍ឱ្យ **ស៊ីចង្វាក់ដោយផ្ទាល់ជាមួយប្រធានបទ**។ ហាមប្រឌិតឈ្មោះអ្នកនិពន្ធ/ឆ្នាំប្រវត្តិសាស្ត្រខុស និងហាមដកស្រង់ឧទាហរណ៍ដែលមិនពាក់ព័ន្ធនឹងប្រធានដាច់ខាត។\n"
+        "- សរសេរជាកថាខណ្ឌតែងសេចក្ដីសុទ្ធសាធ (សរុប ១១ ដល់ ១៤ កថាខណ្ឌ ពេញ ៣–៥ ទំព័រ A4) តាមអក្ខរាវិរុទ្ធវចនានុក្រមសម្ដេចជួនណាត។\n"
+        "- ហាមដាក់ Markdown (**, ##, *, - ជាបញ្ជី), ហាមដាក់លេខយោង [1] [2], និងហាមដាក់តំណ URL https://... ក្នុងអត្ថបទតែងសេចក្ដីដាច់ខាត។\n"
+        "- ប្រើទម្រង់ Delimiter ខាងក្រោមយ៉ាងត្រឹមត្រូវបំផុត (ហាមសរសេរក្បាល `ព្រះរាជាណាចក្រកម្ពុជា` ឬ `❖ ចប់` ព្រោះប្រព័ន្ធដាក់ស្វ័យប្រវត្តិ)៖\n\n"
+        "[[TOPIC_BOX]]\n"
+        "ប្រធាន ៖ <សរសេរប្រធានពេញលេញជាមួយ “...” និង ។>\n"
+        "[[TITLE_SHORT]]\n"
+        "<ចំណងជើងខ្លី ៣–៧ ពាក្យ>\n"
+        "[[ESSAY_TYPE]]\n"
+        f"{type_kh}\n"
+        "[[PARAGRAPH]]\n"
+        "<កថាខណ្ឌទី ១៖ លំនាំបញ្ហា + ចំណូលបញ្ហា>\n"
+        "[[PARAGRAPH]]\n"
+        "<កថាខណ្ឌទី ២៖ ចំណោទបញ្ហា>\n"
+        "[[PARAGRAPH]]\n"
+        "<កថាខណ្ឌបន្តបន្ទាប់... បញ្ចូលគ្រប់ផ្នែកនៃតួសេចក្ដី និងសេចក្ដីបញ្ចប់ ដោយដាក់ [[PARAGRAPH]] នៅមុខគ្រប់កថាខណ្ឌថ្មីទាំងអស់>"
     )
+
+
+def _stream_single_essay_attempt(
+    model_name: str,
+    api_key: str,
+    prompt: str,
+    topic_text: str,
+    grade_label: str,
+    essay_type: str,
+    deadline: float,
+) -> Dict[str, Any]:
+    """
+    Executes one thread-safe Gemini SSE request (`streamGenerateContent?alt=sse`, `(5, 28)` timeout,
+    `maxOutputTokens=6144`). Enables Google Search grounding on supported non-lite Flash models
+    with Auto-Healing HTTP 400 retry (strips `tools`, then `thinkingConfig`, then `responseMimeType`).
+    """
+    short_m = model_name.removeprefix("models/").removeprefix("gemini-")
+    rem = deadline - time.monotonic()
+    if rem <= 2.5:
+        return {"ok": False, "status": None, "trace": f"{short_m}:BudgetExpired", "model": model_name, "essay": None}
+
+    is_lite = "lite" in model_name.lower()
+    safety_settings = [
+        {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
+        {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
+        {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
+        {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
+    ]
+    gen_cfg: Dict[str, Any] = {
+        "temperature": 0.4,
+        "maxOutputTokens": ESSAY_MAX_OUTPUT_TOKENS,
+    }
+    if not is_lite:
+        gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+
+    payload: Dict[str, Any] = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": gen_cfg,
+        "safetySettings": safety_settings,
+    }
+    # Layer 2 Grounding: Google Search on non-lite Flash models (`3.5-flash`, `3.6-flash`, `3.7-flash`, `flash-latest`, `3-flash-preview`)
+    if not is_lite:
+        payload["tools"] = [{"google_search": {}}]
+
+    url = f"{GEMINI_API_BASE_V1BETA}/models/{model_name}:streamGenerateContent?alt=sse&key={api_key}"
+    headers = {
+        "Accept": "text/event-stream",
+        "Content-Type": "application/json; charset=utf-8",
+        "x-goog-api-key": api_key,
+    }
+
+    def _timeouts() -> Tuple[float, float]:
+        r = max(2.5, deadline - time.monotonic())
+        return (min(ESSAY_SSE_CONNECT_TIMEOUT_SEC, r), min(ESSAY_SSE_READ_TIMEOUT_SEC, r))
+
+    resp = None
+    try:
+        resp = _vision_http_post(url, json=payload, headers=headers, timeout=_timeouts(), stream=True)
+
+        # Auto-Healing HTTP 400 Retries (strip `tools`, then `thinkingConfig`, then `responseMimeType` if unsupported)
+        for drop_target, container_key in (("tools", "root"), ("thinkingConfig", "cfg"), ("responseMimeType", "cfg")):
+            if resp.status_code != 400:
+                break
+            err_snip = (getattr(resp, "text", "") or "")[:180].replace("\n", " ")
+            if "api key not valid" in err_snip.lower() or "api_key_invalid" in err_snip.lower():
+                break
+            changed = False
+            if container_key == "root" and drop_target in payload:
+                payload.pop(drop_target, None)
+                changed = True
+            elif container_key == "cfg" and drop_target in payload.get("generationConfig", {}):
+                payload["generationConfig"].pop(drop_target, None)
+                changed = True
+            if not changed:
+                continue
+            print(f"[Essay HTTP 400 Retry -{drop_target}] model={short_m}: {err_snip[:110]}")
+            try:
+                resp.close()
+            except Exception:
+                pass
+            resp = _vision_http_post(url, json=payload, headers=headers, timeout=_timeouts(), stream=True)
+
+        if resp.status_code != 200:
+            code = resp.status_code
+            err_snip = (getattr(resp, "text", "") or "")[:140].replace("\n", " ")
+            print(f"[Essay SSE HTTP {code}] model={short_m}: {err_snip}")
+            try:
+                import gemini_key_manager as _gkm
+                if hasattr(_gkm, "report_key_error"):
+                    _gkm.report_key_error(api_key, status_code=code, error_text=err_snip)
+            except Exception:
+                pass
+            return {"ok": False, "status": code, "trace": f"{short_m}:HTTP{code}", "model": model_name, "essay": None}
+
+        chunks: List[str] = []
+        grounding_titles: List[str] = []
+        if hasattr(resp, "iter_lines"):
+            for raw_line in resp.iter_lines(chunk_size=128, decode_unicode=False):
+                if time.monotonic() > deadline:
+                    break
+                if not raw_line:
+                    continue
+                line = (
+                    raw_line.decode("utf-8", errors="replace").strip()
+                    if isinstance(raw_line, bytes)
+                    else str(raw_line).strip()
+                )
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if not data_str or data_str == "[DONE]":
+                    continue
+                try:
+                    pkt = json.loads(data_str)
+                    for cand in pkt.get("candidates") or []:
+                        gm = cand.get("groundingMetadata") or {}
+                        for gc in gm.get("groundingChunks") or []:
+                            t_web = str(((gc or {}).get("web") or {}).get("title") or "").strip()
+                            if t_web and t_web not in grounding_titles:
+                                grounding_titles.append(t_web)
+                        for part in (cand.get("content") or {}).get("parts") or []:
+                            txt_part = part.get("text")
+                            if txt_part:
+                                chunks.append(str(txt_part))
+                except Exception:
+                    continue
+        else:
+            raw_body = getattr(resp, "text", "") or ""
+            for line in raw_body.splitlines():
+                s_line = line.strip()
+                if s_line.startswith("data:"):
+                    try:
+                        pkt = json.loads(s_line[5:].strip())
+                        for cand in pkt.get("candidates") or []:
+                            for part in (cand.get("content") or {}).get("parts") or []:
+                                if part.get("text"):
+                                    chunks.append(str(part["text"]))
+                    except Exception:
+                        pass
+            if not chunks and raw_body:
+                chunks.append(raw_body)
+
+        parsed = parse_essay_delimiter_response(
+            "".join(chunks),
+            topic_text=topic_text,
+            grade_label=grade_label,
+            essay_type=essay_type,
+        )
+        if parsed and len(parsed.get("paragraphs") or []) >= 3:
+            parsed["grounding_sources"] = grounding_titles[:4]
+            return {"ok": True, "status": 200, "trace": f"{short_m}:OK", "model": model_name, "essay": parsed}
+        return {"ok": False, "status": 200, "trace": f"{short_m}:ParseFail", "model": model_name, "essay": None}
+    except Exception as e:
+        return {"ok": False, "status": None, "trace": f"{short_m}:{type(e).__name__}", "model": model_name, "essay": None}
+    finally:
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
 
 
 def generate_essay_via_gemini_sse(
     topic_text: str,
     grade_label: str,
     essay_type: str,
+    research_facts: str = "",
 ) -> Tuple[Optional[Dict[str, Any]], str, str]:
     """
-    Calls Gemini `streamGenerateContent?alt=sse` (`maxOutputTokens=3500`, `thinkingBudget=0`)
-    across healthy API keys & preferred Flash models within `ESSAY_SSE_TOTAL_BUDGET_SEC`.
-    Returns `(essay_dict, model_used, err_detail)`.
+    Generates a fresh Grade 10-12 Khmer essay via Gemini SSE Streaming (`maxOutputTokens=6144`)
+    grounded in `<RESEARCH_FACTS>` + optional Google Search (`tools: [{"google_search": {}}]`),
+    with HTTP 429 key rotation & HTTP 400 auto-healing. Returns `(essay_dict, model_used, err)`.
     """
     pairs = _iter_essay_model_key_pairs()
-    if not pairs:
+    keys = _get_healthy_essay_keys()
+    if not keys and pairs:
+        keys = list(dict.fromkeys(k for _, k in pairs))
+    if not keys:
         return None, "", "មិនមាន GEMINI_API_KEY សម្រាប់បង្កើតតែងសេចក្ដីទេ"
 
-    prompt = _build_essay_generation_prompt(topic_text, grade_label, essay_type)
-    payload: Dict[str, Any] = {
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": 0.35,
-            "maxOutputTokens": ESSAY_MAX_OUTPUT_TOKENS,
-            "responseMimeType": "application/json",
-            "thinkingConfig": {"thinkingBudget": 0},
-        },
-        "safetySettings": [
-            {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
-            {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
-            {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
-            {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
-        ],
-    }
-
-    deadline = time.time() + ESSAY_SSE_TOTAL_BUDGET_SEC
+    prompt = _build_essay_generation_prompt(
+        topic_text=topic_text,
+        grade_label=grade_label,
+        essay_type=essay_type,
+        research_facts=research_facts,
+    )
+    deadline = time.monotonic() + ESSAY_SSE_TOTAL_BUDGET_SEC
     errors: List[str] = []
 
-    for model_name, api_key in pairs:
-        rem = deadline - time.time()
-        if rem < 2.5:
+    models_order = [m for m, _ in pairs] if pairs else ["gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+    for idx_m, model_name in enumerate(models_order):
+        if time.monotonic() >= deadline - 2.5:
             break
-        url = f"{GEMINI_API_BASE_V1BETA}/models/{model_name}:streamGenerateContent?alt=sse&key={api_key}"
-        try:
-            resp = _vision_http_post(
-                url,
-                json=payload,
-                headers={"Accept": "text/event-stream", "Content-Type": "application/json"},
-                timeout=(5.0, min(ESSAY_SSE_READ_TIMEOUT_SEC, rem)),
-                stream=True,
+        max_key_tries = min(2, len(keys))
+        for k_off in range(max_key_tries):
+            if time.monotonic() >= deadline - 2.5:
+                break
+            api_key = pairs[idx_m][1] if (k_off == 0 and idx_m < len(pairs)) else keys[(idx_m + k_off) % len(keys)]
+            res = _stream_single_essay_attempt(
+                model_name=model_name,
+                api_key=api_key,
+                prompt=prompt,
+                topic_text=topic_text,
+                grade_label=grade_label,
+                essay_type=essay_type,
+                deadline=deadline,
             )
-        except Exception as e:
-            errors.append(f"{model_name}:{type(e).__name__}")
-            continue
-
-        if resp.status_code != 200:
-            code = resp.status_code
-            errors.append(f"{model_name}:HTTP{code}")
-            try:
-                import gemini_key_manager as _gkm
-                if code == 429 and hasattr(_gkm, "report_quota_error"):
-                    _gkm.report_quota_error(api_key, model_name)
-                elif code in (500, 502, 503, 504) and hasattr(_gkm, "report_server_error"):
-                    _gkm.report_server_error(api_key)
-            except Exception:
-                pass
-            try:
-                resp.close()
-            except Exception:
-                pass
-            continue
-
-        chunks: List[str] = []
-        try:
-            if hasattr(resp, "iter_lines"):
-                for raw_line in resp.iter_lines(decode_unicode=True):
-                    if time.time() > deadline:
-                        break
-                    if not raw_line:
-                        continue
-                    line = raw_line.strip()
-                    if not line.startswith("data:"):
-                        continue
-                    data_str = line[5:].strip()
-                    if data_str == "[DONE]":
-                        break
-                    try:
-                        pkt = json.loads(data_str)
-                        for cand in pkt.get("candidates") or []:
-                            for part in (cand.get("content") or {}).get("parts") or []:
-                                txt_part = part.get("text")
-                                if txt_part:
-                                    chunks.append(str(txt_part))
-                    except Exception:
-                        continue
-            else:
-                # Test double support when resp.json() / resp.text is mocked without iter_lines
-                raw_body = getattr(resp, "text", "") or ""
-                for line in raw_body.splitlines():
-                    s_line = line.strip()
-                    if s_line.startswith("data:"):
-                        try:
-                            pkt = json.loads(s_line[5:].strip())
-                            for cand in pkt.get("candidates") or []:
-                                for part in (cand.get("content") or {}).get("parts") or []:
-                                    if part.get("text"):
-                                        chunks.append(str(part["text"]))
-                        except Exception:
-                            pass
-                if not chunks and raw_body:
-                    chunks.append(raw_body)
-        finally:
-            try:
-                resp.close()
-            except Exception:
-                pass
-
-        full_text = "".join(chunks).strip()
-        parsed = _extract_json_object_robust(full_text)
-        if parsed and isinstance(parsed.get("paragraphs"), list) and len(parsed["paragraphs"]) >= 3:
-            cleaned_paras = [_clean_prose_paragraph(p) for p in parsed["paragraphs"]]
-            cleaned_paras = [p for p in cleaned_paras if p]
-            if len(cleaned_paras) >= 3:
-                return (
-                    {
-                        "id": f"ai_{int(time.time())}",
-                        "source": "gemini_sse",
-                        "title_short": clean_khmer_text(parsed.get("title_short") or topic_text[:45]),
-                        "grade_label": clean_khmer_text(parsed.get("grade_label") or grade_label),
-                        "essay_type": str(parsed.get("essay_type") or essay_type),
-                        "topic_box_text": _clean_prose_paragraph(
-                            parsed.get("topic_box_text") or f"ប្រធាន ៖ {topic_text}"
-                        ),
-                        "paragraphs": cleaned_paras,
-                    },
-                    model_name,
-                    "",
-                )
-        errors.append(f"{model_name}:InvalidJSON")
+            if res.get("ok") and res.get("essay"):
+                return res["essay"], str(res["model"]), ""
+            errors.append(str(res.get("trace") or model_name))
+            if res.get("status") not in (429, 400):
+                break
 
     return None, "", " | ".join(errors[:5]) or "Gemini SSE generation failed"
 
@@ -1166,6 +1583,7 @@ def _send_essay_documents(
         cap_docx = f"📝 <b>តែងសេចក្ដីភាសាខ្មែរ ({grade_esc})</b>\n📌 <i>{title_esc}</i> (.docx អាចកែសម្រួលបាន)"
         cap_pdf = f"📄 <b>តែងសេចក្ដីភាសាខ្មែរ ({grade_esc})</b>\n📌 <i>{title_esc}</i> (.pdf សម្រាប់ព្រីន)"
         if source_tag:
+            cap_docx += f"\n<i>{source_tag}</i>"
             cap_pdf += f"\n<i>{source_tag}</i>"
 
         def _up_docx() -> bool:
@@ -1341,8 +1759,9 @@ def dispatch_essay_command(
     with TypingIndicator(chat_id, bot=bot):
         essay_data: Optional[Dict[str, Any]] = None
         source_tag = ""
+        extra_en_kw = ""
 
-        # Step A: If Photo/Exam Sheet is provided, OCR extract the topic first
+        # Step A: If Photo/Exam Sheet is provided, OCR extract the topic first (<= 8s)
         if image_file_id:
             status_msg_id = _tg_send_status_message(
                 bot,
@@ -1366,6 +1785,7 @@ def dispatch_essay_command(
                     essay_type = str(ocr_json["essay_type"])
                 if ocr_json.get("grade_label") and "ថ្នាក់" not in combined_text:
                     grade_label = clean_khmer_text(ocr_json["grade_label"], grade_label)
+                extra_en_kw = str(ocr_json.get("english_keywords") or "").strip()
                 topic_text = f"{extracted_topic} ({topic_text})".strip() if topic_text else extracted_topic
             elif not topic_text:
                 err_txt = f"⚠️ មិនអាចអានប្រធានបទពីរូបភាពបានទេ ({ocr_err})។ សូមថតឱ្យច្បាស់ ឬវាយប្រធានជាអក្សរ។"
@@ -1375,49 +1795,45 @@ def dispatch_essay_command(
                     bot.send_message(chat_id, err_txt, reply_to_message_id=message_id)
                 return True
 
-        # Step B: Check Curated `ESSAY_BANK` BEFORE writing new essay via Gemini
-        bank_hit = match_essay_bank(topic_text)
-        if bank_hit:
-            essay_data = bank_hit
-            source_tag = "📚 ដកស្រង់ចេញពីឃ្លាំងសំណេរគម្រូ (ត្រឹមត្រូវ ១០០%)"
-            if not status_msg_id:
-                status_msg_id = _tg_send_status_message(
-                    bot,
-                    chat_id,
-                    "📚 រកឃើញសំណេរគម្រូក្នុងឃ្លាំង! កំពុងរៀបចំឯកសារ .docx និង .pdf...",
-                    reply_to_message_id=message_id,
-                )
-            else:
-                _tg_edit_status_message(
-                    bot,
-                    chat_id,
-                    status_msg_id,
-                    "📚 រកឃើញសំណេរគម្រូក្នុងឃ្លាំង! កំពុងរៀបចំឯកសារ .docx និង .pdf...",
-                )
+        # Stage [1/4]: Live Internet Research (km.wikipedia + en.wikipedia + DuckDuckGo <= 5s)
+        msg_s1 = "🔎 [1/4] កំពុងស្រាវជ្រាវព័ត៌មានពិតពីអ៊ីនធឺណិត..."
+        if not status_msg_id:
+            status_msg_id = _tg_send_status_message(bot, chat_id, msg_s1, reply_to_message_id=message_id)
         else:
-            # Step C: Generate fresh Grade 10-12 essay via Gemini SSE Streaming
-            wait_msg = "✍️ កំពុងតាក់តែងសំណេរតែងសេចក្ដីតាមក្បួនអក្សរសាស្ត្រខ្មែរ (ថ្នាក់ទី១០–១២)..."
-            if not status_msg_id:
-                status_msg_id = _tg_send_status_message(bot, chat_id, wait_msg, reply_to_message_id=message_id)
-            else:
-                _tg_edit_status_message(bot, chat_id, status_msg_id, wait_msg)
+            _tg_edit_status_message(bot, chat_id, status_msg_id, msg_s1)
 
-            essay_data, used_model, gen_err = generate_essay_via_gemini_sse(
-                topic_text=topic_text,
-                grade_label=grade_label,
-                essay_type=essay_type,
-            )
-            if not essay_data:
-                fail_msg = f"⚠️ ប្រព័ន្ធតាក់តែងសេចក្ដីកំពុងមមាញឹក ({gen_err})។ សូមព្យាយាមម្ដងទៀតបន្តិចទៀត។"
-                if status_msg_id:
-                    _tg_edit_status_message(bot, chat_id, status_msg_id, fail_msg)
-                else:
-                    bot.send_message(chat_id, fail_msg, reply_to_message_id=message_id)
-                return True
-            source_tag = f"✨ បង្កើតថ្មីដោយ AI ({used_model})"
+        research_res = research_essay_topic(topic_text, extra_en_kw=extra_en_kw)
+        research_facts = str(research_res.get("facts_text") or "")
+        combined_sources: List[str] = list(research_res.get("sources_used") or [])
 
-        # Step D: Export Word (.docx) & PDF (.pdf) in parallel
-        _tg_edit_status_message(bot, chat_id, status_msg_id, "📄 កំពុងបង្កើត និងផ្ញើឯកសារ .docx + .pdf...")
+        # Stage [2/4]: Always Generate Fresh Grade 10-12 Essay Grounded in Research + Google Search
+        msg_s2 = "✍️ [2/4] កំពុងសរសេរសំណេរថ្មីសុទ្ធតាមគម្រូថ្នាក់ទី១០–១២..."
+        _tg_edit_status_message(bot, chat_id, status_msg_id, msg_s2)
+
+        essay_data, used_model, gen_err = generate_essay_via_gemini_sse(
+            topic_text=topic_text,
+            grade_label=grade_label,
+            essay_type=essay_type,
+            research_facts=research_facts,
+        )
+        if not essay_data:
+            fail_msg = f"⚠️ ប្រព័ន្ធតាក់តែងសេចក្ដីកំពុងមមាញឹក ({gen_err})។ សូមព្យាយាមម្ដងទៀតបន្តិចទៀត។"
+            _tg_edit_status_message(bot, chat_id, status_msg_id, fail_msg)
+            return True
+
+        for gs in essay_data.get("grounding_sources") or []:
+            if gs not in combined_sources:
+                combined_sources.append(f"Google: {gs}")
+
+        model_esc = _html.escape(str(used_model or ""))
+        if combined_sources:
+            src_summary = ", ".join(combined_sources[:3])
+            source_tag = f"🔎 ស្រាវជ្រាវអ៊ីនធឺណិត៖ {_html.escape(src_summary[:110])} • ✨ {model_esc}"
+        else:
+            source_tag = f"✨ បង្កើតថ្មីសុទ្ធដោយ AI ({model_esc})"
+
+        # Stage [3/4] & [4/4]: Export Word (.docx) & PDF (.pdf) in parallel & upload
+        _tg_edit_status_message(bot, chat_id, status_msg_id, "📄 [3/4] កំពុងបង្កើតឯកសារ Word (.docx) & PDF (.pdf)...")
         ok, up_err = _send_essay_documents(
             bot,
             chat_id=chat_id,
@@ -1426,7 +1842,7 @@ def dispatch_essay_command(
             source_tag=source_tag,
         )
         if not ok:
-            _tg_edit_status_message(bot, chat_id, status_msg_id, f"⚠️ ផ្ញើឯកសារមិនបានសម្រេច៖ {up_err}")
+            _tg_edit_status_message(bot, chat_id, status_msg_id, f"⚠️ [4/4] ផ្ញើឯកសារមិនបានសម្រេច៖ {up_err}")
             return True
 
         # Delete transient status message once both documents arrive cleanly
