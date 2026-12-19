@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "templates": [
     {
       "id": "t1",
@@ -114,7 +114,52 @@
         "27": 1,
         "30": 1
       },
-      "photo_dims": {},
+      "photo_dims": {
+        "6": [
+          185,
+          179
+        ],
+        "8": [
+          351,
+          540
+        ],
+        "10": [
+          173,
+          425
+        ],
+        "13": [
+          416,
+          147
+        ],
+        "16": [
+          438,
+          204
+        ],
+        "19": [
+          252,
+          186
+        ],
+        "21": [
+          321,
+          325
+        ],
+        "23": [
+          355,
+          102
+        ],
+        "25": [
+          170,
+          263
+        ],
+        "27": [
+          960,
+          540
+        ],
+        "30": [
+          369,
+          244
+        ]
+      },
       "watermarks": [
         "free-powerpoint-templates-design.com",
         "www.allppt.com",
@@ -126,7 +171,744 @@
         "canva",
         "logotype",
         "your logo"
-      ]
+      ],
+      "slide_slots": {
+        "1": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 0,
+            "items_needed": 0,
+            "bullet_slots": 0
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 1,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              1400,
+              788
+            ]
+          }
+        },
+        "2": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "3": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 0,
+            "items_needed": 3,
+            "bullet_slots": 0
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "4": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 1,
+            "items_needed": 1,
+            "bullet_slots": 1
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "5": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 6,
+            "items_needed": 6,
+            "bullet_slots": 6
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "6": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 4,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 4,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              185,
+              179
+            ]
+          }
+        },
+        "7": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 5,
+            "items_needed": 5,
+            "bullet_slots": 5
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "8": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 1,
+            "items_needed": 1,
+            "bullet_slots": 1
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 1,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              351,
+              540
+            ]
+          }
+        },
+        "9": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 2
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "10": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 3,
+            "items_needed": 3,
+            "bullet_slots": 3
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 3,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 3,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              173,
+              425
+            ]
+          }
+        },
+        "11": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "12": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 3,
+            "items_needed": 3,
+            "bullet_slots": 3
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "13": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 2
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 4,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 4,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              416,
+              147
+            ]
+          }
+        },
+        "14": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 5
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "15": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 0,
+            "items_needed": 4,
+            "bullet_slots": 0
+          },
+          "table_spec": [
+            8,
+            3
+          ],
+          "table_count": 4,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "16": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 2
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 2,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 2,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              438,
+              204
+            ]
+          }
+        },
+        "17": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "18": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "19": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 1,
+            "items_needed": 1,
+            "bullet_slots": 1
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 1,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              252,
+              186
+            ]
+          }
+        },
+        "20": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 1,
+            "items_needed": 4,
+            "bullet_slots": 1
+          },
+          "table_spec": [
+            9,
+            4
+          ],
+          "table_count": 1,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "21": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 1,
+            "items_needed": 1,
+            "bullet_slots": 1
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 5,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 5,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              321,
+              325
+            ]
+          }
+        },
+        "22": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 3,
+            "items_needed": 3,
+            "bullet_slots": 9
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "23": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 1,
+            "items_needed": 1,
+            "bullet_slots": 1
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 2,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 2,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              355,
+              102
+            ]
+          }
+        },
+        "24": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 2
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "25": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 6,
+            "items_needed": 6,
+            "bullet_slots": 6
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 1,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              170,
+              263
+            ]
+          }
+        },
+        "26": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "27": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 3
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 1,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              960,
+              540
+            ]
+          }
+        },
+        "28": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "29": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 6,
+            "items_needed": 6,
+            "bullet_slots": 6
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "30": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 1,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              369,
+              244
+            ]
+          }
+        },
+        "31": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 1,
+            "items_needed": 1,
+            "bullet_slots": 2
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "32": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "33": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 0,
+            "items_needed": 0,
+            "bullet_slots": 0
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        }
+      }
     },
     {
       "id": "t2",
@@ -246,48 +1028,53 @@
         "25": 1,
         "30": 3,
         "33": 1,
-        "37": 2
+        "37": 2,
+        "10": 1
       },
       "photo_dims": {
         "4": [
-          811,
-          900
+          252,
+          280
         ],
         "8": [
-          900,
-          884
+          529,
+          519
         ],
         "11": [
-          900,
-          900
+          454,
+          454
         ],
         "14": [
-          1866,
-          1050
+          1280,
+          720
         ],
         "18": [
-          1059,
-          588
+          727,
+          404
         ],
         "21": [
-          900,
-          488
+          597,
+          324
         ],
         "25": [
-          933,
-          681
+          640,
+          468
         ],
         "30": [
-          536,
-          900
+          251,
+          421
         ],
         "33": [
-          933,
-          1050
+          640,
+          720
         ],
         "37": [
-          756,
-          1049
+          518,
+          720
+        ],
+        "10": [
+          163,
+          164
         ]
       },
       "watermarks": [
@@ -301,7 +1088,924 @@
         "canva",
         "logotype",
         "your logo"
-      ]
+      ],
+      "slide_slots": {
+        "1": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 0,
+            "items_needed": 0,
+            "bullet_slots": 0
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "2": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "3": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 0,
+            "items_needed": 0,
+            "bullet_slots": 0
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "4": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 2
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 1,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              252,
+              280
+            ]
+          }
+        },
+        "5": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 3,
+            "items_needed": 3,
+            "bullet_slots": 3
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "6": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 7,
+            "items_needed": 7,
+            "bullet_slots": 7
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "7": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 5,
+            "items_needed": 5,
+            "bullet_slots": 5
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "8": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 2
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 1,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              529,
+              519
+            ]
+          }
+        },
+        "9": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "10": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 5
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 1,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              163,
+              164
+            ]
+          }
+        },
+        "11": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 2
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 1,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              454,
+              454
+            ]
+          }
+        },
+        "12": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 6,
+            "items_needed": 6,
+            "bullet_slots": 6
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "13": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 6,
+            "items_needed": 6,
+            "bullet_slots": 6
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "14": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 2
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 1,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              1280,
+              720
+            ]
+          }
+        },
+        "15": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 3,
+            "items_needed": 3,
+            "bullet_slots": 3
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "16": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 3
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "17": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 3,
+            "items_needed": 3,
+            "bullet_slots": 3
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "18": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 5,
+            "items_needed": 5,
+            "bullet_slots": 5
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 1,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              727,
+              404
+            ]
+          }
+        },
+        "19": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 3,
+            "items_needed": 3,
+            "bullet_slots": 3
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "20": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "21": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 1,
+            "items_needed": 1,
+            "bullet_slots": 1
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 3,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 3,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              597,
+              324
+            ]
+          }
+        },
+        "22": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 8,
+            "items_needed": 8,
+            "bullet_slots": 8
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "23": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 5
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "24": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "25": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 2
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 1,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              640,
+              468
+            ]
+          }
+        },
+        "26": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 5,
+            "items_needed": 5,
+            "bullet_slots": 5
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "27": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 6,
+            "items_needed": 6,
+            "bullet_slots": 6
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "28": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 2
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "29": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "30": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 1,
+            "items_needed": 1,
+            "bullet_slots": 1
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 3,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 3,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              251,
+              421
+            ]
+          }
+        },
+        "31": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 3,
+            "items_needed": 3,
+            "bullet_slots": 3
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "32": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 5,
+            "items_needed": 5,
+            "bullet_slots": 5
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "33": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 2
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 1,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              640,
+              720
+            ]
+          }
+        },
+        "34": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 6
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "35": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 5,
+            "items_needed": 5,
+            "bullet_slots": 6
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "36": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 3,
+            "items_needed": 3,
+            "bullet_slots": 3
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "37": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 1,
+            "items_needed": 1,
+            "bullet_slots": 1
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 2,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 2,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              518,
+              720
+            ]
+          }
+        },
+        "38": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 6,
+            "items_needed": 6,
+            "bullet_slots": 6
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "39": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 3
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "40": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 3
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "41": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 2
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "42": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 0,
+            "items_needed": 0,
+            "bullet_slots": 0
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        }
+      }
     },
     {
       "id": "t3",
@@ -424,32 +2128,32 @@
       },
       "photo_dims": {
         "5": [
-          900,
-          900
+          294,
+          294
         ],
         "8": [
-          1866,
-          668
+          1280,
+          458
         ],
         "14": [
-          482,
-          900
+          250,
+          467
         ],
         "20": [
-          990,
-          1050
+          679,
+          720
         ],
         "26": [
-          934,
-          911
+          640,
+          625
         ],
         "32": [
-          900,
-          785
+          366,
+          320
         ],
         "38": [
-          1866,
-          679
+          1280,
+          466
         ]
       },
       "watermarks": [
@@ -463,7 +2167,942 @@
         "canva",
         "logotype",
         "your logo"
-      ]
+      ],
+      "slide_slots": {
+        "1": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 0,
+            "items_needed": 0,
+            "bullet_slots": 0
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 1,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              1400,
+              788
+            ]
+          }
+        },
+        "2": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 1,
+            "items_needed": 1,
+            "bullet_slots": 1
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "3": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "4": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 6,
+            "items_needed": 6,
+            "bullet_slots": 6
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "5": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 1,
+            "items_needed": 1,
+            "bullet_slots": 2
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 1,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              294,
+              294
+            ]
+          }
+        },
+        "6": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 1,
+            "items_needed": 1,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "7": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 6,
+            "items_needed": 6,
+            "bullet_slots": 6
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "8": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 1,
+            "items_needed": 1,
+            "bullet_slots": 1
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 1,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              1280,
+              458
+            ]
+          }
+        },
+        "9": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "10": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 5,
+            "items_needed": 5,
+            "bullet_slots": 5
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "11": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 1,
+            "items_needed": 1,
+            "bullet_slots": 1
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "12": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 10,
+            "items_needed": 8,
+            "bullet_slots": 10
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "13": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 7,
+            "items_needed": 7,
+            "bullet_slots": 7
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "14": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 6,
+            "items_needed": 6,
+            "bullet_slots": 6
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 1,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              250,
+              467
+            ]
+          }
+        },
+        "15": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 6,
+            "items_needed": 6,
+            "bullet_slots": 6
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "16": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "17": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 1,
+            "items_needed": 1,
+            "bullet_slots": 1
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "18": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 3,
+            "items_needed": 3,
+            "bullet_slots": 3
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "19": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "20": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 3,
+            "items_needed": 3,
+            "bullet_slots": 3
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 1,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              679,
+              720
+            ]
+          }
+        },
+        "21": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 0,
+            "items_needed": 4,
+            "bullet_slots": 0
+          },
+          "table_spec": [
+            8,
+            3
+          ],
+          "table_count": 4,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "22": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 6,
+            "items_needed": 6,
+            "bullet_slots": 6
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "23": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 1,
+            "items_needed": 1,
+            "bullet_slots": 5
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "24": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "25": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "26": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 5,
+            "items_needed": 5,
+            "bullet_slots": 5
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 1,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              640,
+              625
+            ]
+          }
+        },
+        "27": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 2
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "28": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "29": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 1,
+            "items_needed": 1,
+            "bullet_slots": 1
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "30": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 3,
+            "items_needed": 3,
+            "bullet_slots": 3
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "31": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 5,
+            "items_needed": 5,
+            "bullet_slots": 6
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "32": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 1,
+            "items_needed": 1,
+            "bullet_slots": 5
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 1,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              366,
+              320
+            ]
+          }
+        },
+        "33": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 2,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": [
+            4,
+            4
+          ],
+          "table_count": 2,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "34": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 6,
+            "items_needed": 6,
+            "bullet_slots": 6
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "35": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "36": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 6,
+            "items_needed": 6,
+            "bullet_slots": 6
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "37": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 6,
+            "items_needed": 6,
+            "bullet_slots": 6
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "38": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 0,
+            "items_needed": 0,
+            "bullet_slots": 0
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 1,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              1280,
+              466
+            ]
+          }
+        },
+        "39": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 5,
+            "items_needed": 5,
+            "bullet_slots": 5
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "40": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "41": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 1,
+            "items_needed": 1,
+            "bullet_slots": 3
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "42": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 2
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "43": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 0,
+            "items_needed": 0,
+            "bullet_slots": 0
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        }
+      }
     },
     {
       "id": "t4",
@@ -592,48 +3231,48 @@
       },
       "photo_dims": {
         "5": [
-          900,
-          900
+          197,
+          197
         ],
         "8": [
-          661,
-          1050
+          454,
+          720
         ],
         "11": [
-          900,
-          888
+          581,
+          573
         ],
         "14": [
-          900,
-          555
+          288,
+          178
         ],
         "17": [
-          1866,
-          575
+          1280,
+          395
         ],
         "23": [
-          900,
-          502
+          410,
+          230
         ],
         "26": [
-          900,
-          900
+          514,
+          514
         ],
         "30": [
-          1866,
-          575
+          1280,
+          395
         ],
         "33": [
-          1000,
-          1049
+          686,
+          720
         ],
         "36": [
-          1014,
-          877
+          695,
+          602
         ],
         "41": [
-          900,
-          592
+          343,
+          226
         ]
       },
       "watermarks": [
@@ -647,7 +3286,975 @@
         "canva",
         "logotype",
         "your logo"
-      ]
+      ],
+      "slide_slots": {
+        "1": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 0,
+            "items_needed": 0,
+            "bullet_slots": 0
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 1,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              1400,
+              788
+            ]
+          }
+        },
+        "2": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "3": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 0,
+            "items_needed": 0,
+            "bullet_slots": 0
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "4": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 8,
+            "items_needed": 8,
+            "bullet_slots": 8
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "5": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 4,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 4,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              197,
+              197
+            ]
+          }
+        },
+        "6": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 5,
+            "items_needed": 5,
+            "bullet_slots": 5
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "7": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 6,
+            "items_needed": 6,
+            "bullet_slots": 6
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "8": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 2
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 1,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              454,
+              720
+            ]
+          }
+        },
+        "9": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 5,
+            "items_needed": 5,
+            "bullet_slots": 5
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "10": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "11": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 3,
+            "items_needed": 3,
+            "bullet_slots": 3
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 1,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              581,
+              573
+            ]
+          }
+        },
+        "12": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "13": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 11,
+            "items_needed": 8,
+            "bullet_slots": 11
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "14": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 2
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 2,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 2,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              288,
+              178
+            ]
+          }
+        },
+        "15": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "16": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 0,
+            "items_needed": 3,
+            "bullet_slots": 0
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "17": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 3,
+            "items_needed": 3,
+            "bullet_slots": 3
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 1,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              1280,
+              395
+            ]
+          }
+        },
+        "18": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 6,
+            "items_needed": 6,
+            "bullet_slots": 7
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "19": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 5,
+            "items_needed": 5,
+            "bullet_slots": 5
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "20": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 9,
+            "items_needed": 8,
+            "bullet_slots": 9
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "21": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 2,
+            "items_needed": 4,
+            "bullet_slots": 2
+          },
+          "table_spec": [
+            7,
+            3
+          ],
+          "table_count": 2,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "22": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "23": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 1,
+            "items_needed": 1,
+            "bullet_slots": 2
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 1,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              410,
+              230
+            ]
+          }
+        },
+        "24": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 6,
+            "items_needed": 6,
+            "bullet_slots": 6
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "25": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 8,
+            "items_needed": 8,
+            "bullet_slots": 8
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "26": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 2
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 1,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              514,
+              514
+            ]
+          }
+        },
+        "27": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "28": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 3,
+            "items_needed": 3,
+            "bullet_slots": 5
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "29": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "30": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 2
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 1,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              1280,
+              395
+            ]
+          }
+        },
+        "31": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "32": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 5,
+            "items_needed": 5,
+            "bullet_slots": 6
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "33": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 1,
+            "items_needed": 1,
+            "bullet_slots": 1
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 1,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              686,
+              720
+            ]
+          }
+        },
+        "34": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 3,
+            "items_needed": 3,
+            "bullet_slots": 6
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "35": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 7,
+            "items_needed": 7,
+            "bullet_slots": 7
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "36": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 3,
+            "items_needed": 3,
+            "bullet_slots": 3
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 1,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              695,
+              602
+            ]
+          }
+        },
+        "37": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 5,
+            "items_needed": 5,
+            "bullet_slots": 5
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "38": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 5,
+            "items_needed": 5,
+            "bullet_slots": 5
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "39": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "40": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 0,
+            "items_needed": 4,
+            "bullet_slots": 0
+          },
+          "table_spec": [
+            9,
+            1
+          ],
+          "table_count": 4,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "41": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 3,
+            "items_needed": 3,
+            "bullet_slots": 3
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 3,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 3,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              343,
+              226
+            ]
+          }
+        },
+        "42": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 3,
+            "items_needed": 3,
+            "bullet_slots": 3
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "43": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 6
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "44": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 0,
+            "items_needed": 0,
+            "bullet_slots": 0
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        }
+      }
     },
     {
       "id": "t5",
@@ -771,32 +4378,32 @@
       },
       "photo_dims": {
         "5": [
-          900,
-          900
+          181,
+          181
         ],
         "8": [
-          1661,
-          529
+          1139,
+          363
         ],
         "14": [
-          812,
-          900
+          441,
+          488
         ],
         "20": [
-          900,
-          509
+          434,
+          246
         ],
         "26": [
-          1866,
-          1050
+          1280,
+          720
         ],
         "32": [
-          1866,
-          503
+          1280,
+          346
         ],
         "38": [
-          482,
-          900
+          250,
+          467
         ]
       },
       "watermarks": [
@@ -810,7 +4417,942 @@
         "canva",
         "logotype",
         "your logo"
-      ]
+      ],
+      "slide_slots": {
+        "1": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 0,
+            "items_needed": 0,
+            "bullet_slots": 0
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 1,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              1400,
+              788
+            ]
+          }
+        },
+        "2": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 1,
+            "items_needed": 1,
+            "bullet_slots": 1
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "3": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 3,
+            "items_needed": 3,
+            "bullet_slots": 6
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "4": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 8,
+            "items_needed": 8,
+            "bullet_slots": 8
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "5": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 4,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 4,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              181,
+              181
+            ]
+          }
+        },
+        "6": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 5,
+            "items_needed": 5,
+            "bullet_slots": 5
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "7": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 6,
+            "items_needed": 6,
+            "bullet_slots": 6
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "8": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 1,
+            "items_needed": 1,
+            "bullet_slots": 1
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 1,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              1139,
+              363
+            ]
+          }
+        },
+        "9": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 5,
+            "items_needed": 5,
+            "bullet_slots": 5
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "10": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "11": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 2
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "12": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 5,
+            "items_needed": 5,
+            "bullet_slots": 7
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "13": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 6,
+            "items_needed": 6,
+            "bullet_slots": 6
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "14": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 1,
+            "items_needed": 1,
+            "bullet_slots": 1
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 2,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 2,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              441,
+              488
+            ]
+          }
+        },
+        "15": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 6,
+            "items_needed": 6,
+            "bullet_slots": 7
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "16": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 5,
+            "items_needed": 5,
+            "bullet_slots": 5
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "17": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "18": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "19": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "20": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 1,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              434,
+              246
+            ]
+          }
+        },
+        "21": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 8,
+            "items_needed": 8,
+            "bullet_slots": 8
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "22": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "23": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 0,
+            "items_needed": 3,
+            "bullet_slots": 0
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "24": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "25": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 3,
+            "items_needed": 3,
+            "bullet_slots": 3
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "26": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 1,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              1280,
+              720
+            ]
+          }
+        },
+        "27": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 8,
+            "items_needed": 8,
+            "bullet_slots": 8
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "28": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 0,
+            "items_needed": 4,
+            "bullet_slots": 0
+          },
+          "table_spec": [
+            7,
+            3
+          ],
+          "table_count": 4,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "29": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 2
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "30": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 5,
+            "items_needed": 5,
+            "bullet_slots": 7
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "31": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 3,
+            "items_needed": 3,
+            "bullet_slots": 3
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "32": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 3,
+            "items_needed": 3,
+            "bullet_slots": 5
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 1,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              1280,
+              346
+            ]
+          }
+        },
+        "33": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 1,
+            "items_needed": 1,
+            "bullet_slots": 1
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "34": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 3,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": [
+            7,
+            6
+          ],
+          "table_count": 1,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "35": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "36": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 8,
+            "items_needed": 8,
+            "bullet_slots": 8
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "37": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 4,
+            "items_needed": 4,
+            "bullet_slots": 4
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "38": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 6,
+            "items_needed": 6,
+            "bullet_slots": 6
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 1,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 1,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": [
+              250,
+              467
+            ]
+          }
+        },
+        "39": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 6,
+            "items_needed": 6,
+            "bullet_slots": 6
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "40": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 5,
+            "items_needed": 5,
+            "bullet_slots": 5
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "41": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 2
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "42": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": false,
+            "card_count": 2,
+            "items_needed": 2,
+            "bullet_slots": 2
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        },
+        "43": {
+          "text_slots": {
+            "has_title": true,
+            "has_subtitle": true,
+            "card_count": 0,
+            "items_needed": 0,
+            "bullet_slots": 0
+          },
+          "table_spec": null,
+          "table_count": 0,
+          "image_slots": {
+            "total": 0,
+            "by_type": {
+              "picture": 0,
+              "placeholder_picture": 0,
+              "blip_fill_shape": 0,
+              "blank_visual_zone": 0
+            },
+            "primary_dims": null
+          }
+        }
+      }
     }
   ]
 }

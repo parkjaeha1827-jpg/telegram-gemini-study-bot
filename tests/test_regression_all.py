@@ -558,6 +558,126 @@ class TestZeroRegressionAll(unittest.TestCase):
             pkg_name = re.split(r"[<>=!~;\[]", ln)[0].strip().lower()
             self.assertNotIn(pkg_name, banned, f"Disallowed package in requirements.txt: {ln}")
 
+    def test_08_ppt_v2_slot_aware_and_4type_photo_injector(self):
+        import io
+        from PIL import Image
+        from pptx import Presentation
+        from pptx.oxml.ns import qn
+        import ppt_slide_engine as pse
+
+        # 1) Verify template_catalog.json v2 schema across t1..t5
+        cat = pse.load_templates_catalog()
+        self.assertEqual(cat.get("version"), 2)
+        for entry in cat.get("templates") or []:
+            tid = entry["id"]
+            umax = int(entry["usable_max_slide"])
+            sslots = entry.get("slide_slots") or {}
+            self.assertEqual(len(sslots), umax, f"{tid} slide_slots count mismatch")
+            sample = sslots["1"]
+            self.assertIn("text_slots", sample)
+            self.assertIn("table_spec", sample)
+            self.assertIn("image_slots", sample)
+            self.assertEqual(
+                set(sample["image_slots"]["by_type"].keys()),
+                {"picture", "placeholder_picture", "blip_fill_shape", "blank_visual_zone"},
+            )
+
+            # 2) Verify Template-First Slot-Aware Selection + Prompt Blueprint + Completeness
+            chosen = pse.select_template_indices_first(8, template_id=tid)
+            self.assertEqual(len(chosen), 8)
+            self.assertEqual(len(set(chosen)), 8)
+            bps = pse._build_slot_blueprints(chosen, template_id=tid)
+            prompt = pse._build_deck_prompt("Solar System", 8, "en", slot_blueprints=bps)
+            self.assertIn("EXACT PER-SLIDE SLOT BLUEPRINT", prompt)
+            cfg = pse._build_gen_config_for_model("gemini-3.5-flash-lite", 8)
+            self.assertGreaterEqual(cfg["maxOutputTokens"], 4500)
+            self.assertNotIn("thinkingConfig", cfg)
+
+            sparse = {
+                "deck_title": "Solar System",
+                "lang": "en",
+                "slides": [
+                    {"template_role": bp["role"], "title": f"Slide {idx+1}", "subtitle": "Key facts", "items": [{"heading": "Sun", "detail": "Star"}]}
+                    for idx, bp in enumerate(bps)
+                ],
+            }
+            norm = pse._normalize_slides_spec(sparse, topic="Solar System", slide_count=8, lang="en", tpl_indices=chosen, template_id=tid)
+            for idx, bp in enumerate(bps):
+                if bp["items_needed"] > 0:
+                    self.assertGreaterEqual(len(norm["slides"][idx]["items"]), bp["items_needed"])
+                if bp["has_stats"]:
+                    self.assertGreaterEqual(len(norm["slides"][idx]["stats"]), 4)
+                if bp["table_spec"]:
+                    self.assertGreaterEqual(len(norm["slides"][idx]["table"]["rows"]), 4)
+
+        # 3) Verify Wikimedia User-Agent + Accept headers + 2-word core simplification
+        self.assertEqual(pse._simplify_photo_query("solar system planets orbit photo"), ["solar system planets orbit", "solar system"])
+        self.assertIn("DaraSlideBot/2.1", pse.PHOTO_HTTP_HEADERS["User-Agent"])
+        self.assertIn("application/json", pse.PHOTO_HTTP_HEADERS["Accept"])
+
+        im = Image.new("RGB", (640, 420), (35, 110, 195))
+        jpg_buf = io.BytesIO()
+        im.save(jpg_buf, format="JPEG")
+        fake_jpg = jpg_buf.getvalue()
+
+        seen_headers = []
+        seen_queries = []
+
+        class _FakeResp:
+            def __init__(self, status=200, json_data=None, content=b"", ctype="image/jpeg"):
+                self.status_code = status
+                self._json = json_data or {}
+                self.content = content
+                self.headers = {"Content-Type": ctype}
+
+            def json(self):
+                return self._json
+
+        def _fake_get(url, params=None, headers=None, timeout=5.0, **kw):
+            seen_headers.append(dict(headers or {}))
+            if "commons.wikimedia.org" in url:
+                q_sent = (params or {}).get("gsrsearch", "")
+                seen_queries.append(q_sent)
+                if "planets" in q_sent:
+                    return _FakeResp(200, {"query": {"pages": {}}})
+                return _FakeResp(200, {"query": {"pages": {"1": {"imageinfo": [{"mime": "image/jpeg", "width": 800, "thumburl": "https://upload.wikimedia.org/test.jpg"}]}}}})
+            if "upload.wikimedia.org" in url:
+                return _FakeResp(200, content=fake_jpg, ctype="image/jpeg")
+            return _FakeResp(404)
+
+        with patch("ppt_slide_engine._vision_http_get", side_effect=_fake_get):
+            out_img = pse.fetch_real_internet_photo("solar system planets orbit", 400, 300)
+        self.assertIsNotNone(out_img)
+        self.assertTrue(any("solar system" in q for q in seen_queries))
+        self.assertTrue(all("DaraSlideBot/2.1" in h.get("User-Agent", "") for h in seen_headers))
+
+        # 4) Verify 4-Type PPTX Image Injector (t2 S10 Picture 3 + S21 pre-filled PlaceholderPicture) + PDF render
+        t2_prs = Presentation(pse.resolve_pptx_template_path("t2"))
+        s10 = t2_prs.slides[9]   # Picture 3 (MSO_SHAPE_TYPE.PICTURE)
+        s21 = t2_prs.slides[20]  # Picture Placeholder 22 (existing rId2) + 2 empty placeholders
+        slots_s10 = pse._collect_slide_image_slots(s10)
+        slots_s21 = pse._collect_slide_image_slots(s21)
+        self.assertGreaterEqual(len(slots_s10), 1)
+        self.assertEqual(len(slots_s21), 3)
+        self.assertTrue(pse._inject_image_into_shape(s10, slots_s10[0], fake_jpg))
+        distinct_rids = set()
+        for idx_sh, sh in enumerate(slots_s21):
+            im_i = Image.new("RGB", (400, 300), (20 + idx_sh * 60, 120, 200))
+            b_i = io.BytesIO()
+            im_i.save(b_i, format="JPEG")
+            self.assertTrue(pse._inject_image_into_shape(s21, sh, b_i.getvalue()))
+        for bl in s21._element.findall(".//" + qn("a:blip")):
+            distinct_rids.add(bl.get(qn("r:embed")))
+        self.assertGreaterEqual(len(distinct_rids), 3)
+        self.assertGreaterEqual(sum(1 for r in s21.part.rels.values() if "image" in r.reltype), 3)
+
+        pdf_bytes = pse.generate_deck_pdf(
+            {"deck_title": "Test", "lang": "en", "slides": [{"template_role": "cards_grid", "title": "Photo Grid", "subtitle": "Sub", "items": [{"label": "01", "heading": "Point", "detail": "Text"}]}]},
+            {(0, 0): fake_jpg},
+            template_id="t2",
+        )
+        self.assertTrue(pdf_bytes.startswith(b"%PDF-"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

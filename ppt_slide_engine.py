@@ -70,9 +70,14 @@ PPT_SSE_TOTAL_BUDGET_SEC = 35.0
 PPT_SSE_READ_TIMEOUT_SEC = 25.0
 PPT_SSE_CONNECT_TIMEOUT_SEC = 5.0
 PPT_MAX_OUTPUT_TOKENS = 8192
-PHOTO_FETCH_TIMEOUT_SEC = 4.0
-PHOTO_FETCH_TOTAL_BUDGET_SEC = 10.5
+PHOTO_FETCH_TIMEOUT_SEC = 5.0
+PHOTO_FETCH_TOTAL_BUDGET_SEC = 13.0
 PPT_RENDER_TIMEOUT_SEC = 14.0
+
+PHOTO_HTTP_HEADERS = {
+    "User-Agent": "DaraSlideBot/2.1 (https://github.com/parkjaeha1827-jpg; educational-ppt-bot) python-requests/2.31",
+    "Accept": "application/json, image/*",
+}
 
 TEMPLATE_REL_PATH = os.path.join("assets", "templates", "Typing-on-a-Laptop-PowerPoint-Template.pptx")
 TEMPLATE_CATALOG_REL_PATH = os.path.join("assets", "templates", "template_catalog.json")
@@ -834,7 +839,78 @@ def _extract_lesson_topic_from_photo(
     )
 
 
-def _build_deck_prompt(topic: str, slide_count: int, lang: str, extra_notes: str = "") -> str:
+def _build_slot_blueprints(
+    tpl_indices: List[int],
+    template_id: str = "t1",
+) -> List[Dict[str, Any]]:
+    """Builds exact per-slide slot expectations from `template_catalog.json` v2."""
+    entry = get_template_entry(template_id)
+    tpl_id_low = str(entry.get("id") or template_id or "t1").lower()
+    is_t1 = tpl_id_low == "t1"
+    s_map = entry.get("slides_map") or TEMPLATE_CATALOG
+    slot_meta = entry.get("slide_slots") or {}
+    photo_slots = entry.get("photo_slots") or {}
+    cover_num = int(entry.get("cover_slide") or 1)
+    closing_num = int(entry.get("closing_slide") or 33)
+
+    num_to_role: Dict[int, str] = {}
+    for role_name, nums in s_map.items():
+        if isinstance(nums, list):
+            for num in nums:
+                if isinstance(num, int) and num not in num_to_role:
+                    num_to_role[num] = str(role_name)
+
+    blueprints: List[Dict[str, Any]] = []
+    for pos, tpl_num in enumerate(tpl_indices):
+        meta = slot_meta.get(str(tpl_num)) or {}
+        t_slots = meta.get("text_slots") or {}
+        i_slots = meta.get("image_slots") or {}
+        tbl_spec = meta.get("table_spec")
+
+        if tpl_num == cover_num:
+            role = "cover"
+        elif tpl_num == closing_num:
+            role = "closing"
+        else:
+            role = num_to_role.get(tpl_num, "cards_grid")
+
+        img_cnt = int(
+            i_slots.get("total")
+            or photo_slots.get(str(tpl_num))
+            or (SLIDE_PHOTO_SLOT_COUNT.get(tpl_num, 0) if is_t1 else 0)
+        )
+        if role in ("cover", "closing"):
+            items_needed = 0
+        else:
+            items_needed = int(t_slots.get("items_needed") or 0)
+            if items_needed <= 0:
+                if role in ("photo_cards", "stats_chart", "timeline", "agenda", "table"):
+                    items_needed = 4
+                elif role == "section":
+                    items_needed = 3
+                else:
+                    items_needed = max(3, min(6, int(t_slots.get("card_count") or 4)))
+
+        blueprints.append({
+            "slide_num": pos + 1,
+            "tpl_slide": tpl_num,
+            "role": role,
+            "items_needed": items_needed,
+            "card_count": int(t_slots.get("card_count") or 0),
+            "image_slots": img_cnt,
+            "table_spec": tbl_spec,
+            "has_stats": role == "stats_chart",
+        })
+    return blueprints
+
+
+def _build_deck_prompt(
+    topic: str,
+    slide_count: int,
+    lang: str,
+    extra_notes: str = "",
+    slot_blueprints: Optional[List[Dict[str, Any]]] = None,
+) -> str:
     lang_rule = (
         "Write ALL slide titles, subtitles, items, labels, and closing text strictly in natural academic Khmer (ភាសាខ្មែរត្រឹមត្រូវតាមអក្ខរាវិរុទ្ធ គ្មាន Markdown). Keep bullets crisp & presentation-short so they fit slide cards cleanly."
         if lang == "kh"
@@ -856,17 +932,37 @@ def _build_deck_prompt(topic: str, slide_count: int, lang: str, extra_notes: str
         f'- "closing" (MUST be slide {slide_count}: "សូមអរគុណ" for Khmer or "Thank You" for English)\n'
     )
     notes_block = f"\nSource material / lesson notes:\n{extra_notes[:1800]}\n" if extra_notes else ""
+
+    bp_block = ""
+    if slot_blueprints:
+        bp_lines = [
+            "EXACT PER-SLIDE SLOT BLUEPRINT (you MUST match the exact `role`, `items` count, `stats`, `table`, and `image_queries` for EVERY slide so ZERO boxes stay blank):"
+        ]
+        for bp in slot_blueprints:
+            parts = [f"Slide {bp['slide_num']}: role=\"{bp['role']}\""]
+            if bp.get("items_needed"):
+                parts.append(f"exact items={bp['items_needed']}")
+            if bp.get("has_stats"):
+                parts.append("stats=4 numeric metrics")
+            if bp.get("table_spec"):
+                parts.append("table=4 headers x 4 rows")
+            if bp.get("image_slots"):
+                parts.append(f"image_queries={min(4, int(bp['image_slots']))} concise 2-word ASCII English photography terms")
+            bp_lines.append("  - " + ", ".join(parts))
+        bp_block = "\n" + "\n".join(bp_lines) + "\n"
+
     return (
         f"You are an expert presentation designer. Create a complete {slide_count}-slide presentation deck on:\n"
         f'Topic: "{topic}"\n'
         f"{notes_block}\n"
         f"{lang_rule}\n"
+        f"{bp_block}\n"
         "CRITICAL RULES:\n"
         f"1. `slides` array MUST contain EXACTLY {slide_count} objects (slide 1 = `cover`, slide {slide_count} = `closing`). EVERY slide MUST include a non-empty concise `subtitle`.\n"
-        "2. For `photo_cards`, supply 4 DISTINCT English photography search queries matching the 4 items (e.g., [\"Mercury planet NASA\", \"Venus planet NASA\", \"Earth planet space\", \"Mars red planet NASA\"]). ALWAYS write `image_queries` in English!\n"
-        "3. COMPACT JSON RULE: Keep slide titles <= 10 words, concise headings <= 6 words, details <= 16 words. "
+        "2. ALWAYS write `image_queries` in plain ASCII English (1-4 concise 2-word or 3-word Wikimedia/Wikipedia photography terms, e.g. [\"solar system\", \"planet earth\"]; avoid generic words like 'photo' or 'wallpaper').\n"
+        "3. COMPACT JSON RULE: Keep slide titles <= 10 words, concise headings <= 6 words, details <= 16 words. NEVER return empty items or '...'. "
         'NEVER put unescaped double-quotes `"` inside Khmer/English text values (use `«...»` or single quotes). Output ONLY valid pure JSON.\n'
-        "4. Include varied `template_role` layouts across middle slides (`photo_split`, `photo_cards`, `cards_grid`, `timeline`, `stats_chart`, `table`, `columns`).\n\n"
+        "4. Include varied `template_role` layouts across middle slides matching the slot blueprint above (`photo_split`, `photo_cards`, `cards_grid`, `timeline`, `stats_chart`, `table`, `columns`).\n\n"
         f"{roles_desc}\n"
         "Output ONLY a single JSON object:\n"
         "{\n"
@@ -880,11 +976,27 @@ def _build_deck_prompt(topic: str, slide_count: int, lang: str, extra_notes: str
         '      "items": [{"label": "01", "heading": "...", "detail": "..."}],\n'
         '      "stats": [{"value": "75%", "label": "...", "detail": "..."}],\n'
         '      "table": {"headers": ["...", "...", "...", "..."], "rows": [["...", "...", "...", "..."]]},\n'
-        '      "image_queries": ["specific english photo search query"]\n'
+        '      "image_queries": ["solar system", "planet earth"]\n'
         "    }\n"
         "  ]\n"
         "}"
     )
+
+
+def _derive_ascii_topic_seed(topic: str, slides: List[Dict[str, Any]]) -> str:
+    """Extracts a clean 2-3 word ASCII photography seed from `image_queries` or ASCII words in topic."""
+    stop_w = {"photo", "image", "picture", "background", "wallpaper", "illustration", "icon", "slide", "ppt"}
+    for s in slides:
+        for q in (s.get("image_queries") or []):
+            words = [w for w in re.findall(r"[A-Za-z][A-Za-z0-9'-]{1,}", str(q)) if w.lower() not in stop_w]
+            if len(words) >= 2:
+                return " ".join(words[:3])
+            if words:
+                return words[0]
+    t_words = [w for w in re.findall(r"[A-Za-z][A-Za-z0-9'-]{1,}", topic or "") if len(w) >= 2 and w.lower() not in stop_w]
+    if t_words:
+        return " ".join(t_words[:3])
+    return "science education"
 
 
 def _normalize_slides_spec(
@@ -892,9 +1004,12 @@ def _normalize_slides_spec(
     topic: str,
     slide_count: int,
     lang: str,
+    tpl_indices: Optional[List[int]] = None,
+    template_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     raw_slides = raw_obj.get("slides") if isinstance(raw_obj.get("slides"), list) else []
     deck_title = _clean_slide_text(raw_obj.get("deck_title") or topic, lang=lang, default=topic)
+    blueprints = _build_slot_blueprints(tpl_indices, template_id=template_id or "t1") if tpl_indices else None
 
     cleaned_slides: List[Dict[str, Any]] = []
     valid_roles = set(TEMPLATE_CATALOG.keys())
@@ -909,11 +1024,11 @@ def _normalize_slides_spec(
         items_clean: List[Dict[str, str]] = []
         for it in (s.get("items") or []):
             if isinstance(it, dict):
-                items_clean.append({
-                    "label": _clamp_str(_clean_slide_text(it.get("label"), lang=lang), 18),
-                    "heading": _clamp_str(_clean_slide_text(it.get("heading"), lang=lang), 45),
-                    "detail": _clamp_str(_clean_slide_text(it.get("detail"), lang=lang), 135),
-                })
+                h_txt = _clamp_str(_clean_slide_text(it.get("heading"), lang=lang), 45)
+                d_txt = _clamp_str(_clean_slide_text(it.get("detail"), lang=lang), 135)
+                l_txt = _clamp_str(_clean_slide_text(it.get("label"), lang=lang), 18)
+                if h_txt or d_txt:
+                    items_clean.append({"label": l_txt, "heading": h_txt or deck_title[:32], "detail": d_txt})
             elif isinstance(it, str) and it.strip():
                 items_clean.append({"label": "", "heading": _clamp_str(_clean_slide_text(it, lang=lang), 45), "detail": ""})
 
@@ -937,7 +1052,7 @@ def _normalize_slides_spec(
         queries = [
             str(q).strip()
             for q in (s.get("image_queries") or [])
-            if isinstance(q, str) and q.strip()
+            if isinstance(q, str) and q.strip() and q.isascii()
         ]
         raw_sub = _clean_slide_text(s.get("subtitle") or "", lang=lang)
         raw_title = _clean_slide_text(s.get("title") or deck_title, lang=lang) or deck_title
@@ -951,7 +1066,7 @@ def _normalize_slides_spec(
             "items": items_clean,
             "stats": stats_clean,
             "table": {"headers": tbl_headers, "rows": tbl_rows},
-            "image_queries": queries or ([f"{topic} photo"] if topic.isascii() else ["education science landscape photo"]),
+            "image_queries": queries,
         })
 
     # Ensure exact target slide_count
@@ -963,23 +1078,32 @@ def _normalize_slides_spec(
             "items": [],
             "stats": [],
             "table": {"headers": [], "rows": []},
-            "image_queries": ["modern presentation technology photo"],
+            "image_queries": [],
         }]
+
+    ascii_seed = _derive_ascii_topic_seed(topic, cleaned_slides)
+    for cs in cleaned_slides:
+        if not cs["image_queries"]:
+            cs["image_queries"] = [ascii_seed]
 
     # Pad cleanly if model returned fewer than requested
     while len(cleaned_slides) < slide_count:
         insert_pos = max(1, len(cleaned_slides) - 1)
+        src_donor = cleaned_slides[min(1, len(cleaned_slides) - 1)]
         next_role = default_mid_roles[len(cleaned_slides) % len(default_mid_roles)]
         cleaned_slides.insert(insert_pos, {
             "template_role": next_role,
             "title": _clamp_str(f"{deck_title} ({len(cleaned_slides)})", 65),
             "subtitle": "ចំណុចសំខាន់បន្ថែម" if lang == "kh" else "Additional Highlights",
-            "items": cleaned_slides[min(1, len(cleaned_slides) - 1)].get("items")[:4] if len(cleaned_slides) > 1 else [
-                {"label": "01", "heading": deck_title, "detail": "សង្ខេបខ្លឹមសារគោល" if lang == "kh" else "Core summary point"}
+            "items": [dict(x) for x in (src_donor.get("items") or [])[:4]] or [
+                {"label": "01", "heading": deck_title[:36], "detail": "សង្ខេបខ្លឹមសារគោល" if lang == "kh" else "Core summary point"}
             ],
-            "stats": [],
-            "table": {"headers": [], "rows": []},
-            "image_queries": cleaned_slides[0].get("image_queries") or ["education concept photo"],
+            "stats": [dict(x) for x in (src_donor.get("stats") or [])],
+            "table": {
+                "headers": list((src_donor.get("table") or {}).get("headers") or []),
+                "rows": [list(r) for r in ((src_donor.get("table") or {}).get("rows") or [])],
+            },
+            "image_queries": list(src_donor.get("image_queries") or [ascii_seed]),
         })
 
     # Trim middle slides if model returned too many (keep slide 0 & last slide)
@@ -993,7 +1117,7 @@ def _normalize_slides_spec(
     if not cleaned_slides[0]["subtitle"]:
         cleaned_slides[0]["subtitle"] = "ស្លាយបទបង្ហាញ" if lang == "kh" else "Presentation Overview"
 
-    if slide_count >= 5 and cleaned_slides[1]["template_role"] not in ("agenda", "welcome_intro"):
+    if slide_count >= 5 and not blueprints and cleaned_slides[1]["template_role"] not in ("agenda", "welcome_intro"):
         cleaned_slides[1]["template_role"] = "agenda"
 
     cleaned_slides[-1]["template_role"] = "closing"
@@ -1004,6 +1128,73 @@ def _normalize_slides_spec(
             if lang == "kh"
             else "Thank you for your attention"
         )
+
+    # Local Slot-Completeness Enforcement: guarantee zero empty boxes/cards/stats/tables/queries!
+    for pos, cs in enumerate(cleaned_slides):
+        bp = blueprints[pos] if (blueprints and pos < len(blueprints)) else None
+        if bp:
+            cs["tpl_slide"] = bp["tpl_slide"]
+            cs["template_role"] = bp["role"]
+            need_items = int(bp.get("items_needed") or 0)
+            need_imgs = int(bp.get("image_slots") or 0)
+            has_table = bool(bp.get("table_spec"))
+            has_stats = bool(bp.get("has_stats"))
+        else:
+            role_now = cs["template_role"]
+            need_items = 0 if role_now in ("cover", "closing") else 4
+            need_imgs = 1
+            has_table = role_now == "table"
+            has_stats = role_now == "stats_chart"
+
+        if need_items > 0:
+            items_list = cs["items"]
+            while len(items_list) < need_items:
+                k = len(items_list) + 1
+                base_it = items_list[(k - 1) % len(items_list)] if items_list else {}
+                base_h = base_it.get("heading") or cs["title"] or deck_title
+                items_list.append({
+                    "label": f"{k:02d}",
+                    "heading": _clamp_str(base_h, 36) if not items_list else _clamp_str(f"{cs['subtitle'][:24]} ({k})", 42),
+                    "detail": _clamp_str(base_it.get("detail") or cs["subtitle"] or cs["title"], 115),
+                })
+            for k_idx, it in enumerate(items_list):
+                if not it.get("label"):
+                    it["label"] = f"{k_idx + 1:02d}"
+                if not it.get("detail"):
+                    it["detail"] = _clamp_str(cs["subtitle"] or it.get("heading") or cs["title"], 115)
+
+        if has_stats and len(cs["stats"]) < 4:
+            for k_idx in range(len(cs["stats"]), 4):
+                src_it = cs["items"][k_idx] if k_idx < len(cs["items"]) else {}
+                cs["stats"].append({
+                    "value": f"{min(95, 55 + k_idx * 10)}%",
+                    "label": _clamp_str(src_it.get("heading") or cs["title"], 32),
+                    "detail": _clamp_str(src_it.get("detail") or cs["subtitle"], 90),
+                })
+
+        if has_table:
+            tbl = cs["table"]
+            if len(tbl["headers"]) < 4:
+                def_h = (["ចំណុច", "ពិពណ៌នា", "សារៈសំខាន់", "សម្គាល់"] if lang == "kh" else ["Topic", "Description", "Impact", "Status"])
+                while len(tbl["headers"]) < 4:
+                    tbl["headers"].append(def_h[len(tbl["headers"])])
+            while len(tbl["rows"]) < 4:
+                r_i = len(tbl["rows"])
+                src_it = cs["items"][r_i] if r_i < len(cs["items"]) else {}
+                tbl["rows"].append([
+                    _clamp_str(src_it.get("heading") or f"#{r_i + 1}", 26),
+                    _clamp_str(src_it.get("detail") or cs["subtitle"], 34),
+                    _clamp_str(src_it.get("label") or ("សំខាន់" if lang == "kh" else "Key"), 16),
+                    "✓",
+                ])
+
+        if need_imgs > 1 and len(cs["image_queries"]) < need_imgs:
+            q0 = cs["image_queries"][0] if cs["image_queries"] else ascii_seed
+            while len(cs["image_queries"]) < min(4, need_imgs):
+                k_i = len(cs["image_queries"])
+                h_words = [w for w in re.findall(r"[A-Za-z][A-Za-z0-9'-]{2,}", (cs["items"][k_i]["heading"] if k_i < len(cs["items"]) else ""))]
+                cand_q = " ".join(h_words[:2]) if h_words else f"{q0} {k_i + 1}"
+                cs["image_queries"].append(cand_q)
 
     return {
         "deck_title": deck_title,
@@ -1029,10 +1220,10 @@ except ImportError:
 def _build_gen_config_for_model(model_name: str, slide_count: int) -> Dict[str, Any]:
     """
     Builds Gemini `generationConfig` cleanly:
-    - Scales `maxOutputTokens` dynamically (`min(8192, max(4096, slide_count * 500))`) for dense Khmer UTF-8.
+    - Scales `maxOutputTokens` dynamically (`min(8192, max(4500, slide_count * 600))`) for dense Khmer UTF-8.
     - NEVER adds `thinkingConfig` to `lite` models (which reject it with HTTP 400).
     """
-    max_tokens = min(PPT_MAX_OUTPUT_TOKENS, max(4096, int(slide_count) * 500))
+    max_tokens = min(PPT_MAX_OUTPUT_TOKENS, max(4500, int(slide_count) * 600))
     cfg: Dict[str, Any] = {
         "temperature": 0.3,
         "maxOutputTokens": max_tokens,
@@ -1184,6 +1375,8 @@ def generate_slides_via_gemini_sse(
     slide_count: int,
     lang: str,
     extra_notes: str = "",
+    template_id: Optional[str] = None,
+    tpl_indices: Optional[List[int]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], str, str]:
     """
     Runs Wave-1 Parallel Model Racing (`gemini-3.5-flash-lite` vs `gemini-3.1-flash-lite` across
@@ -1198,7 +1391,19 @@ def generate_slides_via_gemini_sse(
     if not keys:
         return None, "", "មិនមាន GEMINI_API_KEY សម្រាប់បង្កើតស្លាយទេ"
 
-    prompt = _build_deck_prompt(topic, slide_count, lang, extra_notes=extra_notes)
+    eff_tpl_id = normalize_template_id(template_id or "t1") or "t1" if template_id else None
+    resolved_indices = tpl_indices
+    if resolved_indices is None and eff_tpl_id:
+        resolved_indices = select_template_indices_first(slide_count, template_id=eff_tpl_id)
+    slot_blueprints = _build_slot_blueprints(resolved_indices, template_id=eff_tpl_id or "t1") if resolved_indices else None
+
+    prompt = _build_deck_prompt(
+        topic,
+        slide_count,
+        lang,
+        extra_notes=extra_notes,
+        slot_blueprints=slot_blueprints,
+    )
     deadline = time.monotonic() + PPT_SSE_TOTAL_BUDGET_SEC
     errors: List[str] = []
 
@@ -1243,7 +1448,14 @@ def generate_slides_via_gemini_sse(
             for f in done:
                 res = f.result()
                 if res.get("ok") and res.get("parsed"):
-                    norm = _normalize_slides_spec(res["parsed"], topic=topic, slide_count=slide_count, lang=lang)
+                    norm = _normalize_slides_spec(
+                        res["parsed"],
+                        topic=topic,
+                        slide_count=slide_count,
+                        lang=lang,
+                        tpl_indices=resolved_indices,
+                        template_id=eff_tpl_id,
+                    )
                     return norm, str(res["model"]), ""
                 errors.append(str(res.get("trace") or "Wave1Fail"))
     finally:
@@ -1258,7 +1470,14 @@ def generate_slides_via_gemini_sse(
             break
         res = _run_model_with_key_rotation(model_name, idx % len(keys))
         if res.get("ok") and res.get("parsed"):
-            norm = _normalize_slides_spec(res["parsed"], topic=topic, slide_count=slide_count, lang=lang)
+            norm = _normalize_slides_spec(
+                res["parsed"],
+                topic=topic,
+                slide_count=slide_count,
+                lang=lang,
+                tpl_indices=resolved_indices,
+                template_id=eff_tpl_id,
+            )
             return norm, str(res["model"]), ""
         errors.append(str(res.get("trace") or model_name))
 
@@ -1286,7 +1505,7 @@ def _validate_and_crop_photo(raw_bytes: bytes, target_w: int, target_h: int) -> 
             if fmt in {"GIF", "ICO", "SVG"}:
                 return None
             im = ImageOps.exif_transpose(im)
-            if im.width < 300 or im.height < 200:
+            if im.width < 350 or im.height < 220:
                 return None
             rgb = im.convert("RGB")
             fitted = ImageOps.fit(
@@ -1301,14 +1520,41 @@ def _validate_and_crop_photo(raw_bytes: bytes, target_w: int, target_h: int) -> 
         return None
 
 
+def _simplify_photo_query(query: str) -> List[str]:
+    """
+    Produces clean ordered query variants (`[clean_full, core_2_words]`) so Wikimedia Commons /
+    Wikipedia don't return 0 results on overly long 4+ word phrases.
+    """
+    raw = re.sub(r"\s+", " ", (query or "").strip())
+    if not raw:
+        return []
+    stop_words = {
+        "photo", "image", "picture", "wallpaper", "background", "illustration",
+        "icon", "diagram", "view", "hd", "high", "resolution", "free",
+    }
+    tokens = re.findall(r"[A-Za-z0-9\u1780-\u17FF'-]+", raw)
+    core = [t for t in tokens if t.lower() not in stop_words and not t.isdigit()]
+    variants: List[str] = []
+    clean_full = " ".join(core) if core else raw
+    if clean_full:
+        variants.append(clean_full)
+    if len(core) >= 2:
+        short_2 = " ".join(core[:2])
+        if short_2.lower() != clean_full.lower():
+            variants.append(short_2)
+    return variants or [raw]
+
+
 def _candidate_urls_from_pexels(query: str) -> List[str]:
     key = (os.environ.get("PEXELS_API_KEY") or "").strip()
     if not key:
         return []
     try:
+        hdrs = dict(PHOTO_HTTP_HEADERS)
+        hdrs["Authorization"] = key
         r = _vision_http_get(
             f"https://api.pexels.com/v1/search?query={quote_plus(query)}&per_page=5",
-            headers={"Authorization": key},
+            headers=hdrs,
             timeout=PHOTO_FETCH_TIMEOUT_SEC,
         )
         if r.status_code == 200:
@@ -1328,9 +1574,11 @@ def _candidate_urls_from_unsplash(query: str) -> List[str]:
     if not key:
         return []
     try:
+        hdrs = dict(PHOTO_HTTP_HEADERS)
+        hdrs["Authorization"] = f"Client-ID {key}"
         r = _vision_http_get(
             f"https://api.unsplash.com/search/photos?query={quote_plus(query)}&per_page=5",
-            headers={"Authorization": f"Client-ID {key}"},
+            headers=hdrs,
             timeout=PHOTO_FETCH_TIMEOUT_SEC,
         )
         if r.status_code == 200:
@@ -1344,8 +1592,8 @@ def _candidate_urls_from_unsplash(query: str) -> List[str]:
 def _candidate_urls_from_openverse(query: str) -> List[str]:
     try:
         r = _vision_http_get(
-            f"https://api.openverse.org/v1/images/?q={quote_plus(query)}&page_size=5&license_type=commercial,modification",
-            headers={"User-Agent": "KhmerStudyBot/1.0 (+https://t.me/)"},
+            f"https://api.openverse.org/v1/images/?q={quote_plus(query)}&page_size=6&license_type=commercial,modification",
+            headers=PHOTO_HTTP_HEADERS,
             timeout=PHOTO_FETCH_TIMEOUT_SEC,
         )
         if r.status_code == 200:
@@ -1364,47 +1612,49 @@ def _candidate_urls_from_openverse(query: str) -> List[str]:
 
 
 def _candidate_urls_from_wikimedia(query: str) -> List[str]:
-    try:
-        r = _vision_http_get(
-            "https://commons.wikimedia.org/w/api.php",
-            params={
-                "action": "query",
-                "generator": "search",
-                "gsrsearch": f"{query} filetype:bitmap",
-                "gsrnamespace": "6",
-                "gsrlimit": "6",
-                "prop": "imageinfo",
-                "iiprop": "url|mime|size",
-                "iiurlwidth": "1200",
-                "format": "json",
-            },
-            headers={"User-Agent": "KhmerStudyBot/1.0 (https://github.com/parkjaeha1827-jpg)"},
-            timeout=PHOTO_FETCH_TIMEOUT_SEC,
-        )
-        if r.status_code == 200:
-            pages = ((r.json() or {}).get("query") or {}).get("pages") or {}
-            urls: List[str] = []
-            for p in pages.values():
-                for ii in p.get("imageinfo") or []:
-                    mime = str(ii.get("mime") or "").lower()
-                    if mime not in ("image/jpeg", "image/png", "image/webp"):
-                        continue
-                    w = int(ii.get("width") or 0)
-                    if w and w < 300:
-                        continue
-                    u = str(ii.get("thumburl") or ii.get("url") or "").strip()
-                    if u:
-                        urls.append(u)
-            return urls
-    except Exception:
-        pass
+    for gsr_q in (f"{query} filetype:bitmap", query):
+        try:
+            r = _vision_http_get(
+                "https://commons.wikimedia.org/w/api.php",
+                params={
+                    "action": "query",
+                    "generator": "search",
+                    "gsrsearch": gsr_q,
+                    "gsrnamespace": "6",
+                    "gsrlimit": "6",
+                    "prop": "imageinfo",
+                    "iiprop": "url|mime|size",
+                    "iiurlwidth": "1200",
+                    "format": "json",
+                },
+                headers=PHOTO_HTTP_HEADERS,
+                timeout=PHOTO_FETCH_TIMEOUT_SEC,
+            )
+            if r.status_code == 200:
+                pages = ((r.json() or {}).get("query") or {}).get("pages") or {}
+                urls: List[str] = []
+                for p in pages.values():
+                    for ii in p.get("imageinfo") or []:
+                        mime = str(ii.get("mime") or "").lower()
+                        if mime not in ("image/jpeg", "image/png", "image/webp"):
+                            continue
+                        w = int(ii.get("width") or 0)
+                        if w and w < 350:
+                            continue
+                        u = str(ii.get("thumburl") or ii.get("url") or "").strip()
+                        if u:
+                            urls.append(u)
+                if urls:
+                    return urls
+        except Exception:
+            pass
     return []
 
 
-def _candidate_urls_from_wikipedia(query: str) -> List[str]:
+def _candidate_urls_from_wikipedia(query: str, wiki_host: str = "en.wikipedia.org") -> List[str]:
     try:
         r = _vision_http_get(
-            "https://en.wikipedia.org/w/api.php",
+            f"https://{wiki_host}/w/api.php",
             params={
                 "action": "query",
                 "generator": "search",
@@ -1414,7 +1664,7 @@ def _candidate_urls_from_wikipedia(query: str) -> List[str]:
                 "pithumbsize": "1200",
                 "format": "json",
             },
-            headers={"User-Agent": "KhmerStudyBot/1.0 (https://github.com/parkjaeha1827-jpg)"},
+            headers=PHOTO_HTTP_HEADERS,
             timeout=PHOTO_FETCH_TIMEOUT_SEC,
         )
         if r.status_code == 200:
@@ -1431,6 +1681,10 @@ def _candidate_urls_from_wikipedia(query: str) -> List[str]:
     return []
 
 
+def _candidate_urls_from_km_wikipedia(query: str) -> List[str]:
+    return _candidate_urls_from_wikipedia(query, wiki_host="km.wikipedia.org")
+
+
 def fetch_real_internet_photo(
     query: str,
     target_w: int = 1200,
@@ -1439,60 +1693,63 @@ def fetch_real_internet_photo(
     url_lock: Optional[threading.Lock] = None,
 ) -> Optional[bytes]:
     """
-    Fetches a real landscape/subject photograph from Pexels/Unsplash (if env keys configured)
-    or zero-key Openverse -> Wikimedia Commons -> Wikipedia PageImages, deduplicates URLs across
-    the presentation (`used_urls`), and smart-crops with Pillow LANCZOS to exact `(target_w, target_h)`.
+    Fetches a real landscape/subject photograph from Pexels/Unsplash (optional env keys)
+    -> Wikimedia Commons (`iiurlwidth=1200`, `DaraSlideBot/2.1` compliant User-Agent)
+    -> Wikipedia (`en.wikipedia.org`, then `km.wikipedia.org`) -> Openverse, automatically
+    simplifying multi-word queries when needed, deduplicating `used_urls`, and LANCZOS-cropping.
     """
-    q = re.sub(r"\s+", " ", (query or "").strip())
-    if not q:
+    variants = _simplify_photo_query(query)
+    if not variants:
         return None
 
     sources = (
         _candidate_urls_from_pexels,
         _candidate_urls_from_unsplash,
-        _candidate_urls_from_openverse,
         _candidate_urls_from_wikimedia,
         _candidate_urls_from_wikipedia,
+        _candidate_urls_from_km_wikipedia,
+        _candidate_urls_from_openverse,
     )
     tried_urls: set = set()
-    for src_fn in sources:
-        urls = src_fn(q)
-        for u in urls[:8]:
-            if not u or u in tried_urls:
-                continue
-            if used_urls is not None:
-                if url_lock is not None:
-                    with url_lock:
+    for q_var in variants:
+        for src_fn in sources:
+            urls = src_fn(q_var)
+            for u in urls[:8]:
+                if not u or u in tried_urls:
+                    continue
+                if used_urls is not None:
+                    if url_lock is not None:
+                        with url_lock:
+                            already = u in used_urls
+                    else:
                         already = u in used_urls
-                else:
-                    already = u in used_urls
-                if already:
-                    continue
-            tried_urls.add(u)
-            try:
-                resp = _vision_http_get(
-                    u,
-                    headers={"User-Agent": "KhmerStudyBot/1.0"},
-                    timeout=PHOTO_FETCH_TIMEOUT_SEC,
-                )
-                if resp.status_code != 200:
-                    continue
-                ctype = str(resp.headers.get("Content-Type") or "").lower()
-                if "svg" in ctype or "gif" in ctype or "html" in ctype:
-                    continue
-                cropped = _validate_and_crop_photo(resp.content, target_w=target_w, target_h=target_h)
-                if cropped:
-                    if used_urls is not None:
-                        if url_lock is not None:
-                            with url_lock:
-                                if u in used_urls:
-                                    continue
+                    if already:
+                        continue
+                tried_urls.add(u)
+                try:
+                    resp = _vision_http_get(
+                        u,
+                        headers=PHOTO_HTTP_HEADERS,
+                        timeout=PHOTO_FETCH_TIMEOUT_SEC,
+                    )
+                    if resp.status_code != 200:
+                        continue
+                    ctype = str(resp.headers.get("Content-Type") or "").lower()
+                    if "svg" in ctype or "gif" in ctype or "html" in ctype:
+                        continue
+                    cropped = _validate_and_crop_photo(resp.content, target_w=target_w, target_h=target_h)
+                    if cropped:
+                        if used_urls is not None:
+                            if url_lock is not None:
+                                with url_lock:
+                                    if u in used_urls:
+                                        continue
+                                    used_urls.add(u)
+                            else:
                                 used_urls.add(u)
-                        else:
-                            used_urls.add(u)
-                    return cropped
-            except Exception:
-                continue
+                        return cropped
+                except Exception:
+                    continue
     return None
 
 
@@ -1536,18 +1793,123 @@ def _build_template_fallback_order(entry: Dict[str, Any], cover_idx: int, closin
     return ordered
 
 
+def select_template_indices_first(slide_count: int, template_id: str = "t1") -> List[int]:
+    """
+    Template-First Slide Selector: chooses `slide_count` unique template slides BEFORE
+    prompting Gemini so the LLM knows exact `items_needed`, `table_spec`, and `image_slots`.
+    Guarantees 40%–60% of interior slides carry photo slots alongside Agenda, Stats, Table & Cards.
+    """
+    n = max(2, int(slide_count))
+    selected: List[int] = [0] * n
+    used: set = set()
+    entry = get_template_entry(template_id)
+    tpl_id_low = str(entry.get("id") or template_id or "t1").lower()
+    s_map = entry.get("slides_map") or TEMPLATE_CATALOG
+    slot_meta = entry.get("slide_slots") or {}
+    photo_slots = entry.get("photo_slots") or {}
+    cover_idx = int(entry.get("cover_slide") or 1)
+    closing_idx = int(entry.get("closing_slide") or 33)
+    usable_max = int(entry.get("usable_max_slide") or closing_idx or 33)
+
+    if n >= 1:
+        selected[0] = cover_idx
+        used.add(cover_idx)
+    if n >= 2:
+        selected[-1] = closing_idx
+        used.add(closing_idx)
+
+    agenda_cands = [x for x in (s_map.get("agenda") or []) if isinstance(x, int) and 1 <= x <= usable_max and x not in used]
+    agenda_pref = agenda_cands[0] if agenda_cands else 0
+    if n >= 5 and agenda_pref:
+        selected[1] = agenda_pref
+        used.add(agenda_pref)
+
+    def _slot_img_cnt(num: int) -> int:
+        meta = slot_meta.get(str(num)) or {}
+        tot = int((meta.get("image_slots") or {}).get("total") or photo_slots.get(str(num)) or (SLIDE_PHOTO_SLOT_COUNT.get(num, 0) if tpl_id_low == "t1" else 0))
+        return tot
+
+    photo_pool: List[int] = []
+    for role in ("photo_split", "photo_cards"):
+        for num in s_map.get(role) or []:
+            if isinstance(num, int) and 1 <= num <= usable_max and num not in used and num not in photo_pool and _slot_img_cnt(num) > 0:
+                photo_pool.append(num)
+    for num in range(1, usable_max + 1):
+        if num not in used and num not in photo_pool and _slot_img_cnt(num) > 0:
+            photo_pool.append(num)
+
+    # Prefer rich non-photo layouts next (stats_chart, table, cards_grid, timeline, columns)
+    stats_cands = [x for x in (s_map.get("stats_chart") or []) if isinstance(x, int) and 1 <= x <= usable_max and x not in used]
+    table_cands = [x for x in (s_map.get("table") or []) if isinstance(x, int) and 1 <= x <= usable_max and x not in used]
+    cards_cands = [x for x in (s_map.get("cards_grid") or []) if isinstance(x, int) and 1 <= x <= usable_max and x not in used]
+    time_cands = [x for x in (s_map.get("timeline") or []) if isinstance(x, int) and 1 <= x <= usable_max and x not in used]
+    col_cands = [x for x in (s_map.get("columns") or []) if isinstance(x, int) and 1 <= x <= usable_max and x not in used]
+
+    interior_positions = [i for i in range(1, n - 1) if selected[i] == 0]
+    min_photo_slides = max(1, (len(interior_positions) * 5 + 9) // 10)  # ~50% of interior slots
+
+    # Build alternating visual-first schedule: [photo, card/timeline, photo, stats, photo, table, ...]
+    non_photo_cycle: List[int] = []
+    for group in (cards_cands[:2], stats_cands[:1], time_cands[:1], table_cands[:1], cards_cands[2:], col_cands, stats_cands[1:], table_cands[1:]):
+        for g in group:
+            if g not in non_photo_cycle:
+                non_photo_cycle.append(g)
+
+    p_i = 0
+    np_i = 0
+    photos_assigned = 0
+    for idx_in_list, pos in enumerate(interior_positions):
+        chosen = 0
+        want_photo = (photos_assigned < min_photo_slides and idx_in_list % 2 == 0) or (
+            len(interior_positions) - idx_in_list <= max(0, min_photo_slides - photos_assigned)
+        )
+        if want_photo:
+            while p_i < len(photo_pool) and photo_pool[p_i] in used:
+                p_i += 1
+            if p_i < len(photo_pool):
+                chosen = photo_pool[p_i]
+                p_i += 1
+                photos_assigned += 1
+        if not chosen:
+            while np_i < len(non_photo_cycle) and non_photo_cycle[np_i] in used:
+                np_i += 1
+            if np_i < len(non_photo_cycle):
+                chosen = non_photo_cycle[np_i]
+                np_i += 1
+        if not chosen:
+            fallback_order = _build_template_fallback_order(entry, cover_idx, closing_idx)
+            chosen = next((cand for cand in fallback_order if cand not in used), 0)
+            if not chosen and fallback_order:
+                chosen = fallback_order[(pos - 1) % len(fallback_order)]
+        selected[pos] = chosen
+        if chosen:
+            used.add(chosen)
+            if _slot_img_cnt(chosen) > 0 and not want_photo:
+                photos_assigned += 1
+
+    return selected
+
+
 def select_template_indices(slides_spec: List[Dict[str, Any]], template_id: str = "t1") -> List[int]:
     """
     Maps `N` slide specs cleanly to `N` UNIQUE 1-based template slide indices within the
     selected template's usable range (never icon asset sheets), preserving flow: Cover -> Agenda -> Body -> Closing.
+    Honors pre-assigned unique `tpl_slide` stamps from template-first slot-aware generation when valid.
     """
     n = len(slides_spec)
-    selected: List[int] = [0] * n
-    used: set = set()
     entry = get_template_entry(template_id)
-    s_map = entry.get("slides_map") or TEMPLATE_CATALOG
     cover_idx = int(entry.get("cover_slide") or 1)
     closing_idx = int(entry.get("closing_slide") or 33)
+    usable_max = int(entry.get("usable_max_slide") or closing_idx or 33)
+
+    if n >= 2 and all(isinstance(s.get("tpl_slide"), int) and 1 <= int(s["tpl_slide"]) <= usable_max for s in slides_spec):
+        pre = [int(s["tpl_slide"]) for s in slides_spec]
+        if pre[0] == cover_idx and pre[-1] == closing_idx and len(set(pre)) == n:
+            return pre
+
+    selected: List[int] = [0] * n
+    used: set = set()
+    s_map = entry.get("slides_map") or TEMPLATE_CATALOG
     agenda_cands = [x for x in (s_map.get("agenda") or []) if x not in (cover_idx, closing_idx)]
     agenda_pref = agenda_cands[0] if agenda_cands else 0
 
@@ -1587,21 +1949,28 @@ def _fetch_all_deck_photos_parallel(
 ) -> Dict[Tuple[int, int], bytes]:
     """
     Builds distinct per-slot `(slide_pos, slot_idx) -> (query, target_px_w, target_px_h)` jobs
-    using template-aware slot counts & dimensions and downloads unique photos concurrently.
+    using template-aware v2 `slide_slots` counts & dimensions and downloads unique photos concurrently.
     """
     entry = get_template_entry(template_id)
+    slot_meta = entry.get("slide_slots") or {}
     slot_map = entry.get("photo_slots") or {}
     dims_map = entry.get("photo_dims") or {}
     is_t1 = str(entry.get("id") or "t1").lower() == "t1"
     jobs: Dict[Tuple[int, int], Tuple[str, int, int]] = {}
     used_queries: set = set()
+    ascii_fallback_seed = _derive_ascii_topic_seed(
+        " ".join(str(s.get("title") or "") for s in slides_spec[:2]),
+        slides_spec,
+    )
+
     for pos, (s_spec, tpl_num) in enumerate(zip(slides_spec, tpl_indices)):
-        slots = int(slot_map.get(str(tpl_num)) or (SLIDE_PHOTO_SLOT_COUNT.get(tpl_num, 0) if is_t1 else 0))
+        meta_i = (slot_meta.get(str(tpl_num)) or {}).get("image_slots") or {}
+        slots = int(meta_i.get("total") or slot_map.get(str(tpl_num)) or (SLIDE_PHOTO_SLOT_COUNT.get(tpl_num, 0) if is_t1 else 0))
         if slots <= 0:
             continue
         base_queries = [str(q).strip() for q in (s_spec.get("image_queries") or []) if str(q).strip()]
         items = s_spec.get("items") or []
-        dim_pair = dims_map.get(str(tpl_num))
+        dim_pair = meta_i.get("primary_dims") or dims_map.get(str(tpl_num))
         if isinstance(dim_pair, (list, tuple)) and len(dim_pair) >= 2 and int(dim_pair[0]) > 0 and int(dim_pair[1]) > 0:
             raw_w, raw_h = int(dim_pair[0]), int(dim_pair[1])
             scale = 1.0
@@ -1626,10 +1995,10 @@ def _fetch_all_deck_photos_parallel(
             if slot_idx < len(base_queries):
                 q = base_queries[slot_idx]
             elif slot_idx < len(items) and (items[slot_idx].get("heading") or "").isascii():
-                q = f"{items[slot_idx]['heading']} {base_queries[0] if base_queries else ''}".strip()
+                q = f"{items[slot_idx]['heading']} {base_queries[0] if base_queries else ascii_fallback_seed}".strip()
             else:
-                q_seed = base_queries[0] if base_queries else "science education photography"
-                q = f"{q_seed} view {slot_idx + 1}" if q_seed in used_queries else q_seed
+                q_seed = base_queries[0] if base_queries else ascii_fallback_seed
+                q = f"{q_seed} {slot_idx + 1}" if q_seed in used_queries else q_seed
             used_queries.add(q)
             jobs[(pos, slot_idx)] = (q, tw, th)
 
@@ -1639,7 +2008,7 @@ def _fetch_all_deck_photos_parallel(
     used_urls: set = set()
     url_lock = threading.Lock()
     results: Dict[Tuple[int, int], bytes] = {}
-    pool = ThreadPoolExecutor(max_workers=5)
+    pool = ThreadPoolExecutor(max_workers=6)
     try:
         def _run_fetch(q: str, tw: int, th: int) -> Optional[bytes]:
             try:
@@ -2003,26 +2372,97 @@ def _collect_content_groups(slide: Any) -> List[Tuple[Optional[Any], Optional[An
     return [(h, b) for _, _, h, b in pairs]
 
 
-def _replace_cover_background_photo(slide: Any, photo_bytes: bytes, prs: Any = None) -> None:
+def _inject_image_into_shape(slide: Any, sh: Any, img_bytes: bytes) -> bool:
+    """
+    Injects real raster image bytes into any of the 4 PPTX image slot types:
+    - Empty `placeholder_picture` (`hasattr(sh, 'insert_picture')`)
+    - Pre-filled `PlaceholderPicture` / `PICTURE` shape / `blip_fill_shape` (`a:blip r:embed`),
+      both top-level and inside `GroupShape`, by attaching a fresh per-shape image part so
+      crop geometry, masks, shadows, and z-order stay 100% intact.
+    """
+    from pptx.oxml.ns import qn as _qn
+
+    if hasattr(sh, "insert_picture"):
+        try:
+            sh.insert_picture(io.BytesIO(img_bytes))
+            return True
+        except Exception:
+            pass
+    try:
+        blips = sh._element.findall(".//" + _qn("a:blip"))
+        if blips:
+            _img_part, new_rid = slide.part.get_or_add_image_part(io.BytesIO(img_bytes))
+            for blip in blips:
+                blip.set(_qn("r:embed"), new_rid)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _collect_slide_image_slots(slide: Any) -> List[Any]:
+    """
+    Collects all injectable image shapes on a slide (across top-level & nested GroupShapes),
+    covering `placeholder_picture`, `picture` (>=1.2x1.0 in), and `blip_fill_shape` (>=1.2x1.0 in),
+    sorted deterministically top-to-bottom, left-to-right.
+    """
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+    from pptx.oxml.ns import qn as _qn
+
+    slots: List[Any] = []
+    seen_els: set = set()
+    for _p, sh in iter_all_shapes(slide):
+        if sh.shape_type == MSO_SHAPE_TYPE.GROUP:
+            continue
+        el = getattr(sh, "_element", sh)
+        if el in seen_els:
+            continue
+        w_in = (getattr(sh, "width", 0) or 0) / 914400.0
+        h_in = (getattr(sh, "height", 0) or 0) / 914400.0
+        is_pic_ph = getattr(sh, "is_placeholder", False) and sh.placeholder_format.type.name == "PICTURE"
+        is_real_pic = sh.shape_type == MSO_SHAPE_TYPE.PICTURE and w_in >= 1.2 and h_in >= 1.0
+        has_blip_fill = bool(sh._element.findall(".//" + _qn("a:blip"))) and w_in >= 1.2 and h_in >= 1.0
+        if is_pic_ph or is_real_pic or has_blip_fill:
+            seen_els.add(el)
+            slots.append(sh)
+    slots.sort(key=lambda s: ((getattr(s, "top", 0) or 0) // 457200, getattr(s, "left", 0) or 0))
+    return slots
+
+
+def _replace_cover_background_photo(slide: Any, photo_bytes: bytes, prs: Any = None) -> bool:
     """Safely updates the Cover Slide layout background raster blob when dedicated to Cover."""
     try:
+        from pptx.oxml.ns import qn as _qn
+
         layout = slide.slide_layout
         if prs is not None:
             shared = sum(1 for s in prs.slides if s.slide_layout == layout)
             if shared > 1:
-                return
+                return False
         cands = []
-        for _rId, rel in layout.part.rels.items():
+        for r_id, rel in layout.part.rels.items():
             if "image" in rel.reltype:
                 target = rel.target_part
-                cands.append((len(getattr(target, "blob", b"")), target))
+                cands.append((len(getattr(target, "blob", b"")), r_id, target))
         cands.sort(key=lambda x: x[0], reverse=True)
-        for blob_len, target in cands:
+        for blob_len, r_id, target in cands:
             if blob_len > 25000:
-                target._blob = photo_bytes
-                break
+                try:
+                    _new_part, new_rid = layout.part.get_or_add_image_part(io.BytesIO(photo_bytes))
+                    updated = False
+                    for blip in layout._element.findall(".//" + _qn("a:blip")):
+                        if blip.get(_qn("r:embed")) == r_id:
+                            blip.set(_qn("r:embed"), new_rid)
+                            updated = True
+                    if not updated:
+                        target._blob = photo_bytes
+                    return True
+                except Exception:
+                    target._blob = photo_bytes
+                    return True
     except Exception as e:
         print(f"[PPT Cover BG Replace SafeFallback] {e}")
+    return False
 
 
 def _populate_template_slide(
@@ -2073,35 +2513,24 @@ def _populate_template_slide(
             if rem_txts:
                 _set_shape_text(rem_txts[0], title, max_chars_before_shrink=40, is_big_title=True)
         cov_pic = photo_map.get((slide_pos, 0))
-        if cov_pic and tpl_entry.get("cover_has_bg_img", is_t1):
-            _replace_cover_background_photo(slide, cov_pic, prs=prs)
+        if cov_pic:
+            for cov_sh in _collect_slide_image_slots(slide):
+                _inject_image_into_shape(slide, cov_sh, cov_pic)
+            if tpl_entry.get("cover_has_bg_img", is_t1):
+                _replace_cover_background_photo(slide, cov_pic, prs=prs)
         _scrub_watermarks_and_unused_dummy(slide)
         return
 
-    # 2. Insert real photos into Picture Placeholders (`placeholder_format.type == PICTURE`)
-    pic_phs = [
-        sh
-        for _p, sh in iter_all_shapes(slide)
-        if getattr(sh, "is_placeholder", False) and sh.placeholder_format.type.name == "PICTURE"
-    ]
-    pic_phs.sort(key=lambda s: (s.top // 457200, s.left))
+    # 2. Insert real photos across ALL image slot types (placeholder_picture, picture, blip_fill_shape, incl. Groups)
+    pic_slots = _collect_slide_image_slots(slide)
     fallback_photos = list(photo_map.values())
-    for slot_idx, ph in enumerate(pic_phs):
+    for slot_idx, sh_slot in enumerate(pic_slots):
         img_bytes = photo_map.get((slide_pos, slot_idx))
         if not img_bytes and fallback_photos:
             img_bytes = fallback_photos[slot_idx % len(fallback_photos)]
         if img_bytes:
-            try:
-                if hasattr(ph, "insert_picture"):
-                    ph.insert_picture(io.BytesIO(img_bytes))
-                else:
-                    from pptx.oxml.ns import qn as _qn
-                    _img_part, new_rid = slide.part.get_or_add_image_part(io.BytesIO(img_bytes))
-                    blip = ph._element.find(".//" + _qn("a:blip"))
-                    if blip is not None:
-                        blip.set(_qn("r:embed"), new_rid)
-            except Exception as e:
-                print(f"[PPT insert_picture skip] tpl={tpl_id_low} slide={slide_pos+1} slot={slot_idx}: {e}")
+            if not _inject_image_into_shape(slide, sh_slot, img_bytes):
+                print(f"[PPT insert_picture skip] tpl={tpl_id_low} slide={slide_pos+1} slot={slot_idx}")
 
     # 3. Closing Slide (handles placeholders on t1, top-level boxes on t2/t4, and GROUPs on t3/t5)
     if tpl_num == closing_num:
@@ -2403,13 +2832,13 @@ def _populate_template_slide(
             card_tag = it.get("label") or (card_title.split()[0] if card_title else f"0{idx+1}")
             if idx < len(name_boxes):
                 _set_shape_text(name_boxes[idx], _clamp_str(card_title, 22), fixed_pt=12.5, bold=True, align=PP_ALIGN.CENTER, color_rgb=(255, 255, 255), v_anchor=MSO_ANCHOR.MIDDLE)
-                consumed_ids.add(id(name_boxes[idx]))
+                consumed_ids.add(_el(name_boxes[idx]))
             if idx < len(desc_boxes):
                 _set_shape_text(desc_boxes[idx], _clamp_str(card_detail, 95), fixed_pt=10.5)
-                consumed_ids.add(id(desc_boxes[idx]))
+                consumed_ids.add(_el(desc_boxes[idx]))
             if idx < len(pill_boxes):
                 _set_shape_text(pill_boxes[idx], _clamp_str(card_tag, 16), fixed_pt=10.5, bold=True, align=PP_ALIGN.CENTER, color_rgb=(255, 255, 255), v_anchor=MSO_ANCHOR.MIDDLE)
-                consumed_ids.add(id(pill_boxes[idx]))
+                consumed_ids.add(_el(pill_boxes[idx]))
         _scrub_watermarks_and_unused_dummy(slide)
         return
 
@@ -2433,7 +2862,7 @@ def _populate_template_slide(
         if g_idx < len(group_items):
             src = group_items[g_idx]
             groups_filled_count += 1
-        elif is_t1 and tpl_num in (5, 29) and len(group_items) > 0:
+        elif len(group_items) > 0 and ((is_t1 and tpl_num in (5, 29)) or g_idx >= len(group_items)):
             # Remove unused excess groups + matching icons rather than leaving blank empty icons!
             src = None
         else:
@@ -2447,8 +2876,8 @@ def _populate_template_slide(
                 _set_shape_text(body_sh, src.get("detail") or "", max_chars_before_shrink=95)
                 consumed_ids.add(_el(body_sh))
 
-    # Prune excess empty groups + matching icon circles on t1 6-card slides (5, 29) when fewer than 6 items provided
-    if is_t1 and tpl_num in (5, 29) and len(group_items) < 6:
+    # Prune excess unconsumed groups + matching nearby icon circles when items < group slots across templates
+    if len(group_items) > 0 and len(groups) > len(group_items):
         all_groups = sorted(
             [s for s in slide.shapes if s.shape_type.name == "GROUP" and any("your text" in (c.text or "").lower() or not any(_el(c) in consumed_ids for c in _iter_group_text_shapes(s)) for c in _iter_group_text_shapes(s))],
             key=lambda s: (s.top // 457200, s.left),
@@ -2963,12 +3392,18 @@ def generate_deck_pdf(
                         pdf.multi_cell(col_w - 3.0, 4.6, val, align="L")
                     y_t += 12.0
 
-            # 6) TIMELINE / AGENDA / CARDS GRID / COLUMNS / SECTION
+            # 6) TIMELINE / AGENDA / CARDS GRID / COLUMNS / SECTION (embeds real photo right panel if slide has photo_map entry)
             else:
+                slide_img_p = _tmp_jpg_path(photo_map.get((pos, 0)))
+                area_w = W - 28.0
+                if slide_img_p:
+                    img_panel_w = 78.0
+                    pdf.image(slide_img_p, x=W - 14.0 - img_panel_w, y=body_top + 2.0, w=img_panel_w, h=min(body_h - 6.0, 82.0))
+                    area_w = W - 28.0 - img_panel_w - 6.0
                 show_items = items[:6] or [{"label": "01", "heading": subtitle or title, "detail": ""}]
-                cols = 2 if len(show_items) >= 3 else 1
+                cols = 2 if (len(show_items) >= 3 and not slide_img_p) else 1
                 col_gap = 7.0
-                card_w = (W - 28.0 - (col_gap if cols == 2 else 0.0)) / cols
+                card_w = (area_w - (col_gap if cols == 2 else 0.0)) / cols
                 row_cnt = (len(show_items) + cols - 1) // cols
                 card_h = min(38.0, (body_h - 6.0 - (row_cnt - 1) * 4.5) / max(1, row_cnt))
                 for idx, it in enumerate(show_items):
@@ -3148,10 +3583,11 @@ def _send_deck_files(
 
         title_esc = _html.escape(topic[:90])
         photo_cnt = len(photo_map)
+        photo_slides_cnt = len({p for p, _s in photo_map.keys()})
         cap_pptx = (
             f"📊 <b>ស្លាយ PowerPoint ({slide_count} ស្លាយ)</b>\n"
             f"🎨 <b>គម្រូ៖</b> {tpl_name} (<code>{tpl_id}</code>)\n"
-            f"📌 <i>{title_esc}</i> • 🖼 រូបភាពពិត {photo_cnt} សន្លឹក (.pptx កែសម្រួលបាន)"
+            f"📌 <i>{title_esc}</i> • 🖼 រូបភាពពិត {photo_cnt} សន្លឹក ({photo_slides_cnt} ស្លាយ .pptx កែសម្រួលបាន)"
         )
         ok_pptx = _tg_send_document_fast(
             bot=bot,
@@ -3248,7 +3684,8 @@ def _execute_ppt_pipeline(
                 _set_status(f"⚠️ មិនអាចអានខ្លឹមសារពីរូបភាពបានទេ ({ocr_err})។ សូមថតឱ្យច្បាស់ ឬវាយប្រធានបទ។")
                 return True
 
-        # Step B: Generate structured N-slide deck JSON via Gemini SSE Streaming
+        # Step B: Template-First Slot-Aware Selection -> Structured N-slide deck JSON via Gemini SSE Streaming
+        tpl_indices = select_template_indices_first(slide_count, template_id=tpl_id)
         _set_status(f"✨ កំពុងរៀបចំខ្លឹមសារ {slide_count} ស្លាយ ({tpl_short} • {'ភាសាខ្មែរ' if lang == 'kh' else 'English'})...")
 
         deck_spec, used_model, gen_err = generate_slides_via_gemini_sse(
@@ -3256,6 +3693,8 @@ def _execute_ppt_pipeline(
             slide_count=slide_count,
             lang=lang,
             extra_notes=extra_notes,
+            template_id=tpl_id,
+            tpl_indices=tpl_indices,
         )
         if not deck_spec:
             _set_status(f"⚠️ ប្រព័ន្ធបង្កើតស្លាយកំពុងមមាញឹក ({gen_err})។ សូមព្យាយាមម្ដងទៀតបន្តិចទៀត។")
