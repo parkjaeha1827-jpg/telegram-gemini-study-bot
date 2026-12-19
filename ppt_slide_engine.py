@@ -75,21 +75,32 @@ PHOTO_FETCH_TOTAL_BUDGET_SEC = 10.5
 PPT_RENDER_TIMEOUT_SEC = 14.0
 
 TEMPLATE_REL_PATH = os.path.join("assets", "templates", "Typing-on-a-Laptop-PowerPoint-Template.pptx")
+TEMPLATE_CATALOG_REL_PATH = os.path.join("assets", "templates", "template_catalog.json")
 
 BOT_CAPABILITIES = [
     {
         "category": "ai",
         "command": "/ppt",
         "aliases": ["/slide", "/slides", "/pptx"],
-        "short_desc": "បង្កើតស្លាយ PowerPoint (.pptx/.pdf) ភ្ជាប់រូបភាពពិត",
-        "usage": "វាយ /ppt [ចំនួនស្លាយ 3-25] [kh|en] <ប្រធានបទ> ឬផ្ញើរូបភាពមេរៀន + Caption /ppt",
-        "example": "/ppt 10 ប្រព័ន្ធព្រះអាទិត្យ ឬ /ppt 8 Artificial Intelligence",
+        "short_desc": "បង្កើតស្លាយ PowerPoint (.pptx/.pdf) ច្រើនគម្រូ ភ្ជាប់រូបភាពពិត",
+        "usage": "វាយ /ppt [t1-t5] [ចំនួនស្លាយ 3-25] [kh|en] <ប្រធានបទ> ឬផ្ញើរូបភាព + /ppt",
+        "example": "/ppt t2 10 ប្រព័ន្ធព្រះអាទិត្យ ឬ /ppt 8 AI in Education",
         "menu_visible": True,
         "priority": 25,
     },
+    {
+        "category": "ai",
+        "command": "/ppt_templates",
+        "aliases": ["/slides_list", "/ppt_list", "/templates"],
+        "short_desc": "បង្ហាញបញ្ជីគម្រូ PowerPoint ទាំងអស់ (t1–t5+) និងរបៀបជ្រើសរើស",
+        "usage": "វាយ /ppt_templates ដើម្បីមើលគម្រូស្លាយ និងលេខកូដផ្ទាល់ (t1–t5)",
+        "example": "/ppt_templates",
+        "menu_visible": True,
+        "priority": 26,
+    },
 ]
 
-# Verified 1-based slide catalog for `Typing-on-a-Laptop-PowerPoint-Template.pptx`
+# Verified 1-based default slide catalog for `t1` (`Typing-on-a-Laptop-PowerPoint-Template.pptx`)
 # Note: Slides 34-37 are Icon/Shape asset sheets and are NEVER selected.
 TEMPLATE_CATALOG: Dict[str, List[int]] = {
     "cover": [1],
@@ -106,7 +117,7 @@ TEMPLATE_CATALOG: Dict[str, List[int]] = {
     "closing": [33],
 }
 
-# Number of photo slots on each photo-enabled slide (Slide 1 uses layout bg rel rId2)
+# Number of photo slots on each photo-enabled slide for `t1` (Slide 1 uses layout bg rel rId2)
 SLIDE_PHOTO_SLOT_COUNT: Dict[int, int] = {
     1: 1,
     6: 4,
@@ -122,34 +133,62 @@ SLIDE_PHOTO_SLOT_COUNT: Dict[int, int] = {
     30: 1,
 }
 
-# Template placeholder / watermark substrings to scrub cleanly
+# Template placeholder / watermark substrings to scrub cleanly across ALL 5 templates
 _WATERMARK_EXACT_REMOVE = (
     "free-powerpoint-templates-design.com",
     "www.allppt.com",
+    "www.hompageurl.com",
     "logotype",
+    "slidesgo",
+    "slidescarnival",
 )
 _DUMMY_PLACEHOLDER_PATTERNS = (
     "insert the title",
+    "insert the sub",
+    "insert the subtitle",
     "your text here",
     "your text  here",
+    "example text",
     "easy to change colors",
     "you can simply impress your audience",
+    "simply impress your audience",
     "get a modern powerpoint",
+    "get a powerpoint presentation",
     "this text can be replaced",
+    "i hope and i believe that this template",
     "simple portfolio",
     "portfolio | presentation",
+    "portfolio presentation",
     "simple powerpoint",
     "modern powerpoint presentation",
     "modern  powerpoint  presentation",
     "powerpoint presentation",
     "powerpoint  presentation",
+    "power presentation",
+    "no.1 presentation",
+    "awesome presentation",
+    "we create | quality professional",
+    "we create quality",
+    "allppt layout",
+    "lorem ipsum",
+    "dolor sit amet",
+    "cu usu agam",
+    "add title here",
+    "add contents title",
+    "contents title",
+    "contents_here",
     "contents a",
     "contents b",
     "contents c",
     "contents d",
     "name | here",
     "name here",
+    "member name",
+    "john doe",
+    "personal skills",
+    "work experience",
     "content here",
+    "content  here",
     "content h",
     "text here",
     "a title",
@@ -158,6 +197,7 @@ _DUMMY_PLACEHOLDER_PATTERNS = (
     "$10.00",
     "our services",
     "our team layout",
+    "our team style",
     "timeline style",
     "worldmap style",
     "infographic style",
@@ -165,12 +205,25 @@ _DUMMY_PLACEHOLDER_PATTERNS = (
     "table style",
     "columns style",
     "agenda style",
+    "agenda  | style",
     "section break",
     "welcome!!",
     "thank you",
     "free ppt templates",
+    "free  ppt templates",
+    "free  | ppt templates",
+    "option a",
+    "option b",
 )
-_STANDALONE_PLACEHOLDER_TOKENS = frozenset({"content", "title", "text", "name here", "your text", "name"})
+_STANDALONE_PLACEHOLDER_TOKENS = frozenset({
+    "content", "contents", "title", "text", "name here", "your text", "name",
+    "member name", "john doe", "awesome", "subtitle", "option", "basic",
+    "reguler", "pro", "ultimate",
+})
+_PRICE_PLACEHOLDER_RE = re.compile(r"^\$\d+(?:[.,]\d{1,2})?$")
+
+_CATALOG_LOCK = threading.Lock()
+_CATALOG_CACHE: Optional[Dict[str, Any]] = None
 
 _MEM_LOCK = threading.Lock()
 _PPT_SESSIONS_MEM: Dict[str, float] = {}
@@ -185,15 +238,233 @@ _THAI_RE = re.compile(r"[\u0E00-\u0E7F]+")
 # Template Path, State, Argument Parsing & Filename Helpers
 # ---------------------------------------------------------------------------
 
-def resolve_pptx_template_path() -> str:
+def _templates_dir() -> str:
+    for base in (_ENGINE_DIR, os.getcwd()):
+        d = os.path.join(base, "assets", "templates")
+        if os.path.isdir(d):
+            return d
+    return os.path.join(_ENGINE_DIR, "assets", "templates")
+
+
+def _default_t1_entry() -> Dict[str, Any]:
+    return {
+        "id": "t1",
+        "filename": "Typing-on-a-Laptop-PowerPoint-Template.pptx",
+        "display_name": "Modern Red (Typing Laptop)",
+        "short_label": "1️⃣ Modern Red (លំនាំដើម)",
+        "theme_colors": {
+            "primary": [235, 73, 75],
+            "accent": [235, 73, 75],
+            "dark": [46, 46, 48],
+            "header": [46, 46, 48],
+            "bg": [247, 246, 243],
+            "border": [224, 220, 214],
+        },
+        "total_slides": 37,
+        "usable_max_slide": 33,
+        "cover_slide": 1,
+        "closing_slide": 33,
+        "cover_has_bg_img": True,
+        "slides_map": TEMPLATE_CATALOG,
+        "photo_slots": {str(k): v for k, v in SLIDE_PHOTO_SLOT_COUNT.items()},
+        "photo_dims": {},
+        "watermarks": list(_WATERMARK_EXACT_REMOVE),
+    }
+
+
+def _auto_build_entry_for_extra_pptx(tpl_id: str, filename: str, full_path: str) -> Dict[str, Any]:
+    """Builds a safe default catalog entry when an extra `.pptx` is dropped into `assets/templates/`."""
+    stem = os.path.splitext(filename)[0].replace("-", " ").replace("_", " ").strip()
+    usable_max = 20
+    closing_slide = 20
+    cover_has_bg_img = False
+    photo_slots: Dict[str, int] = {}
+    photo_dims: Dict[str, List[int]] = {}
+    slides_map: Dict[str, List[int]] = {
+        "cover": [1],
+        "agenda": [2],
+        "section": [3],
+        "welcome_intro": [],
+        "cards_grid": [],
+        "photo_cards": [],
+        "timeline": [],
+        "photo_split": [],
+        "stats_chart": [],
+        "table": [],
+        "columns": [],
+        "closing": [closing_slide],
+    }
+    try:
+        from pptx import Presentation
+        prs = Presentation(full_path)
+        total = len(prs.slides)
+        if total >= 3:
+            closing_slide = total
+            usable_max = total
+            for idx, sl in enumerate(prs.slides, 1):
+                joined = " ".join(
+                    (sh.text or "").lower()
+                    for _p, sh in iter_all_shapes(sl)
+                    if getattr(sh, "has_text_frame", False)
+                )
+                if "thank you" in joined and idx > max(3, total // 2):
+                    closing_slide = idx
+                    usable_max = idx
+                pics = [
+                    sh for _p, sh in iter_all_shapes(sl)
+                    if getattr(sh, "is_placeholder", False) and sh.placeholder_format.type.name == "PICTURE"
+                ]
+                if pics:
+                    photo_slots[str(idx)] = len(pics)
+                    w_px = max(320, int(round(pics[0].width / 914400.0 * 180)))
+                    h_px = max(240, int(round(pics[0].height / 914400.0 * 180)))
+                    photo_dims[str(idx)] = [w_px, h_px]
+                if idx == 1 or idx >= usable_max:
+                    continue
+                if any(getattr(sh, "has_table", False) for _p, sh in iter_all_shapes(sl)):
+                    slides_map["table"].append(idx)
+                elif len(pics) >= 2:
+                    slides_map["photo_cards"].append(idx)
+                elif len(pics) == 1:
+                    slides_map["photo_split"].append(idx)
+                elif "agenda" in joined:
+                    slides_map["agenda"].append(idx)
+                elif "%" in joined:
+                    slides_map["stats_chart"].append(idx)
+                else:
+                    slides_map["cards_grid"].append(idx)
+            slides_map["closing"] = [closing_slide]
+            cov_imgs = [r for r in prs.slides[0].slide_layout.part.rels.values() if "image" in r.reltype]
+            if cov_imgs:
+                cover_has_bg_img = True
+                photo_slots.setdefault("1", 1)
+    except Exception:
+        pass
+    return {
+        "id": tpl_id,
+        "filename": filename,
+        "display_name": stem[:38],
+        "short_label": f"{tpl_id.upper()} {stem[:22]}",
+        "theme_colors": {
+            "primary": [45, 95, 175],
+            "accent": [45, 95, 175],
+            "dark": [35, 42, 54],
+            "header": [35, 42, 54],
+            "bg": [246, 247, 250],
+            "border": [218, 222, 230],
+        },
+        "total_slides": usable_max,
+        "usable_max_slide": usable_max,
+        "cover_slide": 1,
+        "closing_slide": closing_slide,
+        "cover_has_bg_img": cover_has_bg_img,
+        "slides_map": slides_map,
+        "photo_slots": photo_slots,
+        "photo_dims": photo_dims,
+        "watermarks": list(_WATERMARK_EXACT_REMOVE),
+    }
+
+
+def load_templates_catalog(force_reload: bool = False) -> Dict[str, Any]:
+    """
+    Loads `assets/templates/template_catalog.json` (with in-memory cache) and auto-discovers
+    any additional `.pptx` templates present in `assets/templates/`.
+    """
+    global _CATALOG_CACHE
+    with _CATALOG_LOCK:
+        if _CATALOG_CACHE is not None and not force_reload:
+            return _CATALOG_CACHE
+
+        catalog: Dict[str, Any] = {"version": 1, "templates": []}
+        for base in (_ENGINE_DIR, os.getcwd()):
+            cat_path = os.path.join(base, TEMPLATE_CATALOG_REL_PATH)
+            if os.path.isfile(cat_path):
+                loaded = _load_json_file(cat_path)
+                if isinstance(loaded, dict) and isinstance(loaded.get("templates"), list):
+                    catalog = loaded
+                    break
+
+        t_dir = _templates_dir()
+        existing: List[Dict[str, Any]] = []
+        seen_files: set = set()
+        seen_ids: set = set()
+        for entry in catalog.get("templates") or []:
+            if not isinstance(entry, dict):
+                continue
+            fname = str(entry.get("filename") or "").strip()
+            tid = str(entry.get("id") or "").strip().lower()
+            if not fname or not tid:
+                continue
+            if os.path.isfile(os.path.join(t_dir, fname)) or tid == "t1":
+                existing.append(entry)
+                seen_files.add(fname)
+                seen_ids.add(tid)
+
+        if not existing:
+            fallback_t1 = _default_t1_entry()
+            existing.append(fallback_t1)
+            seen_files.add(fallback_t1["filename"])
+            seen_ids.add("t1")
+
+        # Auto-discover any newly added `.pptx` files in `assets/templates/` (t6, t7, ...)
+        if os.path.isdir(t_dir):
+            next_idx = len(existing) + 1
+            for fname in sorted(os.listdir(t_dir)):
+                if not fname.lower().endswith(".pptx") or fname.startswith("~$"):
+                    continue
+                if fname in seen_files:
+                    continue
+                while f"t{next_idx}" in seen_ids:
+                    next_idx += 1
+                tid = f"t{next_idx}"
+                existing.append(_auto_build_entry_for_extra_pptx(tid, fname, os.path.join(t_dir, fname)))
+                seen_files.add(fname)
+                seen_ids.add(tid)
+                next_idx += 1
+
+        _CATALOG_CACHE = {"version": catalog.get("version", 1), "templates": existing}
+        return _CATALOG_CACHE
+
+
+def get_ordered_templates() -> List[Dict[str, Any]]:
+    return list((load_templates_catalog() or {}).get("templates") or [])
+
+
+def normalize_template_id(raw_id: Optional[str]) -> Optional[str]:
+    txt = (raw_id or "").strip().translate(_KHMER_TO_ARABIC).lower()
+    if not txt:
+        return None
+    m = re.fullmatch(r"(?:t|m|#|tpl_?)?(\d+)", txt)
+    if not m:
+        return None
+    tid = f"t{int(m.group(1))}"
+    valid = {str(t.get("id") or "").lower() for t in get_ordered_templates()}
+    return tid if tid in valid else None
+
+
+def get_template_entry(template_id: Optional[str] = "t1") -> Dict[str, Any]:
+    templates = get_ordered_templates()
+    norm_id = normalize_template_id(template_id) or "t1"
+    for t in templates:
+        if str(t.get("id") or "").lower() == norm_id:
+            return t
+    return templates[0] if templates else _default_t1_entry()
+
+
+def resolve_pptx_template_path(template_id: str = "t1") -> str:
+    entry = get_template_entry(template_id)
+    fname = str(entry.get("filename") or os.path.basename(TEMPLATE_REL_PATH))
+    rel = os.path.join("assets", "templates", fname)
     candidates = [
+        os.path.join(_ENGINE_DIR, rel),
+        os.path.join(os.getcwd(), rel),
         os.path.join(_ENGINE_DIR, TEMPLATE_REL_PATH),
         os.path.join(os.getcwd(), TEMPLATE_REL_PATH),
     ]
     for c in candidates:
         if os.path.isfile(c):
             return c
-    raise FileNotFoundError(f"PPTX template not found: {TEMPLATE_REL_PATH}")
+    raise FileNotFoundError(f"PPTX template not found: {rel}")
 
 
 def is_ppt_force_reply(reply_to_msg: Optional[Dict[str, Any]]) -> bool:
@@ -263,29 +534,32 @@ def _claim_ppt_dedup(chat_id: int, message_id: Optional[int], update_id: Optiona
     return True
 
 
-def parse_ppt_args(raw_text: str) -> Tuple[int, str, str]:
+def parse_ppt_args_with_template(raw_text: str) -> Tuple[Optional[str], int, str, str]:
     """
-    Parses flexible `/ppt` arguments into `(slide_count, lang, topic)`:
-      - `/ppt 10 ប្រព័ន្ធព្រះអាទិត្យ` -> `(10, "kh", "ប្រព័ន្ធព្រះអាទិត្យ")`
-      - `/ppt 8 Artificial Intelligence in Education` -> `(8, "en", "Artificial Intelligence in Education")`
-      - `/ppt 12 kh Climate Change` -> `(12, "kh", "Climate Change")`
-      - `/ppt 12 en ប្រវត្តិសាស្ត្រខ្មែរ` -> `(12, "en", "ប្រវត្តិសាស្ត្រខ្មែរ")`
-      - `/ppt ៣០ មេរៀន` -> clamped to `(25, "kh", "មេរៀន")`
-      - `/ppt ប្រព័ន្ធព្រះអាទិត្យ` -> default `(8, "kh", "ប្រព័ន្ធព្រះអាទិត្យ")`
+    Parses optional template tag (`t1`–`t5`, `#1`–`#5`, `m1`–`m5`), slide count (`3`–`25`),
+    language (`kh`/`en`), and topic from `/ppt` commands or replies.
+    Returns `(template_id_or_none, slide_count, lang, topic)`.
     """
     txt = (raw_text or "").strip()
     m_cmd = re.match(r"^/(?:ppt|slide|slides|pptx)(?:@\w+)?\s*(.*)$", txt, flags=re.IGNORECASE | re.DOTALL)
     body = (m_cmd.group(1) if m_cmd else txt).strip()
 
+    template_id: Optional[str] = None
     slide_count = PPT_DEFAULT_SLIDE_COUNT
     forced_lang = ""
 
-    # Consume leading count and/or language tokens in any order (up to 3 header tokens)
+    # Consume leading template, count, and/or language tokens in any order (up to 4 header tokens)
     tokens = body.split()
     consumed = 0
-    for _ in range(min(3, len(tokens))):
+    for _ in range(min(4, len(tokens))):
         tok = tokens[consumed]
         tok_ar = tok.translate(_KHMER_TO_ARABIC).lower().strip(",.:;")
+        if template_id is None and re.fullmatch(r"(?:t|m|#)\d+", tok_ar):
+            norm_tid = normalize_template_id(tok_ar)
+            if norm_tid is not None:
+                template_id = norm_tid
+                consumed += 1
+                continue
         if re.fullmatch(r"\d+(?:slides?|ស្លាយ)?", tok_ar):
             num_m = re.match(r"(\d+)", tok_ar)
             if num_m:
@@ -314,6 +588,16 @@ def parse_ppt_args(raw_text: str) -> Tuple[int, str, str]:
         lang = "en"
     else:
         lang = "kh"
+    return template_id, slide_count, lang, topic
+
+
+def parse_ppt_args(raw_text: str) -> Tuple[int, str, str]:
+    """
+    Backward-compatible 3-tuple parser returning `(slide_count, lang, topic)`.
+      - `/ppt 10 ប្រព័ន្ធព្រះអាទិត្យ` -> `(10, "kh", "ប្រព័ន្ធព្រះអាទិត្យ")`
+      - `/ppt t2 10 ប្រព័ន្ធព្រះអាទិត្យ` -> `(10, "kh", "ប្រព័ន្ធព្រះអាទិត្យ")`
+    """
+    _tpl_id, slide_count, lang, topic = parse_ppt_args_with_template(raw_text)
     return slide_count, lang, topic
 
 
@@ -1197,38 +1481,79 @@ def fetch_real_internet_photo(
 # Template Slide Selector & PowerPoint (.pptx) Injector
 # ---------------------------------------------------------------------------
 
-def select_template_indices(slides_spec: List[Dict[str, Any]]) -> List[int]:
+def _build_template_fallback_order(entry: Dict[str, Any], cover_idx: int, closing_idx: int) -> List[int]:
+    """Builds prioritized unique interior slide indices for a given template entry."""
+    if str(entry.get("id") or "").lower() == "t1" and int(entry.get("usable_max_slide") or 33) == 33:
+        return [
+            2, 8, 5, 6, 7, 16, 14, 9, 10, 11, 20, 23, 25, 27, 28,
+            30, 17, 26, 22, 24, 29, 32, 31, 4, 13, 19, 21, 15, 18, 12, 3,
+        ]
+    s_map = entry.get("slides_map") or {}
+    usable_max = int(entry.get("usable_max_slide") or closing_idx or 33)
+    excluded = {cover_idx, closing_idx}
+    ordered: List[int] = []
+    seen: set = set(excluded)
+    role_priority = (
+        "agenda",
+        "photo_split",
+        "cards_grid",
+        "photo_cards",
+        "timeline",
+        "stats_chart",
+        "table",
+        "columns",
+        "welcome_intro",
+        "section",
+    )
+    for role in role_priority:
+        for num in s_map.get(role) or []:
+            if isinstance(num, int) and 1 <= num <= usable_max and num not in seen:
+                ordered.append(num)
+                seen.add(num)
+    for num in range(1, usable_max + 1):
+        if num not in seen:
+            ordered.append(num)
+            seen.add(num)
+    return ordered
+
+
+def select_template_indices(slides_spec: List[Dict[str, Any]], template_id: str = "t1") -> List[int]:
     """
-    Maps `N` slide specs cleanly to `N` UNIQUE 1-based template slide indices (1..33;
-    never icon asset sheets 34..37) preserving presentation flow: Cover -> Agenda -> Body -> Closing.
+    Maps `N` slide specs cleanly to `N` UNIQUE 1-based template slide indices within the
+    selected template's usable range (never icon asset sheets), preserving flow: Cover -> Agenda -> Body -> Closing.
     """
     n = len(slides_spec)
     selected: List[int] = [0] * n
     used: set = set()
+    entry = get_template_entry(template_id)
+    s_map = entry.get("slides_map") or TEMPLATE_CATALOG
+    cover_idx = int(entry.get("cover_slide") or 1)
+    closing_idx = int(entry.get("closing_slide") or 33)
+    agenda_cands = [x for x in (s_map.get("agenda") or []) if x not in (cover_idx, closing_idx)]
+    agenda_pref = agenda_cands[0] if agenda_cands else 0
 
-    # Reserve Cover (1) and Closing (33)
-    selected[0] = 1
-    used.add(1)
+    # Reserve Cover and Closing
+    if n >= 1:
+        selected[0] = cover_idx
+        used.add(cover_idx)
     if n >= 2:
-        selected[-1] = 33
-        used.add(33)
+        selected[-1] = closing_idx
+        used.add(closing_idx)
 
-    # Fallback priority pool across 3..32
-    fallback_order = [
-        2, 8, 5, 6, 7, 16, 14, 9, 10, 11, 20, 23, 25, 27, 28,
-        30, 17, 26, 22, 24, 29, 32, 31, 4, 13, 19, 21, 15, 18, 12, 3,
-    ]
+    fallback_order = _build_template_fallback_order(entry, cover_idx, closing_idx)
 
     for i in range(1, max(1, n - 1)):
         role = str(slides_spec[i].get("template_role") or "cards_grid")
-        pool = list(TEMPLATE_CATALOG.get(role) or [])
-        # On slide index 1 when n >= 5, strongly prefer Agenda (2)
-        if i == 1 and n >= 5 and 2 not in used:
-            chosen = 2
+        pool = list(s_map.get(role) or [])
+        if i == 1 and n >= 5 and agenda_pref and agenda_pref not in used:
+            chosen = agenda_pref
         else:
-            chosen = next((cand for cand in pool if cand not in used and cand not in (1, 33)), 0)
+            chosen = next((cand for cand in pool if cand not in used and cand not in (cover_idx, closing_idx)), 0)
             if not chosen:
                 chosen = next((cand for cand in fallback_order if cand not in used), 0)
+        if not chosen and fallback_order:
+            # Ultimate wrap-around only if deck exceeds a future compact template's unique interior count
+            chosen = fallback_order[(i - 1) % len(fallback_order)]
         selected[i] = chosen
         if chosen:
             used.add(chosen)
@@ -1239,19 +1564,45 @@ def select_template_indices(slides_spec: List[Dict[str, Any]]) -> List[int]:
 def _fetch_all_deck_photos_parallel(
     slides_spec: List[Dict[str, Any]],
     tpl_indices: List[int],
+    template_id: str = "t1",
 ) -> Dict[Tuple[int, int], bytes]:
     """
     Builds distinct per-slot `(slide_pos, slot_idx) -> (query, target_px_w, target_px_h)` jobs
-    and downloads unique photos concurrently inside `PHOTO_FETCH_TOTAL_BUDGET_SEC`.
+    using template-aware slot counts & dimensions and downloads unique photos concurrently.
     """
+    entry = get_template_entry(template_id)
+    slot_map = entry.get("photo_slots") or {}
+    dims_map = entry.get("photo_dims") or {}
+    is_t1 = str(entry.get("id") or "t1").lower() == "t1"
     jobs: Dict[Tuple[int, int], Tuple[str, int, int]] = {}
     used_queries: set = set()
     for pos, (s_spec, tpl_num) in enumerate(zip(slides_spec, tpl_indices)):
-        slots = SLIDE_PHOTO_SLOT_COUNT.get(tpl_num, 0)
+        slots = int(slot_map.get(str(tpl_num)) or (SLIDE_PHOTO_SLOT_COUNT.get(tpl_num, 0) if is_t1 else 0))
         if slots <= 0:
             continue
         base_queries = [str(q).strip() for q in (s_spec.get("image_queries") or []) if str(q).strip()]
         items = s_spec.get("items") or []
+        dim_pair = dims_map.get(str(tpl_num))
+        if isinstance(dim_pair, (list, tuple)) and len(dim_pair) >= 2 and int(dim_pair[0]) > 0 and int(dim_pair[1]) > 0:
+            raw_w, raw_h = int(dim_pair[0]), int(dim_pair[1])
+            scale = 1.0
+            if max(raw_w, raw_h) > 1400:
+                scale = 1400.0 / max(raw_w, raw_h)
+            elif max(raw_w, raw_h) < 700:
+                scale = 700.0 / max(raw_w, raw_h)
+            tw = max(360, int(round(raw_w * scale)))
+            th = max(280, int(round(raw_h * scale)))
+        elif tpl_num == int(entry.get("cover_slide") or 1):
+            tw, th = 1400, 788
+        elif is_t1 and tpl_num == 27:
+            tw, th = 1400, 788
+        elif is_t1 and tpl_num in (8, 10, 25):
+            tw, th = 620, 860
+        elif is_t1 and tpl_num in (13, 16, 23, 30):
+            tw, th = 820, 480
+        else:
+            tw, th = 640, 560
+
         for slot_idx in range(slots):
             if slot_idx < len(base_queries):
                 q = base_queries[slot_idx]
@@ -1261,14 +1612,6 @@ def _fetch_all_deck_photos_parallel(
                 q_seed = base_queries[0] if base_queries else "science education photography"
                 q = f"{q_seed} view {slot_idx + 1}" if q_seed in used_queries else q_seed
             used_queries.add(q)
-            if tpl_num in (1, 27):
-                tw, th = 1400, 788
-            elif tpl_num in (8, 10, 25):
-                tw, th = 620, 860
-            elif tpl_num in (13, 16, 23, 30):
-                tw, th = 820, 480
-            else:
-                tw, th = 640, 560
             jobs[(pos, slot_idx)] = (q, tw, th)
 
     if not jobs:
@@ -1494,6 +1837,8 @@ def _is_forbidden_placeholder_text(txt: str) -> bool:
         return False
     if norm in _STANDALONE_PLACEHOLDER_TOKENS:
         return True
+    if _PRICE_PLACEHOLDER_RE.fullmatch(norm):
+        return True
     if any(wm in norm for wm in _WATERMARK_EXACT_REMOVE):
         return True
     if any(dm in norm for dm in _DUMMY_PLACEHOLDER_PATTERNS):
@@ -1581,8 +1926,8 @@ def sweep_remaining_placeholders(prs: Any, slides_spec: List[Dict[str, Any]], la
         sub_fallback = spec.get("subtitle") or ("សង្ខេបខ្លឹមសារ" if lang == "kh" else "Overview")
         for _parent, sh in iter_all_shapes(slide):
             if sh.has_text_frame and _is_forbidden_placeholder_text(sh.text):
-                low = (sh.text or "").strip().lower()
-                if "insert the title" in low:
+                low = re.sub(r"\s+", " ", (sh.text or "")).strip().lower()
+                if "insert the title" in low or "insert the sub" in low:
                     _set_shape_text(sh, sub_fallback, fixed_pt=12.5)
                 else:
                     _set_shape_text(sh, "")
@@ -1610,6 +1955,7 @@ def _iter_group_text_shapes(group_shape: Any) -> List[Any]:
 def _collect_content_groups(slide: Any) -> List[Tuple[Optional[Any], Optional[Any]]]:
     """
     Finds grouped `(heading_shape, body_shape)` text pairs sorted cleanly top-to-bottom, left-to-right.
+    Handles 2-box (`Heading`, `Body`) and 3-box (`01`, `Heading`, `Body`) template groups.
     """
     pairs: List[Tuple[int, int, Optional[Any], Optional[Any]]] = []
     for sh in slide.shapes:
@@ -1618,33 +1964,44 @@ def _collect_content_groups(slide: Any) -> List[Tuple[Optional[Any], Optional[An
         txt_shapes = [s for s in _iter_group_text_shapes(sh) if (s.text or "").strip()]
         if not txt_shapes:
             continue
-        # Sort by top coordinate inside group: top-most concise label is heading, bottom is body
-        txt_shapes.sort(key=lambda x: (x.top, len(x.text or "")))
-        if len(txt_shapes) >= 2:
-            head_sh = txt_shapes[0]
-            body_sh = txt_shapes[-1]
-            # Handle Slide 2/5/10/22 where TextBox heading has height ~0.3in cleanly above body
-            if (txt_shapes[1].top - txt_shapes[0].top) <= 0 or len(txt_shapes[1].text or "") < len(txt_shapes[0].text or ""):
-                # Verify via template text pattern ("Your Text Here" vs "You can simply...")
-                if "your text" in (txt_shapes[1].text or "").lower():
-                    head_sh, body_sh = txt_shapes[1], txt_shapes[0]
+        # Filter out pure numeric/percentage badges when selecting heading vs body
+        non_badge = [
+            s for s in txt_shapes
+            if not re.fullmatch(r"(?:\d{1,3}%?|\d{4}|\$\d+(?:\.\d{2})?)", (s.text or "").strip())
+        ]
+        work = non_badge if len(non_badge) >= 2 else txt_shapes
+        work.sort(key=lambda x: (x.top, len(x.text or "")))
+        if len(work) >= 2:
+            # Prefer concise label as heading and longer description as body
+            head_sh = min(work, key=lambda x: len((x.text or "").strip()))
+            body_sh = max(work, key=lambda x: len((x.text or "").strip()))
+            if head_sh is body_sh:
+                head_sh, body_sh = work[0], work[-1]
             pairs.append((sh.top, sh.left, head_sh, body_sh))
         else:
-            pairs.append((sh.top, sh.left, txt_shapes[0], None))
+            pairs.append((sh.top, sh.left, work[0], None))
     pairs.sort(key=lambda x: (x[0] // 457200, x[1]))
     return [(h, b) for _, _, h, b in pairs]
 
 
-def _replace_cover_background_photo(slide: Any, photo_bytes: bytes) -> None:
-    """Safely updates the Cover Slide layout background raster blob (`rId2`) with real cropped photo."""
+def _replace_cover_background_photo(slide: Any, photo_bytes: bytes, prs: Any = None) -> None:
+    """Safely updates the Cover Slide layout background raster blob when dedicated to Cover."""
     try:
         layout = slide.slide_layout
-        for rId, rel in layout.part.rels.items():
+        if prs is not None:
+            shared = sum(1 for s in prs.slides if s.slide_layout == layout)
+            if shared > 1:
+                return
+        cands = []
+        for _rId, rel in layout.part.rels.items():
             if "image" in rel.reltype:
                 target = rel.target_part
-                if len(getattr(target, "blob", b"")) > 50000:
-                    target._blob = photo_bytes
-                    break
+                cands.append((len(getattr(target, "blob", b"")), target))
+        cands.sort(key=lambda x: x[0], reverse=True)
+        for blob_len, target in cands:
+            if blob_len > 25000:
+                target._blob = photo_bytes
+                break
     except Exception as e:
         print(f"[PPT Cover BG Replace SafeFallback] {e}")
 
@@ -1656,8 +2013,17 @@ def _populate_template_slide(
     photo_map: Dict[Tuple[int, int], bytes],
     slide_pos: int,
     lang: str,
+    template_id: str = "t1",
+    entry: Optional[Dict[str, Any]] = None,
+    prs: Any = None,
 ) -> None:
     from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
+
+    tpl_entry = entry or get_template_entry(template_id)
+    tpl_id_low = str(tpl_entry.get("id") or template_id or "t1").lower()
+    is_t1 = tpl_id_low == "t1"
+    cover_num = int(tpl_entry.get("cover_slide") or 1)
+    closing_num = int(tpl_entry.get("closing_slide") or 33)
 
     title = spec.get("title") or ""
     subtitle = spec.get("subtitle") or ("សង្ខេបខ្លឹមសារ" if lang == "kh" else "Overview")
@@ -1665,27 +2031,38 @@ def _populate_template_slide(
     stats = spec.get("stats") or []
     tbl_data = spec.get("table") or {}
 
-    # 1. Cover Slide (1)
-    if tpl_num == 1:
+    # 1. Cover Slide (supports top-level shapes on t1/t2/t4 AND grouped cover shapes on t3/t5)
+    if tpl_num == cover_num:
+        title_done = False
+        sub_done = False
         for _p, sh in iter_all_shapes(slide):
             if sh.has_text_frame:
-                low = (sh.text or "").lower()
-                if "free ppt" in low:
-                    _set_shape_text(sh, title, max_chars_before_shrink=40, is_big_title=True)
-                elif "insert the title" in low:
-                    _set_shape_text(sh, subtitle, fixed_pt=13.5, is_big_title=False)
-                elif "free-powerpoint-templates" in low:
+                low = re.sub(r"\s+", " ", (sh.text or "")).strip().lower()
+                if "free-powerpoint-templates" in low or "allppt" in low or "hompageurl" in low:
                     _set_shape_text(sh, "")
+                elif ("free" in low and "ppt" in low) or ("presentation" in low and not title_done and "insert" not in low):
+                    _set_shape_text(sh, title, max_chars_before_shrink=40, is_big_title=True)
+                    title_done = True
+                elif "insert the" in low:
+                    _set_shape_text(sh, subtitle, fixed_pt=13.5, is_big_title=False)
+                    sub_done = True
+        if not title_done:
+            rem_txts = [
+                sh for _p, sh in iter_all_shapes(slide)
+                if sh.has_text_frame and (sh.text or "").strip() and not _is_forbidden_placeholder_text(sh.text)
+            ]
+            if rem_txts:
+                _set_shape_text(rem_txts[0], title, max_chars_before_shrink=40, is_big_title=True)
         cov_pic = photo_map.get((slide_pos, 0))
-        if cov_pic:
-            _replace_cover_background_photo(slide, cov_pic)
+        if cov_pic and tpl_entry.get("cover_has_bg_img", is_t1):
+            _replace_cover_background_photo(slide, cov_pic, prs=prs)
         _scrub_watermarks_and_unused_dummy(slide)
         return
 
     # 2. Insert real photos into Picture Placeholders (`placeholder_format.type == PICTURE`)
     pic_phs = [
         sh
-        for sh in slide.shapes
+        for _p, sh in iter_all_shapes(slide)
         if getattr(sh, "is_placeholder", False) and sh.placeholder_format.type.name == "PICTURE"
     ]
     pic_phs.sort(key=lambda s: (s.top // 457200, s.left))
@@ -1696,38 +2073,51 @@ def _populate_template_slide(
             img_bytes = fallback_photos[slot_idx % len(fallback_photos)]
         if img_bytes:
             try:
-                ph.insert_picture(io.BytesIO(img_bytes))
+                if hasattr(ph, "insert_picture"):
+                    ph.insert_picture(io.BytesIO(img_bytes))
+                else:
+                    from pptx.oxml.ns import qn as _qn
+                    _img_part, new_rid = slide.part.get_or_add_image_part(io.BytesIO(img_bytes))
+                    blip = ph._element.find(".//" + _qn("a:blip"))
+                    if blip is not None:
+                        blip.set(_qn("r:embed"), new_rid)
             except Exception as e:
-                print(f"[PPT insert_picture skip] slide={slide_pos+1} slot={slot_idx}: {e}")
+                print(f"[PPT insert_picture skip] tpl={tpl_id_low} slide={slide_pos+1} slot={slot_idx}: {e}")
 
-    # 3. Closing Slide (33)
-    if tpl_num == 33:
-        phs = sorted(
-            [s for s in slide.shapes if s.has_text_frame and getattr(s, "is_placeholder", False)],
-            key=lambda s: s.top,
-        )
-        if phs:
-            _set_shape_text(phs[0], title, max_chars_before_shrink=30, is_big_title=True)
-        if len(phs) >= 2:
-            _set_shape_text(phs[1], subtitle, fixed_pt=13.5)
+    # 3. Closing Slide (handles placeholders on t1, top-level boxes on t2/t4, and GROUPs on t3/t5)
+    if tpl_num == closing_num:
+        all_txt_shapes = [
+            s for _p, s in iter_all_shapes(slide)
+            if s.has_text_frame
+            and (s.text or "").strip()
+            and "free-powerpoint-templates" not in (s.text or "").lower()
+            and "allppt" not in (s.text or "").lower()
+        ]
+        all_txt_shapes.sort(key=lambda s: (s.top, s.left))
+        t_box = next((s for s in all_txt_shapes if "thank" in (s.text or "").lower()), None) or (all_txt_shapes[0] if all_txt_shapes else None)
+        s_box = next((s for s in all_txt_shapes if s is not t_box and "insert the" in (s.text or "").lower()), None)
+        if s_box is None:
+            s_box = next((s for s in all_txt_shapes if s is not t_box), None)
+        if t_box is not None:
+            _set_shape_text(t_box, title, max_chars_before_shrink=30, is_big_title=True)
+        if s_box is not None:
+            _set_shape_text(s_box, subtitle, fixed_pt=13.5)
         _scrub_watermarks_and_unused_dummy(slide)
         return
 
-    # 4. Subtitle Fill Everywhere (`Insert the title of your subtitle Here` by text content!)
-    sub_done = False
+    # 4. Subtitle Fill Everywhere (`Insert the title...` / `Insert the Sub Title...` across shapes & groups)
     consumed_ids: set = set()
     for _p, sh in iter_all_shapes(slide):
-        if sh.has_text_frame and "insert the title" in (sh.text or "").lower():
+        if sh.has_text_frame and "insert the" in (sh.text or "").lower():
             _set_shape_text(sh, subtitle, fixed_pt=12.5, is_big_title=False)
             consumed_ids.add(id(sh))
-            sub_done = True
 
-    # 5. Main Slide Header Title Fill (Placeholder or Slide 10/30 Title Box)
+    # 5. Main Slide Header Title Fill (Placeholder or top title box across t1-t5)
     main_title_done = False
     header_cands = sorted(
         [
             s
-            for s in slide.shapes
+            for _p, s in iter_all_shapes(slide)
             if s.has_text_frame
             and id(s) not in consumed_ids
             and getattr(s, "is_placeholder", False)
@@ -1736,8 +2126,8 @@ def _populate_template_slide(
         key=lambda s: (s.top, s.left),
     )
     for sh in header_cands:
-        low = (sh.text or "").lower()
-        if ("name" in low and "here" in low) or low.strip() == "content":
+        low = re.sub(r"\s+", " ", (sh.text or "")).strip().lower()
+        if ("name" in low and "here" in low) or low in ("content", "contents"):
             continue
         _set_shape_text(sh, title, max_chars_before_shrink=36, is_big_title=True)
         consumed_ids.add(id(sh))
@@ -1745,16 +2135,27 @@ def _populate_template_slide(
         break
 
     if not main_title_done:
-        for sh in sorted([s for s in slide.shapes if s.has_text_frame and id(s) not in consumed_ids], key=lambda x: x.top):
-            low = (sh.text or "").lower()
-            if "portfolio" in low or "modern" in low or "agenda" in low:
+        top_cands = sorted(
+            [s for _p, s in iter_all_shapes(slide) if s.has_text_frame and id(s) not in consumed_ids and s.top < 1.35 * 914400],
+            key=lambda x: (x.top, x.left),
+        )
+        for sh in top_cands:
+            low = re.sub(r"\s+", " ", (sh.text or "")).strip().lower()
+            if any(k in low for k in ("portfolio", "modern", "agenda", "style", "infographic", "timeline", "section", "our team")):
                 _set_shape_text(sh, title, max_chars_before_shrink=36, is_big_title=True)
                 consumed_ids.add(id(sh))
                 main_title_done = True
                 break
+        if not main_title_done and top_cands:
+            for sh in top_cands:
+                if _is_forbidden_placeholder_text(sh.text):
+                    _set_shape_text(sh, title, max_chars_before_shrink=36, is_big_title=True)
+                    consumed_ids.add(id(sh))
+                    main_title_done = True
+                    break
 
-    # 6. Special Focus Box: Slide 5 (`PowerPoint Presentation` under left red circle)
-    if tpl_num == 5:
+    # 6. Special Focus Box: t1 Slide 5 (`PowerPoint Presentation` under left red circle)
+    if is_t1 and tpl_num == 5:
         for sh in slide.shapes:
             if sh.has_text_frame and "powerpoint" in (sh.text or "").lower():
                 focal = (items[0].get("heading") if items else "") or title
@@ -1838,28 +2239,80 @@ def _populate_template_slide(
                             val = row_vals[c_idx] if c_idx < len(row_vals) else "—"
                             _set_shape_text(t.cell(r_idx, c_idx), val, fixed_pt=10.5, align=PP_ALIGN.CENTER, v_anchor=MSO_ANCHOR.MIDDLE)
         else:
-            # Slide 15: 4 table cards (fill title row 0, 4 point rows 2..5, footer badge row 7)
-            for t_idx, t in enumerate(tables):
+            # Multi-table comparison cards (t1 Slide 15, t3 Slide 21, t4 Slide 21, t5 Slide 28)
+            tables_sorted = sorted(
+                [sh for sh in slide.shapes if getattr(sh, "has_table", False)],
+                key=lambda s: (s.top // 457200, s.left),
+            )
+            for t_idx, t_sh in enumerate(tables_sorted):
+                t = t_sh.table
                 it = items[t_idx] if t_idx < len(items) else {"heading": f"0{t_idx+1}", "detail": subtitle, "label": f"0{t_idx+1}"}
-                _set_shape_text(t.cell(0, 0), it.get("heading") or f"0{t_idx+1}", fixed_pt=12.0, bold=True, align=PP_ALIGN.CENTER, color_rgb=(255, 255, 255))
+                # Row 0 header
+                hdr_done = False
+                for c_idx in range(len(t.columns)):
+                    cell = t.cell(0, c_idx)
+                    if not getattr(cell, "is_spanned", False) and (c_idx == 0 or (cell.text or "").strip()):
+                        _set_shape_text(cell, it.get("heading") or f"0{t_idx+1}", fixed_pt=11.5, bold=True, align=PP_ALIGN.CENTER)
+                        hdr_done = True
+                        break
+                if not hdr_done and len(t.columns) > 0:
+                    _set_shape_text(t.cell(0, 0), it.get("heading") or f"0{t_idx+1}", fixed_pt=11.5, bold=True, align=PP_ALIGN.CENTER)
                 det = it.get("detail") or subtitle
                 parts = [p.strip() for p in re.split(r"[,;។•]", det) if p.strip()]
-                while len(parts) < 4:
+                while len(parts) < 5:
                     parts.append(_clamp_str(it.get("heading") or title, 22))
-                for r_idx in range(2, min(6, len(t.rows))):
-                    val = parts[r_idx - 2]
-                    for c_idx in range(len(t.columns)):
-                        cell = t.cell(r_idx, c_idx)
-                        if not getattr(cell, "is_spanned", False) and (cell.text or "").strip():
-                            _set_shape_text(cell, val, fixed_pt=10.0, align=PP_ALIGN.CENTER)
+                last_r = len(t.rows) - 1
+                for r_idx in range(1, last_r):
+                    val = parts[(r_idx - 1) % len(parts)]
+                    # Pick widest non-spanned cell in this row (or first non-spanned with text)
+                    row_cands = [
+                        (c_idx, t.cell(r_idx, c_idx))
+                        for c_idx in range(len(t.columns))
+                        if not getattr(t.cell(r_idx, c_idx), "is_spanned", False)
+                    ]
+                    filled_this_row = False
+                    for _ci, cell in row_cands:
+                        if (cell.text or "").strip():
+                            _set_shape_text(cell, val, fixed_pt=9.8, align=PP_ALIGN.CENTER)
+                            filled_this_row = True
                             break
-                if len(t.rows) > 7 and not getattr(t.cell(7, 0), "is_spanned", False):
-                    _set_shape_text(t.cell(7, 0), it.get("label") or f"0{t_idx+1}", fixed_pt=12.5, bold=True, align=PP_ALIGN.CENTER)
+                    if not filled_this_row and row_cands:
+                        # On sparse empty tables (t3), populate center/first column cleanly
+                        mid_cell = row_cands[min(1, len(row_cands) - 1)][1]
+                        _set_shape_text(mid_cell, val, fixed_pt=9.8, align=PP_ALIGN.CENTER)
+                if last_r >= 2 and not getattr(t.cell(last_r, 0), "is_spanned", False):
+                    _set_shape_text(t.cell(last_r, 0), it.get("label") or f"0{t_idx+1}", fixed_pt=11.5, bold=True, align=PP_ALIGN.CENTER)
 
-    # 8. KPI Percentages (Slides 9, 17, 19) -> keep single-line centered 13.5-14pt
+            # Update pricing tier labels/prices if present (t3 Slide 21: BASIC/REGULER/PRO/ULTIMATE + $37..)
+            tier_boxes = sorted(
+                [
+                    s for _p, s in iter_all_shapes(slide)
+                    if s.has_text_frame and id(s) not in consumed_ids
+                    and re.sub(r"\s+", " ", (s.text or "")).strip().lower() in {"basic", "reguler", "pro", "ultimate"}
+                ],
+                key=lambda s: s.left,
+            )
+            for idx, tb in enumerate(tier_boxes):
+                it = items[idx] if idx < len(items) else {"heading": f"0{idx+1}"}
+                _set_shape_text(tb, _clamp_str(it.get("heading") or f"0{idx+1}", 18), fixed_pt=11.5, bold=True, align=PP_ALIGN.CENTER)
+                consumed_ids.add(id(tb))
+            price_boxes = sorted(
+                [
+                    s for _p, s in iter_all_shapes(slide)
+                    if s.has_text_frame and id(s) not in consumed_ids
+                    and _PRICE_PLACEHOLDER_RE.fullmatch((s.text or "").strip())
+                ],
+                key=lambda s: s.left,
+            )
+            for idx, pb in enumerate(price_boxes):
+                it = items[idx] if idx < len(items) else {}
+                _set_shape_text(pb, _clamp_str(it.get("label") or f"0{idx+1}", 10), fixed_pt=12.0, bold=True, align=PP_ALIGN.CENTER)
+                consumed_ids.add(id(pb))
+
+    # 8. KPI Percentages (across shapes & groups: t1 Slides 9/17/19, t2 24, t3 5/9, t4 22, t5 15) -> single-line centered
     pct_boxes = sorted(
-        [sh for sh in slide.shapes if sh.has_text_frame and "%" in (sh.text or "")],
-        key=lambda s: s.left,
+        [sh for _p, sh in iter_all_shapes(slide) if sh.has_text_frame and id(sh) not in consumed_ids and "%" in (sh.text or "")],
+        key=lambda s: (s.top // 457200, s.left),
     )
     for idx, pbox in enumerate(pct_boxes):
         val = (stats[idx].get("value") if idx < len(stats) else "") or (items[idx].get("label") if idx < len(items) else "") or f"{min(95, 45 + idx * 15)}%"
@@ -1867,8 +2320,8 @@ def _populate_template_slide(
         _set_shape_text(pbox, val, fixed_pt=sz_pct, bold=True, align=PP_ALIGN.CENTER, v_anchor=MSO_ANCHOR.MIDDLE)
         consumed_ids.add(id(pbox))
 
-    # 9. Slide 9 Special Groups (`Group 53`: 4 left bar labels; `Group 58`: 4-point right summary)
-    if tpl_num == 9:
+    # 9. t1 Slide 9 Special Groups (`Group 53`: 4 left bar labels; `Group 58`: 4-point right summary)
+    if is_t1 and tpl_num == 9:
         s_list = stats[:4] or [
             {"value": f"{25*(i+1)}%", "label": it.get("heading") or f"#{i+1}", "detail": it.get("detail") or ""}
             for i, it in enumerate(items[:4])
@@ -1906,8 +2359,8 @@ def _populate_template_slide(
                     _set_shape_text(sub_txts[1], "\n".join(bullets), fixed_pt=10.5)
                     consumed_ids.add(id(sub_txts[1]))
 
-    # 10. Slide 6 (`photo_cards`) -> fill ALL 4 `Name Here`, ALL 4 descriptions, ALL 4 `Content` pill buttons
-    if tpl_num == 6:
+    # 10. t1 Slide 6 (`photo_cards`) -> fill ALL 4 `Name Here`, ALL 4 descriptions, ALL 4 `Content` pill buttons
+    if is_t1 and tpl_num == 6:
         name_boxes = sorted(
             [s for s in slide.shapes if s.has_text_frame and "name" in (s.text or "").lower() and "here" in (s.text or "").lower()],
             key=lambda s: s.left,
@@ -1937,10 +2390,10 @@ def _populate_template_slide(
         _scrub_watermarks_and_unused_dummy(slide)
         return
 
-    # 11. Fill Grouped `(Heading, Body)` Cards across Slides 2, 5, 7, 10, 11, 12, 14, 17, 18, 22, 25, 26, 27, 28, 29, 30, 31, 32
+    # 11. Fill Grouped `(Heading, Body)` Cards across all 5 templates
     groups = _collect_content_groups(slide)
     group_items: List[Dict[str, str]] = list(items)
-    if tpl_num in (17, 26) and stats:
+    if ((is_t1 and tpl_num in (17, 26)) or str(spec.get("template_role") or "") == "stats_chart") and stats:
         group_items = [
             {"heading": f"{st.get('label', '')} ({st.get('value', '')})".strip(), "detail": st.get("detail") or subtitle}
             for st in stats
@@ -1957,7 +2410,7 @@ def _populate_template_slide(
         if g_idx < len(group_items):
             src = group_items[g_idx]
             groups_filled_count += 1
-        elif tpl_num in (5, 29) and len(group_items) > 0:
+        elif is_t1 and tpl_num in (5, 29) and len(group_items) > 0:
             # Remove unused excess groups + matching icons rather than leaving blank empty icons!
             src = None
         else:
@@ -1971,8 +2424,8 @@ def _populate_template_slide(
                 _set_shape_text(body_sh, src.get("detail") or "", max_chars_before_shrink=95)
                 consumed_ids.add(id(body_sh))
 
-    # Prune excess empty groups + matching icon circles on 6-card slides (5, 29) when fewer than 6 items provided
-    if tpl_num in (5, 29) and len(group_items) < 6:
+    # Prune excess empty groups + matching icon circles on t1 6-card slides (5, 29) when fewer than 6 items provided
+    if is_t1 and tpl_num in (5, 29) and len(group_items) < 6:
         all_groups = sorted(
             [s for s in slide.shapes if s.shape_type.name == "GROUP" and any("your text" in (c.text or "").lower() or not any(id(c) in consumed_ids for c in _iter_group_text_shapes(s)) for c in _iter_group_text_shapes(s))],
             key=lambda s: (s.top // 457200, s.left),
@@ -1997,8 +2450,8 @@ def _populate_template_slide(
                     except Exception:
                         pass
 
-    # 12. Remaining slide-specific shapes (Timeline labels, Table summary, Slide 13/16/19/23 headings & bodies)
-    if tpl_num == 7:
+    # 12. Remaining slide-specific shapes (Timeline labels, Table summary, unconsumed headings & bodies across t1-t5)
+    if is_t1 and tpl_num == 7:
         yr_boxes = sorted(
             [s for s in slide.shapes if s.has_text_frame and re.fullmatch(r"\d{4}", (s.text or "").strip())],
             key=lambda s: s.left,
@@ -2007,7 +2460,7 @@ def _populate_template_slide(
             lbl = (items[idx].get("label") if idx < len(items) else "") or f"{idx+1}"
             _set_shape_text(yb, lbl, fixed_pt=14.0, bold=True)
             consumed_ids.add(id(yb))
-    elif tpl_num == 11:
+    elif is_t1 and tpl_num == 11:
         top_lbls = sorted(
             [s for s in slide.shapes if s.has_text_frame and id(s) not in consumed_ids and "your text" in (s.text or "").lower()],
             key=lambda s: s.left,
@@ -2018,13 +2471,20 @@ def _populate_template_slide(
     else:
         unconsumed_card_heads = sorted(
             [
-                s for s in slide.shapes
+                s for _p, s in iter_all_shapes(slide)
                 if s.has_text_frame
                 and id(s) not in consumed_ids
-                and s.shape_type.name != "GROUP"
-                and any(k in (s.text or "").lower() for k in ("simple portfolio", "portfolio | presentation"))
+                and any(
+                    k in re.sub(r"\s+", " ", (s.text or "")).strip().lower()
+                    for k in (
+                        "simple portfolio", "portfolio | presentation", "portfolio presentation",
+                        "name here", "member name", "john doe", "power presentation",
+                        "your text here", "content here", "contents", "add title here",
+                        "awesome presentation", "no.1 presentation", "we create",
+                    )
+                )
             ],
-            key=lambda s: (s.top, s.left),
+            key=lambda s: (s.top // 457200, s.left),
         )
         for idx, c_sh in enumerate(unconsumed_card_heads):
             it = items[idx] if idx < len(items) else {"heading": subtitle}
@@ -2033,15 +2493,17 @@ def _populate_template_slide(
 
         body_cands = sorted(
             [
-                s for s in slide.shapes
+                s for _p, s in iter_all_shapes(slide)
                 if s.has_text_frame
                 and id(s) not in consumed_ids
-                and s.shape_type.name != "GROUP"
-                and any(k in (s.text or "").lower() for k in ("modern", "impress", "beautifully", "replaced"))
+                and any(
+                    k in re.sub(r"\s+", " ", (s.text or "")).strip().lower()
+                    for k in ("modern", "impress", "beautifully", "replaced", "example text", "lorem ipsum", "easy to change", "get a powerpoint")
+                )
             ],
-            key=lambda s: (s.top, s.left),
+            key=lambda s: (s.top // 457200, s.left),
         )
-        if tpl_num == 20 and body_cands:
+        if is_t1 and tpl_num == 20 and body_cands:
             # Right-hand block under 3 icons on Slide 20: synthesize 3 clean summary points!
             pts = [
                 f"• {it.get('heading', '')}: {it.get('detail', '')}" if it.get("detail") else f"• {it.get('heading', '')}"
@@ -2067,20 +2529,23 @@ def generate_pptx_from_template(
     deck_spec: Dict[str, Any],
     photo_map: Dict[Tuple[int, int], bytes],
     output_path: Optional[str] = None,
+    template_id: Optional[str] = None,
 ) -> bytes:
     """
-    Loads `assets/templates/Typing-on-a-Laptop-PowerPoint-Template.pptx`, keeps/reorders the
+    Loads the chosen template `.pptx` (`t1`–`t5+` in `assets/templates/`), keeps/reorders the
     exact `N` chosen template slides, cleanly drops unused slides via `prs.part.drop_rel(rId)`,
     populates text + real internet photos + runs `sweep_remaining_placeholders` (0% leftovers),
     and returns `.pptx` bytes.
     """
     from pptx import Presentation
 
-    tpl_path = resolve_pptx_template_path()
+    tpl_id = normalize_template_id(template_id or str(deck_spec.get("template_id") or "t1")) or "t1"
+    entry = get_template_entry(tpl_id)
+    tpl_path = resolve_pptx_template_path(tpl_id)
     prs = Presentation(tpl_path)
     slides_spec = deck_spec.get("slides") or []
     lang = str(deck_spec.get("lang") or "kh")
-    tpl_indices = select_template_indices(slides_spec)
+    tpl_indices = select_template_indices(slides_spec, template_id=tpl_id)
 
     # Snapshot all template slide objects and their sldId XML nodes by 1-based index
     orig_slides_by_num = {i + 1: prs.slides[i] for i in range(len(prs.slides))}
@@ -2098,6 +2563,9 @@ def generate_pptx_from_template(
                 photo_map=photo_map,
                 slide_pos=pos,
                 lang=lang,
+                template_id=tpl_id,
+                entry=entry,
+                prs=prs,
             )
 
     # Drop all unselected slides via `drop_rel(rId)` + rebuild `_sldIdLst` in exact order
@@ -2107,7 +2575,7 @@ def generate_pptx_from_template(
             try:
                 prs.part.drop_rel(sld_el.rId)
             except Exception as e:
-                print(f"[PPT drop_rel warn] slide={num}: {e}")
+                print(f"[PPT drop_rel warn] tpl={tpl_id} slide={num}: {e}")
 
     for child in list(sld_id_lst):
         sld_id_lst.remove(child)
@@ -2180,11 +2648,12 @@ def generate_deck_pdf(
     photo_map: Dict[Tuple[int, int], bytes],
     output_path: Optional[str] = None,
     pptx_bytes: Optional[bytes] = None,
+    template_id: Optional[str] = None,
 ) -> bytes:
     """
     Converts `.pptx` via CloudConvert (if configured) OR renders a clean 16:9 Widescreen Landscape
-    (`254mm x 142.875mm`) PDF using `fpdf2` + `uharfbuzz` Khmer OpenType shaping with the exact
-    Coral Red (`#EB494B`) & Charcoal (`#3F3F3F`) palette and embedded real photos.
+    (`254mm x 142.875mm`) PDF using `fpdf2` + `uharfbuzz` Khmer OpenType shaping styled with
+    the chosen template's exact color palette (`theme_colors`) and embedded real photos.
     """
     if pptx_bytes:
         cc_pdf = _try_cloudconvert_pptx_to_pdf(pptx_bytes)
@@ -2196,6 +2665,18 @@ def generate_deck_pdf(
 
     from fpdf import FPDF
 
+    tpl_id = normalize_template_id(template_id or str(deck_spec.get("template_id") or "t1")) or "t1"
+    entry = get_template_entry(tpl_id)
+    tc = entry.get("theme_colors") or {}
+
+    def _rgb_tuple(val: Any, default: Tuple[int, int, int]) -> Tuple[int, int, int]:
+        if isinstance(val, (list, tuple)) and len(val) == 3:
+            try:
+                return (int(val[0]), int(val[1]), int(val[2]))
+            except Exception:
+                pass
+        return default
+
     fonts = resolve_font_paths()
     slides_spec = deck_spec.get("slides") or []
     lang = str(deck_spec.get("lang") or "kh")
@@ -2203,12 +2684,12 @@ def generate_deck_pdf(
 
     # Exact 16:9 Widescreen Landscape matching 10.0 x 5.625 inches
     W, H = 254.0, 142.875
-    CORAL = (235, 73, 75)
-    DARK = (46, 46, 48)
+    CORAL = _rgb_tuple(tc.get("primary"), (235, 73, 75))
+    DARK = _rgb_tuple(tc.get("dark"), (46, 46, 48))
     INK = (26, 26, 28)
     MUTED = (98, 102, 108)
-    LIGHT_BG = (247, 246, 243)
-    CARD_BORDER = (224, 220, 214)
+    LIGHT_BG = _rgb_tuple(tc.get("bg"), (247, 246, 243))
+    CARD_BORDER = _rgb_tuple(tc.get("border"), (224, 220, 214))
 
     class _DeckPDF(FPDF):
         pass
@@ -2515,14 +2996,21 @@ def generate_deck_pdf(
 
 def _send_ppt_menu(bot: Any, chat_id: int, message_id: Optional[int]) -> None:
     set_ppt_session_active(chat_id, True)
+    templates = get_ordered_templates()
+    tpl_lines = "\n".join(
+        f"• <code>{t['id']}</code> — {_html.escape(str(t.get('short_label') or t.get('display_name') or t['id']))}"
+        for t in templates[:8]
+    )
     msg = (
         f"<b>{PPT_FORCE_REPLY_MARKER}</b>\n\n"
         "សូម Reply សារនេះដោយ <b>វាយប្រធានបទ</b> ឬ <b>ផ្ញើរូបភាពមេរៀន/ឯកសារ</b> ដើម្បីទទួលបានស្លាយ <code>.pptx</code> &amp; <code>.pdf</code> ភ្ជាប់រូបភាពពិតៗ៖\n\n"
+        "🎨 <b>ជម្រើសគម្រូស្លាយ (ឬទុកទំនេរដើម្បីជ្រើសតាមប៊ូតុង)៖</b>\n"
+        f"{tpl_lines}\n\n"
         "📌 <b>ឧទាហរណ៍ការប្រើប្រាស់៖</b>\n"
-        "• <code>/ppt 10 ប្រព័ន្ធព្រះអាទិត្យ</code> <i>(10 ស្លាយ ភាសាខ្មែរ)</i>\n"
-        "• <code>/ppt 8 Artificial Intelligence in Education</code> <i>(8 ស្លាយ អង់គ្លេស)</i>\n"
-        "• <code>/ppt 12 kh Climate Change</code> ឬ <code>/ppt 12 en ប្រវត្តិសាស្ត្រខ្មែរ</code>\n"
-        "• ផ្ញើរូបភាពមេរៀន + Caption <code>/ppt 8</code>"
+        "• <code>/ppt 10 ប្រព័ន្ធព្រះអាទិត្យ</code> <i>(បង្ហាញប៊ូតុងជ្រើសគម្រូ)</i>\n"
+        "• <code>/ppt t2 10 ប្រព័ន្ធព្រះអាទិត្យ</code> <i>(ប្រើគម្រូទី ២ ផ្ទាល់)</i>\n"
+        "• <code>/ppt t4 8 Artificial Intelligence in Education</code> <i>(អង់គ្លេស)</i>\n"
+        "• <code>/ppt_templates</code> <i>(មើលបញ្ជីគម្រូលម្អិត)</i> • ផ្ញើរូបភាព + Caption <code>/ppt 8</code>"
     )
     bot.send_message(
         chat_id,
@@ -2531,8 +3019,79 @@ def _send_ppt_menu(bot: Any, chat_id: int, message_id: Optional[int]) -> None:
         reply_markup={
             "force_reply": True,
             "selective": True,
-            "input_field_placeholder": "ឧ. 10 ប្រព័ន្ធព្រះអាទិត្យ ឬផ្ញើរូបភាពមេរៀន...",
+            "input_field_placeholder": "ឧ. t2 10 ប្រព័ន្ធព្រះអាទិត្យ ឬ 8 AI in Education...",
         },
+        parse_mode="HTML",
+    )
+
+
+def send_ppt_templates_list(bot: Any, chat_id: int, message_id: Optional[int]) -> None:
+    """Sends the catalog list of available PowerPoint `.pptx` templates (`/ppt_templates`)."""
+    templates = get_ordered_templates()
+    lines = ["🎨 <b>បញ្ជីគម្រូស្លាយ PowerPoint ដែលអាចជ្រើសរើសបាន</b>\n"]
+    for idx, t in enumerate(templates, 1):
+        tid = str(t.get("id") or f"t{idx}")
+        label = _html.escape(str(t.get("short_label") or t.get("display_name") or tid))
+        dname = _html.escape(str(t.get("display_name") or ""))
+        u_max = int(t.get("usable_max_slide") or t.get("total_slides") or 30)
+        lines.append(f"{idx}. <code>{tid}</code> (ឬ <code>#{idx}</code>) — <b>{label}</b>\n   <i>{dname} • {u_max} ទំព័រគម្រូ</i>")
+    lines.append(
+        "\n💡 <b>របៀបប្រើ៖</b>\n"
+        "• ជ្រើសគម្រូផ្ទាល់៖ <code>/ppt t2 10 ប្រព័ន្ធព្រះអាទិត្យ</code>\n"
+        "• ជ្រើសតាមប៊ូតុង៖ <code>/ppt 10 ប្រព័ន្ធព្រះអាទិត្យ</code> រួចចុចប៊ូតុងគម្រូ"
+    )
+    bot.send_message(
+        chat_id,
+        "\n".join(lines),
+        reply_to_message_id=message_id,
+        parse_mode="HTML",
+    )
+
+
+def _send_ppt_template_picker(
+    bot: Any,
+    chat_id: int,
+    message_id: Optional[int],
+    slide_count: int,
+    lang: str,
+    topic_text: str,
+    has_image: bool = False,
+) -> None:
+    """Sends a stateless Telegram Inline Keyboard replied to user's message so clicking a template works even across cold starts."""
+    templates = get_ordered_templates()
+    buttons: List[List[Dict[str, str]]] = []
+    row: List[Dict[str, str]] = []
+    for t in templates:
+        tid = str(t.get("id") or "t1")
+        lbl = str(t.get("short_label") or t.get("display_name") or tid)[:30]
+        row.append({"text": lbl, "callback_data": f"ppt_tpl:{tid}:{slide_count}:{lang}"})
+        if len(row) == 2:
+            buttons.append(row)
+            row = []
+    if row:
+        buttons.append(row)
+    buttons.append([{"text": "❌ បោះបង់", "callback_data": "ppt_tpl:cancel"}])
+
+    lang_lbl = "ភាសាខ្មែរ" if lang == "kh" else "English"
+    if topic_text:
+        topic_preview = _html.escape(topic_text[:90])
+        topic_line = f"📌 <b>ប្រធានបទ៖</b> <i>{topic_preview}</i>"
+    elif has_image:
+        topic_line = "🖼 <b>ប្រភព៖</b> <i>រូបភាពមេរៀនដែលបានផ្ញើ</i>"
+    else:
+        topic_line = "📌 <b>ប្រធានបទ៖</b> <i>បទបង្ហាញថ្មី</i>"
+
+    msg = (
+        "🎨 <b>សូមជ្រើសរើសគម្រូ PowerPoint សម្រាប់ស្លាយរបស់អ្នក</b>\n\n"
+        f"{topic_line}\n"
+        f"📊 <b>ចំនួន៖</b> {slide_count} ស្លាយ ({lang_lbl})\n\n"
+        "👇 ចុចប៊ូតុងគម្រូណាមួយខាងក្រោមដើម្បីចាប់ផ្ដើមផលិត <code>.pptx</code> &amp; <code>.pdf</code> ភ្លាមៗ៖"
+    )
+    bot.send_message(
+        chat_id,
+        msg,
+        reply_to_message_id=message_id,
+        reply_markup={"inline_keyboard": buttons},
         parse_mode="HTML",
     )
 
@@ -2544,7 +3103,12 @@ def _send_deck_files(
     deck_spec: Dict[str, Any],
     photo_map: Dict[Tuple[int, int], bytes],
     model_used: str = "",
+    template_id: Optional[str] = None,
 ) -> Tuple[bool, str]:
+    tpl_id = normalize_template_id(template_id or str(deck_spec.get("template_id") or "t1")) or "t1"
+    deck_spec["template_id"] = tpl_id
+    tpl_entry = get_template_entry(tpl_id)
+    tpl_name = _html.escape(str(tpl_entry.get("short_label") or tpl_entry.get("display_name") or tpl_id))
     topic = deck_spec.get("deck_title") or "Presentation"
     slide_count = int(deck_spec.get("slide_count") or len(deck_spec.get("slides") or []))
     lang = str(deck_spec.get("lang") or "kh")
@@ -2555,7 +3119,7 @@ def _send_deck_files(
     tmp_pdf = os.path.join(tempfile.gettempdir(), f"ppt_deck_{chat_id}_{ts}.pdf")
 
     try:
-        pptx_bytes = generate_pptx_from_template(deck_spec, photo_map, output_path=tmp_pptx)
+        pptx_bytes = generate_pptx_from_template(deck_spec, photo_map, output_path=tmp_pptx, template_id=tpl_id)
         if not pptx_bytes or not pptx_bytes.startswith(b"PK"):
             return False, "PPTX build failed"
 
@@ -2563,6 +3127,7 @@ def _send_deck_files(
         photo_cnt = len(photo_map)
         cap_pptx = (
             f"📊 <b>ស្លាយ PowerPoint ({slide_count} ស្លាយ)</b>\n"
+            f"🎨 <b>គម្រូ៖</b> {tpl_name} (<code>{tpl_id}</code>)\n"
             f"📌 <i>{title_esc}</i> • 🖼 រូបភាពពិត {photo_cnt} សន្លឹក (.pptx កែសម្រួលបាន)"
         )
         ok_pptx = _tg_send_document_fast(
@@ -2576,12 +3141,18 @@ def _send_deck_files(
             ascii_fallback=f"presentation_{slide_count}slides.pptx",
         )
 
-        pdf_bytes = generate_deck_pdf(deck_spec, photo_map, output_path=tmp_pdf, pptx_bytes=pptx_bytes)
+        pdf_bytes = generate_deck_pdf(
+            deck_spec,
+            photo_map,
+            output_path=tmp_pdf,
+            pptx_bytes=pptx_bytes,
+            template_id=tpl_id,
+        )
         ok_pdf = False
         if pdf_bytes and pdf_bytes.startswith(b"%PDF-"):
             cap_pdf = (
                 f"📄 <b>ស្លាយ PDF 16:9 ({slide_count} ស្លាយ)</b>\n"
-                f"📌 <i>{title_esc}</i>"
+                f"🎨 <b>គម្រូ៖</b> {tpl_name} • 📌 <i>{title_esc}</i>"
             )
             if model_used:
                 cap_pdf += f"\n<i>✨ {model_used}</i>"
@@ -2608,54 +3179,38 @@ def _send_deck_files(
                     pass
 
 
-def dispatch_ppt_command(
+def _execute_ppt_pipeline(
     bot: Any,
     chat_id: int,
-    message_id: Optional[int],
-    raw_text: str = "",
-    photo: Optional[List[Dict[str, Any]]] = None,
-    document: Optional[Dict[str, Any]] = None,
-    reply_to_msg: Optional[Dict[str, Any]] = None,
-    from_force_reply: bool = False,
-    update_id: Optional[int] = None,
-    extra_args: str = "",
+    reply_msg_id: Optional[int],
+    slide_count: int,
+    lang: str,
+    topic_text: str,
+    image_file_id: Optional[str],
+    template_id: str,
+    existing_status_msg_id: Optional[int] = None,
 ) -> bool:
-    combined = (raw_text or "").strip()
-    if extra_args and extra_args not in combined:
-        combined = f"{combined} {extra_args}".strip()
+    tpl_id = normalize_template_id(template_id) or "t1"
+    tpl_entry = get_template_entry(tpl_id)
+    tpl_short = str(tpl_entry.get("short_label") or tpl_id)
+    status_msg_id: Optional[int] = existing_status_msg_id
 
-    slide_count, lang, topic_text = parse_ppt_args(combined)
-    image_file_id = _extract_image_file_id(photo, document, reply_to_msg)
-
-    # Mode 3: Bare /ppt without topic or image
-    if not topic_text and not image_file_id:
-        _send_ppt_menu(bot, chat_id, message_id)
-        return True
-
-    if not _claim_ppt_dedup(chat_id, message_id, update_id):
-        return True
-
-    set_ppt_session_active(chat_id, False)
-    status_msg_id: Optional[int] = None
+    def _set_status(text_val: str) -> None:
+        nonlocal status_msg_id
+        if status_msg_id:
+            _tg_edit_status_message(bot, chat_id, status_msg_id, text_val)
+        else:
+            status_msg_id = _tg_send_status_message(bot, chat_id, text_val, reply_to_message_id=reply_msg_id)
 
     with TypingIndicator(chat_id, bot=bot):
         extra_notes = ""
 
         # Step A: If Photo/Exam/Textbook page attached -> extract topic + facts first
         if image_file_id:
-            status_msg_id = _tg_send_status_message(
-                bot,
-                chat_id,
-                f"🔍 កំពុងអានខ្លឹមសារមេរៀនពីរូបភាព ដើម្បីរៀបចំ {slide_count} ស្លាយ...",
-                reply_to_message_id=message_id,
-            )
+            _set_status(f"🔍 កំពុងអានខ្លឹមសារមេរៀនពីរូបភាព ដើម្បីរៀបចំ {slide_count} ស្លាយ ({tpl_short})...")
             img_bytes = _tg_get_file_bytes_fast(bot, image_file_id)
             if not img_bytes:
-                msg = "❌ មិនអាចទាញយករូបភាពពី Telegram បានទេ។ សូមព្យាយាមម្ដងទៀត។"
-                if status_msg_id:
-                    _tg_edit_status_message(bot, chat_id, status_msg_id, msg)
-                else:
-                    bot.send_message(chat_id, msg, reply_to_message_id=message_id)
+                _set_status("❌ មិនអាចទាញយករូបភាពពី Telegram បានទេ។ សូមព្យាយាមម្ដងទៀត។")
                 return True
 
             ocr_json, _m, ocr_err = _extract_lesson_topic_from_photo(img_bytes, hint_text=topic_text, lang=lang)
@@ -2667,19 +3222,11 @@ def dispatch_ppt_command(
                     topic_text = ocr_title or "មេរៀនសង្ខេប"
                 extra_notes = str(ocr_json.get("summary_notes") or "")
             elif not topic_text:
-                err_txt = f"⚠️ មិនអាចអានខ្លឹមសារពីរូបភាពបានទេ ({ocr_err})។ សូមថតឱ្យច្បាស់ ឬវាយប្រធានបទ។"
-                if status_msg_id:
-                    _tg_edit_status_message(bot, chat_id, status_msg_id, err_txt)
-                else:
-                    bot.send_message(chat_id, err_txt, reply_to_message_id=message_id)
+                _set_status(f"⚠️ មិនអាចអានខ្លឹមសារពីរូបភាពបានទេ ({ocr_err})។ សូមថតឱ្យច្បាស់ ឬវាយប្រធានបទ។")
                 return True
 
         # Step B: Generate structured N-slide deck JSON via Gemini SSE Streaming
-        gen_msg = f"✨ កំពុងរៀបចំខ្លឹមសារ {slide_count} ស្លាយ ({'ភាសាខ្មែរ' if lang == 'kh' else 'English'})..."
-        if not status_msg_id:
-            status_msg_id = _tg_send_status_message(bot, chat_id, gen_msg, reply_to_message_id=message_id)
-        else:
-            _tg_edit_status_message(bot, chat_id, status_msg_id, gen_msg)
+        _set_status(f"✨ កំពុងរៀបចំខ្លឹមសារ {slide_count} ស្លាយ ({tpl_short} • {'ភាសាខ្មែរ' if lang == 'kh' else 'English'})...")
 
         deck_spec, used_model, gen_err = generate_slides_via_gemini_sse(
             topic=topic_text,
@@ -2688,27 +3235,29 @@ def dispatch_ppt_command(
             extra_notes=extra_notes,
         )
         if not deck_spec:
-            fail_txt = f"⚠️ ប្រព័ន្ធបង្កើតស្លាយកំពុងមមាញឹក ({gen_err})។ សូមព្យាយាមម្ដងទៀតបន្តិចទៀត។"
-            _tg_edit_status_message(bot, chat_id, status_msg_id, fail_txt)
+            _set_status(f"⚠️ ប្រព័ន្ធបង្កើតស្លាយកំពុងមមាញឹក ({gen_err})។ សូមព្យាយាមម្ដងទៀតបន្តិចទៀត។")
             return True
 
+        deck_spec["template_id"] = tpl_id
+
         # Step C: Fetch real internet photos in parallel matching selected template slots
-        tpl_indices = select_template_indices(deck_spec["slides"])
-        _tg_edit_status_message(bot, chat_id, status_msg_id, f"🖼 កំពុងស្វែងរករូបភាពពិតសម្រាប់ {slide_count} ស្លាយ...")
-        photo_map = _fetch_all_deck_photos_parallel(deck_spec["slides"], tpl_indices)
+        tpl_indices = select_template_indices(deck_spec["slides"], template_id=tpl_id)
+        _set_status(f"🖼 កំពុងស្វែងរករូបភាពពិតសម្រាប់ {slide_count} ស្លាយ ({tpl_short})...")
+        photo_map = _fetch_all_deck_photos_parallel(deck_spec["slides"], tpl_indices, template_id=tpl_id)
 
         # Step D: Build template-exact .pptx + 16:9 .pdf & send sequentially
-        _tg_edit_status_message(bot, chat_id, status_msg_id, "📊 កំពុងផលិតឯកសារ .pptx និង .pdf...")
+        _set_status(f"📊 កំពុងផលិតឯកសារ .pptx និង .pdf ({tpl_short})...")
         ok, up_err = _send_deck_files(
             bot,
             chat_id=chat_id,
-            message_id=message_id,
+            message_id=reply_msg_id,
             deck_spec=deck_spec,
             photo_map=photo_map,
             model_used=used_model,
+            template_id=tpl_id,
         )
         if not ok:
-            _tg_edit_status_message(bot, chat_id, status_msg_id, f"⚠️ ផ្ញើស្លាយមិនបានសម្រេច៖ {up_err}")
+            _set_status(f"⚠️ ផ្ញើស្លាយមិនបានសម្រេច៖ {up_err}")
             return True
 
         if status_msg_id and hasattr(bot, "delete_message"):
@@ -2717,3 +3266,166 @@ def dispatch_ppt_command(
             except Exception:
                 pass
         return True
+
+
+def handle_ppt_template_callback(
+    bot: Any,
+    cq_id: str,
+    chat_id: int,
+    message_id: Optional[int],
+    data: str,
+    callback_query: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """
+    Handles stateless `ppt_tpl:<template_id|cancel>[:<slide_count>:<lang>]` inline button clicks
+    by extracting the original topic/photo from `callback_query.message.reply_to_message`.
+    """
+    if not (data or "").startswith("ppt_tpl:"):
+        return False
+
+    def _ack(text_val: str = "") -> None:
+        if hasattr(bot, "answer_callback_query"):
+            try:
+                bot.answer_callback_query(cq_id, text=text_val)
+            except Exception:
+                pass
+
+    parts = data.split(":")
+    action = (parts[1] if len(parts) > 1 else "").strip().lower()
+
+    if action == "cancel":
+        _ack("បានបោះបង់")
+        if message_id:
+            if hasattr(bot, "edit_message_text"):
+                try:
+                    bot.edit_message_text(chat_id, message_id, "❌ បានបោះបង់ការបង្កើតស្លាយ PowerPoint។", reply_markup={"inline_keyboard": []})
+                    return True
+                except Exception:
+                    pass
+            _tg_edit_status_message(bot, chat_id, message_id, "❌ បានបោះបង់ការបង្កើតស្លាយ PowerPoint។")
+        return True
+
+    tpl_id = normalize_template_id(action)
+    if not tpl_id:
+        _ack("គម្រូមិនត្រឹមត្រូវ")
+        return True
+
+    try:
+        cb_count = max(PPT_MIN_SLIDES, min(PPT_MAX_SLIDES, int(parts[2]))) if len(parts) > 2 else PPT_DEFAULT_SLIDE_COUNT
+    except ValueError:
+        cb_count = PPT_DEFAULT_SLIDE_COUNT
+    cb_lang = parts[3] if len(parts) > 3 and parts[3] in ("kh", "en") else "kh"
+
+    msg_obj = (callback_query or {}).get("message") or {}
+    orig_msg = msg_obj.get("reply_to_message") or {}
+    orig_msg_id = orig_msg.get("message_id")
+    orig_raw = (orig_msg.get("text") or orig_msg.get("caption") or "").strip()
+    orig_photo = orig_msg.get("photo")
+    orig_doc = orig_msg.get("document")
+    orig_reply = orig_msg.get("reply_to_message")
+
+    image_file_id = _extract_image_file_id(orig_photo, orig_doc, orig_reply)
+    _parsed_tpl, parsed_count, parsed_lang, topic_text = parse_ppt_args_with_template(orig_raw)
+    slide_count = parsed_count if orig_raw else cb_count
+    lang = parsed_lang if orig_raw else cb_lang
+
+    if not topic_text and not image_file_id:
+        _ack("⚠️ រកមិនឃើញប្រធានបទ")
+        err_msg = f"⚠️ មិនអាចទាញប្រធានបទដើមវិញបានទេ។ សូមវាយបញ្ជាផ្ទាល់ឧទាហរណ៍៖ <code>/ppt {tpl_id} {cb_count} &lt;ប្រធានបទ&gt;</code>"
+        if message_id and hasattr(bot, "edit_message_text"):
+            try:
+                bot.edit_message_text(chat_id, message_id, err_msg, reply_markup={"inline_keyboard": []}, parse_mode="HTML")
+                return True
+            except Exception:
+                pass
+        _tg_send_status_message(bot, chat_id, err_msg, reply_to_message_id=orig_msg_id or message_id)
+        return True
+
+    if not _claim_ppt_dedup(chat_id, message_id, f"cb_{tpl_id}_{orig_msg_id or 0}"):
+        _ack("កំពុងដំណើរការរួចហើយ...")
+        return True
+
+    tpl_short = str(get_template_entry(tpl_id).get("short_label") or tpl_id)
+    _ack(f"បានជ្រើស {tpl_short}")
+
+    # Convert picker message into clean progress status (clear inline keyboard)
+    if message_id and hasattr(bot, "edit_message_text"):
+        try:
+            bot.edit_message_text(
+                chat_id,
+                message_id,
+                f"⏳ កំពុងចាប់ផ្ដើមគម្រូ <b>{_html.escape(tpl_short)}</b> ({slide_count} ស្លាយ)...",
+                reply_markup={"inline_keyboard": []},
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+
+    return _execute_ppt_pipeline(
+        bot=bot,
+        chat_id=chat_id,
+        reply_msg_id=orig_msg_id or message_id,
+        slide_count=slide_count,
+        lang=lang,
+        topic_text=topic_text,
+        image_file_id=image_file_id,
+        template_id=tpl_id,
+        existing_status_msg_id=message_id,
+    )
+
+
+def dispatch_ppt_command(
+    bot: Any,
+    chat_id: int,
+    message_id: Optional[int],
+    raw_text: str = "",
+    photo: Optional[List[Dict[str, Any]]] = None,
+    document: Optional[Dict[str, Any]] = None,
+    reply_to_msg: Optional[Dict[str, Any]] = None,
+    from_force_reply: bool = False,
+    update_id: Optional[int] = None,
+    extra_args: str = "",
+    forced_template_id: Optional[str] = None,
+) -> bool:
+    combined = (raw_text or "").strip()
+    if extra_args and extra_args not in combined:
+        combined = f"{combined} {extra_args}".strip()
+
+    parsed_tpl, slide_count, lang, topic_text = parse_ppt_args_with_template(combined)
+    effective_tpl = normalize_template_id(forced_template_id) or parsed_tpl
+    image_file_id = _extract_image_file_id(photo, document, reply_to_msg)
+
+    # Mode 3: Bare /ppt without topic or image
+    if not topic_text and not image_file_id:
+        _send_ppt_menu(bot, chat_id, message_id)
+        return True
+
+    if not _claim_ppt_dedup(chat_id, message_id, update_id):
+        return True
+
+    set_ppt_session_active(chat_id, False)
+
+    # Mode 2: User provided topic or image WITHOUT selecting a template -> show stateless inline template picker
+    if not effective_tpl:
+        _send_ppt_template_picker(
+            bot,
+            chat_id=chat_id,
+            message_id=message_id,
+            slide_count=slide_count,
+            lang=lang,
+            topic_text=topic_text,
+            has_image=bool(image_file_id),
+        )
+        return True
+
+    # Mode 1: Direct execution with chosen template (t1–t5+)
+    return _execute_ppt_pipeline(
+        bot=bot,
+        chat_id=chat_id,
+        reply_msg_id=message_id,
+        slide_count=slide_count,
+        lang=lang,
+        topic_text=topic_text,
+        image_file_id=image_file_id,
+        template_id=effective_tpl,
+    )

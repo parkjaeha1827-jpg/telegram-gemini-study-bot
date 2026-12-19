@@ -3587,6 +3587,23 @@ class TelegramBot:
                 )
             return
 
+        if data.startswith("ppt_tpl:"):
+            try:
+                import ppt_slide_engine as _ppt_mod
+                if _ppt_mod.handle_ppt_template_callback(
+                    self,
+                    cq_id=cq_id,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    data=data,
+                    callback_query={"message": msg},
+                ):
+                    return
+            except Exception as e:
+                print(f"[PPTSlide Callback Error] {e}")
+                self.answer_callback_query(cq_id, text="⚠️ មុខងារបង្កើតស្លាយ PowerPoint មានបញ្ហាបណ្ដោះអាសន្ន")
+            return
+
         if data.startswith("essay_doc:"):
             try:
                 import khmer_essay_engine as _essay_mod
@@ -4243,6 +4260,23 @@ class TelegramBot:
             if lower_cmd.startswith("/carestatus"):
                 self._handle_carestatus_command(chat_id, message_id)
                 return
+            if lower_cmd in ("/ppt_templates", "/slides_list", "/ppt_list", "/templates") or lower_cmd.startswith(("/ppt_templates@", "/slides_list@", "/ppt_list@", "/templates@")):
+                try:
+                    import ppt_slide_engine as _ppt_mod
+                    _ppt_mod.send_ppt_templates_list(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                    )
+                    return
+                except Exception as e:
+                    print(f"[PPTSlide List Command Error] {e}")
+                    self.send_message(
+                        chat_id,
+                        f"⚠️ មិនអាចបង្ហាញបញ្ជីគម្រូស្លាយបានទេ៖ {type(e).__name__}: {str(e)[:160]}",
+                        reply_to_message_id=message_id,
+                    )
+                    return
             if lower_cmd in ("/ppt", "/slide", "/slides", "/pptx") or lower_cmd.startswith(("/ppt@", "/slide@", "/slides@", "/pptx@")):
                 try:
                     import ppt_slide_engine as _ppt_mod
