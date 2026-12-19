@@ -32,15 +32,41 @@ import datetime
 from typing import Dict, Any, Optional, Tuple, List
 import requests
 
-GEMINI_API_BASE_V1BETA = "https://generativelanguage.googleapis.com/v1beta"
-DEFAULT_LIVE_MODEL = "gemini-4-live"
+try:
+    from model_config import (
+        LIVE_WS_MODELS as _MC_LIVE_WS_MODELS,
+        SMART_MODELS as _MC_SMART_MODELS,
+        get_live_ws_models as _mc_get_live_ws_models,
+        get_smart_models as _mc_get_smart_models,
+        is_lite_model as _mc_is_lite_model,
+    )
+except ImportError:
+    _MC_LIVE_WS_MODELS = (
+        "gemini-4-live",
+        "gemini-3.8-live",
+        "gemini-3.1-flash-live-preview",
+        "gemini-2.5-flash-native-audio-preview-12-2025",
+    )
+    _MC_SMART_MODELS = (
+        "gemini-3.5-flash",
+        "gemini-3.6-flash",
+        "gemini-3.7-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-flash-lite-latest",
+        "gemini-flash-latest",
+    )
+    def _mc_get_live_ws_models() -> Tuple[str, ...]:
+        return _MC_LIVE_WS_MODELS
+    def _mc_get_smart_models() -> Tuple[str, ...]:
+        return _MC_SMART_MODELS
+    def _mc_is_lite_model(model_name: str) -> bool:
+        low = (model_name or "").strip().lower()
+        return ("-lite" in low) or low.endswith("lite")
 
-LIVE_FALLBACK_MODELS = [
-    "gemini-4-live",
-    "gemini-3.8-live",
-    "gemini-3.1-flash-live-preview",
-    "gemini-2.5-flash-native-audio-preview-12-2025",
-]
+GEMINI_API_BASE_V1BETA = "https://generativelanguage.googleapis.com/v1beta"
+LIVE_FALLBACK_MODELS = list(_MC_LIVE_WS_MODELS)
+DEFAULT_LIVE_MODEL = LIVE_FALLBACK_MODELS[0]
 
 LIVE_SYSTEM_INSTRUCTION_KH = (
     "Never hallucinate or change topic. Always directly answer the user's exact Khmer question "
@@ -124,7 +150,8 @@ def create_live_ephemeral_token(
     expire_time = (now_utc + datetime.timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
     new_session_expire = (now_utc + datetime.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
     primary_model = get_configured_live_model()
-    models_list = list(dict.fromkeys([primary_model] + LIVE_FALLBACK_MODELS))
+    live_fallbacks = list(_mc_get_live_ws_models())
+    models_list = list(dict.fromkeys([primary_model] + live_fallbacks))
 
     # 1. Try Python google-genai SDK (v1beta auth_tokens.create) if installed
     try:
@@ -243,15 +270,7 @@ def create_live_ephemeral_token(
     }
 
 
-HD_KHMER_MODELS: Tuple[str, ...] = (
-    "gemini-3.5-flash",
-    "gemini-3.6-flash",
-    "gemini-3.7-flash",
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
-    "gemini-flash-lite-latest",
-    "gemini-flash-latest",
-)
+HD_KHMER_MODELS: Tuple[str, ...] = tuple(_MC_SMART_MODELS)
 
 HD_UNCLEAR_REPLY_KH = "សូមអភ័យទោស ខ្ញុំស្ដាប់ដាច់ប្រធានបទដើម សូមជួយបញ្ជាក់ប្រធានបទម្ដងទៀតបានទេ?"
 
@@ -519,10 +538,11 @@ def process_live_khmer_turn(req_data: Dict[str, Any]) -> Tuple[int, Dict[str, An
     used_model = ""
     errors: List[str] = []
 
-    for model_name in HD_KHMER_MODELS:
+    hd_models = _mc_get_smart_models() if (os.environ.get("GEMINI_SMART_MODELS") or "").strip() else HD_KHMER_MODELS
+    for model_name in hd_models:
         if parsed_result or time.monotonic() >= t_deadline - 2.0:
             break
-        is_lite = "-lite" in model_name.lower()
+        is_lite = _mc_is_lite_model(model_name)
         for api_key in ordered_keys[:2]:
             if parsed_result or time.monotonic() >= t_deadline - 2.0:
                 break

@@ -542,20 +542,33 @@ def _get_healthy_essay_keys() -> List[str]:
     return keys
 
 
+try:
+    from model_config import (
+        get_essay_models as _mc_get_essay_models,
+        is_lite_model as _mc_is_lite_model,
+    )
+except ImportError:
+    def _mc_get_essay_models() -> Tuple[str, ...]:
+        return (
+            "gemini-3.5-flash",
+            "gemini-3.6-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-flash-lite-latest",
+            "gemini-3.7-flash",
+            "gemini-3-flash-preview",
+            "gemini-flash-latest",
+        )
+    def _mc_is_lite_model(model_name: str) -> bool:
+        low = (model_name or "").strip().lower()
+        return ("-lite" in low) or low.endswith("lite")
+
+
 def _iter_essay_model_key_pairs() -> List[Tuple[str, str]]:
     """Builds deduplicated `(model, api_key)` rotation order across healthy keys."""
     keys = _get_healthy_essay_keys()
     # Prioritize Flash models that support Google Search grounding ahead of lite fallbacks when keys allow
-    ordered_models = [
-        "gemini-3.5-flash",
-        "gemini-3.6-flash",
-        "gemini-3.5-flash-lite",
-        "gemini-3.1-flash-lite",
-        "gemini-flash-lite-latest",
-        "gemini-3.7-flash",
-        "gemini-3-flash-preview",
-        "gemini-flash-latest",
-    ]
+    ordered_models = list(_mc_get_essay_models())
     seen_m = set()
     models: List[str] = []
     for m in ordered_models + list(PREFERRED_VISION_MODELS):
@@ -1036,7 +1049,7 @@ def _stream_single_essay_attempt(
     if rem <= 2.5:
         return {"ok": False, "status": None, "trace": f"{short_m}:BudgetExpired", "model": model_name, "essay": None}
 
-    is_lite = "lite" in model_name.lower()
+    is_lite = _mc_is_lite_model(model_name)
     safety_settings = [
         {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
         {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},

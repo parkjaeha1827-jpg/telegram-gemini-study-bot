@@ -4552,7 +4552,12 @@ class TelegramBot:
             self.send_message(chat_id, subjects_msg, reply_to_message_id=message_id)
 
         elif cmd in ["/about", "/about@yourbot"]:
-            active_model = getattr(self.solver, "primary_model", "gemini-3.1-flash-lite")
+            try:
+                from model_config import get_fast_models as _mc_fast
+                _fallback_m = (_mc_fast() or ("gemini-3.1-flash-lite",))[0]
+            except ImportError:
+                _fallback_m = "gemini-3.1-flash-lite"
+            active_model = getattr(self.solver, "primary_model", _fallback_m)
             about_msg = (
                 "🤖 *អំពី Telegram Study Bot:*\n\n"
                 f"• *ម៉ូដែល AI:* Google {active_model} (High Reasoning)\n"

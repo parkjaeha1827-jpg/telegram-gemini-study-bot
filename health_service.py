@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -36,14 +37,28 @@ HEALTH_EMERGENCY_BANNER_KM = (
     "🚨 សញ្ញាគ្រោះថ្នាក់បន្ទាន់ — សូមប្រញាប់ទៅជួបគ្រូពេទ្យ ឬមន្ទីរពេទ្យជាបន្ទាន់!"
 )
 
+try:
+    from model_config import (
+        HEALTH_MODELS as _MC_HEALTH_MODELS,
+        get_health_models as _mc_get_health_models,
+        is_lite_model as _mc_is_lite_model,
+    )
+except ImportError:
+    _MC_HEALTH_MODELS = (
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash",
+        "gemini-flash-lite-latest",
+    )
+    def _mc_get_health_models() -> Tuple[str, ...]:
+        return _MC_HEALTH_MODELS
+    def _mc_is_lite_model(model_name: str) -> bool:
+        low = (model_name or "").strip().lower()
+        return ("-lite" in low) or low.endswith("lite")
+
 # Fast, currently active Gemini models (never gemini-2.5-flash 404 or omni 429)
-HEALTH_AI_MODELS: Tuple[str, ...] = (
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
-    "gemini-3.6-flash",
-    "gemini-3.5-flash",
-    "gemini-flash-lite-latest",
-)
+HEALTH_AI_MODELS: Tuple[str, ...] = tuple(_MC_HEALTH_MODELS)
 
 _SAFETY_BLOCK_NONE: List[Dict[str, str]] = [
     {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
@@ -738,7 +753,7 @@ def ocr_lab_sheet_with_gemini(
 
         deadline = time.monotonic() + float(total_budget_sec)
         last_err = ""
-        for mdl in HEALTH_AI_MODELS:
+        for mdl in (_mc_get_health_models() if (os.environ.get("GEMINI_FAST_MODELS") or "").strip() else HEALTH_AI_MODELS):
             if time.monotonic() >= deadline:
                 break
             for key in keys[:2]:
@@ -759,7 +774,7 @@ def ocr_lab_sheet_with_gemini(
                         "temperature": 0.0,
                         "maxOutputTokens": 700,
                         "responseMimeType": "application/json",
-                        "thinkingConfig": {"thinkingBudget": 0},
+                        **({} if _mc_is_lite_model(mdl) else {"thinkingConfig": {"thinkingBudget": 0}}),
                     },
                 }
                 try:
@@ -882,7 +897,7 @@ def analyze_health_metrics_and_advice(
         keys = gkm.get_ordered_keys()
         if keys:
             deadline = time.monotonic() + float(total_budget_sec)
-            for mdl in HEALTH_AI_MODELS:
+            for mdl in (_mc_get_health_models() if (os.environ.get("GEMINI_FAST_MODELS") or "").strip() else HEALTH_AI_MODELS):
                 if time.monotonic() >= deadline:
                     break
                 for key in keys[:2]:
@@ -896,7 +911,7 @@ def analyze_health_metrics_and_advice(
                         "generationConfig": {
                             "temperature": 0.35,
                             "maxOutputTokens": 1100,
-                            "thinkingConfig": {"thinkingBudget": 0},
+                            **({} if _mc_is_lite_model(mdl) else {"thinkingConfig": {"thinkingBudget": 0}}),
                         },
                     }
                     try:

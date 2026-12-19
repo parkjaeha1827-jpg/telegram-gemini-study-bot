@@ -94,18 +94,32 @@ TELEGRAM_FILE_DOWNLOAD_TIMEOUT_SEC = 6.0
 DOC_RENDER_TIMEOUT_SEC = 10.0
 TELEGRAM_UPLOAD_TIMEOUT_SEC = 8.0
 
+try:
+    from model_config import (
+        FAST_MODELS as _MC_FAST_MODELS,
+        get_fast_models as _mc_get_fast_models,
+        is_lite_model as _mc_is_lite_model,
+    )
+except ImportError:
+    _MC_FAST_MODELS = (
+        "gemini-3.1-flash-lite",
+        "gemini-flash-lite-latest",
+        "gemini-3.5-flash-lite",
+        "gemini-3.7-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash",
+        "gemini-3-flash-preview",
+        "gemini-flash-latest",
+    )
+    def _mc_get_fast_models() -> Tuple[str, ...]:
+        return _MC_FAST_MODELS
+    def _mc_is_lite_model(model_name: str) -> bool:
+        low = (model_name or "").strip().lower()
+        return ("-lite" in low) or low.endswith("lite")
+
 # Empirically verified fastest & most stable Wave-1 models via Live Diagnostic (`3.1-flash-lite` 3.48s,
 # `flash-lite-latest` 3.69-4.35s, `3.5-flash-lite` 3.85s) prioritized ahead of overloaded 3.7/3.6/3.5-flash
-PREFERRED_VISION_MODELS: Tuple[str, ...] = (
-    "gemini-3.1-flash-lite",
-    "gemini-flash-lite-latest",
-    "gemini-3.5-flash-lite",
-    "gemini-3.7-flash",
-    "gemini-3.6-flash",
-    "gemini-3.5-flash",
-    "gemini-3-flash-preview",
-    "gemini-flash-latest",
-)
+PREFERRED_VISION_MODELS: Tuple[str, ...] = tuple(_MC_FAST_MODELS)
 
 _EXCLUDED_MODEL_TOKENS: Tuple[str, ...] = (
     "omni", "embedding", "aqa", "imagen", "veo", "tts", "audio", "robotics",

@@ -49,6 +49,25 @@ DEPRECATED_404_MODELS = {
     "gemini-2.0-flash",
 }
 
+try:
+    from model_config import (
+        get_fast_models as _mc_get_fast_models,
+        is_lite_model as _mc_is_lite_model,
+    )
+except ImportError:
+    def _mc_get_fast_models():
+        return (
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+            "gemini-3-flash-preview",
+            "gemini-3.1-flash-lite",
+            "gemini-flash-lite-latest",
+            "gemini-flash-latest",
+        )
+    def _mc_is_lite_model(model_name: str) -> bool:
+        low = (model_name or "").strip().lower()
+        return ("-lite" in low) or low.endswith("lite")
+
 GEMINI_READER_MODELS: List[str] = [
     "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
@@ -442,7 +461,7 @@ def call_gemini_with_fallback(
         # Mirror `gemini_solver.py`: disable thinking on gemini-2.5-flash for 1-3s OCR speed
         model_payload = dict(base_payload)
         gen_cfg = dict(base_payload["generationConfig"])
-        if model_name == "gemini-2.5-flash":
+        if model_name == "gemini-2.5-flash" and not _mc_is_lite_model(model_name):
             gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
         model_payload["generationConfig"] = gen_cfg
 

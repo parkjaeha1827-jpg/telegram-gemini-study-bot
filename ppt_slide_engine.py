@@ -1013,6 +1013,19 @@ def _normalize_slides_spec(
     }
 
 
+try:
+    from model_config import (
+        get_fast_models as _mc_get_fast_models,
+        is_lite_model as _mc_is_lite_model,
+    )
+except ImportError:
+    def _mc_get_fast_models() -> Tuple[str, ...]:
+        return tuple(PREFERRED_VISION_MODELS)
+    def _mc_is_lite_model(model_name: str) -> bool:
+        low = (model_name or "").strip().lower()
+        return ("-lite" in low) or low.endswith("lite")
+
+
 def _build_gen_config_for_model(model_name: str, slide_count: int) -> Dict[str, Any]:
     """
     Builds Gemini `generationConfig` cleanly:
@@ -1025,7 +1038,7 @@ def _build_gen_config_for_model(model_name: str, slide_count: int) -> Dict[str, 
         "maxOutputTokens": max_tokens,
         "responseMimeType": "application/json",
     }
-    if "lite" not in model_name.lower():
+    if not _mc_is_lite_model(model_name):
         cfg["thinkingConfig"] = {"thinkingBudget": 0}
     return cfg
 
@@ -1207,11 +1220,18 @@ def generate_slides_via_gemini_sse(
             break
         return last_res
 
-    # Respect custom patched `_iter_model_key_pairs` in unit tests if keys list came from there
-    wave1_models: List[Tuple[str, int]] = [
-        ("gemini-3.5-flash-lite", 0),
-        ("gemini-3.1-flash-lite", 1 if len(keys) > 1 else 0),
-    ]
+    # Respect GEMINI_FAST_MODELS env override when explicitly set; otherwise preserve Wave-1 racing order
+    fast_pool = list(_mc_get_fast_models())
+    if (os.environ.get("GEMINI_FAST_MODELS") or "").strip() and fast_pool:
+        wave1_models: List[Tuple[str, int]] = [
+            (fast_pool[0], 0),
+            (fast_pool[1] if len(fast_pool) > 1 else fast_pool[0], 1 if len(keys) > 1 else 0),
+        ]
+    else:
+        wave1_models = [
+            ("gemini-3.5-flash-lite", 0),
+            ("gemini-3.1-flash-lite", 1 if len(keys) > 1 else 0),
+        ]
 
     from concurrent.futures import FIRST_COMPLETED, wait as _wait
     pool = ThreadPoolExecutor(max_workers=2)
@@ -1230,10 +1250,9 @@ def generate_slides_via_gemini_sse(
         pool.shutdown(wait=False)
 
     # Wave-2 Sequential Fallbacks with remaining budget
-    wave2_models = [
-        m for m in PREFERRED_VISION_MODELS
-        if m not in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
-    ]
+    wave1_names = {m for m, _ in wave1_models}
+    base_wave2 = list(_mc_get_fast_models()) if (os.environ.get("GEMINI_FAST_MODELS") or "").strip() else list(PREFERRED_VISION_MODELS)
+    wave2_models = [m for m in base_wave2 if m not in wave1_names]
     for idx, model_name in enumerate(wave2_models):
         if time.monotonic() >= deadline - 2.0:
             break

@@ -831,9 +831,36 @@ def clean_unwanted_thai(text: str, allow_thai: bool = False) -> str:
     return cleaned.strip()
 
 
-FLASH_MODEL = "gemini-2.5-flash"
-FLASH_LITE_MODEL = "gemini-2.5-flash-lite"
-PRO_MODEL = "gemini-2.5-pro"
+try:
+    from model_config import (
+        DEFAULT_SOLVER_FLASH_MODEL as _MC_SOLVER_FLASH,
+        DEFAULT_SOLVER_LITE_MODEL as _MC_SOLVER_LITE,
+        DEFAULT_SOLVER_PRO_MODEL as _MC_SOLVER_PRO,
+        get_solver_candidates as _mc_get_solver_candidates,
+        is_lite_model as _mc_is_lite_model,
+    )
+except ImportError:
+    _MC_SOLVER_FLASH = "gemini-2.5-flash"
+    _MC_SOLVER_LITE = "gemini-2.5-flash-lite"
+    _MC_SOLVER_PRO = "gemini-2.5-pro"
+    def _mc_get_solver_candidates():
+        return (
+            _MC_SOLVER_FLASH,
+            _MC_SOLVER_LITE,
+            _MC_SOLVER_PRO,
+            "gemini-3.1-flash-lite",
+            "gemini-3.5-flash-lite",
+            "gemini-flash-lite-latest",
+            "gemini-3.1-pro-preview",
+            "gemini-flash-latest",
+        )
+    def _mc_is_lite_model(model_name: str) -> bool:
+        low = (model_name or "").strip().lower()
+        return ("-lite" in low) or low.endswith("lite")
+
+FLASH_MODEL = _MC_SOLVER_FLASH
+FLASH_LITE_MODEL = _MC_SOLVER_LITE
+PRO_MODEL = _MC_SOLVER_PRO
 VALID_MODEL_MODES = ("auto", "flash", "pro")
 
 MODEL_MODE_LABELS = {
@@ -1214,11 +1241,10 @@ class GeminiSolver:
             FLASH_LITE_MODEL,
             PRO_MODEL,
             self.primary_model,
-            "gemini-3.1-flash-lite",
-            "gemini-3.5-flash-lite",
-            "gemini-flash-lite-latest",
-            "gemini-3.1-pro-preview",
-            "gemini-flash-latest"
+            *[
+                m for m in _mc_get_solver_candidates()
+                if m not in (FLASH_MODEL, FLASH_LITE_MODEL, PRO_MODEL, self.primary_model)
+            ],
         ]
         self.candidate_models = list(dict.fromkeys(self.candidate_models))
         self._memory: Optional[ChatMemory] = None
@@ -1701,7 +1727,7 @@ class GeminiSolver:
             # Build per-model payload: enable thinkingBudget=0 on gemini-2.5-flash for ultra-fast 1-2s speed
             base_model_payload = dict(payload)
             gen_cfg = dict(payload["generationConfig"])
-            if model_name == FLASH_MODEL:
+            if model_name == FLASH_MODEL and not _mc_is_lite_model(model_name):
                 gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
             base_model_payload["generationConfig"] = gen_cfg
 
@@ -1903,7 +1929,7 @@ class GeminiSolver:
         for model_name in models_to_try:
             base_model_payload = dict(payload)
             gen_cfg = dict(payload["generationConfig"])
-            if model_name == FLASH_MODEL:
+            if model_name == FLASH_MODEL and not _mc_is_lite_model(model_name):
                 gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
             base_model_payload["generationConfig"] = gen_cfg
             req_timeout = 25.0 if model_name == PRO_MODEL else 20.0
@@ -2126,7 +2152,7 @@ class GeminiSolver:
         for model_name in voice_models:
             base_model_payload = dict(payload)
             gen_cfg = dict(payload["generationConfig"])
-            if model_name == FLASH_MODEL:
+            if model_name == FLASH_MODEL and not _mc_is_lite_model(model_name):
                 gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
             base_model_payload["generationConfig"] = gen_cfg
 

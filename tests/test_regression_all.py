@@ -490,6 +490,74 @@ class TestZeroRegressionAll(unittest.TestCase):
         for expected_cmd in ("/lesson", "/science", "/khmer", "/social", "/math", "/meeting", "/essay", "/ppt", "/ppt_templates", "/restore", "/live", "/health", "/vpn"):
             self.assertIn(expected_cmd, combined_help, f"Missing {expected_cmd} in /help")
 
+    def test_07_model_config_and_pinned_requirements(self):
+        import model_config
+
+        for seq in (
+            model_config.FAST_MODELS,
+            model_config.SMART_MODELS,
+            model_config.LIVE_WS_MODELS,
+            model_config.HEALTH_MODELS,
+            model_config.ESSAY_MODELS,
+        ):
+            self.assertTrue(seq and all(isinstance(m, str) and m.strip() for m in seq))
+
+        self.assertTrue(model_config.is_lite_model("gemini-3.1-flash-lite"))
+        self.assertTrue(model_config.is_lite_model("gemini-flash-lite-latest"))
+        self.assertTrue(model_config.is_lite_model("gemini-2.5-flash-lite"))
+        self.assertFalse(model_config.is_lite_model("gemini-3.5-flash"))
+        self.assertFalse(model_config.is_lite_model("gemini-2.5-pro"))
+        self.assertFalse(model_config.supports_thinking_config("gemini-3.5-flash-lite"))
+        self.assertTrue(model_config.supports_thinking_config("gemini-3.5-flash"))
+
+        # Test runtime Vercel Environment Variable overrides (CSV)
+        with patch.dict(
+            os.environ,
+            {
+                "GEMINI_FAST_MODELS": "models/gemini-4.0-flash-lite, gemini-3.9-flash",
+                "GEMINI_SMART_MODELS": "gemini-4.0-pro, gemini-3.9-flash",
+                "GEMINI_LIVE_MODELS": "gemini-4.5-live, gemini-4-live",
+            },
+            clear=False,
+        ):
+            self.assertEqual(model_config.get_fast_models(), ("gemini-4.0-flash-lite", "gemini-3.9-flash"))
+            self.assertEqual(model_config.get_smart_models(), ("gemini-4.0-pro", "gemini-3.9-flash"))
+            self.assertEqual(model_config.get_live_ws_models(), ("gemini-4.5-live", "gemini-4-live"))
+
+        # Verify health_service never sends thinkingConfig to *-lite models
+        import health_service
+        seen_cfgs = []
+
+        class _MockResp:
+            status_code = 200
+            text = ""
+            def json(self):
+                return {"candidates": [{"content": {"parts": [{"text": '{"glucose": 98}'}]}}]}
+
+        def _fake_post(url, json=None, **kw):
+            seen_cfgs.append((url, dict((json or {}).get("generationConfig") or {})))
+            return _MockResp()
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake_health_k"}, clear=False):
+            with patch("requests.post", side_effect=_fake_post):
+                health_service.ocr_lab_sheet_with_gemini("AQID" * 24, "image/jpeg")
+        self.assertTrue(seen_cfgs)
+        first_url, first_cfg = seen_cfgs[0]
+        if model_config.is_lite_model(first_url):
+            self.assertNotIn("thinkingConfig", first_cfg)
+
+        # Verify pinned requirements.txt format, zero Windows-only or heavy packages
+        req_path = os.path.join(ROOT_DIR, "requirements.txt")
+        self.assertTrue(os.path.isfile(req_path))
+        banned = {"pywin32", "pypiwin32", "pywinpty", "win10toast", "wmi", "comtypes", "opencv-python", "torch", "playwright", "colorama"}
+        with open(req_path, "r", encoding="utf-8") as fh:
+            req_lines = [ln.strip() for ln in fh if ln.strip() and not ln.strip().startswith("#")]
+        self.assertGreaterEqual(len(req_lines), 15)
+        for ln in req_lines:
+            self.assertRegex(ln, r"^[A-Za-z0-9_.\-]+(?:==|>=|~=)[0-9][A-Za-z0-9.*,<>=]*$", f"Unpinned/invalid requirement: {ln}")
+            pkg_name = re.split(r"[<>=!~;\[]", ln)[0].strip().lower()
+            self.assertNotIn(pkg_name, banned, f"Disallowed package in requirements.txt: {ln}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
