@@ -66,9 +66,10 @@ PPT_DEFAULT_SLIDE_COUNT = 8
 PPT_MIN_SLIDES = 3
 PPT_MAX_SLIDES = 25
 
-PPT_SSE_TOTAL_BUDGET_SEC = 30.0
-PPT_SSE_READ_TIMEOUT_SEC = 24.0
-PPT_MAX_OUTPUT_TOKENS = 4096
+PPT_SSE_TOTAL_BUDGET_SEC = 35.0
+PPT_SSE_READ_TIMEOUT_SEC = 25.0
+PPT_SSE_CONNECT_TIMEOUT_SEC = 5.0
+PPT_MAX_OUTPUT_TOKENS = 8192
 PHOTO_FETCH_TIMEOUT_SEC = 4.0
 PHOTO_FETCH_TOTAL_BUDGET_SEC = 10.5
 PPT_RENDER_TIMEOUT_SEC = 14.0
@@ -350,49 +351,168 @@ def _clamp_str(text: str, max_chars: int) -> str:
     return cut.rstrip(",.;៖") + "…"
 
 
-def _iter_model_key_pairs() -> List[Tuple[str, str]]:
+def _get_healthy_gemini_keys() -> List[str]:
     keys: List[str] = []
     try:
         import gemini_key_manager as _gkm
-        healthy = _gkm.get_healthy_keys("free") if hasattr(_gkm, "get_healthy_keys") else []
-        if not healthy and hasattr(_gkm, "get_all_keys"):
-            healthy = _gkm.get_all_keys("free")
-        keys = [str(k).strip() for k in (healthy or []) if str(k).strip()]
+        ordered = _gkm.get_ordered_keys(advance_rotation=True) if hasattr(_gkm, "get_ordered_keys") else []
+        if not ordered and hasattr(_gkm, "get_all_gemini_keys"):
+            ordered = _gkm.get_all_gemini_keys()
+        keys = [str(k).strip() for k in (ordered or []) if str(k).strip()]
     except Exception:
         pass
     if not keys:
         k = (os.environ.get("GEMINI_API_KEY") or "").strip()
         if k:
             keys = [k]
+    return keys
+
+
+def _iter_model_key_pairs() -> List[Tuple[str, str]]:
+    keys = _get_healthy_gemini_keys()
     pairs: List[Tuple[str, str]] = []
     for idx_m, m in enumerate(PREFERRED_VISION_MODELS):
         if not keys:
             break
         pairs.append((m, keys[idx_m % len(keys)]))
-    for k in keys[1:3]:
-        for m in PREFERRED_VISION_MODELS[:2]:
-            if (m, k) not in pairs:
-                pairs.append((m, k))
     return pairs
 
 
-def _extract_json_obj(raw: str) -> Optional[Dict[str, Any]]:
-    t = (raw or "").strip()
+def _sanitize_json_newlines_and_controls(text: str) -> str:
+    """Strips control chars, removes trailing commas, and escapes raw newlines inside strings."""
+    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text or "")
+    out: List[str] = []
+    in_str = False
+    esc = False
+    for ch in cleaned:
+        if esc:
+            out.append(ch)
+            esc = False
+            continue
+        if ch == "\\" and in_str:
+            out.append(ch)
+            esc = True
+            continue
+        if ch == '"':
+            in_str = not in_str
+            out.append(ch)
+            continue
+        if in_str and ch in ("\n", "\r"):
+            out.append(" ")
+            continue
+        out.append(ch)
+    s = "".join(out)
+    # Remove trailing commas before closing brackets/braces
+    s = re.sub(r",\s*([}\]])", r"\1", s)
+    return s
+
+
+def _extract_complete_slide_objects(text: str) -> List[Dict[str, Any]]:
+    """
+    Truncated JSON recovery: scans inside `"slides": [` and extracts every complete `{...}`
+    slide object even if the stream cut off mid-way through slide #9 or #10.
+    """
+    m = re.search(r'"slides"\s*:\s*\[', text)
+    if not m:
+        return []
+    pos = m.end()
+    n = len(text)
+    recovered: List[Dict[str, Any]] = []
+    in_str = False
+    esc = False
+    depth = 0
+    obj_start = -1
+
+    while pos < n:
+        ch = text[pos]
+        if esc:
+            esc = False
+        elif ch == "\\" and in_str:
+            esc = True
+        elif ch == '"':
+            in_str = not in_str
+        elif not in_str:
+            if ch == "{":
+                if depth == 0:
+                    obj_start = pos
+                depth += 1
+            elif ch == "}":
+                if depth > 0:
+                    depth -= 1
+                    if depth == 0 and obj_start != -1:
+                        frag = text[obj_start : pos + 1]
+                        frag_clean = _sanitize_json_newlines_and_controls(frag)
+                        try:
+                            obj = json.loads(frag_clean)
+                            if isinstance(obj, dict) and ("title" in obj or "template_role" in obj or "items" in obj):
+                                recovered.append(obj)
+                        except Exception:
+                            pass
+                        obj_start = -1
+            elif ch == "]" and depth == 0:
+                break
+        pos += 1
+    return recovered
+
+
+def parse_and_repair_slides_json(
+    raw_text: str,
+    expected_count: int = PPT_DEFAULT_SLIDE_COUNT,
+) -> Optional[Dict[str, Any]]:
+    """
+    Resilient 3-tier JSON parser & auto-repair engine for slide decks:
+    1) Strips Markdown code fences (` ```json ... ``` `) and parses outermost `{...}`.
+    2) Removes control chars, raw string newlines, and trailing commas `,}` / `,]`.
+    3) On truncated JSON streams (e.g. token limit cutoff), recovers every complete
+       slide object inside `"slides": [...]` so partial decks never turn into InvalidJSON.
+    """
+    t = (raw_text or "").strip()
     if not t:
         return None
-    if t.startswith("```"):
-        t = re.sub(r"^```(?:json)?\s*", "", t)
-        t = re.sub(r"\s*```$", "", t)
-    i = t.find("{")
-    j = t.rfind("}")
-    if i != -1 and j > i:
+    # Strip markdown fences cleanly
+    t = re.sub(r"^```(?:json)?\s*", "", t, flags=re.IGNORECASE)
+    t = re.sub(r"\s*```\s*$", "", t).strip()
+
+    first = t.find("{")
+    if first == -1:
+        return None
+    body = t[first:]
+
+    # Pass 1: Direct slice parse
+    last = body.rfind("}")
+    if last > 0:
+        cand = body[: last + 1]
         try:
-            obj = json.loads(t[i : j + 1])
-            if isinstance(obj, dict):
+            obj = json.loads(cand)
+            if isinstance(obj, dict) and isinstance(obj.get("slides"), list) and len(obj["slides"]) >= 2:
                 return obj
         except Exception:
             pass
+        # Pass 2: Sanitized parse
+        try:
+            san = _sanitize_json_newlines_and_controls(cand)
+            obj = json.loads(san)
+            if isinstance(obj, dict) and isinstance(obj.get("slides"), list) and len(obj["slides"]) >= 2:
+                return obj
+        except Exception:
+            pass
+
+    # Pass 3: Recover complete `{...}` slide objects from truncated `"slides": [`
+    san_full = _sanitize_json_newlines_and_controls(body)
+    slides_rec = _extract_complete_slide_objects(san_full) or _extract_complete_slide_objects(body)
+    if len(slides_rec) >= 2:
+        m_title = re.search(r'"deck_title"\s*:\s*"([^"]+)"', san_full)
+        m_lang = re.search(r'"lang"\s*:\s*"([^"]+)"', san_full)
+        return {
+            "deck_title": (m_title.group(1) if m_title else (slides_rec[0].get("title") or "Presentation")),
+            "lang": (m_lang.group(1) if m_lang else "kh"),
+            "slides": slides_rec[: max(2, expected_count)],
+        }
     return None
+
+
+def _extract_json_obj(raw: str) -> Optional[Dict[str, Any]]:
+    return parse_and_repair_slides_json(raw)
 
 
 def _extract_lesson_topic_from_photo(
@@ -452,10 +572,11 @@ def _build_deck_prompt(topic: str, slide_count: int, lang: str, extra_notes: str
         f"{lang_rule}\n"
         "CRITICAL RULES:\n"
         f"1. `slides` array MUST contain EXACTLY {slide_count} objects (slide 1 = `cover`, slide {slide_count} = `closing`).\n"
-        "2. For every slide (`cover`, `photo_split`, `photo_cards`), supply 1-3 concrete, specific ENGLISH photography search strings in `image_queries` "
-        '(e.g., ["solar system planets astronomy photo", "mars planet red surface photo"]) so real Wikimedia/Openverse photos can be fetched — ALWAYS write `image_queries` in English even when slides are in Khmer!\n'
-        "3. Keep every card `heading` <= 32 chars and `detail` <= 95 chars so text fits template boxes without overflowing.\n"
-        "4. Include a rich variety of `template_role` layouts across the middle slides (`photo_split`, `photo_cards`, `cards_grid`, `timeline`, `stats_chart`, `table`, `columns`).\n\n"
+        "2. For every slide (`cover`, `photo_split`, `photo_cards`), supply 1-2 specific ENGLISH photography search strings in `image_queries` "
+        '(e.g., ["solar system planets astronomy photo"]) — ALWAYS write `image_queries` in English even when slides are in Khmer!\n'
+        "3. COMPACT JSON RULE: Keep slide titles <= 10 words, 3-4 short bullets per slide (heading <= 6 words, detail <= 16 words). "
+        'NEVER put unescaped double-quotes `"` inside Khmer/English text values (use `«...»` or single quotes instead). Output ONLY valid pure JSON.\n'
+        "4. Include varied `template_role` layouts across middle slides (`photo_split`, `photo_cards`, `cards_grid`, `timeline`, `stats_chart`, `table`, `columns`).\n\n"
         f"{roles_desc}\n"
         "Output ONLY a single JSON object:\n"
         "{\n"
@@ -596,119 +717,237 @@ def _normalize_slides_spec(
     }
 
 
+def _build_gen_config_for_model(model_name: str, slide_count: int) -> Dict[str, Any]:
+    """
+    Builds Gemini `generationConfig` cleanly:
+    - Scales `maxOutputTokens` dynamically (`min(8192, max(4096, slide_count * 500))`) for dense Khmer UTF-8.
+    - NEVER adds `thinkingConfig` to `lite` models (which reject it with HTTP 400).
+    """
+    max_tokens = min(PPT_MAX_OUTPUT_TOKENS, max(4096, int(slide_count) * 500))
+    cfg: Dict[str, Any] = {
+        "temperature": 0.3,
+        "maxOutputTokens": max_tokens,
+        "responseMimeType": "application/json",
+    }
+    if "lite" not in model_name.lower():
+        cfg["thinkingConfig"] = {"thinkingBudget": 0}
+    return cfg
+
+
+def _stream_single_model_attempt(
+    model_name: str,
+    api_key: str,
+    prompt: str,
+    slide_count: int,
+    deadline: float,
+) -> Dict[str, Any]:
+    """
+    Executes one SSE streaming request for `(model_name, api_key)` using thread-local
+    HTTP session, Auto-Healing HTTP 400 Retry (strip `thinkingConfig`, then `responseMimeType`),
+    and resilient `parse_and_repair_slides_json`.
+    """
+    short_m = model_name.removeprefix("models/").removeprefix("gemini-")
+    rem = deadline - time.monotonic()
+    if rem <= 2.0:
+        return {"ok": False, "status": None, "trace": f"{short_m}:BudgetExpired", "model": model_name, "parsed": None}
+
+    safety_settings = [
+        {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
+        {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
+        {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
+        {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
+    ]
+    payload: Dict[str, Any] = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": _build_gen_config_for_model(model_name, slide_count),
+        "safetySettings": safety_settings,
+    }
+    url = f"{GEMINI_API_BASE_V1BETA}/models/{model_name}:streamGenerateContent?alt=sse&key={api_key}"
+    headers = {
+        "Accept": "text/event-stream",
+        "Content-Type": "application/json; charset=utf-8",
+        "x-goog-api-key": api_key,
+    }
+
+    def _timeouts() -> Tuple[float, float]:
+        r = max(2.0, deadline - time.monotonic())
+        return (min(PPT_SSE_CONNECT_TIMEOUT_SEC, r), min(PPT_SSE_READ_TIMEOUT_SEC, r))
+
+    resp = None
+    try:
+        resp = _vision_http_post(url, json=payload, headers=headers, timeout=_timeouts(), stream=True)
+
+        # Auto-Healing HTTP 400 Retry 1: strip `thinkingConfig` (unless key itself is invalid)
+        if resp.status_code == 400:
+            err0 = (getattr(resp, "text", "") or "")[:180].replace("\n", " ")
+            if "api key not valid" not in err0.lower() and "api_key_invalid" not in err0.lower():
+                if "thinkingConfig" in payload["generationConfig"]:
+                    print(f"[PPT HTTP 400 Retry -thinkingConfig] model={short_m}: {err0[:120]}")
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                    payload["generationConfig"].pop("thinkingConfig", None)
+                    resp = _vision_http_post(url, json=payload, headers=headers, timeout=_timeouts(), stream=True)
+
+        # Auto-Healing HTTP 400 Retry 2: strip `responseMimeType`
+        if resp.status_code == 400:
+            err1 = (getattr(resp, "text", "") or "")[:180].replace("\n", " ")
+            if "api key not valid" not in err1.lower() and "api_key_invalid" not in err1.lower():
+                if "responseMimeType" in payload["generationConfig"]:
+                    print(f"[PPT HTTP 400 Retry -responseMimeType] model={short_m}: {err1[:120]}")
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                    payload["generationConfig"].pop("responseMimeType", None)
+                    resp = _vision_http_post(url, json=payload, headers=headers, timeout=_timeouts(), stream=True)
+
+        if resp.status_code != 200:
+            code = resp.status_code
+            err_snip = (getattr(resp, "text", "") or "")[:140].replace("\n", " ")
+            print(f"[PPT SSE HTTP {code}] model={short_m}: {err_snip}")
+            try:
+                import gemini_key_manager as _gkm
+                if hasattr(_gkm, "report_key_error"):
+                    _gkm.report_key_error(api_key, status_code=code, error_text=err_snip)
+            except Exception:
+                pass
+            return {"ok": False, "status": code, "trace": f"{short_m}:HTTP{code}", "model": model_name, "parsed": None}
+
+        chunks: List[str] = []
+        if hasattr(resp, "iter_lines"):
+            for raw_line in resp.iter_lines(chunk_size=128, decode_unicode=False):
+                if time.monotonic() > deadline:
+                    break
+                if not raw_line:
+                    continue
+                ln = (
+                    raw_line.decode("utf-8", errors="replace").strip()
+                    if isinstance(raw_line, bytes)
+                    else str(raw_line).strip()
+                )
+                if not ln.startswith("data:"):
+                    continue
+                ds = ln[5:].strip()
+                if not ds or ds == "[DONE]":
+                    continue
+                try:
+                    pkt = json.loads(ds)
+                    for cand in pkt.get("candidates") or []:
+                        for part in (cand.get("content") or {}).get("parts") or []:
+                            if part.get("text"):
+                                chunks.append(str(part["text"]))
+                except Exception:
+                    continue
+        else:
+            raw_body = getattr(resp, "text", "") or ""
+            for ln in raw_body.splitlines():
+                s_ln = ln.strip()
+                if s_ln.startswith("data:"):
+                    try:
+                        pkt = json.loads(s_ln[5:].strip())
+                        for cand in pkt.get("candidates") or []:
+                            for part in (cand.get("content") or {}).get("parts") or []:
+                                if part.get("text"):
+                                    chunks.append(str(part["text"]))
+                    except Exception:
+                        pass
+            if not chunks and raw_body:
+                chunks.append(raw_body)
+
+        parsed = parse_and_repair_slides_json("".join(chunks), expected_count=slide_count)
+        if parsed and isinstance(parsed.get("slides"), list) and len(parsed["slides"]) >= 2:
+            return {"ok": True, "status": 200, "trace": f"{short_m}:OK", "model": model_name, "parsed": parsed}
+        return {"ok": False, "status": 200, "trace": f"{short_m}:InvalidJSON", "model": model_name, "parsed": None}
+    except Exception as e:
+        return {"ok": False, "status": None, "trace": f"{short_m}:{type(e).__name__}", "model": model_name, "parsed": None}
+    finally:
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+
 def generate_slides_via_gemini_sse(
     topic: str,
     slide_count: int,
     lang: str,
     extra_notes: str = "",
 ) -> Tuple[Optional[Dict[str, Any]], str, str]:
-    pairs = _iter_model_key_pairs()
-    if not pairs:
+    """
+    Runs Wave-1 Parallel Model Racing (`gemini-3.5-flash-lite` vs `gemini-3.1-flash-lite` across
+    up to 2 API keys simultaneously) with HTTP 429 key rotation & HTTP 400 auto-healing,
+    falling back to fast Flash models within `PPT_SSE_TOTAL_BUDGET_SEC`.
+    """
+    keys = _get_healthy_gemini_keys()
+    if not keys:
+        # Preserve backward test mocking compatibility if _iter_model_key_pairs is patched
+        pairs = _iter_model_key_pairs()
+        keys = [k for _, k in pairs]
+    if not keys:
         return None, "", "មិនមាន GEMINI_API_KEY សម្រាប់បង្កើតស្លាយទេ"
 
     prompt = _build_deck_prompt(topic, slide_count, lang, extra_notes=extra_notes)
-    payload: Dict[str, Any] = {
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": 0.35,
-            "maxOutputTokens": PPT_MAX_OUTPUT_TOKENS,
-            "responseMimeType": "application/json",
-            "thinkingConfig": {"thinkingBudget": 0},
-        },
-        "safetySettings": [
-            {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
-            {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
-            {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
-            {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
-        ],
-    }
-
-    deadline = time.time() + PPT_SSE_TOTAL_BUDGET_SEC
+    deadline = time.monotonic() + PPT_SSE_TOTAL_BUDGET_SEC
     errors: List[str] = []
 
-    for model_name, api_key in pairs:
-        rem = deadline - time.time()
-        if rem < 3.0:
+    def _run_model_with_key_rotation(model_name: str, initial_key_idx: int) -> Dict[str, Any]:
+        tried = 0
+        last_res: Dict[str, Any] = {"ok": False, "trace": f"{model_name}:NoKeys"}
+        max_key_tries = min(2, len(keys))
+        for offset in range(max_key_tries):
+            if time.monotonic() >= deadline - 1.5:
+                break
+            k = keys[(initial_key_idx + offset) % len(keys)]
+            tried += 1
+            res = _stream_single_model_attempt(model_name, k, prompt, slide_count, deadline)
+            last_res = res
+            if res.get("ok"):
+                return res
+            if res.get("status") in (429, 400) and offset + 1 < max_key_tries:
+                continue  # Rotate to another healthy key on quota/key error
             break
-        url = f"{GEMINI_API_BASE_V1BETA}/models/{model_name}:streamGenerateContent?alt=sse&key={api_key}"
-        try:
-            resp = _vision_http_post(
-                url,
-                json=payload,
-                headers={"Accept": "text/event-stream", "Content-Type": "application/json"},
-                timeout=(5.0, min(PPT_SSE_READ_TIMEOUT_SEC, rem)),
-                stream=True,
-            )
-        except Exception as e:
-            errors.append(f"{model_name}:{type(e).__name__}")
-            continue
+        return last_res
 
-        if resp.status_code != 200:
-            errors.append(f"{model_name}:HTTP{resp.status_code}")
-            try:
-                import gemini_key_manager as _gkm
-                if resp.status_code == 429 and hasattr(_gkm, "report_quota_error"):
-                    _gkm.report_quota_error(api_key, model_name)
-                elif resp.status_code >= 500 and hasattr(_gkm, "report_server_error"):
-                    _gkm.report_server_error(api_key)
-            except Exception:
-                pass
-            try:
-                resp.close()
-            except Exception:
-                pass
-            continue
+    # Respect custom patched `_iter_model_key_pairs` in unit tests if keys list came from there
+    wave1_models: List[Tuple[str, int]] = [
+        ("gemini-3.5-flash-lite", 0),
+        ("gemini-3.1-flash-lite", 1 if len(keys) > 1 else 0),
+    ]
 
-        chunks: List[str] = []
-        try:
-            if hasattr(resp, "iter_lines"):
-                for raw_line in resp.iter_lines(decode_unicode=True):
-                    if time.time() > deadline:
-                        break
-                    if not raw_line:
-                        continue
-                    ln = raw_line.strip()
-                    if not ln.startswith("data:"):
-                        continue
-                    ds = ln[5:].strip()
-                    if ds == "[DONE]":
-                        break
-                    try:
-                        pkt = json.loads(ds)
-                        for cand in pkt.get("candidates") or []:
-                            for part in (cand.get("content") or {}).get("parts") or []:
-                                if part.get("text"):
-                                    chunks.append(str(part["text"]))
-                    except Exception:
-                        continue
-            else:
-                raw_body = getattr(resp, "text", "") or ""
-                for ln in raw_body.splitlines():
-                    s_ln = ln.strip()
-                    if s_ln.startswith("data:"):
-                        try:
-                            pkt = json.loads(s_ln[5:].strip())
-                            for cand in pkt.get("candidates") or []:
-                                for part in (cand.get("content") or {}).get("parts") or []:
-                                    if part.get("text"):
-                                        chunks.append(str(part["text"]))
-                        except Exception:
-                            pass
-                if not chunks and raw_body:
-                    chunks.append(raw_body)
-        finally:
-            try:
-                resp.close()
-            except Exception:
-                pass
+    from concurrent.futures import FIRST_COMPLETED, wait as _wait
+    pool = ThreadPoolExecutor(max_workers=2)
+    try:
+        futs = [pool.submit(_run_model_with_key_rotation, m, kidx) for m, kidx in wave1_models]
+        pending = set(futs)
+        while pending and time.monotonic() < deadline - 1.5:
+            done, pending = _wait(pending, timeout=max(0.5, deadline - time.monotonic()), return_when=FIRST_COMPLETED)
+            for f in done:
+                res = f.result()
+                if res.get("ok") and res.get("parsed"):
+                    norm = _normalize_slides_spec(res["parsed"], topic=topic, slide_count=slide_count, lang=lang)
+                    return norm, str(res["model"]), ""
+                errors.append(str(res.get("trace") or "Wave1Fail"))
+    finally:
+        pool.shutdown(wait=False)
 
-        parsed = _extract_json_obj("".join(chunks))
-        if parsed and isinstance(parsed.get("slides"), list) and len(parsed["slides"]) >= 2:
-            norm = _normalize_slides_spec(parsed, topic=topic, slide_count=slide_count, lang=lang)
-            return norm, model_name, ""
-        errors.append(f"{model_name}:InvalidJSON")
+    # Wave-2 Sequential Fallbacks with remaining budget
+    wave2_models = [
+        m for m in PREFERRED_VISION_MODELS
+        if m not in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
+    ]
+    for idx, model_name in enumerate(wave2_models):
+        if time.monotonic() >= deadline - 2.0:
+            break
+        res = _run_model_with_key_rotation(model_name, idx % len(keys))
+        if res.get("ok") and res.get("parsed"):
+            norm = _normalize_slides_spec(res["parsed"], topic=topic, slide_count=slide_count, lang=lang)
+            return norm, str(res["model"]), ""
+        errors.append(str(res.get("trace") or model_name))
 
-    return None, "", " | ".join(errors[:5]) or "Gemini SSE generation failed"
+    return None, "", " | ".join(errors[:6]) or "Gemini SSE generation failed"
 
 
 # ---------------------------------------------------------------------------
