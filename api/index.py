@@ -298,7 +298,7 @@ class handler(BaseHTTPRequestHandler):
         """Khmer HD Accurate Voice Turn endpoint (/api/live-khmer-turn)."""
         try:
             content_length = int(self.headers.get("Content-Length", 0) or 0)
-            body = self.rfile.read(content_length) if (0 < content_length <= 6291456) else b"{}"
+            body = self.rfile.read(content_length) if (0 < content_length <= 10485760) else b"{}"
             req = json.loads(body.decode("utf-8")) if body else {}
         except Exception:
             req = {}
@@ -351,12 +351,12 @@ class handler(BaseHTTPRequestHandler):
             self.wfile.write(html_health.encode("utf-8"))
             return
 
-        # 4. Handle /live (Google Gemini Live Mini App UI with stale-while-revalidate caching)
+        # 4. Handle /live (Google Gemini Live Mini App UI — strictly no-store so UI updates apply immediately)
         if self._is_route("live", ("/live", "/api/live")):
             html_live = _lazy("get_gemini_live_html")()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Cache-Control", STATIC_HTML_CACHE_HEADER)
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
             self.end_headers()
             self.wfile.write(html_live.encode("utf-8"))
             return
