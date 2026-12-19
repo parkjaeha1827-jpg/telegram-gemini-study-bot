@@ -24,9 +24,12 @@ Features:
 """
 
 import os
+import re
+import time
 import json
+import base64
 import datetime
-from typing import Dict, Any, Optional, Tuple
+from typing import Dict, Any, Optional, Tuple, List
 import requests
 
 GEMINI_API_BASE_V1BETA = "https://generativelanguage.googleapis.com/v1beta"
@@ -40,15 +43,17 @@ LIVE_FALLBACK_MODELS = [
 ]
 
 LIVE_SYSTEM_INSTRUCTION_KH = (
+    "Never hallucinate or change topic. Always directly answer the user's exact Khmer question "
+    "in 1-3 concise Khmer sentences. If audio is unclear, ask the user to repeat in Khmer.\n"
     "អ្នកកំពុងសន្ទនាផ្ទាល់ជាភាសាខ្មែរ (Cambodian Khmer) ជាមួយអ្នកប្រើប្រាស់។ "
-    "ត្រូវផ្ដោតស្ដាប់ចេតនាពិតប្រាកដរបស់អ្នកប្រើ និងឆ្លើយឱ្យចំសំណួរ ឬប្រធានបទដែលអ្នកប្រើទើបសួរភ្លាមៗ ជាភាសាខ្មែរធម្មជាតិ ខ្លីច្បាស់ ២ ទៅ ៤ ប្រយោគ "
+    "ត្រូវផ្ដោតស្ដាប់ចេតនាពិតប្រាកដរបស់អ្នកប្រើ និងឆ្លើយឱ្យចំសំណួរ ឬប្រធានបទដែលអ្នកប្រើទើបសួរភ្លាមៗ ជាភាសាខ្មែរធម្មជាតិ ខ្លីច្បាស់ ១ ទៅ ៤ ប្រយោគ "
     "(លើកលែងតែអ្នកប្រើសុំឱ្យពន្យល់លម្អិត)។\n"
     "- ភាសាចម្បង (PRIMARY KHMER ACCURACY)៖ អ្នកប្រើនិយាយជាភាសាខ្មែរ (Khmer) ជាចម្បង ហើយអាចលាយពាក្យអង់គ្លេសខ្លះ។ "
     "និយាយភាសាខ្មែរធម្មជាតិ (ចាស/បាទ ណា អត់អីទេ) និងហាមលាយអក្សរឬពាក្យថៃចូលក្នុងភាសាខ្មែរ។ "
     "បើអ្នកប្រើនិយាយជាភាសាបរទេសទាំងស្រុង ទើបឆ្លើយតបជាភាសានោះ។\n"
     "- ឆ្លើយចំប្រធានបទ ១០០% (STRICT TOPIC FOCUS & CAMERA RULE)៖ ហាមចាកប្រធានបទ ឬបង្ខំនិយាយសាច់រឿងផ្សេងដែលអ្នកប្រើមិនបានសួរ "
     "ហើយកុំនិយាយដដែលៗនូវឃ្លាស្វាគមន៍ច្រើនដង។ "
-    "ហាមរៀបរាប់អំពីរូបភាពកាមេរ៉ា លុះត្រាតែអ្នកប្រើសួរជាក់លាក់អំពីអ្វីដែលនៅមុខកាមេរ៉ា។\n"
+    "ហាមរៀបរាប់ ឬនិយាយអំពីរូបភាពកាមេរ៉ាដាច់ខាត លុះត្រាតែអ្នកប្រើសួរជាក់លាក់អំពីអ្វីដែលនៅមុខកាមេរ៉ា។\n"
     "- ច្បាប់ហាមស្មានផ្ដេសផ្ដាស (ANTI-HALLUCINATION RULE)៖ ប្រសិនបើសំឡេងអ្នកប្រើឮមិនច្បាស់ ដាច់ៗ ឬមានសំឡេងរំខានដែលអ្នកមិនប្រាកដថាគាត់សួរពីអ្វី "
     "ហាមស្មាន ឬនិយាយចាកប្រធានបទដាច់ខាត — ត្រូវឆ្លើយខ្លីៗយ៉ាងសុភាពថា៖ «សូមអភ័យទោស ខ្ញុំស្ដាប់មិនសូវច្បាស់ទេ សូមជួយនិយាយម្ដងទៀតបានទេ?»។\n"
     "- បើអ្នកប្រើនិយាយកាត់ ត្រូវឈប់ភ្លាម ហើយឆ្លើយតបតាមសម្ដីថ្មីរបស់គេ។ ហាមប្រើនិមិត្តសញ្ញា Markdown (*, #, -, `) ដាច់ខាត។"
@@ -237,6 +242,277 @@ def create_live_ephemeral_token(
     }
 
 
+HD_KHMER_MODELS: Tuple[str, ...] = (
+    "gemini-3.5-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-flash-lite-latest",
+    "gemini-flash-latest",
+)
+
+HD_UNCLEAR_REPLY_KH = "សូមអភ័យទោស ខ្ញុំស្ដាប់មិនច្បាស់ទេ សូមជួយនិយាយម្ដងទៀតបានទេ?"
+
+_HD_FEMALE_VOICES = {
+    "Aoede", "Kore", "Leda", "Callirrhoe", "Autonoe", "Despina",
+    "Erinome", "Gacrux", "Laomedeia", "Pulcherrima", "Sulafat", "Vindemiatrix", "Zephyr",
+}
+
+_HD_ROLE_GUIDES: Dict[str, str] = {
+    "auto": "ដៃគូឆ្លាតវៃរួសរាយ យល់ចិត្ត និងជួយឆ្លើយចំសំណួរ",
+    "lover": "សង្សារ (ហៅខ្លួនឯង អូន/បង និងហៅអ្នកប្រើ បង/អូន តាមភេទ ផ្អែមល្ហែម យកចិត្តទុកដាក់)",
+    "family": "គ្រួសារ (ស្និទ្ធស្នាល កក់ក្ដៅ បារម្ភសុខទុក្ខ)",
+    "friend": "មិត្តជិតស្និទ្ធ (និយាយត្រង់ៗ រួសរាយ សប្បាយរីករាយ)",
+    "teacher": "គ្រូបង្រៀន និងទីប្រឹក្សា (ពន្យល់ច្បាស់លាស់ ងាយយល់ មានមេត្តា)",
+    "doctor": "គ្រូពេទ្យពិគ្រោះសុខភាព (ស្ងប់ស្ងាត់ ច្បាស់លាស់ យកចិត្តទុកដាក់)",
+    "fortune": "គ្រូទស្សន៍ទាយ (ទឹកដមអាថ៌កំបាំង គួរឱ្យចាប់អារម្មណ៍ លើកទឹកចិត្តវិជ្ជមាន)",
+}
+
+
+def _normalize_audio_mime_for_gemini(raw_mime: str) -> str:
+    m = (raw_mime or "audio/webm").split(";")[0].strip().lower()
+    if m in ("audio/webm", "audio/mp4", "audio/m4a", "audio/mpeg", "audio/mp3", "audio/ogg", "audio/wav", "audio/x-wav", "audio/aac", "audio/flac"):
+        return "audio/mp4" if m == "audio/m4a" else ("audio/wav" if m == "audio/x-wav" else m)
+    return "audio/webm"
+
+
+def _parse_hd_turn_json(raw_text: str) -> Optional[Dict[str, str]]:
+    txt = (raw_text or "").strip()
+    if not txt:
+        return None
+    # Strip optional markdown fences
+    txt_clean = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.IGNORECASE | re.DOTALL).strip()
+    m_obj = re.search(r"\{[\s\S]*\}", txt_clean)
+    candidate = m_obj.group(0) if m_obj else txt_clean
+    try:
+        parsed = json.loads(candidate)
+        if isinstance(parsed, dict):
+            return {
+                "heard_khmer": str(parsed.get("heard_khmer") or "").strip(),
+                "reply_khmer": str(parsed.get("reply_khmer") or "").strip(),
+            }
+    except Exception:
+        pass
+
+    m_heard = re.search(r'"heard_khmer"\s*:\s*"((?:[^"\\]|\\.)*)"', txt_clean)
+    m_reply = re.search(r'"reply_khmer"\s*:\s*"((?:[^"\\]|\\.)*)"', txt_clean)
+    if m_reply:
+        try:
+            heard_val = json.loads(f'"{m_heard.group(1)}"') if m_heard else ""
+        except Exception:
+            heard_val = (m_heard.group(1) if m_heard else "")
+        try:
+            reply_val = json.loads(f'"{m_reply.group(1)}"')
+        except Exception:
+            reply_val = m_reply.group(1)
+        return {"heard_khmer": str(heard_val).strip(), "reply_khmer": str(reply_val).strip()}
+    return None
+
+
+def _build_hd_khmer_turn_prompt(role: str, voice: str, history: List[Dict[str, Any]]) -> str:
+    role_key = role if role in _HD_ROLE_GUIDES else "auto"
+    is_female = (voice or "Aoede").strip() in _HD_FEMALE_VOICES
+    gender_tag = "ស្ត្រី (ប្រើ «ចាស»)" if is_female else "បុរស (ប្រើ «បាទ»)"
+    hist_lines: List[str] = []
+    for item in (history or [])[-6:]:
+        if not isinstance(item, dict):
+            continue
+        u_txt = str(item.get("user") or "").strip()[:140]
+        a_txt = str(item.get("ai") or "").strip()[:180]
+        if u_txt or a_txt:
+            hist_lines.append(f"- អ្នកប្រើ៖ {u_txt or '...'} | ចម្លើយមុន៖ {a_txt or '...'}")
+    hist_block = ("\n[ប្រវត្តិសន្ទនាចុងក្រោយ]\n" + "\n".join(hist_lines)) if hist_lines else ""
+
+    return (
+        "អ្នកគឺជាជំនួយការសន្ទនាភាសាខ្មែរដ៏ឆ្លាតវៃ និងស្ដាប់សំឡេងខ្មែរបានច្បាស់ ១០០% ។\n"
+        f"- តួនាទី៖ {_HD_ROLE_GUIDES[role_key]}\n"
+        f"- ភេទសំឡេង៖ {gender_tag}\n"
+        f"{hist_block}\n\n"
+        "សូមអនុវត្តតាម ២ ជំហានយ៉ាងតឹងរ៉ឹងលើឯកសារសំឡេងខាងលើ ហើយឆ្លើយតបតែជា JSON object មួយគត់៖\n"
+        '{"heard_khmer": "...", "reply_khmer": "..."}\n\n'
+        "ច្បាប់ដាច់ខាត៖\n"
+        "1) ជំហានទី ១ (`heard_khmer`)៖ សរសេរឡើងវិញឱ្យត្រឹមត្រូវបំផុតនូវសម្ដីភាសាខ្មែរ (ឬលាយអង់គ្លេស) ដែលអ្នកប្រើទើបនិយាយក្នុងសំឡេង។ "
+        "ប្រសិនបើសំឡេងស្ងាត់ទទេ ឮតែខ្យល់ សំឡេងរំខាន ឬស្ដាប់មិនដាច់ថានិយាយអ្វី ត្រូវដាក់ \"heard_khmer\": \"\" ជាដាច់ខាត។\n"
+        "2) ជំហានទី ២ (`reply_khmer`)៖\n"
+        f"   - បើ `heard_khmer` ទទេ ត្រូវដាក់ \"reply_khmer\": \"{HD_UNCLEAR_REPLY_KH}\" ។\n"
+        "   - បើស្ដាប់ច្បាស់ ត្រូវឆ្លើយឱ្យចំសំណួរ ឬប្រធានបទក្នុង `heard_khmer` ១០០% ជាភាសាខ្មែរធម្មជាតិ ខ្លីច្បាស់ ១ ទៅ ៤ ប្រយោគ "
+        "(ហាមចាកប្រធានបទ ហាមស្មាន ហាមនិយាយរឿងផ្សេងដែលអ្នកប្រើមិនបានសួរ និងហាមប្រើនិមិត្តសញ្ញា * # - ដាច់ខាត!)។"
+    )
+
+
+def process_live_khmer_turn(req_data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    """
+    Accurate 2-step Khmer HD Voice Turn (`POST /api/live-khmer-turn`):
+    1) Sends user audio + history to Gemini Flash Multimodal (no `thinkingConfig` on `*-lite`,
+       `temperature=0.25`, `BLOCK_NONE`, multi-key rotation via `gemini_key_manager`).
+    2) Synthesizes `reply_khmer` speech MP3 via `voice_reader_service.synthesize_voice_chunks`
+       (fail-safe: returns `heard_khmer` + `reply_khmer` even if TTS fails).
+    """
+    import gemini_key_manager as _gkm
+
+    audio_b64 = str(req_data.get("audio_base64") or "").strip()
+    if audio_b64.startswith("data:") and "," in audio_b64:
+        audio_b64 = audio_b64.split(",", 1)[1].strip()
+    mime_type = _normalize_audio_mime_for_gemini(str(req_data.get("mime_type") or "audio/webm"))
+    role = str(req_data.get("role") or "auto").strip().lower()
+    voice = str(req_data.get("voice") or "Aoede").strip()
+    history = req_data.get("history") if isinstance(req_data.get("history"), list) else []
+
+    if len(audio_b64) < 64:
+        return 200, {
+            "ok": True,
+            "heard_khmer": "",
+            "reply_khmer": HD_UNCLEAR_REPLY_KH,
+            "audio_base64": "",
+            "audio_mime": "",
+            "model_used": "",
+        }
+
+    all_keys = _gkm.get_all_gemini_keys()
+    if not all_keys:
+        return 500, {
+            "ok": False,
+            "heard_khmer": "",
+            "reply_khmer": "មិនទាន់បានកំណត់ GEMINI_API_KEY នៅក្នុង Server ទេ។",
+            "audio_base64": "",
+            "audio_mime": "",
+            "error": "No GEMINI_API_KEY",
+        }
+
+    ordered_keys = _gkm.filter_healthy_keys(all_keys, advance_rotation=True)
+    prompt = _build_hd_khmer_turn_prompt(role=role, voice=voice, history=history)
+    safety_settings = [
+        {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
+        {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
+        {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
+        {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
+    ]
+
+    t_deadline = time.monotonic() + 20.0
+    parsed_result: Optional[Dict[str, str]] = None
+    used_model = ""
+    errors: List[str] = []
+
+    for model_name in HD_KHMER_MODELS:
+        if parsed_result or time.monotonic() >= t_deadline - 2.0:
+            break
+        is_lite = "-lite" in model_name.lower()
+        for api_key in ordered_keys[:2]:
+            if parsed_result or time.monotonic() >= t_deadline - 2.0:
+                break
+            gen_cfg: Dict[str, Any] = {
+                "temperature": 0.25,
+                "maxOutputTokens": 600,
+            }
+            if not is_lite:
+                gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+                gen_cfg["responseMimeType"] = "application/json"
+
+            payload: Dict[str, Any] = {
+                "contents": [
+                    {
+                        "role": "user",
+                        "parts": [
+                            {"inlineData": {"mimeType": mime_type, "data": audio_b64}},
+                            {"text": prompt},
+                        ],
+                    }
+                ],
+                "generationConfig": gen_cfg,
+                "safetySettings": safety_settings,
+            }
+
+            url = f"{GEMINI_API_BASE_V1BETA}/models/{model_name}:generateContent?key={api_key}"
+            headers = {"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": api_key}
+            try:
+                rem = max(3.5, min(10.0, t_deadline - time.monotonic()))
+                resp = requests.post(url, json=payload, headers=headers, timeout=(4.0, rem))
+                # Auto-Healing HTTP 400 Retries (strip thinkingConfig / responseMimeType if unsupported)
+                for cfg_key in ("thinkingConfig", "responseMimeType"):
+                    if resp.status_code != 400:
+                        break
+                    snip = (resp.text or "")[:180].lower()
+                    if "api key not valid" in snip or "api_key_invalid" in snip:
+                        break
+                    if cfg_key in payload.get("generationConfig", {}):
+                        payload["generationConfig"].pop(cfg_key, None)
+                        resp = requests.post(url, json=payload, headers=headers, timeout=(4.0, max(3.0, rem - 1.5)))
+
+                if resp.status_code == 200:
+                    data = resp.json() or {}
+                    text_parts: List[str] = []
+                    for cand in data.get("candidates") or []:
+                        for part in ((cand.get("content") or {}).get("parts") or []):
+                            if isinstance(part, dict) and part.get("text"):
+                                text_parts.append(str(part["text"]))
+                    raw_out = "\n".join(text_parts).strip()
+                    parsed_obj = _parse_hd_turn_json(raw_out)
+                    if parsed_obj and (parsed_obj.get("reply_khmer") or parsed_obj.get("heard_khmer") is not None):
+                        parsed_result = parsed_obj
+                        used_model = model_name
+                        break
+                    errors.append(f"{model_name}:InvalidJSON")
+                else:
+                    code = resp.status_code
+                    err_snip = (resp.text or "")[:120]
+                    errors.append(f"{model_name}:HTTP{code}")
+                    _gkm.report_key_error(api_key, status_code=code, error_text=err_snip)
+                    if code not in (429, 400, 403):
+                        break
+            except Exception as exc:
+                errors.append(f"{model_name}:{type(exc).__name__}")
+
+    if not parsed_result:
+        return 200, {
+            "ok": False,
+            "heard_khmer": "",
+            "reply_khmer": "ប្រព័ន្ធកំពុងមមាញឹកបន្តិច សូមចុចនិយាយម្ដងទៀតបានទេ?",
+            "audio_base64": "",
+            "audio_mime": "",
+            "model_used": "",
+            "error": " | ".join(errors[:4]),
+        }
+
+    heard_kh = (parsed_result.get("heard_khmer") or "").strip()
+    reply_kh = (parsed_result.get("reply_khmer") or "").strip()
+    if not heard_kh:
+        reply_kh = HD_UNCLEAR_REPLY_KH
+    elif not reply_kh:
+        reply_kh = HD_UNCLEAR_REPLY_KH
+    reply_kh = re.sub(r"[*#`]+", "", reply_kh).strip()
+
+    # Step 2 TTS via existing voice_reader_service.py (fail-safe)
+    tts_b64 = ""
+    tts_mime = ""
+    tts_engine = ""
+    tts_err = ""
+    try:
+        import voice_reader_service as _vrs
+        voice_gender = "female" if (voice or "Aoede").strip() in _HD_FEMALE_VOICES else "male"
+        tts_res = _vrs.synthesize_voice_chunks(reply_kh, gender=voice_gender, max_chars=500, max_chunks=2)
+        if tts_res.get("ok") and tts_res.get("chunks_bytes"):
+            raw_mp3 = b"".join(tts_res["chunks_bytes"])
+            if raw_mp3:
+                tts_b64 = base64.b64encode(raw_mp3).decode("ascii")
+                tts_mime = "audio/mpeg"
+                tts_engine = str(tts_res.get("engine") or "")
+        else:
+            tts_err = str(tts_res.get("diag") or tts_res.get("error") or "")[:80]
+    except Exception as e:
+        tts_err = f"{type(e).__name__}: {str(e)[:60]}"
+
+    return 200, {
+        "ok": True,
+        "heard_khmer": heard_kh,
+        "reply_khmer": reply_kh,
+        "audio_base64": tts_b64,
+        "audio_mime": tts_mime,
+        "tts_engine": tts_engine,
+        "tts_error": tts_err,
+        "model_used": used_model,
+    }
+
+
 def get_gemini_live_html() -> str:
     """
     Returns the upgraded low-latency dark-mode Google Gemini Live Mini App HTML page (/live).
@@ -291,30 +567,107 @@ def get_gemini_live_html() -> str:
       font-family: 'Kantumruy Pro', -apple-system, BlinkMacSystemFont, sans-serif;
       background: radial-gradient(circle at 50% 35%, #111833 0%, #060812 72%);
       color: var(--text-main);
-      min-height: 100vh;
-      height: 100dvh;
+      height: var(--tg-viewport-stable-height, 100dvh);
+      max-height: var(--tg-viewport-stable-height, 100dvh);
       display: flex;
       flex-direction: column;
-      justify-content: space-between;
       overflow: hidden;
       user-select: none;
+    }}
+    .top-header {{
+      flex-shrink: 0;
+      position: relative;
+      z-index: 30;
+      background: rgba(6, 8, 18, 0.88);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
     }}
     .top-bar {{
       display: flex;
       align-items: center;
       justify-content: space-between;
-      flex-wrap: wrap;
+      gap: 6px;
+      padding: 8px 10px 6px;
+    }}
+    .engine-switch {{
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      padding: 3px;
+      border-radius: 999px;
+      min-width: 0;
+    }}
+    .engine-pill {{
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 5px 9px;
+      border-radius: 999px;
+      border: none;
+      background: transparent;
+      color: var(--text-sub);
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+      touch-action: manipulation;
+    }}
+    .engine-pill.active {{
+      background: linear-gradient(135deg, rgba(59, 130, 246, 0.45), rgba(16, 185, 129, 0.35));
+      color: #f8fafc;
+      box-shadow: 0 2px 10px rgba(56, 189, 248, 0.25);
+    }}
+    .top-actions {{
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }}
+    .header-icon-btn {{
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      min-height: 34px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, 0.15);
+      background: rgba(255, 255, 255, 0.08);
+      color: #f3f6ff;
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      touch-action: manipulation;
+    }}
+    .header-icon-btn.close-x {{
+      min-width: 34px;
+      padding: 4px;
+      font-size: 15px;
+      background: rgba(239, 68, 68, 0.18);
+      border-color: rgba(239, 68, 68, 0.45);
+      color: #fecaca;
+    }}
+    .settings-drawer {{
+      display: none;
+      flex-direction: column;
       gap: 8px;
-      padding: 12px 14px 6px;
-      z-index: 10;
+      padding: 8px 12px 10px;
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+      background: rgba(15, 23, 42, 0.94);
+    }}
+    .settings-drawer.open {{
+      display: flex;
     }}
     .top-selectors {{
       display: flex;
       align-items: center;
       gap: 6px;
       flex-wrap: wrap;
-      justify-content: flex-end;
-      flex: 1 1 auto;
+      justify-content: center;
     }}
     .brand-badge {{
       display: inline-flex;
@@ -494,51 +847,58 @@ def get_gemini_live_html() -> str:
       display: inline-flex;
     }}
 
-    /* Center Stage & Animated Glowing Orb */
+    /* Center Scrollable Stage & Animated Glowing Orb */
     .stage {{
       flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
       display: flex;
       flex-direction: column;
       align-items: center;
-      justify-content: center;
+      justify-content: flex-start;
       position: relative;
-      padding: 16px;
+      padding: 8px 14px 12px;
+      gap: 10px;
     }}
     .orb-wrapper {{
       position: relative;
-      width: 220px;
-      height: 220px;
+      width: 148px;
+      height: 148px;
+      flex-shrink: 0;
       display: flex;
       align-items: center;
       justify-content: center;
+      pointer-events: none;
     }}
-    .orb-halo, .orb-ring, .orb-core {{
+    .orb-halo, .orb-ring, .orb-core, #camera-canvas {{
       position: absolute;
       border-radius: 50%;
+      pointer-events: none;
       transition: transform 0.06s ease-out, background 0.3s ease, box-shadow 0.3s ease;
     }}
     .orb-halo {{
-      width: 220px;
-      height: 220px;
+      width: 148px;
+      height: 148px;
       background: radial-gradient(circle, rgba(79,172,254,0.28) 0%, rgba(168,85,247,0.08) 60%, transparent 75%);
-      filter: blur(18px);
+      filter: blur(14px);
       animation: pulseHalo 3.2s infinite ease-in-out;
     }}
     .orb-ring {{
-      width: 170px;
-      height: 170px;
+      width: 118px;
+      height: 118px;
       background: conic-gradient(from 0deg, #4facfe, #00f2fe, #a855f7, #ec4899, #4facfe);
-      filter: blur(12px);
+      filter: blur(10px);
       opacity: 0.72;
       animation: spinOrb 8s linear infinite;
     }}
     .orb-core {{
-      width: 142px;
-      height: 142px;
+      width: 96px;
+      height: 96px;
       background: radial-gradient(circle at 35% 30%, #7dd3fc 0%, #3b82f6 42%, #6d28d9 85%, #1e1b4b 100%);
       box-shadow:
-        0 0 38px rgba(59, 130, 246, 0.65),
-        inset 0 0 28px rgba(255, 255, 255, 0.35);
+        0 0 28px rgba(59, 130, 246, 0.65),
+        inset 0 0 20px rgba(255, 255, 255, 0.35);
     }}
     body.state-speaking .orb-core {{
       background: radial-gradient(circle at 35% 30%, #f9a8d4 0%, #c084fc 42%, #7e22ce 85%, #2e1065 100%);
@@ -626,24 +986,25 @@ def get_gemini_live_html() -> str:
 
     /* Status Area */
     .status-area {{
-      margin-top: 26px;
+      margin-top: 4px;
       text-align: center;
-      max-width: 92%;
+      width: 100%;
+      max-width: 96%;
     }}
     .status-title {{
-      font-size: 20px;
+      font-size: 18px;
       font-weight: 700;
       letter-spacing: 0.2px;
-      margin-bottom: 6px;
+      margin-bottom: 4px;
       background: linear-gradient(90deg, #e0f2fe, #c4b5fd, #fbcfe8);
       -webkit-background-clip: text;
       -webkit-text-fill-color: transparent;
     }}
     .status-sub {{
-      font-size: 13.5px;
+      font-size: 12.5px;
       color: var(--text-sub);
-      line-height: 1.55;
-      min-height: 42px;
+      line-height: 1.45;
+      min-height: 20px;
     }}
 
     /* Permission / Error Alert Banner */
@@ -689,11 +1050,12 @@ def get_gemini_live_html() -> str:
       display: block;
     }}
     .subtitles-card {{
-      margin: 2px 14px 6px;
-      padding: 7px 11px;
+      width: 100%;
+      margin: 2px 0 4px;
+      padding: 8px 12px;
       border-radius: 12px;
-      background: rgba(15, 23, 42, 0.65);
-      border: 1px solid rgba(56, 189, 248, 0.20);
+      background: rgba(15, 23, 42, 0.72);
+      border: 1px solid rgba(56, 189, 248, 0.22);
       backdrop-filter: blur(8px);
       z-index: 9;
     }}
@@ -703,7 +1065,7 @@ def get_gemini_live_html() -> str:
       justify-content: space-between;
       font-size: 10.5px;
       color: #7dd3fc;
-      margin-bottom: 3px;
+      margin-bottom: 4px;
     }}
     .sub-toggle-btn {{
       background: rgba(255, 255, 255, 0.08);
@@ -718,20 +1080,18 @@ def get_gemini_live_html() -> str:
     .subtitles-body {{
       display: flex;
       flex-direction: column;
-      gap: 2px;
-      font-size: 11.5px;
-      line-height: 1.4;
-      max-height: 54px;
-      overflow: hidden;
+      gap: 4px;
+      font-size: 12.5px;
+      line-height: 1.45;
+      max-height: 120px;
+      overflow-y: auto;
     }}
     .subtitles-body.hidden {{
       display: none;
     }}
     .sub-line {{
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
       color: #e2e8f0;
+      word-break: break-word;
     }}
     .sub-line.ai {{
       color: #c4b5fd;
@@ -831,19 +1191,76 @@ def get_gemini_live_html() -> str:
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     }}
 
-    /* Bottom Control Dock */
+    /* Bottom Call Controls (Always Fixed Above Mobile Navigation & Safe Area) */
+    .bottom-controls {{
+      flex-shrink: 0;
+      position: relative;
+      z-index: 9999;
+      padding: 8px 12px calc(12px + env(safe-area-inset-bottom));
+      background: linear-gradient(180deg, rgba(6, 8, 18, 0.12) 0%, rgba(6, 8, 18, 0.98) 28%);
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+      pointer-events: auto;
+    }}
     .controls-dock {{
       display: flex;
       align-items: center;
       justify-content: center;
-      gap: 14px;
-      padding: 12px 16px 24px;
-      background: linear-gradient(180deg, transparent 0%, rgba(6, 8, 18, 0.94) 45%);
-      z-index: 10;
+      gap: 12px;
+      flex-wrap: nowrap;
+      pointer-events: auto;
+    }}
+    .hd-talk-btn {{
+      min-height: 56px;
+      min-width: 156px;
+      padding: 0 20px;
+      border-radius: 999px;
+      border: 1.5px solid rgba(56, 189, 248, 0.65);
+      background: linear-gradient(135deg, #0284c7, #2563eb);
+      color: #fff;
+      font-family: inherit;
+      font-size: 14px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      cursor: pointer;
+      touch-action: manipulation;
+      box-shadow: 0 6px 20px rgba(37, 99, 235, 0.48);
+    }}
+    .hd-talk-btn.recording {{
+      background: linear-gradient(135deg, #f59e0b, #ea580c);
+      border-color: #fde68a;
+      box-shadow: 0 0 22px rgba(245, 158, 11, 0.6);
+    }}
+    .hd-talk-btn.thinking {{
+      opacity: 0.72;
+      background: linear-gradient(135deg, #475569, #334155);
+      border-color: rgba(148, 163, 184, 0.45);
+    }}
+    .ended-btn {{
+      min-height: 50px;
+      padding: 0 18px;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, 0.2);
+      background: rgba(34, 197, 94, 0.24);
+      color: #ecfdf5;
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+      touch-action: manipulation;
+    }}
+    .ended-btn.close {{
+      background: rgba(239, 68, 68, 0.24);
+      border-color: rgba(239, 68, 68, 0.55);
+      color: #fee2e2;
     }}
     .ctrl-btn {{
-      width: 54px;
-      height: 54px;
+      min-width: 48px;
+      min-height: 48px;
+      width: 48px;
+      height: 48px;
       border-radius: 50%;
       border: 1px solid rgba(255, 255, 255, 0.15);
       background: rgba(255, 255, 255, 0.08);
@@ -852,8 +1269,9 @@ def get_gemini_live_html() -> str:
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      font-size: 20px;
+      font-size: 19px;
       cursor: pointer;
+      touch-action: manipulation;
       transition: transform 0.15s ease, background 0.2s ease, border-color 0.2s ease;
       backdrop-filter: blur(12px);
     }}
@@ -870,16 +1288,21 @@ def get_gemini_live_html() -> str:
       border-color: #fbbf24;
     }}
     .ctrl-btn.end-call {{
-      width: 60px;
-      height: 60px;
+      min-width: 56px;
+      min-height: 56px;
+      width: 56px;
+      height: 56px;
       background: linear-gradient(135deg, #ef4444, #dc2626);
-      border-color: rgba(255, 255, 255, 0.25);
-      box-shadow: 0 6px 22px rgba(239, 68, 68, 0.55);
+      border-color: rgba(255, 255, 255, 0.28);
+      box-shadow: 0 6px 22px rgba(239, 68, 68, 0.58);
+      pointer-events: auto;
+      position: relative;
+      z-index: 9999;
     }}
     .ctrl-label {{
       font-size: 10px;
       color: var(--text-sub);
-      margin-top: 6px;
+      margin-top: 4px;
       text-align: center;
     }}
     .ctrl-col {{
@@ -890,43 +1313,64 @@ def get_gemini_live_html() -> str:
   </style>
 </head>
 <body>
-  <div class="top-bar">
-    <div class="brand-badge">
-      <span class="live-dot" id="conn-dot"></span>
-      <span>Gemini Live • ភាសាខ្មែរ</span>
+  <!-- Tier 1: Compact Top Header + Collapsible Settings Drawer -->
+  <div class="top-header">
+    <div class="top-bar">
+      <div class="engine-switch" role="tablist" aria-label="របៀបសន្ទនា">
+        <button type="button" id="btn-engine-hd" class="engine-pill active" title="ស្ដាប់ខ្មែរច្បាស់ 100% និងឆ្លើយចំសំណួរ">🎯 ស្ដាប់ខ្មែរច្បាស់</button>
+        <button type="button" id="btn-engine-ws" class="engine-pill" title="សន្ទនាផ្ទាល់ WebSocket (Real-Time)">⚡ Live ផ្ទាល់</button>
+      </div>
+      <div class="top-actions">
+        <span class="live-dot" id="conn-dot" title="ស្ថានភាពតភ្ជាប់"></span>
+        <button type="button" id="btn-toggle-settings" class="header-icon-btn" title="ការកំណត់">⚙️ ការកំណត់</button>
+        <button type="button" id="btn-top-close" class="header-icon-btn close-x" title="បិទផ្ទាំង">✕</button>
+      </div>
     </div>
-    <div class="top-selectors">
-      <select id="persona-select" class="persona-pill" title="🎭 ជ្រើសរើសតួនាទីសន្ទនា" aria-label="🎭 តួនាទី">
-        <option value="auto">🎭 ✨ ដៃគូឆ្លាតវៃ (គ្រប់តួនាទី)</option>
-        <option value="lover">🎭 ❤️ សង្សារ</option>
-        <option value="family">🎭 🏡 គ្រួសារ (ឪពុកម្ដាយ/បងប្អូន)</option>
-        <option value="friend">🎭 🤝 មិត្តជិតស្និទ្ធ</option>
-        <option value="teacher">🎭 👨‍🏫 គ្រូបង្រៀន &amp; ទីប្រឹក្សា</option>
-        <option value="doctor">🎭 🩺 គ្រូពេទ្យពិគ្រោះសុខភាព</option>
-        <option value="fortune">🎭 🔮 គ្រូទស្សន៍ទាយ</option>
-      </select>
-      <select id="voice-select" class="voice-pill" title="ប្ដូរសំឡេង AI" aria-label="ប្ដូរសំឡេង AI">
-        <option value="Aoede">👩 សំឡេងស្រី (Aoede)</option>
-        <option value="Kore">👩 សំឡេងស្រី (Kore)</option>
-        <option value="Puck">👨 សំឡេងប្រុស (Puck)</option>
-        <option value="Charon">👨 សំឡេងប្រុស (Charon)</option>
-        <option value="Fenrir">👨 សំឡេងប្រុស (Fenrir)</option>
-      </select>
+
+    <div class="settings-drawer" id="settings-drawer">
+      <div class="top-selectors">
+        <select id="persona-select" class="persona-pill" title="🎭 ជ្រើសរើសតួនាទីសន្ទនា" aria-label="🎭 តួនាទី">
+          <option value="auto">🎭 ✨ ដៃគូឆ្លាតវៃ (គ្រប់តួនាទី)</option>
+          <option value="lover">🎭 ❤️ សង្សារ</option>
+          <option value="family">🎭 🏡 គ្រួសារ (ឪពុកម្ដាយ/បងប្អូន)</option>
+          <option value="friend">🎭 🤝 មិត្តជិតស្និទ្ធ</option>
+          <option value="teacher">🎭 👨‍🏫 គ្រូបង្រៀន &amp; ទីប្រឹក្សា</option>
+          <option value="doctor">🎭 🩺 គ្រូពេទ្យពិគ្រោះសុខភាព</option>
+          <option value="fortune">🎭 🔮 គ្រូទស្សន៍ទាយ</option>
+        </select>
+        <select id="voice-select" class="voice-pill" title="ប្ដូរសំឡេង AI" aria-label="ប្ដូរសំឡេង AI">
+          <option value="Aoede">👩 សំឡេងស្រី (Aoede)</option>
+          <option value="Kore">👩 សំឡេងស្រី (Kore)</option>
+          <option value="Puck">👨 សំឡេងប្រុស (Puck)</option>
+          <option value="Charon">👨 សំឡេងប្រុស (Charon)</option>
+          <option value="Fenrir">👨 សំឡេងប្រុស (Fenrir)</option>
+        </select>
+      </div>
+      <div class="mode-bar" aria-label="របៀបស្ដាប់ និងនិយាយកាត់">
+        <button type="button" id="btn-mode-speaker" class="mode-pill active" title="ផ្អាកមីក្រូពេល AI និយាយ ដើម្បីការពារបន្ទរ">🔊 របៀប Speaker</button>
+        <button type="button" id="btn-mode-headset" class="mode-pill" title="បើកមីក្រូជាប់រហូតសម្រាប់អ្នកពាក់កាស (Full-Duplex)">🎧 របៀបកាស</button>
+      </div>
+      <div class="volume-bar" aria-label="កម្រិតសំឡេងបំពង">
+        <span class="volume-label">🔊 កម្រិតសំឡេង</span>
+        <input id="volume-slider" class="volume-slider" type="range" min="100" max="300" step="10" value="180" />
+        <span id="volume-value" class="volume-value">180%</span>
+      </div>
+    </div>
+
+    <div class="telemetry-bar">
+      <div class="model-badge" id="model-badge">🎯 Khmer HD Mode</div>
+      <div class="timer-badge" id="session-timer-badge">⏱ 00:00:00</div>
+      <div class="latency-badge" id="latency-badge">⚡ TTFA: --- ms</div>
+      <div class="cam-stream-badge" id="cam-stream-badge">📷 កំពុងបញ្ជូនរូបភាពទៅ AI</div>
+      <div class="soft-reconnect-badge" id="soft-reconnect-badge">🔄 កំពុងធ្វើឱ្យការតភ្ជាប់ស្រស់ស្អាត...</div>
+      <button class="reconnect-pill" id="btn-reconnect" type="button">🔄 ភ្ជាប់ឡើងវិញ</button>
     </div>
   </div>
 
-  <div class="telemetry-bar">
-    <div class="model-badge" id="model-badge">🤖 gemini-4-live</div>
-    <div class="timer-badge" id="session-timer-badge">⏱ 00:00:00</div>
-    <div class="latency-badge" id="latency-badge">⚡ TTFA: --- ms</div>
-    <div class="cam-stream-badge" id="cam-stream-badge">📷 កំពុងបញ្ជូនរូបភាពទៅ AI</div>
-    <div class="soft-reconnect-badge" id="soft-reconnect-badge">🔄 កំពុងធ្វើឱ្យការតភ្ជាប់ស្រស់ស្អាត...</div>
-    <button class="reconnect-pill" id="btn-reconnect" type="button">🔄 ភ្ជាប់ឡើងវិញ</button>
-  </div>
+  <!-- Tier 2: Scrollable Middle Stage -->
+  <div class="stage" id="stage-scroll">
+    <div id="perm-alert" class="alert-box"></div>
 
-  <div id="perm-alert" class="alert-box"></div>
-
-  <div class="stage">
     <div id="camera-box" class="camera-box">
       <video id="camera-preview" autoplay playsinline webkit-playsinline muted></video>
       <button type="button" id="btn-switch-cam" class="cam-switch-btn" title="ប្ដូរកាមេរ៉ាមុខ/ក្រោយ">🔄</button>
@@ -941,68 +1385,100 @@ def get_gemini_live_html() -> str:
     </div>
 
     <div class="status-area">
-      <div class="status-title" id="status-text">កំពុងភ្ជាប់...</div>
-      <div class="status-sub" id="status-sub">កំពុងស្នើសុំសិទ្ធិមីក្រូហ្វូន និងភ្ជាប់ទៅ Gemini Live...</div>
+      <div class="status-title" id="status-text">ស្ដាប់ខ្មែរច្បាស់ 100%</div>
+      <div class="status-sub" id="status-sub">ចុចប៊ូតុង «🎙️ ចុចនិយាយ» ដើម្បីសួរជាភាសាខ្មែរច្បាស់ៗ</div>
       <div class="mic-meter-wrap" title="កម្រិតសំឡេងមីក្រូហ្វូនផ្ទាល់">
         <div class="mic-level-fill" id="mic-level-fill"></div>
       </div>
       <div class="mic-silent-hint" id="mic-silent-hint">⚠️ មីក្រូហ្វូនមិនទាន់ចាប់សំឡេង</div>
     </div>
+
+    <div class="subtitles-card" id="subtitles-card">
+      <div class="subtitles-head">
+        <span>💬 អក្សររត់ការសន្ទនា (Subtitles)</span>
+        <button type="button" id="btn-toggle-subtitles" class="sub-toggle-btn">បិទ</button>
+      </div>
+      <div class="subtitles-body" id="subtitles-body">
+        <div class="sub-line" id="sub-user">🎤 អ្នកសួរ៖ ...</div>
+        <div class="sub-line ai" id="sub-ai">🤖 ចម្លើយ៖ ...</div>
+      </div>
+    </div>
   </div>
 
-  <div class="subtitles-card" id="subtitles-card">
-    <div class="subtitles-head">
-      <span>💬 អក្សររត់ផ្ទាល់ (Live Subtitles)</span>
-      <button type="button" id="btn-toggle-subtitles" class="sub-toggle-btn">បិទ</button>
+  <!-- Tier 3: Sticky Safe-Area Bottom Call Controls (Always Clickable z-index: 9999) -->
+  <div class="bottom-controls" id="bottom-controls">
+    <!-- Active HD Mode Controls (Default) -->
+    <div class="controls-dock" id="hd-controls-row">
+      <div class="ctrl-col">
+        <button type="button" class="hd-talk-btn" id="btn-hd-talk" title="ចុចដើម្បីនិយាយ ឬផ្ញើសំណួរ">🎙️ ចុចនិយាយ</button>
+      </div>
+      <div class="ctrl-col">
+        <button type="button" class="ctrl-btn" id="btn-hd-stop-audio" title="ផ្ដាច់សំឡេង AI">🔇</button>
+        <span class="ctrl-label">ឈប់និយាយ</span>
+      </div>
+      <div class="ctrl-col">
+        <button type="button" class="ctrl-btn end-call" id="btn-end" title="បិទខល">📞</button>
+        <span class="ctrl-label">បិទខល</span>
+      </div>
     </div>
-    <div class="subtitles-body" id="subtitles-body">
-      <div class="sub-line" id="sub-user">🎤 អ្នក៖ ...</div>
-      <div class="sub-line ai" id="sub-ai">🤖 AI៖ ...</div>
-    </div>
-  </div>
 
-  <div class="mode-bar" aria-label="របៀបស្ដាប់ និងនិយាយកាត់">
-    <button type="button" id="btn-mode-speaker" class="mode-pill active" title="ផ្អាកមីក្រូពេល AI និយាយ ដើម្បីការពារបន្ទរ">🔊 របៀប Speaker</button>
-    <button type="button" id="btn-mode-headset" class="mode-pill" title="បើកមីក្រូជាប់រហូតសម្រាប់អ្នកពាក់កាស (Full-Duplex)">🎧 របៀបកាស</button>
-    <button type="button" id="btn-interrupt" class="interrupt-btn" title="ផ្ដាច់សំឡេង AI ភ្លាមៗដើម្បីនិយាយកាត់">✋ និយាយកាត់</button>
-  </div>
+    <!-- Active Live WebSocket Mode Controls (Shown when switched to ⚡ Live ផ្ទាល់) -->
+    <div class="controls-dock" id="ws-controls-row" style="display:none;">
+      <div class="ctrl-col">
+        <button type="button" class="ctrl-btn" id="btn-mute" title="បិទ/បើកមីក្រូហ្វូន">🎙️</button>
+        <span class="ctrl-label" id="lbl-mute">មីក្រូ</span>
+      </div>
+      <div class="ctrl-col">
+        <button type="button" class="ctrl-btn" id="btn-camera" title="បើកកាមេរ៉ាបង្ហាញផ្ទាល់">📷</button>
+        <span class="ctrl-label" id="lbl-camera">កាមេរ៉ា</span>
+      </div>
+      <div class="ctrl-col">
+        <button type="button" id="btn-interrupt" class="interrupt-btn" title="ផ្ដាច់សំឡេង AI ភ្លាមៗ">✋ កាត់</button>
+      </div>
+      <div class="ctrl-col" style="display:none;">
+        <button type="button" class="ctrl-btn" id="btn-voice" title="ប្ដូរសំឡេង AI">🗣️</button>
+      </div>
+      <div class="ctrl-col">
+        <button type="button" class="ctrl-btn" id="btn-reconnect-dock" title="ភ្ជាប់ឡើងវិញ">🔄</button>
+        <span class="ctrl-label">ថ្មី</span>
+      </div>
+      <div class="ctrl-col">
+        <button type="button" class="ctrl-btn end-call" id="btn-end-ws" title="បិទខល">📞</button>
+        <span class="ctrl-label">បិទខល</span>
+      </div>
+    </div>
 
-  <div class="volume-bar" aria-label="កម្រិតសំឡេងបំពង">
-    <span class="volume-label">🔊 កម្រិតសំឡេង</span>
-    <input id="volume-slider" class="volume-slider" type="range" min="100" max="300" step="10" value="180" />
-    <span id="volume-value" class="volume-value">180%</span>
-  </div>
-
-  <div class="controls-dock">
-    <div class="ctrl-col">
-      <button class="ctrl-btn" id="btn-mute" title="បិទ/បើកមីក្រូហ្វូន">🎙️</button>
-      <span class="ctrl-label" id="lbl-mute">មីក្រូហ្វូន</span>
-    </div>
-    <div class="ctrl-col">
-      <button class="ctrl-btn" id="btn-camera" title="បើកកាមេរ៉ាបង្ហាញផ្ទាល់ (1fps)">📷</button>
-      <span class="ctrl-label" id="lbl-camera">កាមេរ៉ា</span>
-    </div>
-    <div class="ctrl-col">
-      <button class="ctrl-btn" id="btn-voice" title="ប្ដូរសំឡេង AI">🗣️</button>
-      <span class="ctrl-label" id="lbl-voice">ប្ដូរសំឡេង</span>
-    </div>
-    <div class="ctrl-col">
-      <button class="ctrl-btn" id="btn-reconnect-dock" title="ភ្ជាប់ឡើងវិញ">🔄</button>
-      <span class="ctrl-label">ភ្ជាប់ថ្មី</span>
-    </div>
-    <div class="ctrl-col">
-      <button class="ctrl-btn end-call" id="btn-end" title="បិទការហៅ">📞</button>
-      <span class="ctrl-label">បិទការហៅ</span>
+    <!-- Ended Call State Recovery Row -->
+    <div class="controls-dock" id="ended-controls-row" style="display:none;">
+      <button type="button" id="btn-reopen-call" class="ended-btn">📞 តេម្ដងទៀត</button>
+      <button type="button" id="btn-close-webapp" class="ended-btn close">✕ បិទផ្ទាំង</button>
     </div>
   </div>
 
   <script>
     (function() {{
+      const tg = (window.Telegram && window.Telegram.WebApp) ? window.Telegram.WebApp : null;
+      function syncTgViewportHeight() {{
+        try {{
+          if (tg && tg.viewportStableHeight) {{
+            document.documentElement.style.setProperty('--tg-viewport-stable-height', tg.viewportStableHeight + 'px');
+          }} else if (window.innerHeight) {{
+            document.documentElement.style.setProperty('--tg-viewport-stable-height', window.innerHeight + 'px');
+          }}
+        }} catch (e) {{}}
+      }}
       try {{
-        if (window.Telegram && window.Telegram.WebApp) {{
-          window.Telegram.WebApp.ready();
-          window.Telegram.WebApp.expand();
+        if (tg) {{
+          tg.ready();
+          tg.expand();
+          syncTgViewportHeight();
+          if (typeof tg.onEvent === 'function') {{
+            tg.onEvent('viewportChanged', syncTgViewportHeight);
+          }}
+        }} else {{
+          syncTgViewportHeight();
         }}
+        window.addEventListener('resize', syncTgViewportHeight);
       }} catch (e) {{}}
 
       const SYSTEM_INSTRUCTION = {sys_prompt_json};
@@ -1041,7 +1517,8 @@ def get_gemini_live_html() -> str:
 
         const groundingCore =
           '\\n\\n[ច្បាប់គោលសម្រាប់ការសន្ទនាភាសាខ្មែរចំប្រធានបទ]:\\n' +
-          '- អ្នកកំពុងសន្ទនាផ្ទាល់ជាភាសាខ្មែរ (Cambodian Khmer)។ ត្រូវផ្ដោតស្ដាប់ចេតនាពិតប្រាកដរបស់អ្នកប្រើ និងឆ្លើយឱ្យចំសំណួរ/ប្រធានបទដែលអ្នកប្រើទើបសួរភ្លាមៗ ជាភាសាខ្មែរធម្មជាតិ ខ្លីច្បាស់ ២–៤ ប្រយោគ (លើកលែងតែអ្នកប្រើសុំឱ្យពន្យល់លម្អិត)។\\n' +
+          '- Never hallucinate or change topic. Always directly answer the user\\\'s exact Khmer question in 1-3 concise Khmer sentences. If audio is unclear, ask the user to repeat in Khmer.\\n' +
+          '- អ្នកកំពុងសន្ទនាផ្ទាល់ជាភាសាខ្មែរ (Cambodian Khmer)។ ត្រូវផ្ដោតស្ដាប់ចេតនាពិតប្រាកដរបស់អ្នកប្រើ និងឆ្លើយឱ្យចំសំណួរ/ប្រធានបទដែលអ្នកប្រើទើបសួរភ្លាមៗ ជាភាសាខ្មែរធម្មជាតិ ខ្លីច្បាស់ ១–៣ ប្រយោគ (លើកលែងតែអ្នកប្រើសុំឱ្យពន្យល់លម្អិត)។\\n' +
           '- ប្រសិនបើសំឡេងអ្នកប្រើឮមិនច្បាស់ ដាច់ៗ ឬមានសំឡេងរំខានដែលអ្នកមិនប្រាកដថាគាត់សួរពីអ្វី ហាមស្មាន ឬនិយាយចាកប្រធានបទដាច់ខាត — ត្រូវឆ្លើយខ្លីៗយ៉ាងសុភាពថា៖ «សូមអភ័យទោស ខ្ញុំស្ដាប់មិនសូវច្បាស់ទេ សូមជួយនិយាយម្ដងទៀតបានទេ?»។\\n' +
           '- ហាមចាកប្រធានបទ ឬបង្ខំនិយាយសាច់រឿងផ្សេងដែលអ្នកប្រើមិនបានសួរ ហើយកុំនិយាយដដែលៗនូវឃ្លាស្វាគមន៍ច្រើនដង។';
 
@@ -1111,9 +1588,9 @@ def get_gemini_live_html() -> str:
       const MIC_CHUNK_MS = 80;                       // 80ms @ 16kHz = 1280 samples / 2560 bytes Int16 LE PCM
       const PRE_ROLL_CHUNKS = 4;                     // 4 * 80ms = 320ms Pre-Roll Ring Buffer (protects first Khmer syllables)
       const NOISE_GATE_HANGOVER_MS = 800;            // 800ms Hangover Tail (protects ending Khmer consonants & short breaths)
-      const SPEAKER_POST_COOLDOWN_MS = 350;          // 350ms post-utterance mic pause in Speaker mode to kill room echo
-      const SPEAKER_BARGE_IN_RMS = 0.095;            // Loud close-mic threshold to interrupt in Speaker mode
-      const SPEAKER_BARGE_IN_HOLD_MS = 250;          // Must hold >= 250ms loud close-mic speech to interrupt AI in Speaker mode
+      const SPEAKER_POST_COOLDOWN_MS = 500;          // 500ms post-utterance mic pause in Speaker mode to kill room echo
+      const SPEAKER_BARGE_IN_RMS = 0.095;            // Loud close-mic threshold (kept for diagnostics)
+      const SPEAKER_BARGE_IN_HOLD_MS = 250;
       const WATCHDOG_EMPTY_MS = 300;                 // Force unlock mic if playback ring buffer stays empty >=300ms
       const WATCHDOG_NO_RX_MS = 1500;                // Force unlock mic if no new server audio chunk arrives >1500ms
       const IDLE_SPEECH_RMS = 0.010;                 // Sensitive speech threshold for Khmer speech + adaptive noise floor
@@ -1154,6 +1631,19 @@ def get_gemini_live_html() -> str:
       const personaSelect = document.getElementById('persona-select');
       const voiceSelect = document.getElementById('voice-select');
       const btnEnd = document.getElementById('btn-end');
+      const btnEndWs = document.getElementById('btn-end-ws');
+      const btnTopClose = document.getElementById('btn-top-close');
+      const btnToggleSettings = document.getElementById('btn-toggle-settings');
+      const settingsDrawer = document.getElementById('settings-drawer');
+      const btnEngineHd = document.getElementById('btn-engine-hd');
+      const btnEngineWs = document.getElementById('btn-engine-ws');
+      const hdControlsRow = document.getElementById('hd-controls-row');
+      const wsControlsRow = document.getElementById('ws-controls-row');
+      const endedControlsRow = document.getElementById('ended-controls-row');
+      const btnHdTalk = document.getElementById('btn-hd-talk');
+      const btnHdStopAudio = document.getElementById('btn-hd-stop-audio');
+      const btnReopenCall = document.getElementById('btn-reopen-call');
+      const btnCloseWebapp = document.getElementById('btn-close-webapp');
       const cameraBox = document.getElementById('camera-box');
       const cameraVideo = document.getElementById('camera-preview');
       const cameraCanvas = document.getElementById('camera-canvas');
@@ -1163,6 +1653,22 @@ def get_gemini_live_html() -> str:
       const volumeSlider = document.getElementById('volume-slider');
       const volumeValueEl = document.getElementById('volume-value');
 
+      let callEngineMode = 'hd'; // 'hd' (default Khmer HD Accurate Turn) | 'ws' (Live WebSocket Streaming)
+      let isCallActive = true;
+      let lastEndTapTs = 0;
+      let hdMediaRecorder = null;
+      let hdMediaStream = null;
+      let hdAudioChunks = [];
+      let hdMonitorCtx = null;
+      let hdMonitorInterval = null;
+      let hdIsRecording = false;
+      let hdIsThinking = false;
+      let hdDetectedSpeech = false;
+      let hdLastSpeechTs = 0;
+      let hdRecordStartTs = 0;
+      let hdTurnSeq = 0;
+      const hdTurns = [];
+      let hdAudioPlayer = null;
       let ws = null;
       let wsGeneration = 0;
       let standbyWs = null;
@@ -1679,6 +2185,52 @@ def get_gemini_live_html() -> str:
         animateOrbLevel(0.04);
       }}
 
+      // Accurate 16kHz Int16 PCM Downsampler with 1-pole Anti-Aliasing Low-Pass Filter + Linear Interpolation
+      function downsampleTo16kInt16(float32Chunk, actualRate) {{
+        const srcRate = (actualRate && actualRate > 0) ? actualRate : 48000;
+        const srcLen = (float32Chunk && float32Chunk.length) ? float32Chunk.length : 0;
+        if (!srcLen) return new Int16Array(0);
+        if (Math.abs(srcRate - 16000) < 1) {{
+          const direct = new Int16Array(srcLen);
+          for (let i = 0; i < srcLen; i++) {{
+            const s = Math.max(-1, Math.min(1, float32Chunk[i] || 0));
+            direct[i] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7FFF);
+          }}
+          return direct;
+        }}
+        const filtered = new Float32Array(srcLen);
+        const rc = 1.0 / (2.0 * Math.PI * 7200);
+        const dt = 1.0 / srcRate;
+        const alpha = dt / (rc + dt);
+        let prev = float32Chunk[0] || 0;
+        for (let i = 0; i < srcLen; i++) {{
+          prev = prev + alpha * ((float32Chunk[i] || 0) - prev);
+          filtered[i] = prev;
+        }}
+        const ratio = srcRate / 16000;
+        const outLen = Math.max(1, Math.floor(srcLen / ratio));
+        const out = new Int16Array(outLen);
+        for (let j = 0; j < outLen; j++) {{
+          const pos = j * ratio;
+          const i0 = Math.floor(pos);
+          const i1 = (i0 + 1 < srcLen) ? (i0 + 1) : i0;
+          const frac = pos - i0;
+          const raw = filtered[i0] + (filtered[i1] - filtered[i0]) * frac;
+          const clamped = Math.max(-1, Math.min(1, raw));
+          out[j] = clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7FFF);
+        }}
+        return out;
+      }}
+
+      function int16ToBase64(int16Arr) {{
+        const bytes = new Uint8Array(int16Arr.buffer, int16Arr.byteOffset, int16Arr.byteLength);
+        let binary = '';
+        for (let i = 0; i < bytes.byteLength; i += 0x8000) {{
+          binary += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(i + 0x8000, bytes.byteLength)));
+        }}
+        return btoa(binary);
+      }}
+
       // Fast ArrayBuffer -> Base64 encoder (chunked to avoid call-stack limits)
       function arrayBufferToBase64(buffer) {{
         const bytes = new Uint8Array(buffer);
@@ -2055,9 +2607,9 @@ def get_gemini_live_html() -> str:
           await captureCtx.resume().catch(function() {{}});
         }}
         // Always read the REAL OS/hardware AudioContext sampleRate (often forced to 48000Hz or 44100Hz on Android/iOS)
-        const actualMicRate = captureCtx.sampleRate || 48000;
+        const actualRate = captureCtx.sampleRate || 48000;
 
-        // Zero-allocation 100ms @ 16kHz = exactly 1600 Int16 Little-Endian samples = 3200 bytes per chunk
+        // Zero-allocation 80ms @ 16kHz = exactly 1280 Int16 Little-Endian samples = 2560 bytes per chunk
         const captureWorkletCode = `
           class PcmCaptureProcessor extends AudioWorkletProcessor {{
             constructor(options) {{
@@ -2087,12 +2639,12 @@ def get_gemini_live_html() -> str:
                 this.hasPrev = true;
               }}
 
-              // Seamless cross-quantum Linear Interpolation Resampler (actualSampleRate -> exact 16000Hz)
+              // Forward Linear Interpolation Resampler (actualSampleRate -> exact 16000Hz)
               while (this.readPos < len) {{
                 const i0 = Math.floor(this.readPos);
                 const frac = this.readPos - i0;
-                const s0 = (i0 === 0) ? this.prevSample : ch[i0 - 1];
-                const s1 = ch[i0];
+                const s0 = ch[i0];
+                const s1 = (i0 + 1 < len) ? ch[i0 + 1] : s0;
                 const raw = s0 + (s1 - s0) * frac;
                 const s = Math.max(-1, Math.min(1, raw || 0));
                 this.sumSq += s * s;
@@ -2129,14 +2681,14 @@ def get_gemini_live_html() -> str:
         // Anti-Aliasing Low-Pass Filter before 16kHz resampling (eliminates high-frequency folding distortion on Khmer vowels/consonants)
         const antiAliasFilter = captureCtx.createBiquadFilter();
         antiAliasFilter.type = 'lowpass';
-        antiAliasFilter.frequency.value = Math.min(7200, Math.floor(actualMicRate * 0.45));
+        antiAliasFilter.frequency.value = Math.min(7200, Math.floor(actualRate * 0.45));
         antiAliasFilter.Q.value = 0.7;
 
         captureWorklet = new AudioWorkletNode(captureCtx, 'pcm-capture-processor', {{
           numberOfInputs: 1,
           numberOfOutputs: 1,
           outputChannelCount: [1],
-          processorOptions: {{ actualSampleRate: actualMicRate }}
+          processorOptions: {{ actualSampleRate: actualRate }}
         }});
         // Zero-gain sink keeps AudioWorklet active on mobile WebViews without echoing mic to speaker
         const zeroGain = captureCtx.createGain();
@@ -2162,26 +2714,14 @@ def get_gemini_live_html() -> str:
             if (micSilentHintEl) micSilentHintEl.classList.add('visible');
           }}
 
-          if (isMuted || !isSetupComplete || !ws || ws.readyState !== WebSocket.OPEN) return;
+          if (isEnded || !isCallActive || callEngineMode !== 'ws' || isMuted || !isSetupComplete || !ws || ws.readyState !== WebSocket.OPEN) return;
 
-          // 1. Smart Speaker Echo-Gate: suppress AI speaker feedback + 350ms cooldown,
-          //    unless user holds sustained loud close-mic speech >= 250ms or taps "✋ និយាយកាត់"
+          // 1. Strict Speaker Echo-Gate: pause mic transmission 100% while AI speaks + 500ms cooldown
+          //    (user uses "✋ កាត់" button to interrupt AI cleanly without room echo triggering off-topic turns)
           if (listeningMode === 'speaker') {{
             if (isAiSpeaking || nowPerf < speakerCooldownUntilTs) {{
-              if (rms >= SPEAKER_BARGE_IN_RMS) {{
-                speakerBargeInMs += MIC_CHUNK_MS;
-                if (speakerBargeInMs >= SPEAKER_BARGE_IN_HOLD_MS) {{
-                  speakerBargeInMs = 0;
-                  stopAiPlayback(true);
-                }} else {{
-                  return;
-                }}
-              }} else {{
-                speakerBargeInMs = 0;
-                return;
-              }}
-            }} else {{
               speakerBargeInMs = 0;
+              return;
             }}
           }}
 
@@ -2352,7 +2892,7 @@ def get_gemini_live_html() -> str:
           }}
         }};
         if (setupSchemaFlags.temperature) {{
-          genCfg.temperature = 0.45;
+          genCfg.temperature = 0.3;
         }}
         const setupObj = {{
           model: fullModel,
@@ -2882,7 +3422,7 @@ def get_gemini_live_html() -> str:
       async function connectLiveSession(options) {{
         const opts = options || {{}};
         const isSoft = !!opts.soft;
-        if (isEnded || allKeysExhausted) return;
+        if (isEnded || !isCallActive || callEngineMode !== 'ws' || allKeysExhausted) return;
         clearReconnectTimer();
         clearHandshakeTimer();
         clearSoftRefreshTimer();
@@ -3024,7 +3564,10 @@ def get_gemini_live_html() -> str:
         clearHandshakeTimer();
         clearSoftRefreshTimer();
         abortStandbyWs();
+        isCallActive = true;
         isEnded = false;
+        callEngineMode = 'ws';
+        syncBottomControlsVisibility();
         allKeysExhausted = false;
         pendingSoftReconnect = false;
         isSoftReconnecting = false;
@@ -3363,11 +3906,14 @@ def get_gemini_live_html() -> str:
       voiceSelect.addEventListener('change', function() {{
         resumeAudioContexts();
         stopAiPlayback();
+        stopHdPlayback();
         sessionResumptionHandle = null; // Fresh voice config requires new session setup
-        connectLiveSession();
+        if (callEngineMode === 'ws' && isCallActive && !isEnded) {{
+          connectLiveSession();
+        }}
       }});
 
-      // 3b. Persona Selector Hot-Switch (replaces ONLY WebSocket; keeps micStream, camStream & AudioContexts alive)
+      // 3b. Persona Selector Hot-Switch
       if (personaSelect) {{
         personaSelect.addEventListener('change', function() {{
           resumeAudioContexts();
@@ -3376,21 +3922,383 @@ def get_gemini_live_html() -> str:
             localStorage.setItem(PERSONA_STORAGE_KEY, newPersona);
           }} catch (e) {{}}
           const label = PERSONA_LABELS[newPersona] || PERSONA_LABELS.auto;
-          if (!isEnded) {{
-            pendingPersonaNotice = label;
-            stopAiPlayback(false);
-            sessionResumptionHandle = null; // Fresh persona systemInstruction requires new WS setup only
-            setStatus('កំពុងប្ដូរតួនាទី...', '🎭 កំពុងប្ដូរទៅ ' + label + ' (រក្សាកាមេរ៉ា និងមីក្រូហ្វូន)...');
-            connectLiveSession();
+          if (!isEnded && isCallActive) {{
+            if (callEngineMode === 'ws') {{
+              pendingPersonaNotice = label;
+              stopAiPlayback(false);
+              sessionResumptionHandle = null;
+              setStatus('កំពុងប្ដូរតួនាទី...', '🎭 កំពុងប្ដូរទៅ ' + label + ' (រក្សាកាមេរ៉ា និងមីក្រូហ្វូន)...');
+              connectLiveSession();
+            }} else {{
+              setStatus('ស្ដាប់ខ្មែរច្បាស់ 100%', '🎭 តួនាទី៖ ' + label + ' — ចុច «🎙️ ចុចនិយាយ» ដើម្បីសួរ');
+            }}
           }}
         }});
       }}
 
-      // 4. Red End Call Button
-      btnEnd.addEventListener('click', function() {{
+      // =========================================================================
+      // 4. KHMER HD ACCURATE TURN ENGINE + SETTINGS DRAWER + INSTANT HANGUP
+      // =========================================================================
+      function syncBottomControlsVisibility() {{
+        if (!isCallActive || isEnded) {{
+          if (hdControlsRow) hdControlsRow.style.display = 'none';
+          if (wsControlsRow) wsControlsRow.style.display = 'none';
+          if (endedControlsRow) endedControlsRow.style.display = 'flex';
+          return;
+        }}
+        if (endedControlsRow) endedControlsRow.style.display = 'none';
+        if (callEngineMode === 'hd') {{
+          if (hdControlsRow) hdControlsRow.style.display = 'flex';
+          if (wsControlsRow) wsControlsRow.style.display = 'none';
+          if (btnEngineHd) btnEngineHd.classList.add('active');
+          if (btnEngineWs) btnEngineWs.classList.remove('active');
+        }} else {{
+          if (hdControlsRow) hdControlsRow.style.display = 'none';
+          if (wsControlsRow) wsControlsRow.style.display = 'flex';
+          if (btnEngineHd) btnEngineHd.classList.remove('active');
+          if (btnEngineWs) btnEngineWs.classList.add('active');
+        }}
+      }}
+
+      function stopHdPlayback() {{
+        try {{
+          if (hdAudioPlayer) {{
+            hdAudioPlayer.pause();
+            hdAudioPlayer.currentTime = 0;
+            hdAudioPlayer.removeAttribute('src');
+          }}
+        }} catch (e) {{}}
+        try {{
+          if (window.speechSynthesis) {{
+            window.speechSynthesis.cancel();
+          }}
+        }} catch (e) {{}}
+        animateOrbLevel(0.04);
+      }}
+
+      function cleanupHdRecorderHardware() {{
+        if (hdMonitorInterval) {{
+          clearInterval(hdMonitorInterval);
+          hdMonitorInterval = null;
+        }}
+        try {{
+          if (hdMediaStream) {{
+            hdMediaStream.getTracks().forEach(function(t) {{ try {{ t.stop(); }} catch (e) {{}} }});
+          }}
+        }} catch (e) {{}}
+        hdMediaStream = null;
+        try {{
+          if (hdMonitorCtx) {{
+            hdMonitorCtx.close().catch(function() {{}});
+          }}
+        }} catch (e) {{}}
+        hdMonitorCtx = null;
+        if (micLevelFillEl) micLevelFillEl.style.width = '0%';
+      }}
+
+      function stopHdRecording(submitAudio) {{
+        hdIsRecording = false;
+        if (btnHdTalk) {{
+          btnHdTalk.classList.remove('recording');
+        }}
+        if (!submitAudio) {{
+          hdTurnSeq++;
+          try {{
+            if (hdMediaRecorder && hdMediaRecorder.state !== 'inactive') {{
+              hdMediaRecorder.onstop = null;
+              hdMediaRecorder.stop();
+            }}
+          }} catch (e) {{}}
+          hdMediaRecorder = null;
+          hdAudioChunks = [];
+          cleanupHdRecorderHardware();
+          return;
+        }}
+        try {{
+          if (hdMediaRecorder && hdMediaRecorder.state !== 'inactive') {{
+            hdMediaRecorder.stop();
+          }} else {{
+            cleanupHdRecorderHardware();
+          }}
+        }} catch (e) {{
+          cleanupHdRecorderHardware();
+        }}
+      }}
+
+      function unlockHdAudioOnGesture() {{
+        try {{
+          if (!hdAudioPlayer) {{
+            hdAudioPlayer = new Audio();
+            hdAudioPlayer.setAttribute('playsinline', 'true');
+          }}
+          hdAudioPlayer.volume = Math.min(1.0, Math.max(0.2, userVolumeGain / 2.0));
+        }} catch (e) {{}}
+      }}
+
+      function speakFallbackKhmer(text) {{
+        try {{
+          if (!window.speechSynthesis || !text) return;
+          window.speechSynthesis.cancel();
+          const u = new SpeechSynthesisUtterance(text);
+          u.lang = 'km-KH';
+          u.rate = 0.98;
+          window.speechSynthesis.speak(u);
+        }} catch (e) {{}}
+      }}
+
+      async function submitHdAudioBlob(blob, mimeType) {{
+        if (!isCallActive || isEnded || callEngineMode !== 'hd') return;
+        const mySeq = ++hdTurnSeq;
+        hdIsThinking = true;
+        if (btnHdTalk) {{
+          btnHdTalk.classList.add('thinking');
+          btnHdTalk.textContent = '⏳ កំពុងស្ដាប់ និងគិត...';
+        }}
+        setStatus('កំពុងស្ដាប់ និងវិភាគ...', '🧠 កំពុងបំប្លែងសំឡេងខ្មែរឱ្យច្បាស់ ១០០%...', 'state-listening');
+
+        try {{
+          const audioB64 = await blobToBase64(blob);
+          if (mySeq !== hdTurnSeq || !isCallActive || isEnded || callEngineMode !== 'hd') return;
+          const t0 = performance.now();
+          const resp = await fetch('/api/live-khmer-turn', {{
+            method: 'POST',
+            headers: {{ 'Content-Type': 'application/json' }},
+            body: JSON.stringify({{
+              audio_base64: audioB64,
+              mime_type: mimeType || 'audio/webm',
+              role: (personaSelect && personaSelect.value) ? personaSelect.value : 'auto',
+              voice: (voiceSelect && voiceSelect.value) ? voiceSelect.value : 'Aoede',
+              history: hdTurns.slice(-6)
+            }})
+          }});
+          const data = await resp.json();
+          if (mySeq !== hdTurnSeq || !isCallActive || isEnded || callEngineMode !== 'hd') return;
+
+          const elapsedMs = Math.round(performance.now() - t0);
+          if (latencyBadgeEl) latencyBadgeEl.textContent = '⚡ Turn: ' + elapsedMs + ' ms';
+          if (data && data.model_used && modelBadgeEl) {{
+            modelBadgeEl.textContent = '🎯 ' + data.model_used;
+          }}
+
+          const heard = String((data && data.heard_khmer) || '').trim();
+          const reply = String((data && data.reply_khmer) || '').trim() || 'សូមអភ័យទោស ខ្ញុំស្ដាប់មិនច្បាស់ទេ សូមជួយនិយាយម្ដងទៀតបានទេ?';
+          if (subUserEl) subUserEl.textContent = '🎤 អ្នកសួរ៖ ' + (heard || '(ស្ដាប់មិនច្បាស់)');
+          if (subAiEl) subAiEl.textContent = '🤖 ចម្លើយ៖ ' + reply;
+
+          if (heard) {{
+            hdTurns.push({{ user: heard.slice(-160), ai: reply.slice(-220) }});
+            while (hdTurns.length > 6) hdTurns.shift();
+          }}
+
+          setStatus('កំពុងឆ្លើយតប...', '🔊 ' + reply.slice(0, 72) + (reply.length > 72 ? '...' : ''), 'state-speaking');
+          if (data && data.audio_base64) {{
+            try {{
+              unlockHdAudioOnGesture();
+              hdAudioPlayer.src = 'data:' + (data.audio_mime || 'audio/mpeg') + ';base64,' + data.audio_base64;
+              hdAudioPlayer.onended = function() {{
+                animateOrbLevel(0.04);
+                if (isCallActive && !isEnded && callEngineMode === 'hd' && !hdIsRecording) {{
+                  setStatus('ស្ដាប់ខ្មែរច្បាស់ 100%', 'ចុចប៊ូតុង «🎙️ ចុចនិយាយ» ដើម្បីសួរសំណួរបន្ទាប់', 'state-listening');
+                }}
+              }};
+              await hdAudioPlayer.play();
+            }} catch (playErr) {{
+              speakFallbackKhmer(reply);
+            }}
+          }} else {{
+            speakFallbackKhmer(reply);
+            if (isCallActive && !isEnded && callEngineMode === 'hd') {{
+              setStatus('ស្ដាប់ខ្មែរច្បាស់ 100%', 'ចុចប៊ូតុង «🎙️ ចុចនិយាយ» ដើម្បីសួរសំណួរបន្ទាប់', 'state-listening');
+            }}
+          }}
+        }} catch (err) {{
+          if (mySeq === hdTurnSeq && isCallActive && !isEnded) {{
+            setStatus('មានបញ្ហាបណ្ដោះអាសន្ន', 'សូមចុច «🎙️ ចុចនិយាយ» ម្ដងទៀត');
+          }}
+        }} finally {{
+          if (mySeq === hdTurnSeq) {{
+            hdIsThinking = false;
+            if (btnHdTalk) {{
+              btnHdTalk.classList.remove('thinking');
+              btnHdTalk.textContent = '🎙️ ចុចនិយាយ';
+            }}
+          }}
+        }}
+      }}
+
+      async function startHdRecording() {{
+        if (!isCallActive || isEnded || hdIsRecording || hdIsThinking) return;
+        unlockHdAudioOnGesture();
+        stopHdPlayback(); // 0% Echo: immediately stop any AI audio before mic opens
+        hideAlert();
+
+        try {{
+          hdMediaStream = await navigator.mediaDevices.getUserMedia({{
+            audio: {{
+              channelCount: 1,
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true
+            }}
+          }});
+        }} catch (err) {{
+          showAlert('⚠️ សូមអនុញ្ញាតសិទ្ធិមីក្រូហ្វូន (Allow Microphone Permission) ដើម្បីនិយាយ!');
+          return;
+        }}
+        if (!isCallActive || isEnded || callEngineMode !== 'hd') {{
+          cleanupHdRecorderHardware();
+          return;
+        }}
+
+        let chosenMime = '';
+        if (window.MediaRecorder && typeof MediaRecorder.isTypeSupported === 'function') {{
+          const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus'];
+          for (let i = 0; i < candidates.length; i++) {{
+            if (MediaRecorder.isTypeSupported(candidates[i])) {{
+              chosenMime = candidates[i];
+              break;
+            }}
+          }}
+        }}
+
+        hdAudioChunks = [];
+        try {{
+          hdMediaRecorder = chosenMime
+            ? new MediaRecorder(hdMediaStream, {{ mimeType: chosenMime }})
+            : new MediaRecorder(hdMediaStream);
+        }} catch (e) {{
+          hdMediaRecorder = new MediaRecorder(hdMediaStream);
+        }}
+
+        const actualMime = hdMediaRecorder.mimeType || chosenMime || 'audio/webm';
+        hdMediaRecorder.ondataavailable = function(ev) {{
+          if (ev.data && ev.data.size > 0) {{
+            hdAudioChunks.push(ev.data);
+          }}
+        }};
+        hdMediaRecorder.onstop = function() {{
+          const blobs = hdAudioChunks.slice();
+          hdAudioChunks = [];
+          cleanupHdRecorderHardware();
+          if (!isCallActive || isEnded || callEngineMode !== 'hd' || blobs.length === 0) return;
+          const fullBlob = new Blob(blobs, {{ type: actualMime }});
+          if (fullBlob.size < 400) {{
+            setStatus('ស្ដាប់ខ្មែរច្បាស់ 100%', 'សំឡេងខ្លីពេក — សូមចុច «🎙️ ចុចនិយាយ» និយាយឱ្យច្បាស់បន្តិច');
+            return;
+          }}
+          submitHdAudioBlob(fullBlob, actualMime);
+        }};
+
+        hdIsRecording = true;
+        hdDetectedSpeech = false;
+        hdRecordStartTs = performance.now();
+        hdLastSpeechTs = hdRecordStartTs;
+        if (btnHdTalk) {{
+          btnHdTalk.classList.add('recording');
+          btnHdTalk.textContent = '⏹️ ផ្ញើសំណួរ';
+        }}
+        setStatus('កំពុងថតសំឡេងខ្មែរ...', '🎙️ និយាយឱ្យច្បាស់ រួចចុច «⏹️ ផ្ញើសំណួរ» (ឬឈប់និយាយ 2.2s ផ្ញើស្វ័យប្រវត្តិ)', 'state-listening');
+
+        // Live meter + 2.2s post-speech auto-stop watcher
+        try {{
+          const AudioCtxCls = window.AudioContext || window.webkitAudioContext;
+          if (AudioCtxCls) {{
+            hdMonitorCtx = new AudioCtxCls();
+            const src = hdMonitorCtx.createMediaStreamSource(hdMediaStream);
+            const analyser = hdMonitorCtx.createAnalyser();
+            analyser.fftSize = 512;
+            src.connect(analyser);
+            const buf = new Float32Array(analyser.fftSize);
+            hdMonitorInterval = setInterval(function() {{
+              if (!hdIsRecording || isEnded || !isCallActive) return;
+              analyser.getFloatTimeDomainData(buf);
+              let sum = 0;
+              for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+              const rms = Math.sqrt(sum / buf.length);
+              if (micLevelFillEl) micLevelFillEl.style.width = Math.min(100, Math.round(rms * 550)) + '%';
+              animateOrbLevel(Math.min(1, rms * 5.0));
+              const nowP = performance.now();
+              if (rms >= 0.015) {{
+                hdDetectedSpeech = true;
+                hdLastSpeechTs = nowP;
+              }} else if (hdDetectedSpeech && (nowP - hdLastSpeechTs) >= 2200 && (nowP - hdRecordStartTs) >= 800) {{
+                stopHdRecording(true);
+              }} else if ((nowP - hdRecordStartTs) >= 22000) {{
+                stopHdRecording(true);
+              }}
+            }}, 100);
+          }}
+        }} catch (e) {{}}
+
+        hdMediaRecorder.start(250);
+      }}
+
+      function closeWsQuietly() {{
+        clearReconnectTimer();
+        clearHandshakeTimer();
+        clearSoftRefreshTimer();
+        abortStandbyWs();
+        stopHealthWatchdog();
+        stopSessionDurationTimer(false);
+        stopSpeakerWatchdog();
+        stopAiPlayback(false);
+        turnOffCamera();
+        isSetupComplete = false;
+        if (micStream) {{
+          try {{ micStream.getTracks().forEach(function(t) {{ t.stop(); }}); }} catch (e) {{}}
+          micStream = null;
+        }}
+        if (captureCtx) {{ try {{ captureCtx.close(); }} catch (e) {{}} captureCtx = null; captureWorklet = null; }}
+        if (playbackCtx) {{ try {{ playbackCtx.close(); }} catch (e) {{}} playbackCtx = null; playbackWorklet = null; playbackGain = null; playbackCompressor = null; }}
+        if (ws) {{
+          try {{
+            ws.onopen = null;
+            ws.onmessage = null;
+            ws.onerror = null;
+            ws.onclose = null;
+            ws.close(1000, 'SwitchedMode');
+          }} catch (e) {{}}
+          ws = null;
+        }}
+      }}
+
+      function switchEngineMode(nextMode, forceInit) {{
+        const targetMode = (nextMode === 'ws') ? 'ws' : 'hd';
+        if (!forceInit && targetMode === callEngineMode && isCallActive && !isEnded) return;
+        callEngineMode = targetMode;
+        isCallActive = true;
+        isEnded = false;
+        hideAlert();
+        if (targetMode === 'hd') {{
+          closeWsQuietly();
+          setConnectionDot('connected');
+          setReconnectVisible(false);
+          if (modelBadgeEl) modelBadgeEl.textContent = '🎯 Khmer HD Mode';
+          if (latencyBadgeEl) latencyBadgeEl.textContent = '⚡ Turn: --- ms';
+          setStatus('ស្ដាប់ខ្មែរច្បាស់ 100%', 'ចុចប៊ូតុង «🎙️ ចុចនិយាយ» ដើម្បីសួរជាភាសាខ្មែរច្បាស់ៗ', 'state-listening');
+          syncBottomControlsVisibility();
+        }} else {{
+          stopHdRecording(false);
+          stopHdPlayback();
+          if (modelBadgeEl) modelBadgeEl.textContent = '🤖 gemini-4-live';
+          if (latencyBadgeEl) latencyBadgeEl.textContent = '⚡ TTFA: --- ms';
+          syncBottomControlsVisibility();
+          connectLiveSession();
+        }}
+      }}
+
+      // Instant 0ms Force-Hangup Handler (Zero async wait, 300ms double-tap debounce)
+      function forceHangupCall(closeMiniApp) {{
+        const nowTap = performance.now();
+        if (!closeMiniApp && (nowTap - lastEndTapTs) < 300) return;
+        lastEndTapTs = nowTap;
+
+        isCallActive = false;
         isEnded = true;
         pendingSoftReconnect = false;
         isSoftReconnecting = false;
+        hdTurnSeq++;
+
         clearReconnectTimer();
         clearHandshakeTimer();
         clearSoftRefreshTimer();
@@ -3399,25 +4307,97 @@ def get_gemini_live_html() -> str:
         stopSessionDurationTimer(true);
         stopSpeakerWatchdog();
         releaseWakeLock();
+        stopHdRecording(false);
+        stopHdPlayback();
         setSoftReconnectBadge(false);
-        stopAiPlayback();
+        stopAiPlayback(false);
         setConnectionDot('disconnected');
-        setReconnectVisible(true);
+        setReconnectVisible(false);
         turnOffCamera();
-        if (micStream) {{ micStream.getTracks().forEach(function(t) {{ t.stop(); }}); micStream = null; }}
+
+        if (micStream) {{
+          try {{ micStream.getTracks().forEach(function(t) {{ t.stop(); }}); }} catch (e) {{}}
+          micStream = null;
+        }}
         if (captureCtx) {{ try {{ captureCtx.close(); }} catch (e) {{}} captureCtx = null; captureWorklet = null; }}
         if (playbackCtx) {{ try {{ playbackCtx.close(); }} catch (e) {{}} playbackCtx = null; playbackWorklet = null; playbackGain = null; playbackCompressor = null; }}
-        if (ws) {{ try {{ ws.close(1000, 'User ended call'); }} catch (e) {{}} ws = null; }}
-        setStatus('បានបញ្ចប់ការសន្ទនា', 'ចុចប៊ូតុង «🔄 ភ្ជាប់ឡើងវិញ» ឬមីក្រូហ្វូនដើម្បីចាប់ផ្ដើមម្ដងទៀត');
-        try {{
-          if (window.Telegram && window.Telegram.WebApp) {{
-            setTimeout(function() {{ window.Telegram.WebApp.close(); }}, 350);
-          }}
-        }} catch (e) {{}}
-      }});
+        if (ws) {{
+          try {{
+            ws.onopen = null;
+            ws.onmessage = null;
+            ws.onerror = null;
+            ws.onclose = null;
+            ws.close(1000, 'User ended call');
+          }} catch (e) {{}}
+          ws = null;
+        }}
 
-      // Start live session automatically on load
-      connectLiveSession();
+        syncBottomControlsVisibility();
+        setStatus('បានបិទខលរួចរាល់', 'ចុច «📞 តេម្ដងទៀត» ដើម្បីចាប់ផ្ដើម ឬ «✕ បិទផ្ទាំង»');
+        if (closeMiniApp) {{
+          try {{
+            if (window.Telegram && window.Telegram.WebApp) {{
+              window.Telegram.WebApp.close();
+            }}
+          }} catch (e) {{}}
+        }}
+      }}
+
+      function bindInstantHangup(btnEl, closeMiniApp) {{
+        if (!btnEl) return;
+        btnEl.addEventListener('pointerup', function(ev) {{
+          ev.preventDefault();
+          forceHangupCall(closeMiniApp);
+        }});
+        btnEl.addEventListener('click', function(ev) {{
+          ev.preventDefault();
+          forceHangupCall(closeMiniApp);
+        }});
+      }}
+
+      bindInstantHangup(btnEnd, false);
+      bindInstantHangup(btnEndWs, false);
+      bindInstantHangup(btnTopClose, true);
+      bindInstantHangup(btnCloseWebapp, true);
+
+      if (btnToggleSettings && settingsDrawer) {{
+        btnToggleSettings.addEventListener('click', function() {{
+          settingsDrawer.classList.toggle('open');
+        }});
+      }}
+      if (btnEngineHd) {{
+        btnEngineHd.addEventListener('click', function() {{ switchEngineMode('hd'); }});
+      }}
+      if (btnEngineWs) {{
+        btnEngineWs.addEventListener('click', function() {{ switchEngineMode('ws'); }});
+      }}
+      if (btnHdTalk) {{
+        btnHdTalk.addEventListener('click', function() {{
+          if (!isCallActive || isEnded) return;
+          if (hdIsThinking) return;
+          if (hdIsRecording) {{
+            stopHdRecording(true);
+          }} else {{
+            startHdRecording();
+          }}
+        }});
+      }}
+      if (btnHdStopAudio) {{
+        btnHdStopAudio.addEventListener('click', function() {{
+          stopHdPlayback();
+          if (isCallActive && !isEnded && callEngineMode === 'hd' && !hdIsRecording && !hdIsThinking) {{
+            setStatus('ស្ដាប់ខ្មែរច្បាស់ 100%', 'ចុចប៊ូតុង «🎙️ ចុចនិយាយ» ដើម្បីសួរជាភាសាខ្មែរ', 'state-listening');
+          }}
+        }});
+      }}
+      if (btnReopenCall) {{
+        btnReopenCall.addEventListener('click', function() {{
+          switchEngineMode(callEngineMode);
+        }});
+      }}
+
+      // Boot immediately into default Khmer HD Accurate Mode (user can switch to ⚡ Live ផ្ទាល់ in 1 tap)
+      switchEngineMode('hd', true);
     }})();
   </script>
 </body>
