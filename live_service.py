@@ -209,6 +209,12 @@ def create_live_ephemeral_token(
         }
 
     ordered_keys = _gkm.filter_healthy_keys(all_keys, advance_rotation=True)
+    if failed_key and len(ordered_keys) > 1:
+        fk_clean = str(failed_key).strip()
+        ordered_keys = sorted(
+            ordered_keys,
+            key=lambda k: 1 if (k == fk_clean or _gkm._key_hash(k) == fk_clean) else 0,
+        )
     key = ordered_keys[0]
 
     now_utc = datetime.datetime.now(datetime.timezone.utc)
@@ -312,7 +318,7 @@ def create_live_ephemeral_token(
             "error": "គ្រប់ Gemini API Keys ទាំងអស់បានអស់កូតាបណ្ដោះអាសន្នហើយ! សូមប្ដូរទៅរបៀប «ស្ដាប់ខ្មែរច្បាស់ (HD)» ឬរង់ចាំ ១–២ នាទី។",
         }
 
-    healthy_fallback_key = _gkm.filter_healthy_keys(all_keys, advance_rotation=True)[0]
+    healthy_fallback_key = ordered_keys[0]
     direct_ws_url = (
         "wss://generativelanguage.googleapis.com/ws/"
         "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
@@ -1579,24 +1585,6 @@ def get_gemini_live_html() -> str:
     .interrupt-btn:active {{
       transform: scale(0.94);
     }}
-    .send-now-btn {{
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      padding: 6px 12px;
-      border-radius: 999px;
-      border: 1px solid rgba(16, 185, 129, 0.55);
-      background: rgba(16, 185, 129, 0.22);
-      color: #6ee7b7;
-      font-family: inherit;
-      font-size: 11.5px;
-      font-weight: 700;
-      cursor: pointer;
-      transition: all 0.15s ease;
-    }}
-    .send-now-btn:active {{
-      transform: scale(0.94);
-    }}
     .mic-diag-line {{
       margin: 4px 16px 2px;
       padding: 5px 10px;
@@ -1816,10 +1804,6 @@ def get_gemini_live_html() -> str:
           <span>🔄 ស្ដាប់បន្តស្វ័យប្រវត្តិ (HD)</span>
         </label>
       </div>
-      <div class="mode-bar" aria-label="របៀបស្ដាប់ និងនិយាយកាត់">
-        <button type="button" id="btn-mode-speaker" class="mode-pill active" title="ផ្អាកមីក្រូពេល AI និយាយ ដើម្បីការពារបន្ទរ">🔊 របៀប Speaker</button>
-        <button type="button" id="btn-mode-headset" class="mode-pill" title="បើកមីក្រូជាប់រហូតសម្រាប់អ្នកពាក់កាស (Full-Duplex)">🎧 របៀបកាស</button>
-      </div>
       <div class="volume-bar" aria-label="កម្រិតសំឡេងបំពង">
         <span class="volume-label">🔊 កម្រិតសំឡេង</span>
         <input id="volume-slider" class="volume-slider" type="range" min="100" max="200" step="10" value="100" />
@@ -1828,17 +1812,16 @@ def get_gemini_live_html() -> str:
       <div style="display:flex;justify-content:center;margin:4px 14px 2px;">
         <button type="button" id="btn-mic-loopback-test" class="mode-pill" title="ថតសំឡេង 2 វិនាទីឆ្លងកាត់ PCM16 រួចចាក់ស្ដាប់ខ្លួនឯងវិញ">🔊 តេស្តសំឡេងមីក្រូ (2 វិនាទី)</button>
       </div>
-      <div id="mic-diag-line" class="mic-diag-line">Mic: init | --Hz | RMS: 0.000 | Gain: 1.0x | Sent: 0</div>
+      <div id="mic-diag-line" class="mic-diag-line">Mic: init | --Hz | RMS: 0.000 | Sent: 0</div>
     </div>
 
     <div class="telemetry-bar">
-      <div class="model-badge" id="model-badge">🤖 v8.0 CleanAudio</div>
+      <div class="model-badge" id="model-badge">🤖 v9.0 Clean-Core</div>
       <button type="button" id="depth-pill" class="mode-pill active" style="padding:3px 9px;font-size:10.5px;" title="ប្ដូរកម្រិតវិភាគ">⚡ លឿន &amp; ច្បាស់</button>
       <button type="button" id="btn-hd-autolisten-pill" class="mode-pill active" style="display:none;padding:3px 9px;font-size:10.5px;" title="បើក/បិទការស្ដាប់បន្តស្វ័យប្រវត្តិ">🔄 ស្ដាប់បន្តស្វ័យប្រវត្តិ</button>
       <div class="timer-badge" id="session-timer-badge">⏱ 00:00:00</div>
       <div class="latency-badge" id="latency-badge">⚡ TTFA: --- ms</div>
       <div class="cam-stream-badge" id="cam-stream-badge">🟢 AI កំពុងមើលឃើញកាមេរ៉ា</div>
-      <div class="soft-reconnect-badge" id="soft-reconnect-badge">🔄 កំពុងធ្វើឱ្យការតភ្ជាប់ស្រស់ស្អាត...</div>
       <button class="reconnect-pill" id="btn-reconnect" type="button">🔄 ភ្ជាប់ឡើងវិញ</button>
     </div>
   </div>
@@ -1861,8 +1844,8 @@ def get_gemini_live_html() -> str:
     </div>
 
     <div class="status-area">
-      <div class="status-title" id="status-text">⚡ Live ផ្ទាល់ (v8.0 CleanAudio)</div>
-      <div class="status-sub" id="status-sub">កំពុងភ្ជាប់សំឡេងខ្មែររលូន (~1s Real-Time)...</div>
+      <div class="status-title" id="status-text">⚡ Live ផ្ទាល់ (v9.0 Clean-Core)</div>
+      <div class="status-sub" id="status-sub">កំពុងភ្ជាប់សំឡេងខ្មែររហ័ស (&lt; 1.5s)...</div>
       <div class="mic-meter-wrap" title="កម្រិតសំឡេងមីក្រូហ្វូនផ្ទាល់">
         <div class="mic-level-fill" id="mic-level-fill"></div>
       </div>
@@ -1924,9 +1907,6 @@ def get_gemini_live_html() -> str:
       <div class="ctrl-col">
         <button type="button" id="btn-interrupt" class="interrupt-btn" title="ផ្ដាច់សំឡេង AI ភ្លាមៗ">✋ កាត់</button>
       </div>
-      <div class="ctrl-col">
-        <button type="button" id="btn-send-now" class="send-now-btn" title="ប្រាប់ AI ឱ្យឆ្លើយភ្លាមៗក្រោយនិយាយចប់">📤 ផ្ញើភ្លាម</button>
-      </div>
       <div class="ctrl-col" style="display:none;">
         <button type="button" class="ctrl-btn" id="btn-voice" title="ប្ដូរសំឡេង AI">🗣️</button>
       </div>
@@ -1975,6 +1955,7 @@ def get_gemini_live_html() -> str:
 
       const SYSTEM_INSTRUCTION = {sys_prompt_json};
       const DEFAULT_MODEL_CHAIN = {default_models_json};
+      const PRIMARY_LIVE_MODEL = (DEFAULT_MODEL_CHAIN && DEFAULT_MODEL_CHAIN[0]) || 'gemini-2.5-flash-native-audio-preview-12-2025';
       const PERSONA_STORAGE_KEY = 'gemini_live_persona_id';
       const FEMALE_VOICES = {{ Aoede: true, Kore: true, Leda: true, Callirrhoe: true, Autonoe: true, Despina: true, Erinome: true, Gacrux: true, Laomedeia: true, Pulcherrima: true, Sulafat: true, Vindemiatrix: true, Zephyr: true }};
       const MALE_VOICES = {{ Puck: true, Charon: true, Fenrir: true, Orus: true, Achird: true, Algenib: true, Algieba: true, Alnilam: true, Enceladus: true, Iapetus: true, Rasalgethi: true, Sadachbia: true, Sadaltager: true, Schedar: true, Umbriel: true, Zubenelgenubi: true }};
@@ -1995,80 +1976,44 @@ def get_gemini_live_html() -> str:
         return 'female';
       }}
 
-      // Concise Pure-Khmer System Instruction (<120 words for sub-second Live Native Audio)
-      function buildSystemInstruction(personaId, voiceName, includeRollingContext) {{
+      // Official Concise Pure-Khmer System Instruction (<50 words for <1s Live Native Audio)
+      function buildSystemInstruction(personaId, voiceName) {{
         const pid = PERSONA_LABELS[personaId] ? personaId : 'auto';
-        const gender = getVoiceGender(voiceName);
-        const isFemale = (gender === 'female');
-        const voiceRule = isFemale
-          ? 'ប្រើពាក្យ «ចាស» តាមសំឡេងស្រី។'
-          : 'ប្រើពាក្យ «បាទ» តាមសំឡេងប្រុស។';
-
+        const isFemale = (getVoiceGender(voiceName) === 'female');
+        const baseRule = 'និយាយតែភាសាខ្មែរកម្ពុជាសុទ្ធ។ ហាមលាយពាក្យថៃ ឬភាសាបរទេស។ ឆ្លើយចំសំណួរឱ្យរហ័ស ខ្លីច្បាស់ និងធម្មជាតិ។';
         const depthMode = (typeof depthSelect !== 'undefined' && depthSelect) ? depthSelect.value : 'fast';
-        const lengthRule = (depthMode === 'short')
-          ? 'ឆ្លើយ ១–២ ប្រយោគខ្លីច្បាស់។'
-          : (depthMode === 'deep')
-            ? 'ឆ្លើយវិភាគស៊ីជម្រៅ ៤–៦ ប្រយោគច្បាស់ៗ។'
-            : 'ឆ្លើយធម្មជាតិ ២–៤ ប្រយោគចំប្រធានបទ។';
-
+        const depthHint = (depthMode === 'short')
+          ? 'ឆ្លើយ ១–២ ប្រយោគខ្លី។'
+          : (depthMode === 'deep' ? 'ពន្យល់លម្អិត ៤–៦ ប្រយោគ។' : '');
         let roleHint = '';
-        if (pid === 'lover') {{
-          roleHint = isFemale ? 'តួនាទី៖ សង្សារ (ហៅខ្លួនឯង អូន, ហៅអ្នកប្រើ បង, ផ្អែមល្ហែម)។' : 'តួនាទី៖ សង្សារ (ហៅខ្លួនឯង បង, ហៅអ្នកប្រើ អូន, ផ្អែមល្ហែម)។';
-        }} else if (pid === 'family') {{
-          roleHint = 'តួនាទី៖ គ្រួសារកក់ក្ដៅ និងបារម្ភសុខទុក្ខ។';
-        }} else if (pid === 'friend') {{
-          roleHint = 'តួនាទី៖ មិត្តជិតស្និទ្ធ រួសរាយ និយាយត្រង់ៗ។';
-        }} else if (pid === 'teacher') {{
-          roleHint = 'តួនាទី៖ គ្រូបង្រៀន ពន្យល់ងាយយល់។';
-        }} else if (pid === 'doctor') {{
-          roleHint = 'តួនាទី៖ គ្រូពេទ្យ ស្ងប់ស្ងាត់ ណែនាំសុខភាព។';
-        }} else if (pid === 'fortune') {{
-          roleHint = 'តួនាទី៖ គ្រូទស្សន៍ទាយ គួរឱ្យចាប់អារម្មណ៍។';
-        }} else {{
-          roleHint = 'តួនាទី៖ ដៃគូសន្ទនាឆ្លាតវៃ និងរួសរាយ។';
-        }}
-
-        let contextBlock = '';
-        if (includeRollingContext && typeof conversationTurns !== 'undefined' && conversationTurns.length > 0) {{
-          contextBlock =
-            '\\nបរិបទមុន៖ ' +
-            conversationTurns.slice(-3).map(function(t) {{
-              return (t.user || '...') + ' -> ' + (t.ai || '...');
-            }}).join(' | ');
-        }}
-
-        return SYSTEM_INSTRUCTION + '\\n' + voiceRule + ' ' + lengthRule + ' ' + roleHint + contextBlock;
+        if (pid === 'lover') roleHint = isFemale ? 'តួនាទីសង្សារ (អូន/បង)។' : 'តួនាទីសង្សារ (បង/អូន)។';
+        else if (pid === 'family') roleHint = 'តួនាទីគ្រួសារកក់ក្ដៅ។';
+        else if (pid === 'friend') roleHint = 'តួនាទីមិត្តជិតស្និទ្ធ។';
+        else if (pid === 'teacher') roleHint = 'តួនាទីគ្រូបង្រៀន។';
+        else if (pid === 'doctor') roleHint = 'តួនាទីគ្រូពេទ្យ។';
+        else if (pid === 'fortune') roleHint = 'តួនាទីគ្រូទស្សន៍ទាយ។';
+        return [baseRule, isFemale ? 'ប្រើពាក្យ ចាស។' : 'ប្រើពាក្យ បាទ។', depthHint, roleHint].filter(Boolean).join(' ');
       }}
 
-      // Tuned Audio, Anti-Echo & Non-Blocking Camera Constants (v6.0 Stable-Live)
-      const WS_BACKPRESSURE_LIMIT_BYTES = 65536;     // 64KB max bufferedAmount
-      const CAM_WS_BACKPRESSURE_LIMIT_BYTES = 65536; // Only send camera frame when ws.bufferedAmount < 64KB
-      const CAM_MAX_DIM = 640;                       // Crisp 640px JPEG for Live WS Vision
-      const CAM_JPEG_QUALITY = 0.72;                 // Sharp readability (0.72)
-      const CAM_WS_INTERVAL_MS = 1500;               // 1.5s interval so audio packets always flow first
-      const CAM_SPEECH_INTERVAL_MS = 1500;
-      const DEFAULT_PLAYBACK_GAIN = 1.0;             // 100% clean unclipped loudness through DynamicsCompressorNode
-      const MIN_PLAYBACK_GAIN = 1.0;                 // 100%
-      const MAX_PLAYBACK_GAIN = 2.0;                 // 200%
-      const MIC_CHUNK_MS = 100;                      // 100ms @ 16kHz = 1600 samples / 3200 bytes Int16 LE PCM
-      const MIC_CHUNK_SAMPLES = 1600;                // Exact 1600 samples per 16kHz PCM packet
-      const PLAYBACK_JITTER_BUFFER_SEC = 0.22;       // 220ms Jitter Pre-Buffer for 0% stutter playback
-      const PCM_COALESCE_MIN_SAMPLES = 3200;         // Coalesce chunks >=3200 samples (~133ms @ 24kHz) before creating AudioBuffer
-      const SPEAKER_ECHO_GUARD_SEC = 0.05;           // Instant resume after activePlaybackSources + nextPlayTime drain
-      const WATCHDOG_NO_RX_MS = 1800;
-      const IDLE_SPEECH_RMS = 0.010;
-      const BARGE_IN_RMS = 0.058;
-      const BARGE_IN_DUCK_MS = 100;
-      const BARGE_IN_STOP_MS = 200;
+      // v9.0 Clean-Core Low-Latency Audio, Handshake & Camera Constants
+      const CONNECT_TIMEOUT_MS = 4000;                // Hard 4s timeout before key rotation
+      const MAX_CONNECT_KEYS = 3;                     // Max 3 distinct API keys per connect cycle
+      const WORKLET_WATCHDOG_MS = 500;                // 500ms fallback to ScriptProcessorNode(2048)
+      const WS_BACKPRESSURE_LIMIT_BYTES = 32768;      // Drop stale packets if WS buffered >= 32KB
+      const CAM_WS_BACKPRESSURE_LIMIT_BYTES = 32768;  // Send camera frames ONLY when bufferedAmount < 32768
+      const CAM_MAX_DIM = 512;                        // Max 512px JPEG frame
+      const CAM_JPEG_QUALITY = 0.65;
+      const CAM_WS_INTERVAL_MS = 2000;                // 2.0s interval
+      const DEFAULT_PLAYBACK_GAIN = 1.0;              // 100% clean volume -> hardware AEC cancels echo 100%
+      const MIN_PLAYBACK_GAIN = 1.0;
+      const MAX_PLAYBACK_GAIN = 2.0;
+      const MIC_CHUNK_MS = 80;                        // 80ms @ 16kHz = 1280 samples (within 1024-1280 target)
+      const MIC_CHUNK_SAMPLES = 1280;
+      const PLAYBACK_JITTER_BUFFER_SEC = 0.08;        // 80ms pre-buffer -> ~120ms end-to-end playback lag
+      const PCM_COALESCE_MIN_SAMPLES = 1600;          // ~66ms @ 24kHz before scheduling AudioBuffer
+      const PCM_FLUSH_MAX_MS = 65;
+      const IDLE_SPEECH_RMS = 0.012;
       const MAX_VALID_TTFA_MS = 15000;
-      const SOFT_REFRESH_INTERVAL_MS = 360000;
-      const HANDOVER_SILENCE_MS = 600;
-      const HANDOVER_MAX_WAIT_MS = 45000;
-      const HANDSHAKE_TIMEOUT_MS = 5000;
-      const SHORT_LIVED_SESSION_MS = 3000;
-      const RECONNECT_BACKOFF_MS = [500, 1000, 1500, 2000, 3000, 5000, 5000, 5000];
-      const HEALTH_CHECK_INTERVAL_MS = 1000;         // 1s Auto-Heal Watchdog for AudioContext resume & mic track recovery
-      const MAX_DIAG_LOG_LINES = 20;
 
       const statusTextEl = document.getElementById('status-text');
       const statusSubEl = document.getElementById('status-sub');
@@ -2078,7 +2023,6 @@ def get_gemini_live_html() -> str:
       const sessionTimerBadgeEl = document.getElementById('session-timer-badge');
       const latencyBadgeEl = document.getElementById('latency-badge');
       const camStreamBadgeEl = document.getElementById('cam-stream-badge');
-      const softReconnectBadgeEl = document.getElementById('soft-reconnect-badge');
       const btnReconnectPill = document.getElementById('btn-reconnect');
       const btnReconnectDock = document.getElementById('btn-reconnect-dock');
       const liveOrbEl = document.getElementById('live-orb');
@@ -2102,7 +2046,6 @@ def get_gemini_live_html() -> str:
       const btnMicLoopbackTest = document.getElementById('btn-mic-loopback-test');
       const btnSwitchHdHint = document.getElementById('btn-switch-hd-hint');
       const btnHdAutoListenPill = document.getElementById('btn-hd-autolisten-pill');
-      const btnSendNow = document.getElementById('btn-send-now');
       const micDiagLineEl = document.getElementById('mic-diag-line');
       const subSourcesEl = document.getElementById('sub-sources');
       const subtitlesCardEl = document.getElementById('subtitles-card');
@@ -2127,15 +2070,57 @@ def get_gemini_live_html() -> str:
       const cameraBox = document.getElementById('camera-box');
       const cameraVideo = document.getElementById('liveCameraVideo');
       const cameraCanvas = document.getElementById('camera-canvas');
-      const btnModeSpeaker = document.getElementById('btn-mode-speaker');
-      const btnModeHeadset = document.getElementById('btn-mode-headset');
       const btnInterrupt = document.getElementById('btn-interrupt');
       const volumeSlider = document.getElementById('volume-slider');
       const volumeValueEl = document.getElementById('volume-value');
+      const micLevelFillEl = document.getElementById('mic-level-fill');
+      const micSilentHintEl = document.getElementById('mic-silent-hint');
+      const subUserEl = document.getElementById('sub-user');
+      const subAiEl = document.getElementById('sub-ai');
+      const subBodyEl = document.getElementById('subtitles-body');
+      const btnToggleSubtitles = document.getElementById('btn-toggle-subtitles');
 
-      let callEngineMode = 'ws'; // 'ws' (default ~1s Live WebSocket) | 'hd' (100% Pure Khmer km-KH Neural)
+      let callEngineMode = 'ws'; // 'ws' (⚡ Live ផ្ទាល់) | 'hd' (🎯 សំឡេងខ្មែរច្បាស់)
       let isCallActive = true;
+      let isMuted = false;
+      let isCameraOn = false;
+      let isEnded = false;
+      let isAiSpeaking = false;
+      let isSetupComplete = false;
+      let allowThinkingConfig = true; // Set false on first 1007 & remembered for session
       let lastEndTapTs = 0;
+
+      // Single Native Hardware AudioContext Architecture (NEVER create 2 AudioContexts on mobile WebView!)
+      let sharedAudioCtx = null;
+      let micStream = null;
+      let micSource = null;
+      let lowpassFilter = null;
+      let micCaptureNode = null;
+      let silentSinkGain = null;
+      let scriptCaptureProcessor = null;
+      let playbackGain = null;
+      let playbackCompressor = null;
+      let isLoopbackTesting = false;
+      let noiseSuppressionEnabled = true;
+      let micEngineLabel = 'init';
+      let micSampleRateHz = 0;
+      let micLastRms = 0;
+      let micSentChunks = 0;
+      let lastMicDiagRenderTs = 0;
+      let lastNonZeroMicTs = performance.now();
+      let workletWatchdogTimer = null;
+      let workletFramesSeen = 0;
+      let userVolumeGain = DEFAULT_PLAYBACK_GAIN;
+
+      // WS state
+      let ws = null;
+      let wsGeneration = 0;
+      let connectTimeoutTimer = null;
+      let tokenInfo = null;
+      let activeModelName = PRIMARY_LIVE_MODEL;
+      let pendingPersonaNotice = '';
+
+      // HD Controller state
       let hdMediaRecorder = null;
       let hdMediaStream = null;
       let hdAudioChunks = [];
@@ -2152,48 +2137,8 @@ def get_gemini_live_html() -> str:
       let hdWavProcessor = null;
       let hdWavBuffers = [];
       let hdUsingWavFallback = false;
-      let wsTriedModelsThisCycle = 0;
-      let autoFallbackHdTimer = null;
-      let ws = null;
-      let wsGeneration = 0;
-      let standbyWs = null;
-      let standbyWsGen = 0;
-      let standbyReady = false;
-      let standbyTokenInfo = null;
-      let standbyModelName = '';
-      let standbyHandshakeTimer = null;
-      let standbyForceSwapTimer = null;
-      let swapOnPlaybackEnd = false;
-      let handshakeTimer = null;
-      let activeWsConnectedAtTs = 0;
-      let aiStoppedSpeakingAtTs = 0;
-      let consecutiveModelErrors = 0;
-      // Single Native Hardware AudioContext Architecture (NEVER create 2 AudioContexts on mobile WebView!)
-      let sharedAudioCtx = null;
-      let micStream = null;
-      let micSource = null;
-      let lowpassFilter = null;
-      let micCaptureNode = null;
-      let silentSinkGain = null;
-      let scriptCaptureProcessor = null;
-      let playbackGain = null;
-      let playbackCompressor = null;
-      let isAutoHealingMic = false;
-      let isLoopbackTesting = false;
-      let healthCheckTick = 0;
-      let noiseSuppressionEnabled = true;
-      let micEngineLabel = 'init';
-      let micSampleRateHz = 0;
-      let micLastRms = 0;
-      let micCurrentGain = 1.0;
-      let micSentChunks = 0;
-      let lastMicDiagRenderTs = 0;
-      let workletWatchdogTimer = null;
-      let workletFramesSeen = 0;
-      let userVolumeGain = DEFAULT_PLAYBACK_GAIN;
-      let listeningMode = 'speaker'; // 'speaker' (echo-protected default) | 'headset' (full-duplex)
-      let speakerCooldownUntilTs = 0;
-      let noiseGateOpenUntilTs = 0;
+
+      // Camera state
       let camStream = null;
       let camInterval = null;
       let currentFacing = 'environment';
@@ -2201,19 +2146,22 @@ def get_gemini_live_html() -> str:
       let isEncodingCamFrame = false;
       let lastCamFrameSentTs = 0;
       let camFramesSent = 0;
-      let reconnectTimer = null;
-      let softRefreshTimer = null;
-      let healthCheckInterval = null;
+
+      // Timer & WakeLock state (Timer stays 00:00:00 until setupComplete!)
       let sessionTimerInterval = null;
       let sessionStartEpochMs = 0;
       let wakeLockSentinel = null;
-      const micLevelFillEl = document.getElementById('mic-level-fill');
-      const micSilentHintEl = document.getElementById('mic-silent-hint');
-      const subUserEl = document.getElementById('sub-user');
-      const subAiEl = document.getElementById('sub-ai');
-      const subBodyEl = document.getElementById('subtitles-body');
-      const btnToggleSubtitles = document.getElementById('btn-toggle-subtitles');
+
+      // Subtitles & True TTFA state
       let subtitlesEnabled = true;
+      let usedOutputTranscriptionThisTurn = false;
+      let curTurnUserText = '';
+      let curTurnAiText = '';
+      let userSpeaking = false;
+      let lastSpeechMs = 0;
+      let speechEndTs = 0;
+      let awaitingFirstAudioChunk = false;
+      let turnTtfaRecorded = false;
 
       if (btnToggleSubtitles && subBodyEl) {{
         btnToggleSubtitles.addEventListener('click', function() {{
@@ -2223,38 +2171,13 @@ def get_gemini_live_html() -> str:
         }});
       }}
 
-      let compressionMode = 'target'; // 'target' (targetTokens=6000) -> 'bare' (empty slidingWindow) -> 'off'
-      let enableSessionResumption = true;
-      let setupSchemaFlags = {{ thinkingZero: true, temperature: true, transcriptions: true, vadConfig: true, vadSensitivity: true, googleSearch: false }};
-      let usedOutputTranscriptionThisTurn = false;
-      let noiseFloorRms = 0.004;
-      let lastNonZeroMicTs = performance.now();
-      let speakerBargeInMs = 0;
-      const preRollRingBuffer = [];
-      const conversationTurns = [];
-      let curTurnUserText = '';
-      let curTurnAiText = '';
-      let pendingSoftReconnect = false;
-      let isSoftReconnecting = false;
-      let allKeysExhausted = false;
-      let lastUserVoicePerfTs = 0;
-      let lastServerAudioRxTs = 0;
-      let playbackEmptySinceTs = 0;
-      let speakerWatchdogInterval = null;
-      const liveLogRing = [];
-
-      function pushLiveDiag(msg) {{
-        if (!msg) return;
-        liveLogRing.push(String(msg).slice(0, 120));
-        while (liveLogRing.length > MAX_DIAG_LOG_LINES) {{
-          liveLogRing.shift();
-        }}
-      }}
-
-      function setSoftReconnectBadge(visible) {{
-        if (!softReconnectBadgeEl) return;
-        if (visible) softReconnectBadgeEl.classList.add('visible');
-        else softReconnectBadgeEl.classList.remove('visible');
+      if (personaSelect) {{
+        try {{
+          const savedPersona = localStorage.getItem(PERSONA_STORAGE_KEY);
+          if (savedPersona && PERSONA_LABELS[savedPersona]) {{
+            personaSelect.value = savedPersona;
+          }}
+        }} catch (e) {{}}
       }}
 
       function formatDurationHMS(totalSec) {{
@@ -2267,12 +2190,11 @@ def get_gemini_live_html() -> str:
       }}
 
       function startSessionDurationTimer() {{
-        if (!sessionStartEpochMs) {{
-          sessionStartEpochMs = Date.now();
-        }}
-        if (sessionTimerInterval) return;
+        stopSessionDurationTimer(false);
+        sessionStartEpochMs = Date.now();
+        if (sessionTimerBadgeEl) sessionTimerBadgeEl.textContent = '⏱ 00:00:00';
         sessionTimerInterval = setInterval(function() {{
-          if (isEnded || !sessionStartEpochMs || !sessionTimerBadgeEl) return;
+          if (isEnded || !isSetupComplete || !sessionStartEpochMs || !sessionTimerBadgeEl) return;
           sessionTimerBadgeEl.textContent = '⏱ ' + formatDurationHMS((Date.now() - sessionStartEpochMs) / 1000);
         }}, 1000);
       }}
@@ -2288,62 +2210,6 @@ def get_gemini_live_html() -> str:
         }}
       }}
 
-      function clearHandshakeTimer() {{
-        if (handshakeTimer) {{
-          clearTimeout(handshakeTimer);
-          handshakeTimer = null;
-        }}
-      }}
-
-      function clearStandbyTimers() {{
-        if (standbyHandshakeTimer) {{
-          clearTimeout(standbyHandshakeTimer);
-          standbyHandshakeTimer = null;
-        }}
-        if (standbyForceSwapTimer) {{
-          clearTimeout(standbyForceSwapTimer);
-          standbyForceSwapTimer = null;
-        }}
-      }}
-
-      function abortStandbyWs() {{
-        clearStandbyTimers();
-        standbyWsGen++;
-        standbyReady = false;
-        standbyTokenInfo = null;
-        standbyModelName = '';
-        swapOnPlaybackEnd = false;
-        if (standbyWs) {{
-          try {{
-            standbyWs.onopen = null;
-            standbyWs.onmessage = null;
-            standbyWs.onerror = null;
-            standbyWs.onclose = null;
-            standbyWs.close(1000, 'StandbyAborted');
-          }} catch (e) {{}}
-          standbyWs = null;
-        }}
-      }}
-
-      function clearSoftRefreshTimer() {{
-        if (softRefreshTimer) {{
-          clearTimeout(softRefreshTimer);
-          softRefreshTimer = null;
-        }}
-      }}
-
-      function scheduleProactiveSoftRefresh() {{
-        clearSoftRefreshTimer();
-        if (isEnded || allKeysExhausted) return;
-        softRefreshTimer = setTimeout(function() {{
-          if (isEnded || allKeysExhausted) return;
-          pendingSoftReconnect = true;
-          pushLiveDiag('Proactive 360s Make-Before-Break armed');
-          startStandbyHandover('proactive_360s', false);
-        }}, SOFT_REFRESH_INTERVAL_MS);
-      }}
-
-      // Screen Wake Lock API: keeps mobile screen awake & prevents WebView background throttling
       async function acquireWakeLock() {{
         if (isEnded) return;
         try {{
@@ -2359,9 +2225,7 @@ def get_gemini_live_html() -> str:
 
       async function releaseWakeLock() {{
         try {{
-          if (wakeLockSentinel) {{
-            await wakeLockSentinel.release();
-          }}
+          if (wakeLockSentinel) await wakeLockSentinel.release();
         }} catch (e) {{}}
         wakeLockSentinel = null;
       }}
@@ -2376,7 +2240,6 @@ def get_gemini_live_html() -> str:
       function getSharedAudioCtx() {{
         const AudioContextClass = window.AudioContext || window.webkitAudioContext;
         if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {{
-          // Single Native Hardware AudioContext (NO forced sampleRate; prevents mobile WebView suspension)
           sharedAudioCtx = new AudioContextClass({{ latencyHint: 'interactive' }});
         }}
         if (sharedAudioCtx && sharedAudioCtx.state === 'suspended') {{
@@ -2384,97 +2247,6 @@ def get_gemini_live_html() -> str:
         }}
         return sharedAudioCtx;
       }}
-
-      function stopHealthWatchdog() {{
-        if (healthCheckInterval) {{
-          clearInterval(healthCheckInterval);
-          healthCheckInterval = null;
-        }}
-      }}
-
-      function startHealthWatchdog() {{
-        stopHealthWatchdog();
-        healthCheckTick = 0;
-        healthCheckInterval = setInterval(function() {{
-          if (isEnded || allKeysExhausted) return;
-          healthCheckTick++;
-
-          // 1-Second Auto-Heal: keep single AudioContext awake & auto-recover ended mobile mic track
-          if (sharedAudioCtx && sharedAudioCtx.state === 'suspended') {{
-            sharedAudioCtx.resume().catch(function() {{}});
-          }}
-          if (callEngineMode === 'ws' && isCallActive && !isAutoHealingMic) {{
-            const tracks = micStream ? micStream.getAudioTracks() : [];
-            const trackDead = (!tracks || tracks.length === 0 || tracks[0].readyState === 'ended');
-            if (trackDead) {{
-              isAutoHealingMic = true;
-              pushLiveDiag('1s Watchdog -> mic track ended; auto-reattaching mic graph');
-              initCaptureEngine().finally(function() {{
-                isAutoHealingMic = false;
-              }});
-            }}
-          }}
-
-          if (healthCheckTick % 15 === 0) {{
-            if (standbyReady) {{
-              maybeCommitStandbySwap('watchdog');
-            }} else if (pendingSoftReconnect && !standbyWs) {{
-              startStandbyHandover('watchdog_retry', false);
-            }}
-            if (callEngineMode === 'ws' && !reconnectTimer && !handshakeTimer && (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING)) {{
-              pushLiveDiag('HealthCheck WS closed -> smart reconnect');
-              scheduleSmartReconnect({{
-                code: 1006,
-                reason: 'watchdog_ws_closed',
-                wasReady: false,
-                durationMs: 0
-              }});
-            }}
-          }}
-        }}, HEALTH_CHECK_INTERVAL_MS);
-      }}
-
-      function maybeTriggerSoftReconnect() {{
-        if (isEnded || allKeysExhausted) return;
-        if (standbyReady) {{
-          maybeCommitStandbySwap('silence');
-          return;
-        }}
-        if (pendingSoftReconnect && !standbyWs && !isSoftReconnecting) {{
-          startStandbyHandover('idle_arm', false);
-        }}
-      }}
-
-      let isMuted = false;
-      let isCameraOn = false;
-      let isEnded = false;
-      let isAiSpeaking = false;
-      let isSetupComplete = false;
-      let tokenInfo = null;
-      let modelIdx = 0;
-      let activeModelName = DEFAULT_MODEL_CHAIN[0];
-      let sessionResumptionHandle = null;
-      let reconnectAttempts = 0;
-      let tokenRefreshedOnce = false;
-      let pendingPersonaNotice = '';
-
-      // Restore saved persona from localStorage
-      if (personaSelect) {{
-        try {{
-          const savedPersona = localStorage.getItem(PERSONA_STORAGE_KEY);
-          if (savedPersona && PERSONA_LABELS[savedPersona]) {{
-            personaSelect.value = savedPersona;
-          }}
-        }} catch (e) {{}}
-      }}
-
-      // True TTFA & Local VAD State
-      let userSpeaking = false;
-      let lastSpeechActiveTs = 0;
-      let speechEndTs = 0;
-      let awaitingFirstAudioChunk = false;
-      let bargeInSpeechMs = 0;
-      let isDucked = false;
 
       function setConnectionDot(state) {{
         if (!connDotEl) return;
@@ -2484,9 +2256,9 @@ def get_gemini_live_html() -> str:
       }}
 
       function updateModelBadge(name) {{
-        activeModelName = (name || DEFAULT_MODEL_CHAIN[0]).replace(/^models\\//, '');
+        activeModelName = (name || PRIMARY_LIVE_MODEL).replace(/^models\\//, '');
         if (modelBadgeEl) {{
-          modelBadgeEl.textContent = '🤖 v8.0 CleanAudio • ' + activeModelName;
+          modelBadgeEl.textContent = '🤖 v9.0 Clean-Core • ' + activeModelName;
         }}
       }}
 
@@ -2515,13 +2287,6 @@ def get_gemini_live_html() -> str:
         if (mode) document.body.classList.add(mode);
       }}
 
-      function clearAutoFallbackHdTimer() {{
-        if (autoFallbackHdTimer) {{
-          clearTimeout(autoFallbackHdTimer);
-          autoFallbackHdTimer = null;
-        }}
-      }}
-
       function stripThaiLaoHindiJs(txt) {{
         return String(txt || '')
           .replace(/[\\u0E00-\\u0E7F\\u0E80-\\u0EFF\\u0900-\\u097F]+/g, '')
@@ -2535,7 +2300,6 @@ def get_gemini_live_html() -> str:
 
       function cleanSubtitleTextJs(txt) {{
         let s = String(txt || '');
-        // Remove leaked English Chain-of-Thought blocks such as **Crafting a warm Khmer greeting**
         s = s.replace(/\\*\\*[A-Za-z0-9\\s,'".:;!?()-]{{2,140}}\\*\\*/g, ' ');
         return stripThaiLaoHindiJs(s).replace(/[ \\t]{{2,}}/g, ' ').trim();
       }}
@@ -2548,9 +2312,8 @@ def get_gemini_live_html() -> str:
           fbBtn.type = 'button';
           fbBtn.id = 'btn-fallback-hd-now';
           fbBtn.className = 'alert-fallback-btn';
-          fbBtn.textContent = '🎯 ប្ដូរទៅរបៀប «ស្ដាប់ខ្មែរច្បាស់ (HD)» ភ្លាម';
+          fbBtn.textContent = '🎯 ប្ដូរទៅរបៀប «សំឡេងខ្មែរច្បាស់ (HD)»';
           fbBtn.addEventListener('click', function() {{
-            clearAutoFallbackHdTimer();
             switchEngineMode('hd', true);
           }});
           btnWrap.appendChild(fbBtn);
@@ -2559,29 +2322,7 @@ def get_gemini_live_html() -> str:
         alertBoxEl.classList.add('visible');
       }}
 
-      function triggerWsAutoFallbackToHd(reasonMsg) {{
-        clearReconnectTimer();
-        clearHandshakeTimer();
-        clearSoftRefreshTimer();
-        abortStandbyWs();
-        stopHealthWatchdog();
-        clearAutoFallbackHdTimer();
-        setSoftReconnectBadge(false);
-        setConnectionDot('disconnected');
-        setReconnectVisible(true);
-        const msg = (reasonMsg || 'Live WebSocket មិនអាចតភ្ជាប់បានទេ') + ' — កំពុងប្ដូរទៅរបៀប «🎯 ស្ដាប់ខ្មែរច្បាស់ (HD)» ក្នុង 1.5s...';
-        setStatus('ប្ដូរទៅរបៀប «ស្ដាប់ខ្មែរច្បាស់ (HD)»', msg);
-        showAlert('⚠️ ' + msg, true);
-        autoFallbackHdTimer = setTimeout(function() {{
-          autoFallbackHdTimer = null;
-          if (!isEnded && callEngineMode === 'ws') {{
-            switchEngineMode('hd', true);
-          }}
-        }}, 1500);
-      }}
-
       function hideAlert() {{
-        clearAutoFallbackHdTimer();
         alertBoxEl.classList.remove('visible');
       }}
 
@@ -2626,14 +2367,6 @@ def get_gemini_live_html() -> str:
         }}
       }}
 
-      function setPlaybackDucking(duck) {{
-        if (!playbackGain || !sharedAudioCtx) return;
-        if (duck === isDucked) return;
-        isDucked = duck;
-        const target = duck ? Math.min(0.25, userVolumeGain * 0.12) : userVolumeGain;
-        applyPlaybackGain(target);
-      }}
-
       function setUserVolumePercent(pct) {{
         const clampedPct = Math.min(200, Math.max(100, Math.round(Number(pct) || 100)));
         userVolumeGain = Math.min(MAX_PLAYBACK_GAIN, Math.max(MIN_PLAYBACK_GAIN, clampedPct / 100));
@@ -2644,9 +2377,7 @@ def get_gemini_live_html() -> str:
           volumeValueEl.textContent = clampedPct + '%';
         }}
         resumeAudioContexts();
-        if (!isDucked) {{
-          applyPlaybackGain(userVolumeGain);
-        }}
+        applyPlaybackGain(userVolumeGain);
       }}
 
       function updateInterruptButtonUI() {{
@@ -2655,35 +2386,9 @@ def get_gemini_live_html() -> str:
         else btnInterrupt.classList.remove('speaking');
       }}
 
-      function setListeningMode(mode) {{
-        listeningMode = (mode === 'headset') ? 'headset' : 'speaker';
-        if (btnModeSpeaker) btnModeSpeaker.classList.toggle('active', listeningMode === 'speaker');
-        if (btnModeHeadset) btnModeHeadset.classList.toggle('active', listeningMode === 'headset');
-        if (listeningMode === 'headset') {{
-          speakerCooldownUntilTs = 0;
-        }}
-        resumeAudioContexts();
-        if (!isMuted && !isEnded && isSetupComplete && !isAiSpeaking) {{
-          setStatus(
-            'កំពុងស្ដាប់...',
-            listeningMode === 'speaker'
-              ? '🔊 របៀប Speaker (ការពារបន្ទរ) — និយាយជាភាសាខ្មែរច្បាស់ៗ'
-              : '🎧 របៀបកាស (Full-Duplex) — អាចនិយាយកាត់បានគ្រប់ពេល',
-            'state-listening'
-          );
-        }}
-      }}
-
-      if (btnModeSpeaker) {{
-        btnModeSpeaker.addEventListener('click', function() {{ setListeningMode('speaker'); }});
-      }}
-      if (btnModeHeadset) {{
-        btnModeHeadset.addEventListener('click', function() {{ setListeningMode('headset'); }});
-      }}
       if (btnInterrupt) {{
         btnInterrupt.addEventListener('click', function() {{
           resumeAudioContexts();
-          speakerCooldownUntilTs = 0;
           stopAiPlayback(true);
         }});
       }}
@@ -2702,80 +2407,24 @@ def get_gemini_live_html() -> str:
         document.addEventListener(evtName, resumeAudioContexts, {{ passive: true }});
       }});
 
-      function finishAiSpeaking(applyCooldown) {{
+      function finishAiSpeaking() {{
         isAiSpeaking = false;
-        bargeInSpeechMs = 0;
-        lastServerAudioRxTs = 0;
         updateInterruptButtonUI();
-        setPlaybackDucking(false);
         animateOrbLevel(0.04);
-        if (!isMuted && !isEnded && isSetupComplete) {{
-          setStatus(
-            'កំពុងស្ដាប់...',
-            listeningMode === 'speaker'
-              ? '🔊 របៀប Speaker — និយាយសំណួរបន្ទាប់ជាភាសាខ្មែរបានភ្លាមៗ'
-              : '🎧 របៀបកាស — និយាយចប់ភ្លាម ឆ្លើយតបភ្លាម (~1s)',
-            'state-listening'
-          );
-        }}
-        aiStoppedSpeakingAtTs = performance.now();
-        if (standbyReady && swapOnPlaybackEnd) {{
-          commitStandbySwap('turnComplete_drained');
-        }} else if (standbyReady || pendingSoftReconnect) {{
-          setTimeout(maybeTriggerSoftReconnect, HANDOVER_SILENCE_MS);
+        if (!isMuted && !isEnded && isSetupComplete && callEngineMode === 'ws') {{
+          setStatus('កំពុងស្ដាប់...', '🎙️ សន្ទនាផ្ទាល់ Full-Duplex — និយាយបន្ត ឬនិយាយកាត់បានគ្រប់ពេល', 'state-listening');
         }}
       }}
 
-      // Single AudioContext Smooth Jitter-Buffered Playback Engine (133ms Coalescing + 220ms Pre-Buffer)
+      // Low-Latency Single-AudioContext 24kHz Playback (1600-sample coalesce + 80ms Pre-Buffer)
       let nextPlayTime = 0;
       const activePlaybackSources = new Set();
       let pcmCoalesceChunks = [];
       let pcmCoalesceSamples = 0;
       let pcmFlushTimer = null;
-      let serverTurnEnded = false;
-      let resamplerPhaseOffset = 0;
-      let resamplerLastSample = 0;
-      let resamplerHasLast = false;
 
-      function isAiAudioActivelyPlaying() {{
-        if (activePlaybackSources.size > 0) return true;
-        if (sharedAudioCtx && nextPlayTime > (sharedAudioCtx.currentTime + SPEAKER_ECHO_GUARD_SEC)) return true;
-        if (pcmCoalesceSamples > 0) return true;
-        return false;
-      }}
-
-      // Auto-Unlock Watchdog: keeps Turn-2..N ready + 2s Failsafe Unlock so Echo Gate NEVER locks Mic
-      function startSpeakerWatchdog() {{
-        if (speakerWatchdogInterval) return;
-        speakerWatchdogInterval = setInterval(function() {{
-          if (!isAiSpeaking || isEnded) return;
-          const nowPerf = performance.now();
-          const noRxOver2s = (lastServerAudioRxTs === 0) || ((nowPerf - lastServerAudioRxTs) >= 2000);
-          const audioFinishedInCtx = sharedAudioCtx
-            ? (sharedAudioCtx.currentTime >= (nextPlayTime + 0.08) && activePlaybackSources.size === 0 && pcmCoalesceSamples === 0)
-            : true;
-          if ((audioFinishedInCtx && (serverTurnEnded || noRxOver2s)) || (noRxOver2s && activePlaybackSources.size === 0 && pcmCoalesceSamples === 0)) {{
-            flushPlaybackCoalesceBuffer(true);
-            if (activePlaybackSources.size === 0 && pcmCoalesceSamples === 0) {{
-              nextPlayTime = 0;
-              finishAiSpeaking(false);
-            }}
-          }}
-        }}, 150);
-      }}
-
-      function stopSpeakerWatchdog() {{
-        if (speakerWatchdogInterval) {{
-          clearInterval(speakerWatchdogInterval);
-          speakerWatchdogInterval = null;
-        }}
-      }}
-
-      // Instant Barge-in / Interruption: stops every active AudioBufferSourceNode & clears coalescing queue in 0ms
+      // Clean Instant Stop on serverContent.interrupted or manual ✋ កាត់
       function stopAiPlayback(isManualInterrupt) {{
-        bargeInSpeechMs = 0;
-        lastServerAudioRxTs = 0;
-        serverTurnEnded = false;
         nextPlayTime = 0;
         if (pcmFlushTimer) {{
           clearTimeout(pcmFlushTimer);
@@ -2791,25 +2440,17 @@ def get_gemini_live_html() -> str:
           }} catch (e) {{}}
         }});
         activePlaybackSources.clear();
-        setPlaybackDucking(false);
         if (isAiSpeaking || isManualInterrupt) {{
           isAiSpeaking = false;
-          aiStoppedSpeakingAtTs = performance.now();
           updateInterruptButtonUI();
-          if (!isMuted && !isEnded && isSetupComplete) {{
-            setStatus(
-              'កំពុងស្ដាប់...',
-              listeningMode === 'speaker'
-                ? 'សូមនិយាយបន្តមកកាន់ Gemini Live បានភ្លាមៗ'
-                : 'និយាយមកកាន់ Gemini Live បានគ្រប់ពេល (អាចនិយាយកាត់បាន)',
-              'state-listening'
-            );
+          if (!isMuted && !isEnded && isSetupComplete && callEngineMode === 'ws') {{
+            setStatus('កំពុងស្ដាប់...', '🎙️ សន្ទនាផ្ទាល់ Full-Duplex — និយាយបន្តបានភ្លាមៗ', 'state-listening');
           }}
         }}
         animateOrbLevel(0.04);
       }}
 
-      // Exact Box-Average Downsampler -> Signed 16-bit Little-Endian PCM ArrayBuffer (0% Distortion / 0% Alien Noise)
+      // Exact Box-Average Downsampler -> Signed 16-bit Little-Endian PCM ArrayBuffer (0% Distortion)
       function downsampleBufferTo16kPcm16(float32Buffer, inputSampleRate) {{
         const srcLen = (float32Buffer && float32Buffer.length) ? float32Buffer.length : 0;
         const inRate = (inputSampleRate && inputSampleRate > 0) ? inputSampleRate : 48000;
@@ -2844,7 +2485,7 @@ def get_gemini_live_html() -> str:
         return outBuf;
       }}
 
-      // Clean Byte-by-Byte Uint8Array -> Base64 encoder (0% Int16 endianness or apply() corruption)
+      // Clean Byte-by-Byte Uint8Array -> Base64 encoder
       function arrayBufferToBase64(buffer) {{
         const bytes = new Uint8Array(buffer);
         const len = bytes.byteLength;
@@ -2854,10 +2495,6 @@ def get_gemini_live_html() -> str:
         }}
         return btoa(binary);
       }}
-
-      // Pre-encoded 100ms Zero-Filled 16kHz PCM Silence (1600 samples = 3200 bytes Int16 LE)
-      // Keeps Gemini Server VAD continuously alive during Speaker AI playback so Turn 2..N ALWAYS respond!
-      const SILENT_PCM_100MS_B64 = arrayBufferToBase64(new Int16Array(1600).buffer);
 
       function flushPlaybackCoalesceBuffer(isTurnEnd) {{
         if (pcmFlushTimer) {{
@@ -2872,7 +2509,7 @@ def get_gemini_live_html() -> str:
         if (pcmCoalesceSamples <= 0) {{
           if (isTurnEnd && activePlaybackSources.size === 0 && isAiSpeaking) {{
             nextPlayTime = 0;
-            finishAiSpeaking(false);
+            finishAiSpeaking();
           }}
           return;
         }}
@@ -2892,13 +2529,12 @@ def get_gemini_live_html() -> str:
         const nowCtx = sharedAudioCtx.currentTime;
         const needsPrime = (activePlaybackSources.size === 0 || nextPlayTime < nowCtx + 0.01);
         if (needsPrime) {{
-          // 220ms Jitter Pre-Buffer guarantees smooth playback on mobile WebViews & 4G
+          // Low-Latency 80ms Pre-Buffer (~120ms total lag, smooth zero-stutter output)
           nextPlayTime = nowCtx + PLAYBACK_JITTER_BUFFER_SEC;
           const fadeN = Math.min(24, merged.length);
           for (let f = 0; f < fadeN; f++) merged[f] *= (f / fadeN);
         }}
 
-        // Native Web Audio 24kHz -> hardware sample rate resampling
         const audioBuf = sharedAudioCtx.createBuffer(1, merged.length, 24000);
         audioBuf.getChannelData(0).set(merged);
 
@@ -2912,7 +2548,7 @@ def get_gemini_live_html() -> str:
           if (activePlaybackSources.size === 0 && pcmCoalesceSamples === 0) {{
             nextPlayTime = 0;
             if (isAiSpeaking) {{
-              finishAiSpeaking(false);
+              finishAiSpeaking();
             }}
           }}
         }};
@@ -2923,29 +2559,26 @@ def get_gemini_live_html() -> str:
         animateOrbLevel(Math.min(1, chunkRms * 4.2));
       }}
 
-      // Decode Base64 24kHz 16-bit LE Mono PCM -> coalesce >=3200 samples (~133ms) & schedule with 220ms Pre-Buffer
+      // Decode Base64 24kHz 16-bit LE Mono PCM -> coalesce >=1600 samples (~66ms) & schedule with 80ms Pre-Buffer
       function enqueuePcm24k(base64Pcm) {{
         const ctx = getSharedAudioCtx();
         if (!ctx || !playbackCompressor || isEnded) return;
 
         const nowPerf = performance.now();
-        lastServerAudioRxTs = nowPerf;
-        serverTurnEnded = false;
 
-        // Measure True TTFA: from User End-of-Speech to First Incoming AI Audio Chunk
-        if (!isAiSpeaking) {{
-          const refEndTs = (awaitingFirstAudioChunk && speechEndTs > 0)
-            ? speechEndTs
-            : (lastSpeechActiveTs > 0 ? lastSpeechActiveTs : 0);
-          if (refEndTs > 0) {{
-            const elapsed = Math.round(nowPerf - refEndTs);
+        // Accurate Turn TTFA: User End-of-Speech (lastSpeechMs) -> First AI Audio Chunk
+        if (!turnTtfaRecorded) {{
+          const refTs = speechEndTs > 0 ? speechEndTs : (lastSpeechMs > 0 ? lastSpeechMs : 0);
+          if (refTs > 0) {{
+            const elapsed = Math.round(nowPerf - refTs);
             if (elapsed > 0 && elapsed < MAX_VALID_TTFA_MS) {{
               updateLatencyBadge(elapsed);
             }}
           }}
+          turnTtfaRecorded = true;
           awaitingFirstAudioChunk = false;
           speechEndTs = 0;
-          lastSpeechActiveTs = 0;
+          lastSpeechMs = 0;
           userSpeaking = false;
         }}
 
@@ -2964,7 +2597,6 @@ def get_gemini_live_html() -> str:
           float32[i] = view.getInt16(i * 2, true) / 32768.0;
         }}
 
-        setPlaybackDucking(false);
         pcmCoalesceChunks.push(float32);
         pcmCoalesceSamples += float32.length;
 
@@ -2973,23 +2605,17 @@ def get_gemini_live_html() -> str:
         }} else if (!pcmFlushTimer) {{
           pcmFlushTimer = setTimeout(function() {{
             flushPlaybackCoalesceBuffer(false);
-          }}, 140);
+          }}, PCM_FLUSH_MAX_MS);
         }}
 
         if (!isAiSpeaking) {{
           isAiSpeaking = true;
           updateInterruptButtonUI();
-          setStatus(
-            'កំពុងនិយាយ...',
-            listeningMode === 'speaker'
-              ? '🔊 របៀប Speaker (ការពារបន្ទរ • ចុច ✋ កាត់ បើចង់និយាយកាត់)'
-              : '🎧 កំពុងឆ្លើយតបផ្ទាល់ (និយាយកាត់បានគ្រប់ពេល)',
-            'state-speaking'
-          );
+          setStatus('កំពុងនិយាយ...', '🔊 Full-Duplex Active — និយាយកាត់ ឬចុច «✋ កាត់» បានគ្រប់ពេល', 'state-speaking');
         }}
       }}
 
-      // 1. Setup Playback Graph on Single sharedAudioCtx: DynamicsCompressorNode -> playbackGain (1.0) -> destination
+      // Setup Playback Graph on Single sharedAudioCtx: DynamicsCompressorNode -> playbackGain (1.0) -> destination
       async function initPlaybackEngine() {{
         const ctx = getSharedAudioCtx();
         if (!ctx) return false;
@@ -3014,7 +2640,6 @@ def get_gemini_live_html() -> str:
           playbackCompressor.connect(playbackGain);
           playbackGain.connect(ctx.destination);
         }}
-        startSpeakerWatchdog();
         return true;
       }}
 
@@ -3033,25 +2658,7 @@ def get_gemini_live_html() -> str:
           'Mic: ' + micEngineLabel +
           ' | ' + (micSampleRateHz || 0) + 'Hz' +
           ' | RMS: ' + Number(micLastRms || 0).toFixed(3) +
-          ' | Gain: ' + Number(micCurrentGain || 1).toFixed(1) + 'x' +
           ' | Sent: ' + micSentChunks;
-      }}
-
-      // Manual End-of-Turn Signal (only triggered when user taps "📤 ផ្ញើភ្លាម" button)
-      function sendAudioStreamEndNow(isManual) {{
-        if (isEnded || !isCallActive || callEngineMode !== 'ws' || !isSetupComplete || !ws || ws.readyState !== WebSocket.OPEN) return;
-        const nowPerf = performance.now();
-        try {{
-          ws.send(JSON.stringify({{
-            realtimeInput: {{ audioStreamEnd: true }}
-          }}));
-          userSpeaking = false;
-          speechEndTs = nowPerf;
-          awaitingFirstAudioChunk = true;
-          if (!isAiSpeaking && isManual) {{
-            setStatus('⏳ កំពុងឆ្លើយតបភ្លាមៗ...', '📤 បានបញ្ជូនសំណួរទៅ AI ភ្លាមៗ', 'state-listening');
-          }}
-        }} catch (e) {{}}
       }}
 
       // 2-Second Self-Test Loopback: encodes through exact downsampleBufferTo16kPcm16 + arrayBufferToBase64 & plays back @ 16kHz
@@ -3167,13 +2774,12 @@ def get_gemini_live_html() -> str:
         }}
       }}
 
-      // Shared Mic Stream Handler: Clean Pure-Hardware 16kHz PCM16 (gain=1.0, NO 6x AGC, Server VAD controls turn end)
+      // Zero-Lock Continuous Full-Duplex Mic Handler (Hardware AEC/NS/AGC only; uninterrupted Turn 1..N)
       function handleCapturedMicChunk(pcmBuf, rms) {{
         if (isEnded || isLoopbackTesting) return;
         const nowPerf = performance.now();
         const curRms = rms || 0;
         micLastRms = curRms;
-        micCurrentGain = 1.0;
 
         if (micLevelFillEl) {{
           micLevelFillEl.style.width = (isMuted ? 0 : computeLogDbPercent(curRms)) + '%';
@@ -3184,74 +2790,32 @@ def get_gemini_live_html() -> str:
         }} else if (!isMuted && (nowPerf - lastNonZeroMicTs) >= 6000) {{
           if (micSilentHintEl) micSilentHintEl.classList.add('visible');
         }}
-        updateMicDiagUI(false);
 
-        if (isEnded || !isCallActive || callEngineMode !== 'ws' || isMuted || !isSetupComplete || !ws || ws.readyState !== WebSocket.OPEN) return;
-
-        // Immediate Echo Guard release once activePlaybackSources is empty & nextPlayTime drains
-        const aiActivelyPlaying = isAiAudioActivelyPlaying();
-        if (listeningMode === 'speaker' && aiActivelyPlaying) {{
-          if (ws.bufferedAmount <= WS_BACKPRESSURE_LIMIT_BYTES) {{
-            try {{
-              ws.send(JSON.stringify({{
-                realtimeInput: {{
-                  audio: {{ mimeType: 'audio/pcm;rate=16000', data: SILENT_PCM_100MS_B64 }}
-                }}
-              }}));
-              micSentChunks++;
-            }} catch (e) {{}}
+        // True TTFA Tracking on natural end of speech
+        if (curRms >= IDLE_SPEECH_RMS) {{
+          if (!userSpeaking && !isAiSpeaking) {{
+            turnTtfaRecorded = false;
           }}
-          return;
+          userSpeaking = true;
+          lastSpeechMs = nowPerf;
+          speechEndTs = 0;
+          awaitingFirstAudioChunk = false;
+        }} else if (userSpeaking) {{
+          if (speechEndTs === 0) {{
+            speechEndTs = lastSpeechMs || nowPerf;
+            awaitingFirstAudioChunk = true;
+            turnTtfaRecorded = false;
+          }}
+          if ((nowPerf - lastSpeechMs) >= 250) {{
+            userSpeaking = false;
+          }}
         }}
-
-        // Optional Headset Full-Duplex Barge-in & True TTFA Speech End Markers (NO auto audioStreamEnd!)
-        if (isAiSpeaking && aiActivelyPlaying) {{
-          if (curRms > BARGE_IN_RMS) {{
-            bargeInSpeechMs += MIC_CHUNK_MS;
-            if (bargeInSpeechMs >= BARGE_IN_DUCK_MS && bargeInSpeechMs < BARGE_IN_STOP_MS) {{
-              setPlaybackDucking(true);
-            }}
-            if (bargeInSpeechMs >= BARGE_IN_STOP_MS) {{
-              stopAiPlayback(false);
-              userSpeaking = true;
-              lastSpeechActiveTs = nowPerf;
-              speechEndTs = 0;
-              awaitingFirstAudioChunk = false;
-              if (isCameraOn) sendCameraFrame(false);
-            }}
-          }} else {{
-            bargeInSpeechMs = 0;
-            if (isDucked) setPlaybackDucking(false);
-          }}
-        }} else {{
-          bargeInSpeechMs = 0;
-          if (curRms >= IDLE_SPEECH_RMS) {{
-            const justStartedSpeaking = !userSpeaking;
-            userSpeaking = true;
-            lastSpeechActiveTs = nowPerf;
-            lastUserVoicePerfTs = nowPerf;
-            speechEndTs = 0;
-            awaitingFirstAudioChunk = false;
-            if (isCameraOn && (justStartedSpeaking || (nowPerf - lastCamFrameSentTs) >= CAM_SPEECH_INTERVAL_MS)) {{
-              sendCameraFrame(justStartedSpeaking);
-            }}
-          }} else if (userSpeaking) {{
-            if (speechEndTs === 0) {{
-              speechEndTs = nowPerf;
-              awaitingFirstAudioChunk = true;
-            }}
-            if ((nowPerf - lastSpeechActiveTs) >= 350) {{
-              userSpeaking = false;
-            }}
-          }} else if (standbyReady || pendingSoftReconnect) {{
-            maybeTriggerSoftReconnect();
-          }}
+        if (!isAiSpeaking) {{
           animateOrbLevel(Math.min(1, curRms * 5.0));
         }}
 
-        if (ws.bufferedAmount > WS_BACKPRESSURE_LIMIT_BYTES) {{
-          return;
-        }}
+        if (!LiveWsController.isReady()) return;
+        if (ws.bufferedAmount >= WS_BACKPRESSURE_LIMIT_BYTES) return;
 
         const b64 = arrayBufferToBase64(pcmBuf);
         try {{
@@ -3316,7 +2880,7 @@ def get_gemini_live_html() -> str:
         return true;
       }}
 
-      // 2. Setup Unclipped Pure-Hardware 16kHz Box-Average Mic Capture (Worklet + 600ms Watchdog Fallback to ScriptProcessor)
+      // Setup Unclipped Full-Duplex 16kHz Mic Capture (80ms = 1280 samples Worklet + 500ms Watchdog -> ScriptProcessor)
       async function initCaptureEngine(forceReattach) {{
         const ctx = getSharedAudioCtx();
         if (!ctx) return false;
@@ -3353,7 +2917,7 @@ def get_gemini_live_html() -> str:
             if (aTracks[0].muted) {{
               try {{ aTracks.forEach(function(t) {{ t.stop(); }}); }} catch (e) {{}}
               micStream = null;
-              showAlert('⚠️ មីក្រូហ្វូនត្រូវបានបិទដោយប្រព័ន្ធ! សូមបើកសិទ្ធិ Microphone ក្នុង Telegram App Settings > Permissions ឬប្ដូរទៅរបៀប 🎯 សំឡេងខ្មែរច្បាស់ (HD)។', true);
+              showAlert('⚠️ មីក្រូហ្វូនត្រូវបានបិទដោយប្រព័ន្ធ! សូមបើក Microphone Permission ក្នុង Telegram Settings ឬប្ដូរទៅ 🎯 សំឡេងខ្មែរច្បាស់ (HD)។', true);
               return false;
             }}
           }}
@@ -3361,8 +2925,8 @@ def get_gemini_live_html() -> str:
           lastNonZeroMicTs = performance.now();
         }} catch (err) {{
           setConnectionDot('disconnected');
-          setStatus('មិនទាន់អនុញ្ញាតមីក្រូហ្វូន', 'សូមបើកសិទ្ធិមីក្រូហ្វូនក្នុង Telegram App Settings ដើម្បីនិយាយ។');
-          showAlert('⚠️ មីក្រូហ្វូនមិនទាន់មានសិទ្ធិ៖ សូមចូល Telegram Settings > Permissions / Privacy > Microphone > Allow រួចចុច «🔄 ភ្ជាប់ឡើងវិញ»!', true);
+          setStatus('មិនទាន់អនុញ្ញាតមីក្រូហ្វូន', 'សូមបើកសិទ្ធិមីក្រូហ្វូនក្នុង Telegram Settings ដើម្បីនិយាយ។');
+          showAlert('⚠️ មីក្រូហ្វូនមិនទាន់មានសិទ្ធិ៖ សូមអនុញ្ញាត Microphone រួចចុច «🔄 ភ្ជាប់ឡើងវិញ»!', true);
           setReconnectVisible(true);
           return false;
         }}
@@ -3374,7 +2938,6 @@ def get_gemini_live_html() -> str:
         micSampleRateHz = actualRate;
         workletFramesSeen = 0;
 
-        // Global Anti-GC + Anti-Prune Audio Graph (-100dB 0.00001 sink gain; hardware DSP gain=1.0 only)
         micSource = ctx.createMediaStreamSource(micStream);
         lowpassFilter = ctx.createBiquadFilter();
         lowpassFilter.type = 'lowpass';
@@ -3391,7 +2954,7 @@ def get_gemini_live_html() -> str:
                 super();
                 this.inputRate = (options && options.processorOptions && options.processorOptions.actualSampleRate) || sampleRate || 48000;
                 this.targetRate = 16000;
-                this.inChunkLen = Math.max(1600, Math.round(this.inputRate * 0.1)); // 100ms exact input window
+                this.inChunkLen = Math.max(1024, Math.round(this.inputRate * 0.08)); // 80ms = 1280 samples @ 16kHz
                 this.inBuf = new Float32Array(this.inChunkLen);
                 this.inPos = 0;
               }}
@@ -3463,12 +3026,11 @@ def get_gemini_live_html() -> str:
             }};
             workletReady = true;
 
-            // 600ms Worklet Watchdog: if Android Telegram WebView drops Blob AudioWorklet frames, auto-fallback to ScriptProcessorNode!
+            // 500ms Worklet Watchdog -> fallback to ScriptProcessorNode(2048) if WebView stalls
             workletWatchdogTimer = setTimeout(function() {{
               workletWatchdogTimer = null;
               if (isEnded || !isCallActive || callEngineMode !== 'ws') return;
               if (workletFramesSeen === 0) {{
-                pushLiveDiag('AudioWorklet stalled (0 frames in 600ms) -> instant ScriptProcessorNode fallback');
                 if (micCaptureNode) {{
                   try {{ micCaptureNode.disconnect(); }} catch (e) {{}}
                   try {{ if (micCaptureNode.port) micCaptureNode.port.onmessage = null; }} catch (e) {{}}
@@ -3476,7 +3038,7 @@ def get_gemini_live_html() -> str:
                 }}
                 attachScriptProcessorFallback(ctx, actualRate);
               }}
-            }}, 600);
+            }}, WORKLET_WATCHDOG_MS);
           }} catch (wkErr) {{
             micCaptureNode = null;
             workletReady = false;
@@ -3509,91 +3071,17 @@ def get_gemini_live_html() -> str:
         if (failedKeyHash) {{
           fetchOpts.body = JSON.stringify({{
             failed_key: failedKeyHash,
-            reason: failReason || 'ws_quota_or_error'
+            reason: failReason || 'ws_error'
           }});
         }}
         const resp = await fetch('/api/live-token', fetchOpts);
         const data = await resp.json();
         if (!resp.ok || !data.ok) {{
           const err = new Error(data.error || 'មិនអាចបង្កើត Live Token បានទេ');
-          if (data && data.exhausted) {{
-            err.exhausted = true;
-          }}
+          if (data && data.exhausted) err.exhausted = true;
           throw err;
         }}
         return data;
-      }}
-
-      function clearReconnectTimer() {{
-        if (reconnectTimer) {{
-          clearTimeout(reconnectTimer);
-          reconnectTimer = null;
-        }}
-      }}
-
-      function buildLiveSetupMessage(fullModel, selectedVoice, activeSystemInstruction, useHandle) {{
-        const genCfg = {{
-          responseModalities: ['AUDIO'],
-          speechConfig: {{
-            voiceConfig: {{
-              prebuiltVoiceConfig: {{
-                voiceName: selectedVoice
-              }}
-            }}
-          }}
-        }};
-        if (setupSchemaFlags.temperature) {{
-          genCfg.temperature = 0.3;
-        }}
-        if (setupSchemaFlags.thinkingZero) {{
-          if (String(fullModel || '').indexOf('gemini-4-live') !== -1) {{
-            genCfg.thinkingConfig = {{ thinkingLevel: 'MINIMAL' }};
-          }} else {{
-            genCfg.thinkingConfig = {{ thinkingBudget: 0 }};
-          }}
-        }}
-        const setupObj = {{
-          model: fullModel,
-          generationConfig: genCfg,
-          systemInstruction: {{
-            parts: [{{ text: activeSystemInstruction }}]
-          }}
-        }};
-        if (setupSchemaFlags.vadConfig) {{
-          const aad = {{
-            disabled: false,
-            prefixPaddingMs: 300,
-            silenceDurationMs: 650
-          }};
-          if (setupSchemaFlags.vadSensitivity) {{
-            aad.startOfSpeechSensitivity = 'START_SENSITIVITY_MEDIUM';
-            aad.endOfSpeechSensitivity = 'END_SENSITIVITY_HIGH';
-          }}
-          setupObj.realtimeInputConfig = {{
-            automaticActivityDetection: aad,
-            activityHandling: 'START_OF_ACTIVITY_INTERRUPTS'
-          }};
-        }}
-        // Notice: Never enable tools:[{{googleSearch:{{}}}}] in Live WS setup (adds 3-5s latency per turn)
-        if (setupSchemaFlags.transcriptions) {{
-          setupObj.inputAudioTranscription = {{}};
-          setupObj.outputAudioTranscription = {{}};
-        }}
-        if (enableSessionResumption) {{
-          setupObj.sessionResumption = (useHandle && sessionResumptionHandle)
-            ? {{ handle: sessionResumptionHandle }}
-            : {{}};
-        }}
-        if (compressionMode === 'target') {{
-          setupObj.contextWindowCompression = {{
-            slidingWindow: {{ targetTokens: 6000 }}
-          }};
-        }} else if (compressionMode === 'bare') {{
-          setupObj.contextWindowCompression = {{
-            slidingWindow: {{}}
-          }};
-        }}
-        return JSON.stringify({{ setup: setupObj }});
       }}
 
       function updateSubtitleDisplay(role, txt) {{
@@ -3614,27 +3102,10 @@ def get_gemini_live_html() -> str:
         }}
       }}
 
-      function handleLiveServerMessage(msg, chosenModel, isSoft) {{
-        // Save session resumption handle from top-level or serverContent for seamless multi-hour continuity
-        if (msg.sessionResumptionUpdate && msg.sessionResumptionUpdate.newHandle) {{
-          sessionResumptionHandle = msg.sessionResumptionUpdate.newHandle;
-        }}
-        if (msg.serverContent && msg.serverContent.sessionResumptionUpdate && msg.serverContent.sessionResumptionUpdate.newHandle) {{
-          sessionResumptionHandle = msg.serverContent.sessionResumptionUpdate.newHandle;
-        }}
-
-        // Graceful GoAway handling: start silent Make-Before-Break standbyWs immediately (keep activeWs live!)
-        if (msg.goAway) {{
-          pendingSoftReconnect = true;
-          pushLiveDiag('Received server goAway -> starting Make-Before-Break standbyWs');
-          startStandbyHandover('server_goAway', false);
-          return;
-        }}
-
+      function handleLiveServerMessage(msg) {{
         const sc = msg.serverContent;
         if (!sc) return;
 
-        // Capture Input & Output Audio Transcriptions for Live Subtitles & 6-turn Rolling Memory
         const inTr = sc.inputTranscription || msg.inputTranscription;
         if (inTr && inTr.text) {{
           curTurnUserText = (curTurnUserText + ' ' + inTr.text).trim();
@@ -3643,7 +3114,6 @@ def get_gemini_live_html() -> str:
         const outTr = sc.outputTranscription || msg.outputTranscription;
         if (outTr && outTr.text) {{
           if (!usedOutputTranscriptionThisTurn) {{
-            // Discard any internal thought text that arrived prior to true outputTranscription
             usedOutputTranscriptionThisTurn = true;
             curTurnAiText = '';
           }}
@@ -3651,16 +3121,16 @@ def get_gemini_live_html() -> str:
           updateSubtitleDisplay('ai', curTurnAiText);
         }}
 
-        // Instant Server Barge-in -> Clear 24kHz Ring Buffer in <10ms
+        // Instant Barge-in / Interrupt: stop all active playback & reset nextPlayTime = 0
         if (sc.interrupted === true) {{
-          stopAiPlayback();
+          stopAiPlayback(false);
           return;
         }}
 
         if (sc.modelTurn && Array.isArray(sc.modelTurn.parts)) {{
           for (const part of sc.modelTurn.parts) {{
             if (part.thought === true) {{
-              continue; // Strictly skip internal chain-of-thought text chunks
+              continue;
             }}
             if (part.inlineData && part.inlineData.data) {{
               const mt = (part.inlineData.mimeType || '').toLowerCase();
@@ -3679,647 +3149,255 @@ def get_gemini_live_html() -> str:
 
         if (sc.turnComplete === true) {{
           usedOutputTranscriptionThisTurn = false;
-          const cleanU = cleanSubtitleTextJs(curTurnUserText);
-          const cleanA = cleanSubtitleTextJs(curTurnAiText);
-          if (cleanU || cleanA) {{
-            conversationTurns.push({{
-              user: cleanU.slice(-180),
-              ai: cleanA.slice(-220)
-            }});
-            while (conversationTurns.length > 6) {{
-              conversationTurns.shift();
-            }}
-            curTurnUserText = '';
-            curTurnAiText = '';
-          }}
-          serverTurnEnded = true;
+          speechEndTs = 0;
+          awaitingFirstAudioChunk = false;
+          curTurnUserText = '';
+          curTurnAiText = '';
           flushPlaybackCoalesceBuffer(true);
-          if (standbyReady) {{
-            if (!isAiSpeaking) {{
-              commitStandbySwap('turnComplete');
-            }} else {{
-              swapOnPlaybackEnd = true;
-            }}
-          }}
         }}
       }}
 
-      function attachActiveWsHandlers(currentWs, gen, chosenModel, isSoft) {{
-        currentWs.onmessage = async function(event) {{
-          if (ws !== currentWs || wsGeneration !== gen || isEnded) return;
-          try {{
-            let rawText = event.data;
-            if (rawText instanceof Blob) {{
-              rawText = await rawText.text();
-            }} else if (rawText instanceof ArrayBuffer) {{
-              rawText = new TextDecoder('utf-8').decode(rawText);
-            }}
-            const msg = JSON.parse(rawText);
-
-            if (msg.setupComplete) {{
-              clearHandshakeTimer();
-              clearAutoFallbackHdTimer();
-              isSetupComplete = true;
-              activeWsConnectedAtTs = performance.now();
-              isSoftReconnecting = false;
-              pendingSoftReconnect = false;
-              reconnectAttempts = 0;
-              wsTriedModelsThisCycle = 0;
-              consecutiveModelErrors = 0;
-              tokenRefreshedOnce = false;
-              setSoftReconnectBadge(false);
-              setConnectionDot('connected');
-              setReconnectVisible(false);
-              updateModelBadge(chosenModel);
-              startSessionDurationTimer();
-              scheduleProactiveSoftRefresh();
-              startHealthWatchdog();
-              acquireWakeLock();
-              if (!isMuted) {{
-                if (pendingPersonaNotice) {{
-                  const switchedName = pendingPersonaNotice;
-                  pendingPersonaNotice = '';
-                  setStatus('បានប្ដូរតួនាទីរួចរាល់', '🎭 ' + switchedName + ' — និយាយមកបានភ្លាមៗ!', 'state-listening');
-                }} else if (!isSoft) {{
-                  setStatus('កំពុងស្ដាប់...', 'ភ្ជាប់ជោគជ័យ! និយាយចប់ភ្លាម ឆ្លើយតបភ្លាម (< 1s)', 'state-listening');
-                }}
-              }}
-              if (isCameraOn) {{
-                sendCameraFrame(true);
-              }}
-              return;
-            }}
-
-            handleLiveServerMessage(msg, chosenModel, isSoft);
-          }} catch (e) {{
-            pushLiveDiag('WS parse warn: ' + (e && e.message ? e.message : e));
+      const LiveWsController = {{
+        isReady: function() {{
+          return !isEnded && isCallActive && callEngineMode === 'ws' && isSetupComplete && !isMuted && !!ws && ws.readyState === WebSocket.OPEN;
+        }},
+        clearConnectTimeout: function() {{
+          if (connectTimeoutTimer) {{
+            clearTimeout(connectTimeoutTimer);
+            connectTimeoutTimer = null;
           }}
-        }};
-
-        currentWs.onerror = function() {{
-          if (ws !== currentWs || wsGeneration !== gen || isEnded) return;
-          pushLiveDiag('WS error on ' + chosenModel);
-        }};
-
-        currentWs.onclose = function(ev) {{
-          if (ws !== currentWs || wsGeneration !== gen || isEnded) return;
-          clearHandshakeTimer();
-          const wasReady = isSetupComplete;
-          const durationMs = activeWsConnectedAtTs > 0 ? (performance.now() - activeWsConnectedAtTs) : 0;
+        }},
+        closeSocketOnly: function(code, reason) {{
+          LiveWsController.clearConnectTimeout();
           isSetupComplete = false;
-          activeWsConnectedAtTs = 0;
-          isSoftReconnecting = false;
-          ws = null;
-          setSoftReconnectBadge(false);
-          stopAiPlayback();
-          if (isCameraOn) {{
-            updateCameraBadgeUI(false);
+          if (ws) {{
+            try {{
+              ws.onopen = null;
+              ws.onmessage = null;
+              ws.onerror = null;
+              ws.onclose = null;
+              ws.close(code || 1000, reason || 'CloseWs');
+            }} catch (e) {{}}
+            ws = null;
           }}
-
-          const closeCode = (ev && typeof ev.code === 'number') ? ev.code : 1006;
-          const closeReason = String((ev && ev.reason) || '');
-
-          // If a ready standbyWs is already waiting in the background, swap to it INSTANTLY with zero downtime!
-          if (standbyReady && standbyWs && standbyWs.readyState === WebSocket.OPEN && closeCode !== 1000) {{
-            commitStandbySwap('active_closed_instant_failover');
-            return;
+        }},
+        stop: function() {{
+          wsGeneration++;
+          LiveWsController.closeSocketOnly(1000, 'LiveWsStop');
+          stopSessionDurationTimer(false);
+          stopAiPlayback(false);
+          turnOffCamera();
+          disconnectMicNodesOnly();
+          if (micStream) {{
+            try {{ micStream.getTracks().forEach(function(t) {{ t.stop(); }}); }} catch (e) {{}}
+            micStream = null;
           }}
-
-          if (closeCode === 1000) return;
-
-          scheduleSmartReconnect({{
-            code: closeCode,
-            reason: closeReason,
-            wasReady: wasReady,
-            durationMs: durationMs
-          }});
-        }};
-      }}
-
-      function maybeCommitStandbySwap(trigger) {{
-        if (!standbyReady || !standbyWs || standbyWs.readyState !== WebSocket.OPEN || isEnded) return;
-        if (trigger === 'max_wait_45s') {{
-          commitStandbySwap(trigger);
-          return;
-        }}
-        if (isAiSpeaking || userSpeaking) {{
-          if (trigger === 'turnComplete') {{
-            swapOnPlaybackEnd = true;
-          }}
-          return;
-        }}
-        const nowPerf = performance.now();
-        const quietMs = aiStoppedSpeakingAtTs > 0 ? (nowPerf - aiStoppedSpeakingAtTs) : HANDOVER_SILENCE_MS;
-        if (trigger === 'turnComplete' || quietMs >= HANDOVER_SILENCE_MS) {{
-          commitStandbySwap(trigger);
-        }}
-      }}
-
-      function commitStandbySwap(trigger) {{
-        if (!standbyWs || standbyWs.readyState !== WebSocket.OPEN || isEnded) {{
-          abortStandbyWs();
-          return;
-        }}
-        const oldWs = ws;
-        const newWs = standbyWs;
-        const newTok = standbyTokenInfo || tokenInfo;
-        const newModel = standbyModelName || activeModelName;
-
-        // Clear standby state BEFORE promoting so no stale callback can fire
-        clearStandbyTimers();
-        standbyWs = null;
-        standbyReady = false;
-        standbyTokenInfo = null;
-        standbyModelName = '';
-        swapOnPlaybackEnd = false;
-        pendingSoftReconnect = false;
-        isSoftReconnecting = false;
-        setSoftReconnectBadge(false);
-
-        // Detach ALL handlers from oldWs FIRST so oldWs.close() can NEVER trigger a Reconnect Loop!
-        if (oldWs) {{
-          try {{
-            oldWs.onopen = null;
-            oldWs.onmessage = null;
-            oldWs.onerror = null;
-            oldWs.onclose = null;
-          }} catch (e) {{}}
-        }}
-
-        // Atomic generation bump & promotion (micStream, camStream & AudioContexts stay 100% untouched!)
-        wsGeneration++;
-        const promotedGen = wsGeneration;
-        ws = newWs;
-        tokenInfo = newTok;
-        isSetupComplete = true;
-        activeWsConnectedAtTs = performance.now();
-        reconnectAttempts = 0;
-        consecutiveModelErrors = 0;
-        updateModelBadge(newModel);
-        setConnectionDot('connected');
-        setReconnectVisible(false);
-        attachActiveWsHandlers(newWs, promotedGen, newModel, true);
-
-        // Close oldWs silently in background after swap is complete
-        if (oldWs) {{
-          try {{
-            oldWs.close(1000, 'MakeBeforeBreakSwap');
-          }} catch (e) {{}}
-        }}
-
-        pushLiveDiag('Make-Before-Break swap complete (' + trigger + ')');
-        scheduleProactiveSoftRefresh();
-      }}
-
-      async function startStandbyHandover(reason, forceFreshHandle) {{
-        if (isEnded || allKeysExhausted || standbyWs) return;
-        const myStandbyGen = ++standbyWsGen;
-        standbyReady = false;
-        swapOnPlaybackEnd = false;
-        clearStandbyTimers();
-        pushLiveDiag('Opening standbyWs (' + reason + ', freshHandle=' + (!!forceFreshHandle) + ')');
-
-        let nextTok = tokenInfo;
-        try {{
-          nextTok = await fetchLiveToken(true, '', '');
-        }} catch (err) {{
-          if (err && err.exhausted) {{
-            // Keep activeWs alive as long as possible; do not abort current speech
-            pushLiveDiag('Standby token exhausted; keeping activeWs');
-            return;
-          }}
-          nextTok = tokenInfo;
-        }}
-        if (isEnded || myStandbyGen !== standbyWsGen || !nextTok || !nextTok.wsUrl) return;
-
-        const models = (nextTok.fallbackModels && nextTok.fallbackModels.length)
-          ? nextTok.fallbackModels
-          : DEFAULT_MODEL_CHAIN;
-        const chosenModel = models[Math.min(modelIdx, models.length - 1)];
-        const fullModel = chosenModel.startsWith('models/') ? chosenModel : ('models/' + chosenModel);
-        const selectedVoice = voiceSelect.value || 'Aoede';
-        const selectedPersona = (personaSelect && personaSelect.value) ? personaSelect.value : 'auto';
-        const activeSystemInstruction = buildSystemInstruction(selectedPersona, selectedVoice, !!forceFreshHandle);
-
-        let bgWs = null;
-        try {{
-          bgWs = new WebSocket(nextTok.wsUrl);
-        }} catch (err) {{
-          pushLiveDiag('Standby WS create fail: ' + (err && err.message ? err.message : err));
-          return;
-        }}
-
-        standbyWs = bgWs;
-        standbyTokenInfo = nextTok;
-        standbyModelName = chosenModel;
-
-        // 5-second handshake timeout on standbyWs
-        standbyHandshakeTimer = setTimeout(function() {{
-          if (standbyWs !== bgWs || standbyWsGen !== myStandbyGen || standbyReady || isEnded) return;
-          pushLiveDiag('Standby WS 5s handshake timeout');
-          abortStandbyWs();
-          if (!forceFreshHandle) {{
-            // Retry standby once with fresh session (no poisoned resumptionHandle)
-            startStandbyHandover('standby_timeout_fresh', true);
-          }}
-        }}, HANDSHAKE_TIMEOUT_MS);
-
-        bgWs.onopen = function() {{
-          if (standbyWs !== bgWs || standbyWsGen !== myStandbyGen || isEnded) return;
-          try {{
-            bgWs.send(buildLiveSetupMessage(fullModel, selectedVoice, activeSystemInstruction, !forceFreshHandle));
-          }} catch (e) {{
-            abortStandbyWs();
-          }}
-        }};
-
-        bgWs.onmessage = async function(event) {{
-          if (standbyWs !== bgWs || standbyWsGen !== myStandbyGen || isEnded) return;
-          try {{
-            let rawText = event.data;
-            if (rawText instanceof Blob) {{
-              rawText = await rawText.text();
-            }} else if (rawText instanceof ArrayBuffer) {{
-              rawText = new TextDecoder('utf-8').decode(rawText);
-            }}
-            const msg = JSON.parse(rawText);
-            if (msg.setupComplete) {{
-              if (standbyHandshakeTimer) {{
-                clearTimeout(standbyHandshakeTimer);
-                standbyHandshakeTimer = null;
-              }}
-              standbyReady = true;
-              pushLiveDiag('standbyWs setupComplete -> awaiting quiet/turnComplete (max 45s)');
-              standbyForceSwapTimer = setTimeout(function() {{
-                if (standbyReady && standbyWs === bgWs && !isEnded) {{
-                  commitStandbySwap('max_wait_45s');
+        }},
+        failAndStop: function(errLabel) {{
+          LiveWsController.closeSocketOnly(1000, 'StoppedOnError');
+          stopSessionDurationTimer(false);
+          setConnectionDot('disconnected');
+          setReconnectVisible(true);
+          setStatus(
+            'តភ្ជាប់ Live មិនបាន (' + errLabel + ')',
+            'ចុច «🔄 ភ្ជាប់ឡើងវិញ» ឬប្ដូរទៅ «🎯 សំឡេងខ្មែរច្បាស់ (HD)»',
+            'state-muted'
+          );
+          showAlert('⚠️ ' + errLabel + ' — មិនអាចតភ្ជាប់ Live WebSocket បានទេ។ សូមសាក «🎯 សំឡេងខ្មែរច្បាស់ (HD)» ឬចុចភ្ជាប់ឡើងវិញ។', true);
+        }},
+        buildSetupPayload: function(fullModel, selectedVoice, instructionText) {{
+          const genCfg = {{
+            responseModalities: ['AUDIO'],
+            speechConfig: {{
+              voiceConfig: {{
+                prebuiltVoiceConfig: {{
+                  voiceName: selectedVoice
                 }}
-              }}, HANDOVER_MAX_WAIT_MS);
-              maybeCommitStandbySwap('ready');
-              return;
+              }}
             }}
-            if (msg.sessionResumptionUpdate && msg.sessionResumptionUpdate.newHandle) {{
-              sessionResumptionHandle = msg.sessionResumptionUpdate.newHandle;
-            }}
-          }} catch (e) {{}}
-        }};
-
-        bgWs.onerror = function() {{
-          if (standbyWs !== bgWs || standbyWsGen !== myStandbyGen) return;
-          pushLiveDiag('Standby WS error');
-        }};
-
-        bgWs.onclose = function(ev) {{
-          if (standbyWs !== bgWs || standbyWsGen !== myStandbyGen) return;
-          const wasStandbyReady = standbyReady;
-          abortStandbyWs();
-          if (!wasStandbyReady && !forceFreshHandle && !isEnded) {{
-            // Retry once cleanly without resumptionHandle in background
-            startStandbyHandover('standby_close_fresh', true);
+          }};
+          if (allowThinkingConfig) {{
+            genCfg.thinkingConfig = {{ thinkingBudget: 0 }};
           }}
-        }};
-      }}
+          const setupObj = {{
+            model: fullModel,
+            generationConfig: genCfg,
+            systemInstruction: {{
+              parts: [{{ text: instructionText }}]
+            }},
+            inputAudioTranscription: {{}},
+            outputAudioTranscription: {{}}
+          }};
+          return JSON.stringify({{ setup: setupObj }});
+        }},
+        connectAttempt: async function(attemptIdx, failedKeyHash, failReason, retried1007) {{
+          if (isEnded || !isCallActive || callEngineMode !== 'ws') return;
+          LiveWsController.closeSocketOnly(1000, 'NewConnectAttempt');
+          wsGeneration++;
+          const myGen = wsGeneration;
 
-      function scheduleSmartReconnect(info) {{
-        if (isEnded || allKeysExhausted) return;
-        clearReconnectTimer();
-        clearHandshakeTimer();
-
-        const code = (info && typeof info.code === 'number') ? info.code : 1006;
-        const reason = String((info && info.reason) || '');
-        const wasReady = !!(info && info.wasReady);
-        const durationMs = (info && typeof info.durationMs === 'number') ? info.durationMs : 0;
-        const modelsList = (tokenInfo && tokenInfo.fallbackModels && tokenInfo.fallbackModels.length)
-          ? tokenInfo.fallbackModels
-          : DEFAULT_MODEL_CHAIN;
-
-        // Short-lived drop (<3s) with 1007/1008/1011 -> poisoned setup or expired resumptionHandle -> wipe handle immediately!
-        const isSetupOrHandleError = (code === 1007 || code === 1008 || code === 1011);
-        if ((!wasReady || durationMs < SHORT_LIVED_SESSION_MS) && isSetupOrHandleError) {{
-          sessionResumptionHandle = null;
-          pushLiveDiag('Short-lived ' + code + ' (' + Math.round(durationMs) + 'ms) -> cleared resumptionHandle');
-        }}
-
-        // 1) Close 1007 (Invalid Argument — unsupported field): strip optional fields on SAME API key & SAME model
-        const isInvalidArg = (code === 1007 || /invalid.?argument|unsupported.*tool|unknown name/i.test(reason));
-        if (!wasReady && isInvalidArg) {{
-          if (setupSchemaFlags.thinkingZero) {{
-            setupSchemaFlags.thinkingZero = false;
-            pushLiveDiag('1007 -> retry same key without thinkingConfig');
-            reconnectTimer = setTimeout(function() {{ connectLiveSession({{ soft: true }}); }}, 180);
-            return;
-          }}
-          if (setupSchemaFlags.googleSearch) {{
-            setupSchemaFlags.googleSearch = false;
-            pushLiveDiag('1007 -> retry same key without tools.googleSearch');
-            reconnectTimer = setTimeout(function() {{ connectLiveSession({{ soft: true }}); }}, 180);
-            return;
-          }}
-          if (setupSchemaFlags.vadSensitivity) {{
-            setupSchemaFlags.vadSensitivity = false;
-            pushLiveDiag('1007 -> retry same key without VAD sensitivity enum');
-            reconnectTimer = setTimeout(function() {{ connectLiveSession({{ soft: true }}); }}, 180);
-            return;
-          }}
-          if (setupSchemaFlags.vadConfig) {{
-            setupSchemaFlags.vadConfig = false;
-            pushLiveDiag('1007 -> retry same key without realtimeInputConfig');
-            reconnectTimer = setTimeout(function() {{ connectLiveSession({{ soft: true }}); }}, 180);
-            return;
-          }}
-          if (setupSchemaFlags.transcriptions) {{
-            setupSchemaFlags.transcriptions = false;
-            pushLiveDiag('1007 -> retry same key without audioTranscription');
-            reconnectTimer = setTimeout(function() {{ connectLiveSession({{ soft: true }}); }}, 180);
-            return;
-          }}
-          if (setupSchemaFlags.temperature) {{
-            setupSchemaFlags.temperature = false;
-            pushLiveDiag('1007 -> retry same key without generationConfig.temperature');
-            reconnectTimer = setTimeout(function() {{ connectLiveSession({{ soft: true }}); }}, 180);
-            return;
-          }}
-          if (compressionMode === 'target') {{
-            compressionMode = 'bare';
-            pushLiveDiag('1007 -> retry compression bare slidingWindow');
-            reconnectTimer = setTimeout(function() {{ connectLiveSession({{ soft: true }}); }}, 180);
-            return;
-          }}
-          if (compressionMode === 'bare') {{
-            compressionMode = 'off';
-            pushLiveDiag('1007 -> retry without contextWindowCompression');
-            reconnectTimer = setTimeout(function() {{ connectLiveSession({{ soft: true }}); }}, 180);
-            return;
-          }}
-          if (enableSessionResumption) {{
-            enableSessionResumption = false;
-            sessionResumptionHandle = null;
-            pushLiveDiag('1007 -> retry without sessionResumption');
-            reconnectTimer = setTimeout(function() {{ connectLiveSession({{ soft: true }}); }}, 180);
-            return;
-          }}
-        }}
-
-        // 2) Classify Close Code: ONLY true Quota / 429 / Auth errors rotate API keys!
-        const isQuotaOrAuthErr = (
-          /429|resource_exhausted|quota|rate.?limit|exceeded|api.?key|permission|403|401/i.test(reason)
-        );
-        const isModelNotFoundErr = (
-          !isQuotaOrAuthErr && (
-            code === 1008 ||
-            isInvalidArg ||
-            /not.?found|not supported for bidi|unsupported|404/i.test(reason)
-          )
-        );
-
-        // 1008 / Model Not Found -> switch immediately to next Live model on SAME API key (NEVER burn key!)
-        if (isModelNotFoundErr && modelsList.length > 1) {{
-          wsTriedModelsThisCycle++;
-          if (wsTriedModelsThisCycle >= modelsList.length) {{
-            triggerWsAutoFallbackToHd('ម៉ូដែល Live WebSocket ទាំងអស់មិនគាំទ្របណ្ដោះអាសន្ន');
-            return;
-          }}
-          modelIdx = (modelIdx + 1) % modelsList.length;
-          consecutiveModelErrors = 0;
-          compressionMode = 'target';
-          enableSessionResumption = true;
-          setupSchemaFlags = {{ thinkingZero: true, temperature: true, transcriptions: true, vadConfig: true, vadSensitivity: true, googleSearch: false }};
-          sessionResumptionHandle = null;
-          updateModelBadge(modelsList[modelIdx]);
-          pushLiveDiag('1008/ModelErr -> switched immediately to ' + modelsList[modelIdx] + ' (same key)');
-          setConnectionDot('connecting');
-          setSoftReconnectBadge(true);
-          reconnectTimer = setTimeout(function() {{
-            reconnectTimer = null;
-            connectLiveSession({{ refreshToken: false, failedKeyHash: '', soft: true }});
-          }}, 220);
-          return;
-        }}
-
-        if (isQuotaOrAuthErr) {{
-          consecutiveModelErrors++;
-        }}
-
-        if (reconnectAttempts >= 8) {{
-          triggerWsAutoFallbackToHd('មិនអាចភ្ជាប់ ⚡ Live ផ្ទាល់បានទេ');
-          return;
-        }}
-
-        reconnectAttempts++;
-        const delayMs = RECONNECT_BACKOFF_MS[Math.min(reconnectAttempts - 1, RECONNECT_BACKOFF_MS.length - 1)];
-
-        // Only pass `failedKeyHash` to mark key cooldown on genuine Quota / 429 / Auth failures!
-        let shouldRefreshToken = false;
-        let failedKeyToReport = '';
-        if (isQuotaOrAuthErr) {{
-          sessionResumptionHandle = null;
-          shouldRefreshToken = true;
-          if (tokenInfo && tokenInfo.keyHash) {{
-            failedKeyToReport = tokenInfo.keyHash;
-          }}
-        }} else if (reconnectAttempts >= 2) {{
-          // On transient network drop (1006 / 4008), fetch a fresh healthy session token WITHOUT blacklisting key
-          sessionResumptionHandle = null;
-          shouldRefreshToken = true;
-        }}
-        if (reconnectAttempts >= 3 && consecutiveModelErrors >= 2 && modelsList.length > 1) {{
-          wsTriedModelsThisCycle++;
-          if (wsTriedModelsThisCycle >= modelsList.length) {{
-            triggerWsAutoFallbackToHd('អស់កូតា Live WebSocket បណ្ដោះអាសន្ន');
-            return;
-          }}
-          modelIdx = (modelIdx + 1) % modelsList.length;
-          consecutiveModelErrors = 0;
-          compressionMode = 'target';
-          enableSessionResumption = true;
-          setupSchemaFlags = {{ thinkingZero: true, temperature: true, transcriptions: true, vadConfig: true, vadSensitivity: true, googleSearch: false }};
-          sessionResumptionHandle = null;
-          updateModelBadge(modelsList[modelIdx]);
-          pushLiveDiag('Escalation -> switched Live model to ' + modelsList[modelIdx]);
-        }}
-
-        setConnectionDot('connecting');
-        setReconnectVisible(true);
-        setSoftReconnectBadge(true);
-        setStatus(
-          'កំពុងភ្ជាប់ឡើងវិញ...',
-          'ខ្សែភ្ជាប់ដាច់បណ្ដោះអាសន្ន កំពុងភ្ជាប់ស្វ័យប្រវត្តិ (' + reconnectAttempts + '/8)...'
-        );
-
-        reconnectTimer = setTimeout(function() {{
-          reconnectTimer = null;
-          connectLiveSession({{
-            refreshToken: shouldRefreshToken,
-            failedKeyHash: failedKeyToReport,
-            failReason: reason || ('WS_' + code + '_attempt_' + reconnectAttempts),
-            soft: true
-          }});
-        }}, delayMs);
-      }}
-
-      async function connectLiveSession(options) {{
-        const opts = options || {{}};
-        const isSoft = !!opts.soft;
-        if (isEnded || !isCallActive || callEngineMode !== 'ws' || allKeysExhausted) return;
-        clearReconnectTimer();
-        clearHandshakeTimer();
-        clearSoftRefreshTimer();
-        abortStandbyWs();
-
-        wsGeneration++;
-        const myGen = wsGeneration;
-
-        if (!isSoft) {{
+          stopSessionDurationTimer(true);
           setReconnectVisible(false);
           setConnectionDot('connecting');
-          setStatus('កំពុងភ្ជាប់...', 'កំពុងភ្ជាប់ទៅកាន់ប្រព័ន្ធ Google Gemini Live...');
-        }} else {{
-          setSoftReconnectBadge(true);
-        }}
+          setStatus(
+            'កំពុងភ្ជាប់...',
+            attemptIdx > 0
+              ? ('កំពុងសាក API Key ទី ' + (attemptIdx + 1) + '/' + MAX_CONNECT_KEYS + ' (< 4s)...')
+              : 'កំពុងភ្ជាប់ផ្ទាល់ទៅ Gemini Live (< 1.5s)...'
+          );
 
-        let micOk = false;
-        try {{
-          const needNewToken = !!opts.refreshToken || !!opts.failedKeyHash || !tokenInfo;
-          const results = await Promise.all([
-            initCaptureEngine(),
-            initPlaybackEngine(),
-            needNewToken ? fetchLiveToken(true, opts.failedKeyHash || '', opts.failReason || '') : Promise.resolve(tokenInfo)
-          ]);
-          micOk = results[0] && results[1];
-          tokenInfo = results[2];
-        }} catch (err) {{
-          if (myGen !== wsGeneration || isEnded) return;
-          isSoftReconnecting = false;
-          setSoftReconnectBadge(false);
-          if (err && err.exhausted) {{
-            allKeysExhausted = true;
-            triggerWsAutoFallbackToHd(err.message);
+          let micOk = false;
+          try {{
+            const reuseSameKey = !!retried1007 && !!tokenInfo;
+            const forceNewTok = (attemptIdx > 0 || !!failedKeyHash);
+            const results = await Promise.all([
+              initCaptureEngine(false),
+              initPlaybackEngine(),
+              reuseSameKey
+                ? Promise.resolve(tokenInfo)
+                : fetchLiveToken(forceNewTok, failedKeyHash || '', failReason || '')
+            ]);
+            micOk = results[0] && results[1];
+            tokenInfo = results[2];
+          }} catch (err) {{
+            if (myGen !== wsGeneration || isEnded || callEngineMode !== 'ws') return;
+            LiveWsController.failAndStop((err && err.exhausted) ? 'WS 429 (Quota Exhausted)' : ((err && err.message) ? err.message : 'Token Error'));
             return;
           }}
-          if (reconnectAttempts > 0 && reconnectAttempts < 8) {{
-            scheduleSmartReconnect({{
-              code: 4001,
-              reason: (err && err.message) ? err.message : 'token_fetch_error',
-              wasReady: false,
-              durationMs: 0
-            }});
+          if (myGen !== wsGeneration || isEnded || callEngineMode !== 'ws' || !micOk || !tokenInfo || !tokenInfo.wsUrl) return;
+
+          const chosenModel = (tokenInfo.model || PRIMARY_LIVE_MODEL).replace(/^models\\//, '');
+          const fullModel = 'models/' + chosenModel;
+          const selectedVoice = (voiceSelect && voiceSelect.value) ? voiceSelect.value : 'Aoede';
+          const selectedPersona = (personaSelect && personaSelect.value) ? personaSelect.value : 'auto';
+          const instructionText = buildSystemInstruction(selectedPersona, selectedVoice);
+          const curKeyHash = tokenInfo.keyHash || '';
+          updateModelBadge(chosenModel);
+
+          let socket = null;
+          try {{
+            socket = new WebSocket(tokenInfo.wsUrl);
+          }} catch (err) {{
+            LiveWsController.failAndStop('WS Init Error');
             return;
           }}
-          setConnectionDot('disconnected');
-          setStatus('ភ្ជាប់មិនបានជោគជ័យ', err.message);
-          showAlert('❌ ' + err.message);
-          setReconnectVisible(true);
-          return;
+          ws = socket;
+
+          // Hard 4-second connect timeout -> rotate to next API key (max 3 keys)
+          connectTimeoutTimer = setTimeout(function() {{
+            if (ws !== socket || wsGeneration !== myGen || isSetupComplete || isEnded || callEngineMode !== 'ws') return;
+            LiveWsController.closeSocketOnly(4000, 'Timeout4s');
+            if ((attemptIdx + 1) < MAX_CONNECT_KEYS) {{
+              LiveWsController.connectAttempt(attemptIdx + 1, curKeyHash, 'handshake_timeout_4s', false);
+            }} else {{
+              LiveWsController.failAndStop('Timeout 4s (WS)');
+            }}
+          }}, CONNECT_TIMEOUT_MS);
+
+          socket.onopen = function() {{
+            if (ws !== socket || wsGeneration !== myGen || isEnded || callEngineMode !== 'ws') return;
+            hideAlert();
+            try {{
+              socket.send(LiveWsController.buildSetupPayload(fullModel, selectedVoice, instructionText));
+            }} catch (e) {{
+              LiveWsController.closeSocketOnly(1006, 'SetupSendFailed');
+              if ((attemptIdx + 1) < MAX_CONNECT_KEYS) {{
+                LiveWsController.connectAttempt(attemptIdx + 1, curKeyHash, 'setup_send_failed', false);
+              }} else {{
+                LiveWsController.failAndStop('WS 1006 Setup Failed');
+              }}
+            }}
+          }};
+
+          socket.onmessage = async function(event) {{
+            if (ws !== socket || wsGeneration !== myGen || isEnded || callEngineMode !== 'ws') return;
+            try {{
+              let rawText = event.data;
+              if (rawText instanceof Blob) {{
+                rawText = await rawText.text();
+              }} else if (rawText instanceof ArrayBuffer) {{
+                rawText = new TextDecoder('utf-8').decode(rawText);
+              }}
+              const msg = JSON.parse(rawText);
+
+              if (msg.setupComplete) {{
+                LiveWsController.clearConnectTimeout();
+                isSetupComplete = true;
+                setConnectionDot('connected');
+                setReconnectVisible(false);
+                updateModelBadge(chosenModel);
+                startSessionDurationTimer();
+                acquireWakeLock();
+                if (!isMuted) {{
+                  if (pendingPersonaNotice) {{
+                    const switchedName = pendingPersonaNotice;
+                    pendingPersonaNotice = '';
+                    setStatus('បានប្ដូរតួនាទីរួចរាល់', '🎭 ' + switchedName + ' — និយាយមកបានភ្លាមៗ!', 'state-listening');
+                  }} else {{
+                    setStatus('កំពុងស្ដាប់...', '🎙️ ភ្ជាប់ជោគជ័យ! និយាយជាភាសាខ្មែរបានភ្លាមៗ', 'state-listening');
+                  }}
+                }}
+                if (isCameraOn) {{
+                  sendCameraFrame(true);
+                }}
+                return;
+              }}
+
+              handleLiveServerMessage(msg);
+            }} catch (e) {{}}
+          }};
+
+          socket.onerror = function() {{}};
+
+          socket.onclose = function(ev) {{
+            if (ws !== socket || wsGeneration !== myGen || isEnded || callEngineMode !== 'ws') return;
+            LiveWsController.clearConnectTimeout();
+            const wasReady = isSetupComplete;
+            isSetupComplete = false;
+            ws = null;
+            stopAiPlayback(false);
+            if (isCameraOn) updateCameraBadgeUI(false);
+
+            const closeCode = (ev && typeof ev.code === 'number') ? ev.code : 1006;
+            const closeReason = String((ev && ev.reason) || '');
+            if (closeCode === 1000) return;
+
+            // Single 1007 fallback: strip thinkingConfig once on the SAME key and remember for session
+            if (!wasReady && closeCode === 1007 && allowThinkingConfig && !retried1007) {{
+              allowThinkingConfig = false;
+              LiveWsController.connectAttempt(attemptIdx, '', '1007_strip_thinking', true);
+              return;
+            }}
+
+            if (!wasReady) {{
+              if ((attemptIdx + 1) < MAX_CONNECT_KEYS) {{
+                const errHint = closeReason || ('WS_' + closeCode);
+                LiveWsController.connectAttempt(attemptIdx + 1, curKeyHash, errHint, false);
+              }} else {{
+                LiveWsController.failAndStop('WS ' + closeCode + (closeReason ? (' (' + closeReason.slice(0, 48) + ')') : ''));
+              }}
+              return;
+            }}
+
+            // Mid-session unexpected close -> try fresh connect cleanly
+            stopSessionDurationTimer(false);
+            LiveWsController.connectAttempt(0, curKeyHash, 'WS_' + closeCode + '_' + closeReason, false);
+          }};
+        }},
+        start: function() {{
+          LiveWsController.connectAttempt(0, '', '', false);
         }}
-        if (myGen !== wsGeneration || isEnded || !micOk || !tokenInfo) return;
-
-        const models = (tokenInfo.fallbackModels && tokenInfo.fallbackModels.length)
-          ? tokenInfo.fallbackModels
-          : DEFAULT_MODEL_CHAIN;
-        const chosenModel = models[Math.min(modelIdx, models.length - 1)];
-        const fullModel = chosenModel.startsWith('models/') ? chosenModel : ('models/' + chosenModel);
-        const selectedVoice = voiceSelect.value || 'Aoede';
-        const selectedPersona = (personaSelect && personaSelect.value) ? personaSelect.value : 'auto';
-        const activeSystemInstruction = buildSystemInstruction(selectedPersona, selectedVoice, !sessionResumptionHandle);
-        updateModelBadge(chosenModel);
-
-        if (ws) {{
-          try {{
-            ws.onopen = null;
-            ws.onclose = null;
-            ws.onerror = null;
-            ws.onmessage = null;
-            ws.close(1000, isSoft ? 'SoftRollingReconnect' : 'Reconnecting');
-          }} catch (e) {{}}
-          ws = null;
-        }}
-
-        try {{
-          ws = new WebSocket(tokenInfo.wsUrl);
-        }} catch (err) {{
-          isSoftReconnecting = false;
-          setSoftReconnectBadge(false);
-          setConnectionDot('disconnected');
-          setStatus('កំហុស WebSocket', err.message);
-          setReconnectVisible(true);
-          return;
-        }}
-
-        const currentWs = ws;
-        isSetupComplete = false;
-        activeWsConnectedAtTs = 0;
-
-        // Mandatory 5,000 ms Handshake Timeout so (1/8)... can NEVER freeze indefinitely
-        handshakeTimer = setTimeout(function() {{
-          if (ws !== currentWs || wsGeneration !== myGen || isSetupComplete || isEnded) return;
-          pushLiveDiag('WS 5000ms handshake timeout on ' + chosenModel + ' -> closing & escalating');
-          try {{
-            currentWs.onopen = null;
-            currentWs.onmessage = null;
-            currentWs.onerror = null;
-            currentWs.onclose = null;
-            currentWs.close(4008, 'HandshakeTimeout5s');
-          }} catch (e) {{}}
-          ws = null;
-          scheduleSmartReconnect({{
-            code: 4008,
-            reason: 'handshake_timeout_5s',
-            wasReady: false,
-            durationMs: 0
-          }});
-        }}, HANDSHAKE_TIMEOUT_MS);
-
-        currentWs.onopen = function() {{
-          if (ws !== currentWs || wsGeneration !== myGen || isEnded) return;
-          hideAlert();
-          try {{
-            currentWs.send(buildLiveSetupMessage(fullModel, selectedVoice, activeSystemInstruction, true));
-          }} catch (e) {{
-            clearHandshakeTimer();
-            scheduleSmartReconnect({{
-              code: 1006,
-              reason: 'setup_send_failed',
-              wasReady: false,
-              durationMs: 0
-            }});
-          }}
-        }};
-
-        attachActiveWsHandlers(currentWs, myGen, chosenModel, isSoft);
-      }}
+      }};
 
       function manualReconnect() {{
         unlockMobileAudioGestureSync();
-        clearAutoFallbackHdTimer();
-        clearReconnectTimer();
-        clearHandshakeTimer();
-        clearSoftRefreshTimer();
-        abortStandbyWs();
         isCallActive = true;
         isEnded = false;
         callEngineMode = 'ws';
         syncBottomControlsVisibility();
-        allKeysExhausted = false;
-        pendingSoftReconnect = false;
-        isSoftReconnecting = false;
-        swapOnPlaybackEnd = false;
-        modelIdx = 0;
-        wsTriedModelsThisCycle = 0;
-        consecutiveModelErrors = 0;
-        compressionMode = 'target';
-        enableSessionResumption = true;
-        sessionResumptionHandle = null;
-        reconnectAttempts = 0;
-        tokenRefreshedOnce = false;
-        setSoftReconnectBadge(false);
         stopAiPlayback(false);
         const prevKeyHash = (tokenInfo && tokenInfo.keyHash) ? tokenInfo.keyHash : '';
-        connectLiveSession({{
-          refreshToken: true,
-          failedKeyHash: prevKeyHash,
-          failReason: 'manual_reconnect_fresh_key',
-          soft: false
-        }});
+        LiveWsController.connectAttempt(0, prevKeyHash, 'manual_reconnect', false);
       }}
 
       btnReconnectPill.addEventListener('click', manualReconnect);
@@ -4661,11 +3739,10 @@ def get_gemini_live_html() -> str:
 
       voiceSelect.addEventListener('change', function() {{
         resumeAudioContexts();
-        stopAiPlayback();
+        stopAiPlayback(false);
         stopHdPlayback();
-        sessionResumptionHandle = null; // Fresh voice config requires new session setup
         if (callEngineMode === 'ws' && isCallActive && !isEnded) {{
-          connectLiveSession();
+          LiveWsController.connectAttempt(0, '', 'voice_switch', false);
         }}
       }});
 
@@ -4682,9 +3759,8 @@ def get_gemini_live_html() -> str:
             if (callEngineMode === 'ws') {{
               pendingPersonaNotice = label;
               stopAiPlayback(false);
-              sessionResumptionHandle = null;
-              setStatus('កំពុងប្ដូរតួនាទី...', '🎭 កំពុងប្ដូរទៅ ' + label + ' (រក្សាកាមេរ៉ា និងមីក្រូហ្វូន)...');
-              connectLiveSession();
+              setStatus('កំពុងប្ដូរតួនាទី...', '🎭 កំពុងប្ដូរទៅ ' + label + '...');
+              LiveWsController.connectAttempt(0, '', 'persona_switch', false);
             }} else {{
               setStatus('ស្ដាប់ខ្មែរច្បាស់ 100%', '🎭 តួនាទី៖ ' + label + ' — ចុច «🎙️ ចុចនិយាយ» ដើម្បីសួរ');
             }}
@@ -5063,7 +4139,7 @@ def get_gemini_live_html() -> str:
                   }}
                 }}, 250);
               }} else {{
-                setStatus('សំឡេងខ្មែរច្បាស់ 100% (v8.0 CleanAudio)', 'ចុចប៊ូតុង «🎙️ ចុចនិយាយ» ដើម្បីសួរសំណួរបន្ទាប់', 'state-listening');
+                setStatus('សំឡេងខ្មែរច្បាស់ 100% (v9.0 Clean-Core)', 'ចុចប៊ូតុង «🎙️ ចុចនិយាយ» ដើម្បីសួរសំណួរបន្ទាប់', 'state-listening');
               }}
             }}
           }};
@@ -5338,34 +4414,6 @@ def get_gemini_live_html() -> str:
         }}
       }}
 
-      function closeWsQuietly() {{
-        clearReconnectTimer();
-        clearHandshakeTimer();
-        clearSoftRefreshTimer();
-        abortStandbyWs();
-        stopHealthWatchdog();
-        stopSessionDurationTimer(false);
-        stopSpeakerWatchdog();
-        stopAiPlayback(false);
-        turnOffCamera();
-        isSetupComplete = false;
-        disconnectMicNodesOnly();
-        if (micStream) {{
-          try {{ micStream.getTracks().forEach(function(t) {{ t.stop(); }}); }} catch (e) {{}}
-          micStream = null;
-        }}
-        if (ws) {{
-          try {{
-            ws.onopen = null;
-            ws.onmessage = null;
-            ws.onerror = null;
-            ws.onclose = null;
-            ws.close(1000, 'SwitchedMode');
-          }} catch (e) {{}}
-          ws = null;
-        }}
-      }}
-
       function syncAutoListenUI() {{
         const isOn = !!(chkAutoListen && chkAutoListen.checked);
         if (btnHdAutoListenPill) {{
@@ -5374,16 +4422,8 @@ def get_gemini_live_html() -> str:
         }}
       }}
 
-      function switchEngineMode(nextMode, forceInit) {{
-        const targetMode = (nextMode === 'ws') ? 'ws' : 'hd';
-        if (!forceInit && targetMode === callEngineMode && isCallActive && !isEnded) return;
-        clearAutoFallbackHdTimer();
-        callEngineMode = targetMode;
-        isCallActive = true;
-        isEnded = false;
-        hideAlert();
-        if (targetMode === 'hd') {{
-          closeWsQuietly();
+      const KhmerHdController = {{
+        start: function() {{
           setConnectionDot('connected');
           setReconnectVisible(false);
           if (hdQuickTextBar) hdQuickTextBar.style.display = 'flex';
@@ -5399,25 +4439,37 @@ def get_gemini_live_html() -> str:
             syncAutoListenUI();
           }}
           if (btnSwitchHdHint) btnSwitchHdHint.style.display = 'none';
-          if (modelBadgeEl) modelBadgeEl.textContent = '🎯 v8.0 CleanAudio • សំឡេងខ្មែរច្បាស់ (HD)';
+          if (modelBadgeEl) modelBadgeEl.textContent = '🎯 v9.0 Clean-Core • សំឡេងខ្មែរច្បាស់ (HD)';
           if (latencyBadgeEl) latencyBadgeEl.textContent = '⚡ Turn: --- ms';
           setStatus('សំឡេងខ្មែរច្បាស់ 100% (km-KH HD)', 'ចុច «🎙️ ចុចនិយាយ» ដើម្បីនិយាយជាបន្តបន្ទាប់ ឬវាយសំណួរខាងក្រោម', 'state-listening');
           syncBottomControlsVisibility();
-        }} else {{
+        }},
+        stop: function() {{
+          hdTurnSeq++;
           stopHdRecording(false);
           stopHdPlayback();
-          allKeysExhausted = false;
-          wsTriedModelsThisCycle = 0;
-          reconnectAttempts = 0;
-          consecutiveModelErrors = 0;
+        }}
+      }};
+
+      function switchEngineMode(nextMode, forceInit) {{
+        const targetMode = (nextMode === 'ws') ? 'ws' : 'hd';
+        if (!forceInit && targetMode === callEngineMode && isCallActive && !isEnded) return;
+        callEngineMode = targetMode;
+        isCallActive = true;
+        isEnded = false;
+        hideAlert();
+        if (targetMode === 'hd') {{
+          LiveWsController.stop();
+          KhmerHdController.start();
+        }} else {{
+          KhmerHdController.stop();
           if (hdQuickTextBar) hdQuickTextBar.style.display = 'none';
           if (btnHdAutoListenPill) btnHdAutoListenPill.style.display = 'none';
           if (btnSwitchHdHint) btnSwitchHdHint.style.display = 'none';
-          const firstWsM = (tokenInfo && tokenInfo.fallbackModels && tokenInfo.fallbackModels[0]) ? tokenInfo.fallbackModels[0] : (DEFAULT_MODEL_CHAIN[0] || 'gemini-2.5-flash-native-audio-preview-12-2025');
-          if (modelBadgeEl) modelBadgeEl.textContent = '🤖 v8.0 CleanAudio (' + String(firstWsM).replace(/^models\\//, '') + ')';
+          if (modelBadgeEl) modelBadgeEl.textContent = '🤖 v9.0 Clean-Core • ' + PRIMARY_LIVE_MODEL;
           if (latencyBadgeEl) latencyBadgeEl.textContent = '⚡ TTFA: --- ms';
           syncBottomControlsVisibility();
-          connectLiveSession();
+          LiveWsController.start();
         }}
       }}
 
@@ -5429,44 +4481,15 @@ def get_gemini_live_html() -> str:
 
         isCallActive = false;
         isEnded = true;
-        pendingSoftReconnect = false;
-        isSoftReconnecting = false;
-        hdTurnSeq++;
-
-        clearReconnectTimer();
-        clearHandshakeTimer();
-        clearSoftRefreshTimer();
-        abortStandbyWs();
-        stopHealthWatchdog();
-        stopSessionDurationTimer(true);
-        stopSpeakerWatchdog();
         releaseWakeLock();
-        stopHdRecording(false);
-        stopHdPlayback();
-        setSoftReconnectBadge(false);
-        stopAiPlayback(false);
+        LiveWsController.stop();
+        KhmerHdController.stop();
         setConnectionDot('disconnected');
         setReconnectVisible(false);
-        turnOffCamera();
 
-        disconnectMicNodesOnly();
-        if (micStream) {{
-          try {{ micStream.getTracks().forEach(function(t) {{ t.stop(); }}); }} catch (e) {{}}
-          micStream = null;
-        }}
         playbackGain = null;
         playbackCompressor = null;
         if (sharedAudioCtx) {{ try {{ sharedAudioCtx.close(); }} catch (e) {{}} sharedAudioCtx = null; }}
-        if (ws) {{
-          try {{
-            ws.onopen = null;
-            ws.onmessage = null;
-            ws.onerror = null;
-            ws.onclose = null;
-            ws.close(1000, 'User ended call');
-          }} catch (e) {{}}
-          ws = null;
-        }}
 
         syncBottomControlsVisibility();
         setStatus('បានបិទខលរួចរាល់', 'ចុច «📞 តេម្ដងទៀត» ដើម្បីចាប់ផ្ដើម ឬ «✕ បិទផ្ទាំង»');
@@ -5523,12 +4546,6 @@ def get_gemini_live_html() -> str:
         chkAutoListen.addEventListener('change', function() {{
           try {{ localStorage.setItem('gemini_live_auto_listen', chkAutoListen.checked ? '1' : '0'); }} catch (e) {{}}
           syncAutoListenUI();
-        }});
-      }}
-      if (btnSendNow) {{
-        btnSendNow.addEventListener('click', function() {{
-          unlockMobileAudioGestureSync();
-          sendAudioStreamEndNow(true);
         }});
       }}
       if (btnMicLoopbackTest) {{
@@ -5614,8 +4631,7 @@ def get_gemini_live_html() -> str:
         depthSelect.addEventListener('change', function() {{
           syncDepthUI(depthSelect.value);
           if (callEngineMode === 'ws' && isCallActive && !isEnded) {{
-            sessionResumptionHandle = null;
-            connectLiveSession();
+            LiveWsController.connectAttempt(0, '', 'depth_switch', false);
           }}
         }});
       }}
@@ -5625,8 +4641,7 @@ def get_gemini_live_html() -> str:
           const nextV = (curV === 'deep') ? 'fast' : 'deep';
           syncDepthUI(nextV);
           if (callEngineMode === 'ws' && isCallActive && !isEnded) {{
-            sessionResumptionHandle = null;
-            connectLiveSession();
+            LiveWsController.connectAttempt(0, '', 'depth_switch', false);
           }}
         }});
       }}
@@ -5657,7 +4672,7 @@ def get_gemini_live_html() -> str:
         }});
       }}
 
-      // Boot cleanly into ⚡ Live ផ្ទាល់ (Real-Time WebSocket) v8.0 CleanAudio by default
+      // Boot cleanly into ⚡ Live ផ្ទាល់ (Real-Time WebSocket) v9.0 Clean-Core by default
       try {{ localStorage.removeItem('gemini_live_engine_mode'); }} catch (e) {{}}
       syncDepthUI((depthSelect && depthSelect.value) || 'fast');
       switchEngineMode('ws', true);
