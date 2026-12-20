@@ -695,19 +695,30 @@ class TestZeroRegressionAll(unittest.TestCase):
         # Ensure real Khmer word containing 'ខា' substring (e.g. ខាង / សាខា) is NOT corrupted
         self.assertEqual(live_service.enforce_pure_khmer("ខាងលិច និង សាខាទី១"), "ខាងលិច និង សាខាទី១")
 
-        # 2) GET /live serves v6.0 Stable-Live, Single Native AudioContext, Anti-GC refs, 220ms jitter buffer, 3200-sample coalescing, and no-store
+        # 2) GET /live serves v7.0 MicFix, anti-prune 0.00001 sink gain, HIGH VAD sensitivity, audioStreamEnd, Adaptive AGC, and no-store
         st_live, hdr_live, body_live = _run_api_request("GET", "/live")
         self.assertEqual(st_live, 200)
         self.assertIn("no-store", hdr_live.get("cache-control", ""))
         html_txt = body_live.decode("utf-8")
-        self.assertIn("v6.0 Stable-Live", html_txt)
+        self.assertIn("v7.0 MicFix", html_txt)
         self.assertIn('id="btn-engine-ws" class="engine-pill active"', html_txt)
         self.assertIn("switchEngineMode('ws', true)", html_txt)
         self.assertEqual(html_txt.count("new AudioContextClass("), 1)
         self.assertNotIn("captureCtx", html_txt)
         self.assertNotIn("playbackCtx", html_txt)
         self.assertNotIn("hdMonitorCtx", html_txt)
-        self.assertIn("silentSinkGain", html_txt)
+        self.assertIn("silentSinkGain.gain.value = 0.00001", html_txt)
+        self.assertNotIn("silentSinkGain.gain.value = 0;", html_txt)
+        self.assertIn("applyAdaptiveSoftwareAgc", html_txt)
+        self.assertIn("computeLogDbPercent", html_txt)
+        self.assertIn("attachScriptProcessorFallback", html_txt)
+        self.assertIn("START_SENSITIVITY_HIGH", html_txt)
+        self.assertIn("END_SENSITIVITY_HIGH", html_txt)
+        self.assertIn("audioStreamEnd: true", html_txt)
+        self.assertIn("btn-send-now", html_txt)
+        self.assertIn("chk-auto-send", html_txt)
+        self.assertIn("chk-noise-suppression", html_txt)
+        self.assertIn("mic-diag-line", html_txt)
         self.assertIn("lowpassFilter", html_txt)
         self.assertIn("micCaptureNode", html_txt)
         self.assertIn("SILENT_PCM_100MS_B64", html_txt)
@@ -716,8 +727,8 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertIn("padding-top: 12px", html_txt)
         self.assertIn("btn-hd-autolisten-pill", html_txt)
         self.assertIn('id="chk-auto-listen" checked', html_txt)
-        self.assertIn("silenceDurationMs: 500", html_txt)
-        self.assertIn("prefixPaddingMs: 250", html_txt)
+        self.assertIn("silenceDurationMs: 450", html_txt)
+        self.assertIn("prefixPaddingMs: 200", html_txt)
         self.assertIn("liveCameraVideo", html_txt)
         self.assertIn("btn-switch-cam", html_txt)
         self.assertNotIn("micGainNode", html_txt)
@@ -926,6 +937,52 @@ class TestZeroRegressionAll(unittest.TestCase):
             # Check max step delta across consecutive output samples (a 440Hz sine @16kHz has step <= 2900 Int16 units; reset clicks jump > 5000)
             max_delta = max(abs(samples[i + 1] - samples[i]) for i in range(len(samples) - 1))
             self.assertLess(max_delta, 3200, f"Discontinuity detected across chunk boundary: max_delta={max_delta}")
+
+    def test_12_live_v70_adaptive_agc_and_pure_khmer_instruction(self):
+        import live_service
+        import math
+        import shutil
+        import subprocess
+
+        # 1) Pure Khmer systemInstruction strictly forbids Malay/Indonesian/Thai/Latin mixing (e.g. 'fasih')
+        self.assertIn("fasih", live_service.LIVE_SYSTEM_INSTRUCTION_KH)
+        self.assertIn("NEVER use ANY Thai, Malay, Indonesian, Lao", live_service.LIVE_SYSTEM_INSTRUCTION_KH)
+
+        # 2) Verify Adaptive Software AGC & Log dB Meter lift quiet -30dB Android audio cleanly without clipping
+        html_txt = live_service.get_gemini_live_html()
+        m_agc = re.search(
+            r"function applyAdaptiveSoftwareAgc\(float32Chunk\)\s*\{[\s\S]*?\n {6}\}",
+            html_txt,
+        )
+        m_db = re.search(
+            r"function computeLogDbPercent\(rms\)\s*\{[\s\S]*?\n {6}\}",
+            html_txt,
+        )
+        self.assertIsNotNone(m_agc)
+        self.assertIsNotNone(m_db)
+
+        node_exe = shutil.which("node")
+        if node_exe:
+            quiet_chunk = [0.028 * math.sin(2.0 * math.pi * 300 * (n / 48000)) for n in range(1024)]
+            js_code = (
+                "let agcGainState = 1.5, agcNoiseFloorState = 0.002;\n"
+                + m_agc.group(0)
+                + "\n"
+                + m_db.group(0)
+                + "\nconst chunk = new Float32Array("
+                + json.dumps(quiet_chunk)
+                + ");\n"
+                + "let r;\n"
+                + "for (let pass = 0; pass < 4; pass++) r = applyAdaptiveSoftwareAgc(chunk);\n"
+                + "const peak = Math.max(...Array.from(r.samples, x => Math.abs(x)));\n"
+                + "console.log(JSON.stringify({ rms: r.rms, gain: r.gain, peak, pct: computeLogDbPercent(r.rms) }));\n"
+            )
+            proc = subprocess.run([node_exe, "-e", js_code], capture_output=True, text=True, check=True)
+            res = json.loads(proc.stdout.strip())
+            self.assertGreater(res["gain"], 2.0)
+            self.assertGreater(res["rms"], 0.06)
+            self.assertLessEqual(res["peak"], 0.95)
+            self.assertGreaterEqual(res["pct"], 50)
 
 
 if __name__ == "__main__":

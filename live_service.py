@@ -69,11 +69,11 @@ LIVE_FALLBACK_MODELS = list(_MC_LIVE_WS_MODELS)
 DEFAULT_LIVE_MODEL = LIVE_FALLBACK_MODELS[0]
 
 LIVE_SYSTEM_INSTRUCTION_KH = (
-    "អ្នកគឺជាជំនួយការ AI និយាយភាសាខ្មែរកម្ពុជាសុទ្ធ (km-KH) តែប៉ុណ្ណោះ។\n"
-    "ច្បាប់សំខាន់ៗ៖\n"
-    "១. និយាយភាសាខ្មែរកម្ពុជាស្តង់ដារឱ្យច្បាស់ៗ មួយៗ ប្រើពាក្យខ្មែរធម្មតាសាមញ្ញងាយស្ដាប់ ហាមនិយាយលឿនពេក និងហាមលាយពាក្យថៃ (ครับ/ค่ะ/ណាខា/សាវ៉ាត់ឌី) ឡាវ ឬអង់គ្លេសមិនចាំបាច់ដាច់ខាត។\n"
-    "២. ស្ដាប់សំណួរឱ្យច្បាស់ ហើយឆ្លើយចំប្រធានបទយ៉ាងរលូន ២–៤ ប្រយោគ (លើកលែងតែអ្នកប្រើសុំពន្យល់លម្អិត)។ កុំស្មានផ្ដេសផ្ដាស បើស្ដាប់មិនច្បាស់ សូមសួរបញ្ជាក់ខ្លីៗជាភាសាខ្មែរ។\n"
-    "៣. និយាយអំពីកាមេរ៉ាតែពេលអ្នកប្រើបង្ហាញ ឬសួរប៉ុណ្ណោះ។ ហាមប្រើសញ្ញា Markdown (*, #, `)។"
+    "You MUST speak ONLY pure standard Cambodian Khmer (ភាសាខ្មែរកម្ពុជាសុទ្ធ, Khmer script only). "
+    "NEVER use ANY Thai, Malay, Indonesian, Lao, or Latin/English words "
+    "(strictly forbidden words like \"fasih\", \"ครับ\", \"ค่ะ\", \"ណាខា\", \"សាវ៉ាត់ឌី\", \"ok\"). "
+    "Pronounce Khmer words clearly at a natural steady pace, and directly answer the user's question concisely (2–4 sentences unless asked for details). "
+    "Mention camera visuals only when the user shows or asks about them. No Markdown symbols (*, #, `)."
 )
 
 
@@ -1570,6 +1570,36 @@ def get_gemini_live_html() -> str:
     .interrupt-btn:active {{
       transform: scale(0.94);
     }}
+    .send-now-btn {{
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      border: 1px solid rgba(16, 185, 129, 0.55);
+      background: rgba(16, 185, 129, 0.22);
+      color: #6ee7b7;
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }}
+    .send-now-btn:active {{
+      transform: scale(0.94);
+    }}
+    .mic-diag-line {{
+      margin: 4px 16px 2px;
+      padding: 5px 10px;
+      border-radius: 10px;
+      background: rgba(15, 23, 42, 0.72);
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      color: #93c5fd;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10.5px;
+      text-align: center;
+      word-break: break-word;
+    }}
 
     /* Volume Boost Control Bar (100% - 300%) */
     .volume-bar {{
@@ -1621,8 +1651,8 @@ def get_gemini_live_html() -> str:
       display: flex;
       align-items: center;
       justify-content: center;
-      gap: 12px;
-      flex-wrap: nowrap;
+      gap: 8px;
+      flex-wrap: wrap;
       pointer-events: auto;
     }}
     .hd-talk-btn {{
@@ -1767,8 +1797,16 @@ def get_gemini_live_html() -> str:
           <option value="short">✨ ឆ្លើយខ្លីសង្ខេប</option>
         </select>
       </div>
-      <div class="drawer-toggle-row">
-        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+      <div class="drawer-toggle-row" style="gap:10px;flex-wrap:wrap;justify-content:center;">
+        <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+          <input type="checkbox" id="chk-auto-send" checked />
+          <span>⚡ Auto-Send (750ms)</span>
+        </label>
+        <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+          <input type="checkbox" id="chk-noise-suppression" />
+          <span>🔇 Noise Suppression</span>
+        </label>
+        <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
           <input type="checkbox" id="chk-auto-listen" checked />
           <span>🔄 ស្ដាប់បន្តស្វ័យប្រវត្តិ (HD)</span>
         </label>
@@ -1782,10 +1820,11 @@ def get_gemini_live_html() -> str:
         <input id="volume-slider" class="volume-slider" type="range" min="100" max="200" step="10" value="100" />
         <span id="volume-value" class="volume-value">100%</span>
       </div>
+      <div id="mic-diag-line" class="mic-diag-line">Mic: init | --Hz | RMS: 0.000 | Gain: 1.0x | Sent: 0</div>
     </div>
 
     <div class="telemetry-bar">
-      <div class="model-badge" id="model-badge">🤖 v6.0 Stable-Live</div>
+      <div class="model-badge" id="model-badge">🤖 v7.0 MicFix</div>
       <button type="button" id="depth-pill" class="mode-pill active" style="padding:3px 9px;font-size:10.5px;" title="ប្ដូរកម្រិតវិភាគ">⚡ លឿន &amp; ច្បាស់</button>
       <button type="button" id="btn-hd-autolisten-pill" class="mode-pill active" style="display:none;padding:3px 9px;font-size:10.5px;" title="បើក/បិទការស្ដាប់បន្តស្វ័យប្រវត្តិ">🔄 ស្ដាប់បន្តស្វ័យប្រវត្តិ</button>
       <div class="timer-badge" id="session-timer-badge">⏱ 00:00:00</div>
@@ -1814,7 +1853,7 @@ def get_gemini_live_html() -> str:
     </div>
 
     <div class="status-area">
-      <div class="status-title" id="status-text">⚡ Live ផ្ទាល់ (v6.0 Stable-Live)</div>
+      <div class="status-title" id="status-text">⚡ Live ផ្ទាល់ (v7.0 MicFix)</div>
       <div class="status-sub" id="status-sub">កំពុងភ្ជាប់សំឡេងខ្មែររលូន (~1s Real-Time)...</div>
       <div class="mic-meter-wrap" title="កម្រិតសំឡេងមីក្រូហ្វូនផ្ទាល់">
         <div class="mic-level-fill" id="mic-level-fill"></div>
@@ -1875,6 +1914,9 @@ def get_gemini_live_html() -> str:
       </div>
       <div class="ctrl-col">
         <button type="button" id="btn-interrupt" class="interrupt-btn" title="ផ្ដាច់សំឡេង AI ភ្លាមៗ">✋ កាត់</button>
+      </div>
+      <div class="ctrl-col">
+        <button type="button" id="btn-send-now" class="send-now-btn" title="ប្រាប់ AI ឱ្យឆ្លើយភ្លាមៗក្រោយនិយាយចប់">📤 ផ្ញើភ្លាម</button>
       </div>
       <div class="ctrl-col" style="display:none;">
         <button type="button" class="ctrl-btn" id="btn-voice" title="ប្ដូរសំឡេង AI">🗣️</button>
@@ -2047,7 +2089,11 @@ def get_gemini_live_html() -> str:
       const depthSelect = document.getElementById('depth-select');
       const depthPill = document.getElementById('depth-pill');
       const chkAutoListen = document.getElementById('chk-auto-listen');
+      const chkAutoSend = document.getElementById('chk-auto-send');
+      const chkNoiseSuppression = document.getElementById('chk-noise-suppression');
       const btnHdAutoListenPill = document.getElementById('btn-hd-autolisten-pill');
+      const btnSendNow = document.getElementById('btn-send-now');
+      const micDiagLineEl = document.getElementById('mic-diag-line');
       const subSourcesEl = document.getElementById('sub-sources');
       const subtitlesCardEl = document.getElementById('subtitles-card');
       const btnExpandSubtitles = document.getElementById('btn-expand-subtitles');
@@ -2124,6 +2170,22 @@ def get_gemini_live_html() -> str:
       let playbackCompressor = null;
       let isAutoHealingMic = false;
       let healthCheckTick = 0;
+      let autoSendEnabled = true;
+      let noiseSuppressionEnabled = false;
+      let micEngineLabel = 'init';
+      let micSampleRateHz = 0;
+      let micLastRms = 0;
+      let micCurrentGain = 1.0;
+      let micSentChunks = 0;
+      let lastMicDiagRenderTs = 0;
+      let workletWatchdogTimer = null;
+      let workletFramesSeen = 0;
+      let speechActive = false;
+      let speechStartedAtTs = 0;
+      let speechSilenceSinceTs = 0;
+      let sentStreamEndForTurn = false;
+      let agcGainState = 1.5;
+      let agcNoiseFloorState = 0.002;
       let userVolumeGain = DEFAULT_PLAYBACK_GAIN;
       let listeningMode = 'speaker'; // 'speaker' (echo-protected default) | 'headset' (full-duplex)
       let speakerCooldownUntilTs = 0;
@@ -2159,7 +2221,7 @@ def get_gemini_live_html() -> str:
 
       let compressionMode = 'target'; // 'target' (targetTokens=6000) -> 'bare' (empty slidingWindow) -> 'off'
       let enableSessionResumption = true;
-      let setupSchemaFlags = {{ thinkingZero: true, temperature: true, transcriptions: true, vadConfig: true, googleSearch: false }};
+      let setupSchemaFlags = {{ thinkingZero: true, temperature: true, transcriptions: true, vadConfig: true, vadSensitivity: true, googleSearch: false }};
       let usedOutputTranscriptionThisTurn = false;
       let noiseFloorRms = 0.004;
       let lastNonZeroMicTs = performance.now();
@@ -2420,7 +2482,7 @@ def get_gemini_live_html() -> str:
       function updateModelBadge(name) {{
         activeModelName = (name || DEFAULT_MODEL_CHAIN[0]).replace(/^models\\//, '');
         if (modelBadgeEl) {{
-          modelBadgeEl.textContent = '🤖 v6.0 Stable-Live • ' + activeModelName;
+          modelBadgeEl.textContent = '🤖 v7.0 MicFix • ' + activeModelName;
         }}
       }}
 
@@ -2678,17 +2740,17 @@ def get_gemini_live_html() -> str:
         return false;
       }}
 
-      // Auto-Unlock Watchdog: keeps Turn-2..N ready when all AudioBufferSourceNodes drain
+      // Auto-Unlock Watchdog: keeps Turn-2..N ready + 2s Failsafe Unlock so Echo Gate NEVER locks Mic
       function startSpeakerWatchdog() {{
         if (speakerWatchdogInterval) return;
         speakerWatchdogInterval = setInterval(function() {{
           if (!isAiSpeaking || isEnded) return;
           const nowPerf = performance.now();
-          const noRxTooLong = lastServerAudioRxTs > 0 && (nowPerf - lastServerAudioRxTs) > WATCHDOG_NO_RX_MS;
+          const noRxOver2s = (lastServerAudioRxTs === 0) || ((nowPerf - lastServerAudioRxTs) >= 2000);
           const audioFinishedInCtx = sharedAudioCtx
             ? (sharedAudioCtx.currentTime >= (nextPlayTime + 0.08) && activePlaybackSources.size === 0 && pcmCoalesceSamples === 0)
             : true;
-          if (audioFinishedInCtx && (serverTurnEnded || noRxTooLong)) {{
+          if ((audioFinishedInCtx && (serverTurnEnded || noRxOver2s)) || (noRxOver2s && activePlaybackSources.size === 0 && pcmCoalesceSamples === 0)) {{
             flushPlaybackCoalesceBuffer(true);
             if (activePlaybackSources.size === 0 && pcmCoalesceSamples === 0) {{
               nextPlayTime = 0;
@@ -2944,27 +3006,112 @@ def get_gemini_live_html() -> str:
         return true;
       }}
 
-      // Shared Mic Stream Handler: Continuous-Phase 16kHz PCM + Silent PCM during Speaker Playback (Turn 2..N 100% Alive)
-      function handleCapturedMicChunk(pcmBuf, rms) {{
+      function computeLogDbPercent(rms) {{
+        if (!rms || rms <= 1e-6) return 0;
+        const db = 20 * Math.log10(rms);
+        return Math.min(100, Math.max(0, Math.round(((db + 55) / 50) * 100)));
+      }}
+
+      function updateMicDiagUI(forceUpdate) {{
+        if (!micDiagLineEl) return;
+        const nowPerf = performance.now();
+        if (!forceUpdate && (nowPerf - lastMicDiagRenderTs) < 220) return;
+        lastMicDiagRenderTs = nowPerf;
+        micDiagLineEl.textContent =
+          'Mic: ' + micEngineLabel +
+          ' | ' + (micSampleRateHz || 0) + 'Hz' +
+          ' | RMS: ' + Number(micLastRms || 0).toFixed(3) +
+          ' | Gain: ' + Number(micCurrentGain || 1).toFixed(1) + 'x' +
+          ' | Sent: ' + micSentChunks;
+      }}
+
+      // Smart Adaptive Software AGC (-30dB quiet Android mic booster up to 6.0x with Math.tanh Soft Limiter)
+      function applyAdaptiveSoftwareAgc(float32Chunk) {{
+        const len = (float32Chunk && float32Chunk.length) ? float32Chunk.length : 0;
+        if (!len) return {{ samples: new Float32Array(0), rms: 0, rawRms: 0, gain: agcGainState }};
+        let sumSqRaw = 0;
+        for (let i = 0; i < len; i++) {{
+          const v = float32Chunk[i] || 0;
+          sumSqRaw += v * v;
+        }}
+        const rawRms = Math.sqrt(sumSqRaw / len);
+        if (rawRms <= agcNoiseFloorState * 2.2 && rawRms < 0.025) {{
+          agcNoiseFloorState = Math.max(0.0005, Math.min(0.015, agcNoiseFloorState * 0.96 + rawRms * 0.04));
+          agcGainState = Math.max(1.2, agcGainState * 0.97);
+        }} else if (rawRms > Math.max(0.001, agcNoiseFloorState * 2.2)) {{
+          const desired = Math.min(6.0, Math.max(1.0, 0.10 / Math.max(rawRms, 0.001)));
+          agcGainState = agcGainState * 0.7 + desired * 0.3;
+        }}
+        const out = new Float32Array(len);
+        let sumSqOut = 0;
+        for (let i = 0; i < len; i++) {{
+          let s = Math.tanh((float32Chunk[i] || 0) * agcGainState);
+          if (s > 0.95) s = 0.95;
+          else if (s < -0.95) s = -0.95;
+          out[i] = s;
+          sumSqOut += s * s;
+        }}
+        return {{
+          samples: out,
+          rms: Math.sqrt(sumSqOut / len),
+          rawRms: rawRms,
+          gain: agcGainState
+        }};
+      }}
+
+      // Instant End-of-Turn Accelerator (audioStreamEnd: true) — kills 14s waiting lag completely!
+      function sendAudioStreamEndNow(isManual) {{
+        if (isEnded || !isCallActive || callEngineMode !== 'ws' || !isSetupComplete || !ws || ws.readyState !== WebSocket.OPEN) return;
+        const nowPerf = performance.now();
+        try {{
+          ws.send(JSON.stringify({{
+            realtimeInput: {{ audioStreamEnd: true }}
+          }}));
+          sentStreamEndForTurn = true;
+          speechActive = false;
+          speechStartedAtTs = 0;
+          speechSilenceSinceTs = 0;
+          userSpeaking = false;
+          speechEndTs = nowPerf;
+          awaitingFirstAudioChunk = true;
+          if (!isAiSpeaking) {{
+            setStatus(
+              '⏳ កំពុងឆ្លើយតបភ្លាមៗ...',
+              isManual ? '📤 បានបញ្ជូនសំណួរទៅ AI ភ្លាមៗ' : '⚡ ចាប់បានថាអ្នកនិយាយចប់ — AI កំពុងឆ្លើយ...',
+              'state-listening'
+            );
+          }}
+        }} catch (e) {{}}
+      }}
+
+      // Shared Mic Stream Handler: Log dB Meter + Adaptive AGC + 750ms Auto-Send Accelerator + Silent PCM Echo Guard
+      function handleCapturedMicChunk(pcmBuf, rms, rawRmsVal, usedGainVal) {{
         if (isEnded) return;
         const nowPerf = performance.now();
+        const boostedRms = rms || 0;
+        const trueRawRms = (typeof rawRmsVal === 'number') ? rawRmsVal : boostedRms;
+        micLastRms = boostedRms;
+        micCurrentGain = (typeof usedGainVal === 'number') ? usedGainVal : 1.0;
 
         if (micLevelFillEl) {{
-          micLevelFillEl.style.width = (isMuted ? 0 : Math.min(100, Math.round(rms * 550))) + '%';
+          micLevelFillEl.style.width = (isMuted ? 0 : computeLogDbPercent(boostedRms)) + '%';
         }}
-        if (rms > 0.002 || isMuted) {{
+        if (boostedRms > 0.002 || trueRawRms > 0.0004 || isMuted) {{
           lastNonZeroMicTs = nowPerf;
           if (micSilentHintEl) micSilentHintEl.classList.remove('visible');
         }} else if (!isMuted && (nowPerf - lastNonZeroMicTs) >= 6000) {{
           if (micSilentHintEl) micSilentHintEl.classList.add('visible');
         }}
+        updateMicDiagUI(false);
 
         if (isEnded || !isCallActive || callEngineMode !== 'ws' || isMuted || !isSetupComplete || !ws || ws.readyState !== WebSocket.OPEN) return;
 
-        // Smart Speaker Echo Guard (checked on real activePlaybackSources + nextPlayTime):
-        // Send ZERO-filled 16kHz Silent PCM instead of dropping frames so Gemini Server VAD stays synced for Turn 2..N!
+        // Immediate Echo Guard release once activePlaybackSources is empty & nextPlayTime drains
         const aiActivelyPlaying = isAiAudioActivelyPlaying();
         if (listeningMode === 'speaker' && aiActivelyPlaying) {{
+          speechActive = false;
+          speechStartedAtTs = 0;
+          speechSilenceSinceTs = 0;
           if (ws.bufferedAmount <= WS_BACKPRESSURE_LIMIT_BYTES) {{
             try {{
               ws.send(JSON.stringify({{
@@ -2972,14 +3119,15 @@ def get_gemini_live_html() -> str:
                   audio: {{ mimeType: 'audio/pcm;rate=16000', data: SILENT_PCM_100MS_B64 }}
                 }}
               }}));
+              micSentChunks++;
             }} catch (e) {{}}
           }}
           return;
         }}
 
-        // Optional Headset Full-Duplex Barge-in & Local TTFA Speech End Markers
+        // Optional Headset Full-Duplex Barge-in & True End-of-Turn Speech Accelerator
         if (isAiSpeaking && aiActivelyPlaying) {{
-          if (rms > BARGE_IN_RMS) {{
+          if (boostedRms > BARGE_IN_RMS) {{
             bargeInSpeechMs += MIC_CHUNK_MS;
             if (bargeInSpeechMs >= BARGE_IN_DUCK_MS && bargeInSpeechMs < BARGE_IN_STOP_MS) {{
               setPlaybackDucking(true);
@@ -2987,6 +3135,10 @@ def get_gemini_live_html() -> str:
             if (bargeInSpeechMs >= BARGE_IN_STOP_MS) {{
               stopAiPlayback(false);
               userSpeaking = true;
+              speechActive = true;
+              speechStartedAtTs = nowPerf;
+              speechSilenceSinceTs = 0;
+              sentStreamEndForTurn = false;
               lastSpeechActiveTs = nowPerf;
               speechEndTs = 0;
               awaitingFirstAudioChunk = false;
@@ -2998,28 +3150,41 @@ def get_gemini_live_html() -> str:
           }}
         }} else {{
           bargeInSpeechMs = 0;
-          if (rms >= IDLE_SPEECH_RMS) {{
+          if (boostedRms >= 0.018) {{
             const justStartedSpeaking = !userSpeaking;
             userSpeaking = true;
+            if (!speechActive) {{
+              speechActive = true;
+              speechStartedAtTs = nowPerf;
+            }}
+            speechSilenceSinceTs = 0;
+            sentStreamEndForTurn = false;
             lastSpeechActiveTs = nowPerf;
             lastUserVoicePerfTs = nowPerf;
+            // Reset speechEndTs during active speech so TTFA ONLY measures from real End-of-Speech!
             speechEndTs = 0;
             awaitingFirstAudioChunk = false;
             if (isCameraOn && (justStartedSpeaking || (nowPerf - lastCamFrameSentTs) >= CAM_SPEECH_INTERVAL_MS)) {{
               sendCameraFrame(justStartedSpeaking);
             }}
-          }} else if (userSpeaking) {{
-            if (speechEndTs === 0) {{
-              speechEndTs = nowPerf;
-              awaitingFirstAudioChunk = true;
+          }} else if (speechActive) {{
+            if (speechSilenceSinceTs === 0) {{
+              speechSilenceSinceTs = nowPerf;
             }}
-            if ((nowPerf - lastSpeechActiveTs) >= 350) {{
+            const spokenDurationMs = speechSilenceSinceTs - speechStartedAtTs;
+            const quietMs = nowPerf - speechSilenceSinceTs;
+            if (userSpeaking && quietMs >= 250) {{
+              speechEndTs = speechSilenceSinceTs;
+              awaitingFirstAudioChunk = true;
               userSpeaking = false;
+            }}
+            if (autoSendEnabled && !sentStreamEndForTurn && spokenDurationMs >= 400 && quietMs >= 750) {{
+              sendAudioStreamEndNow(false);
             }}
           }} else if (standbyReady || pendingSoftReconnect) {{
             maybeTriggerSoftReconnect();
           }}
-          animateOrbLevel(Math.min(1, rms * 5.0));
+          animateOrbLevel(Math.min(1, boostedRms * 5.0));
         }}
 
         if (ws.bufferedAmount > WS_BACKPRESSURE_LIMIT_BYTES) {{
@@ -3033,10 +3198,16 @@ def get_gemini_live_html() -> str:
               audio: {{ mimeType: 'audio/pcm;rate=16000', data: b64 }}
             }}
           }}));
+          micSentChunks++;
+          updateMicDiagUI(false);
         }} catch (e) {{}}
       }}
 
       function disconnectMicNodesOnly() {{
+        if (workletWatchdogTimer) {{
+          clearTimeout(workletWatchdogTimer);
+          workletWatchdogTimer = null;
+        }}
         if (micCaptureNode) {{
           try {{ micCaptureNode.disconnect(); }} catch (e) {{}}
           try {{ if (micCaptureNode.port) micCaptureNode.port.onmessage = null; }} catch (e) {{}}
@@ -3060,12 +3231,53 @@ def get_gemini_live_html() -> str:
         }}
       }}
 
-      // 2. Setup Anti-Aliased Continuous-Phase 16kHz Mic Capture on Single sharedAudioCtx (Global Anti-GC Refs)
-      async function initCaptureEngine() {{
+      function attachScriptProcessorFallback(ctx, actualRate) {{
+        if (!ctx || !lowpassFilter || !silentSinkGain || typeof ctx.createScriptProcessor !== 'function') return false;
+        if (scriptCaptureProcessor) return true;
+        micEngineLabel = 'ScriptProcessor';
+        updateMicDiagUI(true);
+        let scriptAccum = [];
+        let scriptAccumLen = 0;
+        let aggRms = 0;
+        let aggRawRms = 0;
+        let aggGain = 1.0;
+        scriptCaptureProcessor = ctx.createScriptProcessor(2048, 1, 1);
+        scriptCaptureProcessor.onaudioprocess = function(ev) {{
+          if (isEnded || !isCallActive || callEngineMode !== 'ws') return;
+          const ch = ev.inputBuffer.getChannelData(0);
+          const agcRes = applyAdaptiveSoftwareAgc(ch);
+          aggRms = agcRes.rms;
+          aggRawRms = agcRes.rawRms;
+          aggGain = agcRes.gain;
+          const int16 = downsampleContinuousTo16kInt16(agcRes.samples, actualRate);
+          if (int16.length > 0) {{
+            scriptAccum.push(int16);
+            scriptAccumLen += int16.length;
+            if (scriptAccumLen >= MIC_CHUNK_SAMPLES) {{
+              const combined = new Int16Array(scriptAccumLen);
+              let off = 0;
+              for (let k = 0; k < scriptAccum.length; k++) {{
+                combined.set(scriptAccum[k], off);
+                off += scriptAccum[k].length;
+              }}
+              scriptAccum = [];
+              scriptAccumLen = 0;
+              handleCapturedMicChunk(combined.buffer, aggRms, aggRawRms, aggGain);
+            }}
+          }}
+        }};
+        lowpassFilter.connect(scriptCaptureProcessor);
+        scriptCaptureProcessor.connect(silentSinkGain);
+        silentSinkGain.connect(ctx.destination);
+        return true;
+      }}
+
+      // 2. Setup Anti-Prune + Adaptive AGC + Continuous-Phase 16kHz Mic Capture (Worklet + 600ms Watchdog Fallback to ScriptProcessor)
+      async function initCaptureEngine(forceReattach) {{
         const ctx = getSharedAudioCtx();
         if (!ctx) return false;
 
-        if (micStream && (micCaptureNode || scriptCaptureProcessor)) {{
+        if (!forceReattach && micStream && (micCaptureNode || scriptCaptureProcessor)) {{
           const curTracks = micStream.getAudioTracks();
           if (curTracks && curTracks.length > 0 && curTracks[0].readyState === 'live' && curTracks[0].enabled) {{
             lastNonZeroMicTs = performance.now();
@@ -3084,7 +3296,7 @@ def get_gemini_live_html() -> str:
             audio: {{
               channelCount: 1,
               echoCancellation: true,
-              noiseSuppression: true,
+              noiseSuppression: !!noiseSuppressionEnabled,
               autoGainControl: true
             }}
           }});
@@ -3115,18 +3327,20 @@ def get_gemini_live_html() -> str:
           await ctx.resume().catch(function() {{}});
         }}
         const actualRate = ctx.sampleRate || 48000;
+        micSampleRateHz = actualRate;
         resamplerPhaseOffset = 0;
         resamplerLastSample = 0;
         resamplerHasLast = false;
+        workletFramesSeen = 0;
 
-        // Global Anti-GC Audio Graph: micSource -> lowpassFilter (7200Hz, Q=0.707) -> micCaptureNode -> silentSinkGain(0) -> sharedAudioCtx.destination
+        // Global Anti-GC + Anti-Prune Audio Graph (-100dB 0.00001 sink gain prevents Chromium/Android WebView from freezing mic!)
         micSource = ctx.createMediaStreamSource(micStream);
         lowpassFilter = ctx.createBiquadFilter();
         lowpassFilter.type = 'lowpass';
         lowpassFilter.frequency.value = Math.min(7200, Math.floor(actualRate * 0.45));
         lowpassFilter.Q.value = 0.707;
         silentSinkGain = ctx.createGain();
-        silentSinkGain.gain.value = 0;
+        silentSinkGain.gain.value = 0.00001;
 
         let workletReady = false;
         if (ctx.audioWorklet && typeof ctx.audioWorklet.addModule === 'function') {{
@@ -3140,31 +3354,55 @@ def get_gemini_live_html() -> str:
                 this.chunkSamples = 1600; // 100ms @ 16kHz (3200 bytes Int16 LE PCM)
                 this.outBuf = new ArrayBuffer(this.chunkSamples * 2);
                 this.outView = new DataView(this.outBuf);
-                this._outMsg = {{ pcm: this.outBuf, rms: 0 }};
+                this._outMsg = {{ pcm: this.outBuf, rms: 0, rawRms: 0, gain: 1.5 }};
                 this.offset = 0;
                 this.phaseOffset = 0;
                 this.lastSample = 0;
                 this.hasLast = false;
                 this.sumSq = 0;
+                this.rawSumSq = 0;
+                this.rawCount = 0;
                 this.count = 0;
+                this.agcGain = 1.5;
+                this.noiseFloor = 0.002;
               }}
               process(inputs) {{
                 const input = inputs[0];
                 if (!input || !input[0] || input[0].length === 0) return true;
                 const ch = input[0];
                 const len = ch.length;
+                let frameSq = 0;
+                for (let k = 0; k < len; k++) {{
+                  const rv = ch[k] || 0;
+                  frameSq += rv * rv;
+                }}
+                const rawRms = Math.sqrt(frameSq / len);
+                this.rawSumSq += frameSq;
+                this.rawCount += len;
+                if (rawRms <= this.noiseFloor * 2.2 && rawRms < 0.025) {{
+                  this.noiseFloor = Math.max(0.0005, Math.min(0.015, this.noiseFloor * 0.96 + rawRms * 0.04));
+                  this.agcGain = Math.max(1.2, this.agcGain * 0.97);
+                }} else if (rawRms > Math.max(0.001, this.noiseFloor * 2.2)) {{
+                  const desired = Math.min(6.0, Math.max(1.0, 0.10 / Math.max(rawRms, 0.001)));
+                  this.agcGain = this.agcGain * 0.7 + desired * 0.3;
+                }}
+                const curGain = this.agcGain;
                 if (!this.hasLast) {{
-                  this.lastSample = ch[0] || 0;
+                  let f0 = Math.tanh((ch[0] || 0) * curGain);
+                  if (f0 > 0.95) f0 = 0.95; else if (f0 < -0.95) f0 = -0.95;
+                  this.lastSample = f0;
                   this.hasLast = true;
                 }}
-                // Continuous-Phase Linear Interpolation Resampler (zero clicks/discontinuities across chunk boundaries)
+                // Continuous-Phase Linear Interpolation Resampler + Adaptive AGC Soft-Limiter
                 while (this.phaseOffset < len - 1) {{
                   const i0 = Math.floor(this.phaseOffset);
                   const frac = this.phaseOffset - i0;
-                  const s0 = (i0 < 0) ? this.lastSample : (ch[i0] || 0);
-                  const s1 = ch[i0 + 1] || 0;
-                  const raw = s0 + (s1 - s0) * frac;
-                  const s = Math.max(-1, Math.min(1, raw));
+                  let v0 = (i0 < 0) ? this.lastSample : Math.tanh((ch[i0] || 0) * curGain);
+                  let v1 = Math.tanh((ch[i0 + 1] || 0) * curGain);
+                  if (v0 > 0.95) v0 = 0.95; else if (v0 < -0.95) v0 = -0.95;
+                  if (v1 > 0.95) v1 = 0.95; else if (v1 < -0.95) v1 = -0.95;
+                  let s = v0 + (v1 - v0) * frac;
+                  if (s > 0.95) s = 0.95; else if (s < -0.95) s = -0.95;
                   this.sumSq += s * s;
                   this.count++;
                   const int16Val = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7FFF);
@@ -3172,14 +3410,20 @@ def get_gemini_live_html() -> str:
                   this.offset++;
                   if (this.offset >= this.chunkSamples) {{
                     this._outMsg.rms = Math.sqrt(this.sumSq / Math.max(1, this.count));
+                    this._outMsg.rawRms = Math.sqrt(this.rawSumSq / Math.max(1, this.rawCount));
+                    this._outMsg.gain = curGain;
                     this.port.postMessage(this._outMsg);
                     this.offset = 0;
                     this.sumSq = 0;
+                    this.rawSumSq = 0;
+                    this.rawCount = 0;
                     this.count = 0;
                   }}
                   this.phaseOffset += this.ratio;
                 }}
-                this.lastSample = ch[len - 1] || 0;
+                let tailS = Math.tanh((ch[len - 1] || 0) * curGain);
+                if (tailS > 0.95) tailS = 0.95; else if (tailS < -0.95) tailS = -0.95;
+                this.lastSample = tailS;
                 this.phaseOffset -= len;
                 return true;
               }}
@@ -3200,10 +3444,30 @@ def get_gemini_live_html() -> str:
             lowpassFilter.connect(micCaptureNode);
             micCaptureNode.connect(silentSinkGain);
             silentSinkGain.connect(ctx.destination);
+            micEngineLabel = 'Worklet';
+            updateMicDiagUI(true);
             micCaptureNode.port.onmessage = function(ev) {{
-              if (ev && ev.data) handleCapturedMicChunk(ev.data.pcm, ev.data.rms || 0);
+              workletFramesSeen++;
+              if (ev && ev.data) {{
+                handleCapturedMicChunk(ev.data.pcm, ev.data.rms || 0, ev.data.rawRms, ev.data.gain);
+              }}
             }};
             workletReady = true;
+
+            // 600ms Worklet Watchdog: if Android Telegram WebView drops Blob AudioWorklet frames, auto-fallback to ScriptProcessorNode!
+            workletWatchdogTimer = setTimeout(function() {{
+              workletWatchdogTimer = null;
+              if (isEnded || !isCallActive || callEngineMode !== 'ws') return;
+              if (workletFramesSeen === 0) {{
+                pushLiveDiag('AudioWorklet stalled (0 frames in 600ms) -> instant ScriptProcessorNode fallback');
+                if (micCaptureNode) {{
+                  try {{ micCaptureNode.disconnect(); }} catch (e) {{}}
+                  try {{ if (micCaptureNode.port) micCaptureNode.port.onmessage = null; }} catch (e) {{}}
+                  micCaptureNode = null;
+                }}
+                attachScriptProcessorFallback(ctx, actualRate);
+              }}
+            }}, 600);
           }} catch (wkErr) {{
             micCaptureNode = null;
             workletReady = false;
@@ -3212,37 +3476,9 @@ def get_gemini_live_html() -> str:
           }}
         }}
 
-        if (!workletReady && typeof ctx.createScriptProcessor === 'function') {{
-          let scriptAccum = [];
-          let scriptAccumLen = 0;
-          scriptCaptureProcessor = ctx.createScriptProcessor(2048, 1, 1);
-          scriptCaptureProcessor.onaudioprocess = function(ev) {{
-            if (isEnded || !isCallActive || callEngineMode !== 'ws') return;
-            const ch = ev.inputBuffer.getChannelData(0);
-            let sum = 0;
-            for (let i = 0; i < ch.length; i++) sum += ch[i] * ch[i];
-            const rms = Math.sqrt(sum / Math.max(1, ch.length));
-            const int16 = downsampleContinuousTo16kInt16(ch, actualRate);
-            if (int16.length > 0) {{
-              scriptAccum.push(int16);
-              scriptAccumLen += int16.length;
-              if (scriptAccumLen >= MIC_CHUNK_SAMPLES) {{
-                const combined = new Int16Array(scriptAccumLen);
-                let off = 0;
-                for (let k = 0; k < scriptAccum.length; k++) {{
-                  combined.set(scriptAccum[k], off);
-                  off += scriptAccum[k].length;
-                }}
-                scriptAccum = [];
-                scriptAccumLen = 0;
-                handleCapturedMicChunk(combined.buffer, rms);
-              }}
-            }}
-          }};
+        if (!workletReady) {{
           micSource.connect(lowpassFilter);
-          lowpassFilter.connect(scriptCaptureProcessor);
-          scriptCaptureProcessor.connect(silentSinkGain);
-          silentSinkGain.connect(ctx.destination);
+          attachScriptProcessorFallback(ctx, actualRate);
         }}
 
         return true;
@@ -3315,12 +3551,17 @@ def get_gemini_live_html() -> str:
           }}
         }};
         if (setupSchemaFlags.vadConfig) {{
+          const aad = {{
+            disabled: false,
+            prefixPaddingMs: 200,
+            silenceDurationMs: 450
+          }};
+          if (setupSchemaFlags.vadSensitivity) {{
+            aad.startOfSpeechSensitivity = 'START_SENSITIVITY_HIGH';
+            aad.endOfSpeechSensitivity = 'END_SENSITIVITY_HIGH';
+          }}
           setupObj.realtimeInputConfig = {{
-            automaticActivityDetection: {{
-              disabled: false,
-              prefixPaddingMs: 250,
-              silenceDurationMs: 500
-            }},
+            automaticActivityDetection: aad,
             activityHandling: 'START_OF_ACTIVITY_INTERRUPTS'
           }};
         }}
@@ -3760,6 +4001,12 @@ def get_gemini_live_html() -> str:
             reconnectTimer = setTimeout(function() {{ connectLiveSession({{ soft: true }}); }}, 180);
             return;
           }}
+          if (setupSchemaFlags.vadSensitivity) {{
+            setupSchemaFlags.vadSensitivity = false;
+            pushLiveDiag('1007 -> retry same key without VAD sensitivity enum');
+            reconnectTimer = setTimeout(function() {{ connectLiveSession({{ soft: true }}); }}, 180);
+            return;
+          }}
           if (setupSchemaFlags.vadConfig) {{
             setupSchemaFlags.vadConfig = false;
             pushLiveDiag('1007 -> retry same key without realtimeInputConfig');
@@ -3822,7 +4069,7 @@ def get_gemini_live_html() -> str:
           consecutiveModelErrors = 0;
           compressionMode = 'target';
           enableSessionResumption = true;
-          setupSchemaFlags = {{ thinkingZero: true, temperature: true, transcriptions: true, vadConfig: true, googleSearch: false }};
+          setupSchemaFlags = {{ thinkingZero: true, temperature: true, transcriptions: true, vadConfig: true, vadSensitivity: true, googleSearch: false }};
           sessionResumptionHandle = null;
           updateModelBadge(modelsList[modelIdx]);
           pushLiveDiag('1008/ModelErr -> switched immediately to ' + modelsList[modelIdx] + ' (same key)');
@@ -3871,7 +4118,7 @@ def get_gemini_live_html() -> str:
           consecutiveModelErrors = 0;
           compressionMode = 'target';
           enableSessionResumption = true;
-          setupSchemaFlags = {{ thinkingZero: true, temperature: true, transcriptions: true, vadConfig: true, googleSearch: false }};
+          setupSchemaFlags = {{ thinkingZero: true, temperature: true, transcriptions: true, vadConfig: true, vadSensitivity: true, googleSearch: false }};
           sessionResumptionHandle = null;
           updateModelBadge(modelsList[modelIdx]);
           pushLiveDiag('Escalation -> switched Live model to ' + modelsList[modelIdx]);
@@ -4878,7 +5125,7 @@ def get_gemini_live_html() -> str:
             audio: {{
               channelCount: 1,
               echoCancellation: true,
-              noiseSuppression: true,
+              noiseSuppression: !!noiseSuppressionEnabled,
               autoGainControl: true
             }}
           }});
@@ -4904,8 +5151,9 @@ def get_gemini_live_html() -> str:
           return;
         }}
 
-        // Primary Path: Standardized 16kHz Mono PCM WAV using Single sharedAudioCtx
+        // Primary Path: Standardized 16kHz Mono PCM WAV using Single sharedAudioCtx + 0.00001 Anti-Prune Sink + Adaptive AGC
         let wavRecorderReady = false;
+        let lastHdRawRms = 0;
         if (hdCtx && typeof hdCtx.createScriptProcessor === 'function') {{
           try {{
             hdUsingWavFallback = true;
@@ -4913,16 +5161,37 @@ def get_gemini_live_html() -> str:
             if (hdCtx.state === 'suspended') {{
               await hdCtx.resume().catch(function() {{}});
             }}
+            micEngineLabel = 'HD-SP';
+            micSampleRateHz = hdCtx.sampleRate || 48000;
             hdWavSource = hdCtx.createMediaStreamSource(hdMediaStream);
-            hdGainNode = hdCtx.createGain();
-            hdGainNode.gain.value = 1.6;
-            hdWavProcessor = hdCtx.createScriptProcessor(4096, 1, 1);
+            hdGainNode = hdCtx.createBiquadFilter();
+            hdGainNode.type = 'lowpass';
+            hdGainNode.frequency.value = Math.min(7200, Math.floor((hdCtx.sampleRate || 48000) * 0.45));
+            hdGainNode.Q.value = 0.707;
+            hdWavProcessor = hdCtx.createScriptProcessor(2048, 1, 1);
             const silentNode = hdCtx.createGain();
-            silentNode.gain.value = 0;
+            silentNode.gain.value = 0.00001; // -100dB anti-prune sink gain for Android Chromium WebView
             hdWavProcessor.onaudioprocess = function(ev) {{
               if (!hdIsRecording || isEnded || !isCallActive) return;
               const chData = ev.inputBuffer.getChannelData(0);
-              hdWavBuffers.push(new Float32Array(chData));
+              const agcRes = applyAdaptiveSoftwareAgc(chData);
+              hdWavBuffers.push(agcRes.samples);
+              lastHdRawRms = agcRes.rms;
+              micLastRms = agcRes.rms;
+              micCurrentGain = agcRes.gain;
+              micSentChunks++;
+              updateMicDiagUI(false);
+              if (micLevelFillEl) micLevelFillEl.style.width = computeLogDbPercent(agcRes.rms) + '%';
+              animateOrbLevel(Math.min(1, agcRes.rms * 4.5));
+              const nowCb = performance.now();
+              if (agcRes.rms > 0.002 || agcRes.rawRms > 0.0004) {{
+                hdRecordLastNonZeroTs = nowCb;
+                if (micSilentHintEl) micSilentHintEl.classList.remove('visible');
+              }}
+              if (agcRes.rms >= 0.015) {{
+                hdDetectedSpeech = true;
+                hdLastSpeechTs = nowCb;
+              }}
             }};
             hdWavSource.connect(hdGainNode);
             hdGainNode.connect(hdWavProcessor);
@@ -4991,49 +5260,54 @@ def get_gemini_live_html() -> str:
         hdDetectedSpeech = false;
         hdRecordStartTs = performance.now();
         hdLastSpeechTs = hdRecordStartTs;
-        let lastHdNonZeroTs = hdRecordStartTs;
+        let hdRecordLastNonZeroTs = hdRecordStartTs;
         if (btnHdTalk) {{
           btnHdTalk.classList.add('recording');
           btnHdTalk.textContent = '⏹️ ផ្ញើសំណួរ';
         }}
         setStatus('កំពុងថតសំឡេងខ្មែរ...', '🎙️ និយាយឱ្យច្បាស់ រួចចុច «⏹️ ផ្ញើសំណួរ» (ឬឈប់និយាយ 1.8s ផ្ញើស្វ័យប្រវត្តិ)', 'state-listening');
 
-        // Live meter + 1.8s post-speech auto-stop watcher (snappy continuous pure-Khmer conversation!)
+        // Live Log dB meter + 1.8s post-speech auto-stop watcher
         try {{
-          if (hdCtx) {{
-            if (hdCtx.state === 'suspended') {{
-              hdCtx.resume().catch(function() {{}});
-            }}
-            const src = hdGainNode || hdWavSource || hdCtx.createMediaStreamSource(hdMediaStream);
-            const analyser = hdCtx.createAnalyser();
-            analyser.fftSize = 512;
-            src.connect(analyser);
-            const buf = new Float32Array(analyser.fftSize);
-            hdMonitorInterval = setInterval(function() {{
-              if (!hdIsRecording || isEnded || !isCallActive) return;
-              analyser.getFloatTimeDomainData(buf);
+          let hdAnalyser = null;
+          let hdAnalyserBuf = null;
+          if (!hdUsingWavFallback && hdCtx) {{
+            if (hdCtx.state === 'suspended') hdCtx.resume().catch(function() {{}});
+            const fallbackSrc = hdCtx.createMediaStreamSource(hdMediaStream);
+            hdAnalyser = hdCtx.createAnalyser();
+            hdAnalyser.fftSize = 512;
+            fallbackSrc.connect(hdAnalyser);
+            hdAnalyserBuf = new Float32Array(hdAnalyser.fftSize);
+          }}
+          hdMonitorInterval = setInterval(function() {{
+            if (!hdIsRecording || isEnded || !isCallActive) return;
+            const nowP = performance.now();
+            let curRms = lastHdRawRms;
+            if (hdAnalyser && hdAnalyserBuf) {{
+              hdAnalyser.getFloatTimeDomainData(hdAnalyserBuf);
               let sum = 0;
-              for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
-              const rms = Math.sqrt(sum / buf.length);
-              if (micLevelFillEl) micLevelFillEl.style.width = Math.min(100, Math.round(rms * 550)) + '%';
-              animateOrbLevel(Math.min(1, rms * 5.0));
-              const nowP = performance.now();
-              if (rms > 0.002) {{
-                lastHdNonZeroTs = nowP;
+              for (let i = 0; i < hdAnalyserBuf.length; i++) sum += hdAnalyserBuf[i] * hdAnalyserBuf[i];
+              curRms = Math.sqrt(sum / hdAnalyserBuf.length);
+              if (micLevelFillEl) micLevelFillEl.style.width = computeLogDbPercent(curRms) + '%';
+              animateOrbLevel(Math.min(1, curRms * 5.0));
+              if (curRms > 0.002) {{
+                hdRecordLastNonZeroTs = nowP;
                 if (micSilentHintEl) micSilentHintEl.classList.remove('visible');
-              }} else if ((nowP - lastHdNonZeroTs) >= 4000) {{
-                if (micSilentHintEl) micSilentHintEl.classList.add('visible');
               }}
-              if (rms >= 0.012) {{
+              if (curRms >= 0.012) {{
                 hdDetectedSpeech = true;
                 hdLastSpeechTs = nowP;
-              }} else if (hdDetectedSpeech && (nowP - hdLastSpeechTs) >= 1800 && (nowP - hdRecordStartTs) >= 700) {{
-                stopHdRecording(true);
-              }} else if ((nowP - hdRecordStartTs) >= 28000) {{
-                stopHdRecording(true);
               }}
-            }}, 100);
-          }}
+            }}
+            if ((nowP - hdRecordLastNonZeroTs) >= 4000) {{
+              if (micSilentHintEl) micSilentHintEl.classList.add('visible');
+            }}
+            if (hdDetectedSpeech && (nowP - hdLastSpeechTs) >= 1800 && (nowP - hdRecordStartTs) >= 700) {{
+              stopHdRecording(true);
+            }} else if ((nowP - hdRecordStartTs) >= 28000) {{
+              stopHdRecording(true);
+            }}
+          }}, 100);
         }} catch (e) {{}}
 
         if (!hdUsingWavFallback && hdMediaRecorder) {{
@@ -5101,7 +5375,7 @@ def get_gemini_live_html() -> str:
             }}
             syncAutoListenUI();
           }}
-          if (modelBadgeEl) modelBadgeEl.textContent = '🎯 v6.0 Stable-Live • សំឡេងខ្មែរច្បាស់ (HD)';
+          if (modelBadgeEl) modelBadgeEl.textContent = '🎯 v7.0 MicFix • សំឡេងខ្មែរច្បាស់ (HD)';
           if (latencyBadgeEl) latencyBadgeEl.textContent = '⚡ Turn: --- ms';
           setStatus('សំឡេងខ្មែរច្បាស់ 100% (km-KH HD)', 'ចុច «🎙️ ចុចនិយាយ» ដើម្បីនិយាយជាបន្តបន្ទាប់ ឬវាយសំណួរខាងក្រោម', 'state-listening');
           syncBottomControlsVisibility();
@@ -5115,7 +5389,7 @@ def get_gemini_live_html() -> str:
           if (hdQuickTextBar) hdQuickTextBar.style.display = 'none';
           if (btnHdAutoListenPill) btnHdAutoListenPill.style.display = 'none';
           const firstWsM = (tokenInfo && tokenInfo.fallbackModels && tokenInfo.fallbackModels[0]) ? tokenInfo.fallbackModels[0] : (DEFAULT_MODEL_CHAIN[0] || 'gemini-2.5-flash-native-audio-preview-12-2025');
-          if (modelBadgeEl) modelBadgeEl.textContent = '🤖 v6.0 Stable-Live (' + String(firstWsM).replace(/^models\\//, '') + ')';
+          if (modelBadgeEl) modelBadgeEl.textContent = '🤖 v7.0 MicFix (' + String(firstWsM).replace(/^models\\//, '') + ')';
           if (latencyBadgeEl) latencyBadgeEl.textContent = '⚡ TTFA: --- ms';
           syncBottomControlsVisibility();
           connectLiveSession();
@@ -5226,6 +5500,39 @@ def get_gemini_live_html() -> str:
           syncAutoListenUI();
         }});
       }}
+      if (btnSendNow) {{
+        btnSendNow.addEventListener('click', function() {{
+          unlockMobileAudioGestureSync();
+          sendAudioStreamEndNow(true);
+        }});
+      }}
+      if (chkAutoSend) {{
+        try {{
+          autoSendEnabled = (localStorage.getItem('gemini_live_auto_send') !== '0');
+          chkAutoSend.checked = autoSendEnabled;
+        }} catch (e) {{
+          autoSendEnabled = true;
+        }}
+        chkAutoSend.addEventListener('change', function() {{
+          autoSendEnabled = !!chkAutoSend.checked;
+          try {{ localStorage.setItem('gemini_live_auto_send', autoSendEnabled ? '1' : '0'); }} catch (e) {{}}
+        }});
+      }}
+      if (chkNoiseSuppression) {{
+        try {{
+          noiseSuppressionEnabled = (localStorage.getItem('gemini_live_noise_suppression') === '1');
+          chkNoiseSuppression.checked = noiseSuppressionEnabled;
+        }} catch (e) {{
+          noiseSuppressionEnabled = false;
+        }}
+        chkNoiseSuppression.addEventListener('change', function() {{
+          noiseSuppressionEnabled = !!chkNoiseSuppression.checked;
+          try {{ localStorage.setItem('gemini_live_noise_suppression', noiseSuppressionEnabled ? '1' : '0'); }} catch (e) {{}}
+          if (callEngineMode === 'ws' && isCallActive && !isEnded) {{
+            initCaptureEngine(true);
+          }}
+        }});
+      }}
       if (btnHdAutoListenPill && chkAutoListen) {{
         btnHdAutoListenPill.addEventListener('click', function() {{
           chkAutoListen.checked = !chkAutoListen.checked;
@@ -5324,7 +5631,7 @@ def get_gemini_live_html() -> str:
         }});
       }}
 
-      // Boot cleanly into ⚡ Live ផ្ទាល់ (Real-Time WebSocket) v6.0 Stable-Live by default
+      // Boot cleanly into ⚡ Live ផ្ទាល់ (Real-Time WebSocket) v7.0 MicFix by default
       try {{ localStorage.removeItem('gemini_live_engine_mode'); }} catch (e) {{}}
       syncDepthUI((depthSelect && depthSelect.value) || 'fast');
       switchEngineMode('ws', true);
