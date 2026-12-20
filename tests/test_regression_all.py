@@ -695,15 +695,27 @@ class TestZeroRegressionAll(unittest.TestCase):
         # Ensure real Khmer word containing 'ខា' substring (e.g. ខាង / សាខា) is NOT corrupted
         self.assertEqual(live_service.enforce_pure_khmer("ខាងលិច និង សាខាទី១"), "ខាងលិច និង សាខាទី១")
 
-        # 2) GET /live serves v5.0 Smooth-Live, Live WS default mode, 180ms jitter buffer, clean mic (no 2.2x clip gain), camera, and no-store
+        # 2) GET /live serves v6.0 Stable-Live, Single Native AudioContext, Anti-GC refs, 220ms jitter buffer, 3200-sample coalescing, and no-store
         st_live, hdr_live, body_live = _run_api_request("GET", "/live")
         self.assertEqual(st_live, 200)
         self.assertIn("no-store", hdr_live.get("cache-control", ""))
         html_txt = body_live.decode("utf-8")
-        self.assertIn("v5.0 Smooth-Live", html_txt)
+        self.assertIn("v6.0 Stable-Live", html_txt)
         self.assertIn('id="btn-engine-ws" class="engine-pill active"', html_txt)
         self.assertIn("switchEngineMode('ws', true)", html_txt)
-        self.assertIn("PLAYBACK_JITTER_BUFFER_SEC = 0.18", html_txt)
+        self.assertEqual(html_txt.count("new AudioContextClass("), 1)
+        self.assertNotIn("captureCtx", html_txt)
+        self.assertNotIn("playbackCtx", html_txt)
+        self.assertNotIn("hdMonitorCtx", html_txt)
+        self.assertIn("silentSinkGain", html_txt)
+        self.assertIn("lowpassFilter", html_txt)
+        self.assertIn("micCaptureNode", html_txt)
+        self.assertIn("SILENT_PCM_100MS_B64", html_txt)
+        self.assertIn("PLAYBACK_JITTER_BUFFER_SEC = 0.22", html_txt)
+        self.assertIn("PCM_COALESCE_MIN_SAMPLES = 3200", html_txt)
+        self.assertIn("padding-top: 12px", html_txt)
+        self.assertIn("btn-hd-autolisten-pill", html_txt)
+        self.assertIn('id="chk-auto-listen" checked', html_txt)
         self.assertIn("silenceDurationMs: 500", html_txt)
         self.assertIn("prefixPaddingMs: 250", html_txt)
         self.assertIn("liveCameraVideo", html_txt)
@@ -869,6 +881,51 @@ class TestZeroRegressionAll(unittest.TestCase):
             called_text = mock_tts_ep.call_args[0][0]
             self.assertNotRegex(called_text, r"[\u0E00-\u0E7F]")
             self.assertNotIn("ណាខា", called_text)
+
+    def test_11_live_v60_continuous_phase_resampler_5_chunks(self):
+        import live_service
+        import math
+        import shutil
+        import subprocess
+
+        html_txt = live_service.get_gemini_live_html()
+        m_fn = re.search(
+            r"function downsampleContinuousTo16kInt16\(float32Chunk,\s*actualRate\)\s*\{[\s\S]*?\n {6}\}",
+            html_txt,
+        )
+        self.assertIsNotNone(m_fn, "downsampleContinuousTo16kInt16 missing from /live HTML")
+
+        # Pure continuous-phase 48kHz -> 16kHz verification across 5 consecutive odd-length chunks
+        in_rate = 48000
+        out_rate = 16000
+        freq = 440.0
+        chunk_sizes = [128, 128, 127, 129, 128]
+        total_in = sum(chunk_sizes)
+        full_signal = [0.5 * math.sin(2.0 * math.pi * freq * (n / in_rate)) for n in range(total_in)]
+
+        node_exe = shutil.which("node")
+        if node_exe:
+            js_code = (
+                "let resamplerPhaseOffset = 0, resamplerLastSample = 0, resamplerHasLast = false;\n"
+                + m_fn.group(0)
+                + "\nconst chunks = "
+                + json.dumps(
+                    [
+                        full_signal[sum(chunk_sizes[:i]):sum(chunk_sizes[: i + 1])]
+                        for i in range(len(chunk_sizes))
+                    ]
+                )
+                + ";\n"
+                + "const out = [];\n"
+                + "for (const c of chunks) { const r = downsampleContinuousTo16kInt16(new Float32Array(c), 48000); for (let i=0;i<r.length;i++) out.push(r[i]); }\n"
+                + "console.log(JSON.stringify(out));\n"
+            )
+            proc = subprocess.run([node_exe, "-e", js_code], capture_output=True, text=True, check=True)
+            samples = json.loads(proc.stdout.strip())
+            self.assertGreaterEqual(len(samples), 200)
+            # Check max step delta across consecutive output samples (a 440Hz sine @16kHz has step <= 2900 Int16 units; reset clicks jump > 5000)
+            max_delta = max(abs(samples[i + 1] - samples[i]) for i in range(len(samples) - 1))
+            self.assertLess(max_delta, 3200, f"Discontinuity detected across chunk boundary: max_delta={max_delta}")
 
 
 if __name__ == "__main__":
