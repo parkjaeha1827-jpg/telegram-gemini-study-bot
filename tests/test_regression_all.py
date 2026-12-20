@@ -695,12 +695,12 @@ class TestZeroRegressionAll(unittest.TestCase):
         # Ensure real Khmer word containing 'ខា' substring (e.g. ខាង / សាខា) is NOT corrupted
         self.assertEqual(live_service.enforce_pure_khmer("ខាងលិច និង សាខាទី១"), "ខាងលិច និង សាខាទី១")
 
-        # 2) GET /live serves v7.0 MicFix, anti-prune 0.00001 sink gain, HIGH VAD sensitivity, audioStreamEnd, Adaptive AGC, and no-store
+        # 2) GET /live serves v8.0 CleanAudio, pure hardware DSP (no 6x AGC), DataView LE PCM16, 2s mic loopback test, and MediaRecorder HD Khmer
         st_live, hdr_live, body_live = _run_api_request("GET", "/live")
         self.assertEqual(st_live, 200)
         self.assertIn("no-store", hdr_live.get("cache-control", ""))
         html_txt = body_live.decode("utf-8")
-        self.assertIn("v7.0 MicFix", html_txt)
+        self.assertIn("v8.0 CleanAudio", html_txt)
         self.assertIn('id="btn-engine-ws" class="engine-pill active"', html_txt)
         self.assertIn("switchEngineMode('ws', true)", html_txt)
         self.assertEqual(html_txt.count("new AudioContextClass("), 1)
@@ -709,15 +709,23 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertNotIn("hdMonitorCtx", html_txt)
         self.assertIn("silentSinkGain.gain.value = 0.00001", html_txt)
         self.assertNotIn("silentSinkGain.gain.value = 0;", html_txt)
-        self.assertIn("applyAdaptiveSoftwareAgc", html_txt)
+        self.assertNotIn("applyAdaptiveSoftwareAgc", html_txt)
+        self.assertNotIn("desired = Math.min(6.0", html_txt)
+        self.assertNotIn("chk-auto-send", html_txt)
+        self.assertNotIn("START_SENSITIVITY_HIGH", html_txt)
+        self.assertIn("downsampleBufferTo16kPcm16", html_txt)
+        self.assertIn("arrayBufferToBase64", html_txt)
+        self.assertIn("DataView", html_txt)
         self.assertIn("computeLogDbPercent", html_txt)
         self.assertIn("attachScriptProcessorFallback", html_txt)
-        self.assertIn("START_SENSITIVITY_HIGH", html_txt)
+        self.assertIn("START_SENSITIVITY_MEDIUM", html_txt)
         self.assertIn("END_SENSITIVITY_HIGH", html_txt)
-        self.assertIn("audioStreamEnd: true", html_txt)
         self.assertIn("btn-send-now", html_txt)
-        self.assertIn("chk-auto-send", html_txt)
-        self.assertIn("chk-noise-suppression", html_txt)
+        self.assertIn('id="chk-noise-suppression" checked', html_txt)
+        self.assertIn("btn-mic-loopback-test", html_txt)
+        self.assertIn("runMicLoopbackTest", html_txt)
+        self.assertIn("btn-switch-hd-hint", html_txt)
+        self.assertIn("MediaRecorder", html_txt)
         self.assertIn("mic-diag-line", html_txt)
         self.assertIn("lowpassFilter", html_txt)
         self.assertIn("micCaptureNode", html_txt)
@@ -727,8 +735,8 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertIn("padding-top: 12px", html_txt)
         self.assertIn("btn-hd-autolisten-pill", html_txt)
         self.assertIn('id="chk-auto-listen" checked', html_txt)
-        self.assertIn("silenceDurationMs: 450", html_txt)
-        self.assertIn("prefixPaddingMs: 200", html_txt)
+        self.assertIn("silenceDurationMs: 650", html_txt)
+        self.assertIn("prefixPaddingMs: 300", html_txt)
         self.assertIn("liveCameraVideo", html_txt)
         self.assertIn("btn-switch-cam", html_txt)
         self.assertNotIn("micGainNode", html_txt)
@@ -893,52 +901,64 @@ class TestZeroRegressionAll(unittest.TestCase):
             self.assertNotRegex(called_text, r"[\u0E00-\u0E7F]")
             self.assertNotIn("ណាខា", called_text)
 
-    def test_11_live_v60_continuous_phase_resampler_5_chunks(self):
+    def test_11_live_v80_440hz_sine_pcm16_encode_decode(self):
+        import base64
         import live_service
         import math
         import shutil
+        import struct
         import subprocess
 
         html_txt = live_service.get_gemini_live_html()
-        m_fn = re.search(
-            r"function downsampleContinuousTo16kInt16\(float32Chunk,\s*actualRate\)\s*\{[\s\S]*?\n {6}\}",
+        m_ds = re.search(
+            r"function downsampleBufferTo16kPcm16\(float32Buffer,\s*inputSampleRate\)\s*\{[\s\S]*?\n {6}\}",
             html_txt,
         )
-        self.assertIsNotNone(m_fn, "downsampleContinuousTo16kInt16 missing from /live HTML")
-
-        # Pure continuous-phase 48kHz -> 16kHz verification across 5 consecutive odd-length chunks
-        in_rate = 48000
-        out_rate = 16000
-        freq = 440.0
-        chunk_sizes = [128, 128, 127, 129, 128]
-        total_in = sum(chunk_sizes)
-        full_signal = [0.5 * math.sin(2.0 * math.pi * freq * (n / in_rate)) for n in range(total_in)]
+        m_b64 = re.search(
+            r"function arrayBufferToBase64\(buffer\)\s*\{[\s\S]*?\n {6}\}",
+            html_txt,
+        )
+        self.assertIsNotNone(m_ds, "downsampleBufferTo16kPcm16 missing from /live HTML")
+        self.assertIsNotNone(m_b64, "arrayBufferToBase64 missing from /live HTML")
 
         node_exe = shutil.which("node")
-        if node_exe:
+        self.assertIsNotNone(node_exe, "node executable is required to verify /live PCM16 encoder")
+
+        for in_rate in (48000, 44100):
+            total_in = int(in_rate * 0.5)  # 0.5s test signal
             js_code = (
-                "let resamplerPhaseOffset = 0, resamplerLastSample = 0, resamplerHasLast = false;\n"
-                + m_fn.group(0)
-                + "\nconst chunks = "
-                + json.dumps(
-                    [
-                        full_signal[sum(chunk_sizes[:i]):sum(chunk_sizes[: i + 1])]
-                        for i in range(len(chunk_sizes))
-                    ]
-                )
-                + ";\n"
-                + "const out = [];\n"
-                + "for (const c of chunks) { const r = downsampleContinuousTo16kInt16(new Float32Array(c), 48000); for (let i=0;i<r.length;i++) out.push(r[i]); }\n"
-                + "console.log(JSON.stringify(out));\n"
+                m_ds.group(0)
+                + "\n"
+                + m_b64.group(0)
+                + f"\nconst inRate = {in_rate}, totalIn = {total_in};\n"
+                + "const input = new Float32Array(totalIn);\n"
+                + "for (let n = 0; n < totalIn; n++) input[n] = 0.45 * Math.sin(2.0 * Math.PI * 440.0 * (n / inRate));\n"
+                + "const pcmBuf = downsampleBufferTo16kPcm16(input, inRate);\n"
+                + "console.log(arrayBufferToBase64(pcmBuf));\n"
             )
             proc = subprocess.run([node_exe, "-e", js_code], capture_output=True, text=True, check=True)
-            samples = json.loads(proc.stdout.strip())
-            self.assertGreaterEqual(len(samples), 200)
-            # Check max step delta across consecutive output samples (a 440Hz sine @16kHz has step <= 2900 Int16 units; reset clicks jump > 5000)
-            max_delta = max(abs(samples[i + 1] - samples[i]) for i in range(len(samples) - 1))
-            self.assertLess(max_delta, 3200, f"Discontinuity detected across chunk boundary: max_delta={max_delta}")
+            b64_out = proc.stdout.strip()
+            raw_bytes = base64.b64decode(b64_out)
+            self.assertEqual(len(raw_bytes) % 2, 0)
+            samples = struct.unpack(f"<{len(raw_bytes) // 2}h", raw_bytes)
+            self.assertGreaterEqual(len(samples), 7900)
+            self.assertLessEqual(len(samples), 8100)
 
-    def test_12_live_v70_adaptive_agc_and_pure_khmer_instruction(self):
+            peak = max(abs(s) for s in samples)
+            self.assertGreater(peak, 10000, f"Signal too weak at {in_rate}Hz: peak={peak}")
+            self.assertLess(peak, 20000, f"Unexpected clipping/amplification at {in_rate}Hz: peak={peak}")
+
+            max_delta = max(abs(samples[i + 1] - samples[i]) for i in range(len(samples) - 1))
+            self.assertLess(max_delta, 3000, f"Step glitch detected at {in_rate}Hz: max_delta={max_delta}")
+
+            crossings = [i for i in range(len(samples) - 1) if samples[i] < 0 <= samples[i + 1]]
+            self.assertGreater(len(crossings), 100)
+            duration_sec = (crossings[-1] - crossings[0]) / 16000.0
+            measured_hz = (len(crossings) - 1) / duration_sec
+            self.assertGreaterEqual(measured_hz, 435.0, f"Reconstructed freq too low at {in_rate}Hz: {measured_hz}")
+            self.assertLessEqual(measured_hz, 445.0, f"Reconstructed freq too high at {in_rate}Hz: {measured_hz}")
+
+    def test_12_live_v80_hd_khmer_priority_and_pure_khmer(self):
         import live_service
         import math
         import shutil
@@ -948,41 +968,56 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertIn("fasih", live_service.LIVE_SYSTEM_INSTRUCTION_KH)
         self.assertIn("NEVER use ANY Thai, Malay, Indonesian, Lao", live_service.LIVE_SYSTEM_INSTRUCTION_KH)
 
-        # 2) Verify Adaptive Software AGC & Log dB Meter lift quiet -30dB Android audio cleanly without clipping
+        # 2) HD Khmer model list prioritizes full non-lite Flash multimodal models ahead of *-lite
+        self.assertEqual(live_service.HD_KHMER_MODELS[0], "gemini-2.5-flash")
+        self.assertFalse(any("-lite" in m for m in live_service.HD_KHMER_MODELS[:4]))
+        prompt_txt = live_service._build_hd_khmer_turn_prompt("general", "fast", [])
+        self.assertIn("km-KH", prompt_txt)
+        self.assertIn("អក្សរចិន", prompt_txt)
+
+        # 3) Check HD endpoint sends temperature=0.2 and non-lite model first
+        captured_hd = []
+
+        class _FakeHdResp:
+            status_code = 200
+            text = ""
+
+            def json(self):
+                return {"candidates": [{"content": {"parts": [{"text": "[[HEARD]]\nសួស្ដី\n[[REPLY]]\nសួស្ដីបង!"}]}}]}
+
+        def _fake_hd_post(url, json=None, **kw):
+            captured_hd.append((url, json or {}))
+            return _FakeHdResp()
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake_hd_v8_k1"}, clear=False):
+            with patch("live_service.requests.post", side_effect=_fake_hd_post):
+                st, _h, _b = _run_api_request(
+                    "POST",
+                    "/api/live-khmer-turn",
+                    body=json.dumps({"audio_base64": "AQID" * 40, "mime_type": "audio/webm", "depth": "fast", "skip_tts": True}).encode("utf-8"),
+                )
+                self.assertEqual(st, 200)
+        first_url, first_body = captured_hd[0]
+        self.assertIn("gemini-2.5-flash", first_url)
+        self.assertEqual((first_body.get("generationConfig") or {}).get("temperature"), 0.2)
+
+        # 4) Verify computeLogDbPercent behaves cleanly for silence and normal speech RMS
         html_txt = live_service.get_gemini_live_html()
-        m_agc = re.search(
-            r"function applyAdaptiveSoftwareAgc\(float32Chunk\)\s*\{[\s\S]*?\n {6}\}",
-            html_txt,
-        )
         m_db = re.search(
             r"function computeLogDbPercent\(rms\)\s*\{[\s\S]*?\n {6}\}",
             html_txt,
         )
-        self.assertIsNotNone(m_agc)
         self.assertIsNotNone(m_db)
-
         node_exe = shutil.which("node")
         if node_exe:
-            quiet_chunk = [0.028 * math.sin(2.0 * math.pi * 300 * (n / 48000)) for n in range(1024)]
             js_code = (
-                "let agcGainState = 1.5, agcNoiseFloorState = 0.002;\n"
-                + m_agc.group(0)
-                + "\n"
-                + m_db.group(0)
-                + "\nconst chunk = new Float32Array("
-                + json.dumps(quiet_chunk)
-                + ");\n"
-                + "let r;\n"
-                + "for (let pass = 0; pass < 4; pass++) r = applyAdaptiveSoftwareAgc(chunk);\n"
-                + "const peak = Math.max(...Array.from(r.samples, x => Math.abs(x)));\n"
-                + "console.log(JSON.stringify({ rms: r.rms, gain: r.gain, peak, pct: computeLogDbPercent(r.rms) }));\n"
+                m_db.group(0)
+                + "\nconsole.log(JSON.stringify({ silent: computeLogDbPercent(0.0005), speech: computeLogDbPercent(0.05) }));\n"
             )
             proc = subprocess.run([node_exe, "-e", js_code], capture_output=True, text=True, check=True)
             res = json.loads(proc.stdout.strip())
-            self.assertGreater(res["gain"], 2.0)
-            self.assertGreater(res["rms"], 0.06)
-            self.assertLessEqual(res["peak"], 0.95)
-            self.assertGreaterEqual(res["pct"], 50)
+            self.assertEqual(res["silent"], 0)
+            self.assertGreaterEqual(res["speech"], 40)
 
 
 if __name__ == "__main__":
