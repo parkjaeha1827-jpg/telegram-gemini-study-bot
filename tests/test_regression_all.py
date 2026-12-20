@@ -695,12 +695,12 @@ class TestZeroRegressionAll(unittest.TestCase):
         # Ensure real Khmer word containing 'ខា' substring (e.g. ខាង / សាខា) is NOT corrupted
         self.assertEqual(live_service.enforce_pure_khmer("ខាងលិច និង សាខាទី១"), "ខាងលិច និង សាខាទី១")
 
-        # 2) GET /live serves v9.0 Clean-Core: fast 4s direct WS handshake, zero audioStreamEnd/echo-gate lock, 80ms pre-buffer, and no-store
+        # 2) GET /live serves v9.5 Fast-VAD: 350ms HIGH Server VAD, Digital-Zero Noise Gate, Zero-Flush PTT, Mic Device Selector, Manual 1x-3x Gain, and no-store
         st_live, hdr_live, body_live = _run_api_request("GET", "/live")
         self.assertEqual(st_live, 200)
         self.assertIn("no-store", hdr_live.get("cache-control", ""))
         html_txt = body_live.decode("utf-8")
-        self.assertIn("v9.0 Clean-Core", html_txt)
+        self.assertIn("v9.5 Fast-VAD", html_txt)
         self.assertIn('id="btn-engine-ws" class="engine-pill active"', html_txt)
         self.assertIn("switchEngineMode('ws', true)", html_txt)
         self.assertIn("LiveWsController", html_txt)
@@ -723,8 +723,32 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertIn("MAX_CONNECT_KEYS = 3", html_txt)
         self.assertIn("WORKLET_WATCHDOG_MS = 500", html_txt)
         self.assertIn("DEFAULT_PLAYBACK_GAIN = 1.0", html_txt)
+        self.assertIn("START_SENSITIVITY_HIGH", html_txt)
+        self.assertIn("END_SENSITIVITY_HIGH", html_txt)
+        self.assertIn("prefixPaddingMs: 200", html_txt)
+        self.assertIn("silenceDurationMs: 350", html_txt)
+        self.assertIn("allowRealtimeInputConfig", html_txt)
         self.assertIn("allowThinkingConfig", html_txt)
         self.assertIn("closeCode === 1007", html_txt)
+        self.assertIn("NOISE_GATE_PRE_ROLL_MS = 250", html_txt)
+        self.assertIn("NOISE_GATE_HANGOVER_MS = 350", html_txt)
+        self.assertIn("NOISE_FLOOR_MAX = 0.015", html_txt)
+        self.assertIn("makeDigitalZeroB64", html_txt)
+        self.assertIn("btn-ws-handsfree", html_txt)
+        self.assertIn("btn-ws-ptt", html_txt)
+        self.assertIn("btn-ws-ptt-hold", html_txt)
+        self.assertIn("stopWsPttAndTriggerReply", html_txt)
+        self.assertIn("mic-device-select", html_txt)
+        self.assertIn("enumerateDevices", html_txt)
+        self.assertIn("mic-gain-slider", html_txt)
+        self.assertIn("applyManualMicGain", html_txt)
+        self.assertIn('min="1.0" max="3.0"', html_txt)
+        self.assertIn("gate-open", html_txt)
+        self.assertIn("gate-zero", html_txt)
+        self.assertIn("VAD:", html_txt)
+        self.assertIn("Think:", html_txt)
+        self.assertIn("MicRMS:", html_txt)
+        self.assertIn("Gate:", html_txt)
         self.assertIn("downsampleBufferTo16kPcm16", html_txt)
         self.assertIn("arrayBufferToBase64", html_txt)
         self.assertIn("DataView", html_txt)
@@ -1010,23 +1034,36 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertIn("gemini-2.5-flash", first_url)
         self.assertEqual((first_body.get("generationConfig") or {}).get("temperature"), 0.2)
 
-        # 4) Verify computeLogDbPercent behaves cleanly for silence and normal speech RMS
+        # 4) Verify computeLogDbPercent and applyManualMicGain (1.5x boost + [-0.95, 0.95] soft limiter)
         html_txt = live_service.get_gemini_live_html()
         m_db = re.search(
             r"function computeLogDbPercent\(rms\)\s*\{[\s\S]*?\n {6}\}",
             html_txt,
         )
+        m_gain = re.search(
+            r"function applyManualMicGain\(float32Chunk,\s*gainVal\)\s*\{[\s\S]*?\n {6}\}",
+            html_txt,
+        )
         self.assertIsNotNone(m_db)
+        self.assertIsNotNone(m_gain)
         node_exe = shutil.which("node")
         if node_exe:
             js_code = (
-                m_db.group(0)
-                + "\nconsole.log(JSON.stringify({ silent: computeLogDbPercent(0.0005), speech: computeLogDbPercent(0.05) }));\n"
+                "const DEFAULT_MANUAL_MIC_GAIN = 1.5, MIN_MANUAL_MIC_GAIN = 1.0, MAX_MANUAL_MIC_GAIN = 3.0;\n"
+                + m_db.group(0)
+                + "\n"
+                + m_gain.group(0)
+                + "\nconst g1 = applyManualMicGain(new Float32Array([0.1, -0.1, 0.8, -0.8]), 2.0);\n"
+                + "console.log(JSON.stringify({ silent: computeLogDbPercent(0.0005), speech: computeLogDbPercent(0.05), s0: g1.samples[0], s2: g1.samples[2], s3: g1.samples[3], rms: g1.rms }));\n"
             )
             proc = subprocess.run([node_exe, "-e", js_code], capture_output=True, text=True, check=True)
             res = json.loads(proc.stdout.strip())
             self.assertEqual(res["silent"], 0)
             self.assertGreaterEqual(res["speech"], 40)
+            self.assertAlmostEqual(res["s0"], 0.2, places=3)
+            self.assertAlmostEqual(res["s2"], 0.95, places=3)
+            self.assertAlmostEqual(res["s3"], -0.95, places=3)
+            self.assertGreater(res["rms"], 0.6)
 
 
 if __name__ == "__main__":
