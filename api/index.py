@@ -35,6 +35,7 @@ _LAZY_EXPORTS = {
     "create_live_ephemeral_token": "live_service",
     "get_gemini_live_html": "live_service",
     "iter_web_chat_sse_events": "live_service",
+    "iter_live_khmer_turn_sse_events": "live_service",
     "process_live_khmer_turn": "live_service",
     "process_live_tts": "live_service",
     "flush_background_tasks": "gemini_solver",
@@ -304,8 +305,32 @@ class handler(BaseHTTPRequestHandler):
         except Exception:
             req = {}
 
+        req_dict = req if isinstance(req, dict) else {}
+        if req_dict.get("stream") is True:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store, no-cache, no-transform")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            try:
+                for sse_bytes in _lazy("iter_live_khmer_turn_sse_events")(req_dict):
+                    self.wfile.write(sse_bytes)
+                    try:
+                        self.wfile.flush()
+                    except Exception:
+                        pass
+            except Exception as exc:
+                err_evt = json.dumps({
+                    "type": "error",
+                    "ok": False,
+                    "reply_khmer": "មានបញ្ហាបណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត។",
+                    "error": f"{type(exc).__name__}: {str(exc)[:140]}",
+                }, ensure_ascii=False)
+                self.wfile.write(f"data: {err_evt}\n\n".encode("utf-8"))
+            return
+
         try:
-            status_code, result = _lazy("process_live_khmer_turn")(req if isinstance(req, dict) else {})
+            status_code, result = _lazy("process_live_khmer_turn")(req_dict)
         except Exception as exc:
             status_code = 500
             result = {

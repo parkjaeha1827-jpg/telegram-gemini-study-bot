@@ -695,14 +695,24 @@ class TestZeroRegressionAll(unittest.TestCase):
         # Ensure real Khmer word containing 'ខា' substring (e.g. ខាង / សាខា) is NOT corrupted
         self.assertEqual(live_service.enforce_pure_khmer("ខាងលិច និង សាខាទី១"), "ខាងលិច និង សាខាទី១")
 
-        # 2) GET /live serves v10.1 Smooth-Diag: 100ms/180ms->300ms Adaptive Jitter Buffer, 85Hz HPF, 3-Level Noise Gate, Sliding-Window Compression + 1007 Fallback, Live Diagnostics, and no-store
+        # 2) GET /live serves v11.0 Fast-KH default (live SpeechRecognition km-KH preview + MediaRecorder fallback + Sentence-1 pipelined TTS + Fast-KH diag line) & preserves Tab 2 WebSocket Smooth-Diag with no-store
         st_live, hdr_live, body_live = _run_api_request("GET", "/live")
         self.assertEqual(st_live, 200)
         self.assertIn("no-store", hdr_live.get("cache-control", ""))
         html_txt = body_live.decode("utf-8")
-        self.assertIn("v10.1 Smooth-Diag", html_txt)
-        self.assertIn('id="btn-engine-ws" class="engine-pill active"', html_txt)
-        self.assertIn("switchEngineMode('ws', true)", html_txt)
+        self.assertIn("v11.0 Fast-KH", html_txt)
+        self.assertIn('id="btn-engine-hd" class="engine-pill active"', html_txt)
+        self.assertIn('id="btn-engine-ws" class="engine-pill"', html_txt)
+        self.assertIn("switchEngineMode('hd', true)", html_txt)
+        self.assertIn("SpeechRecognition", html_txt)
+        self.assertIn("webkitSpeechRecognition", html_txt)
+        self.assertIn("rec.lang = 'km-KH'", html_txt)
+        self.assertIn("extractNextTtsSentence", html_txt)
+        self.assertIn("pumpTtsQueue", html_txt)
+        self.assertIn("fastkh-diag-line", html_txt)
+        self.assertIn("btn-edit-heard", html_txt)
+        self.assertIn("✏️ កែពាក្យ", html_txt)
+        self.assertIn("stream: true", html_txt)
         self.assertIn("LiveWsController", html_txt)
         self.assertIn("KhmerHdController", html_txt)
         self.assertEqual(html_txt.count("new AudioContextClass("), 1)
@@ -947,7 +957,45 @@ class TestZeroRegressionAll(unittest.TestCase):
             )
         self.assertNotIn("tools", first_body)
 
-        # 3) POST /api/live-tts enforces pure Khmer and returns audio/mpeg
+        # 4) Fast Text Path (`text` JSON) + SSE Streaming (`stream: True`) with pure Khmer & thinkingBudget=0
+        _api_index_mod.__dict__.pop("iter_live_khmer_turn_sse_events", None)
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake_fast_k2"}, clear=False):
+            with patch("live_service.requests.post", side_effect=_fake_fast_post):
+                st_txt, _htxt, b_txt = _run_api_request(
+                    "POST",
+                    "/api/live-khmer-turn",
+                    body=json.dumps({"text": "តើរាជធានីកម្ពុជាឈ្មោះអ្វី?", "depth": "fast", "skip_tts": True}).encode("utf-8"),
+                )
+                self.assertEqual(st_txt, 200)
+                res_txt = json.loads(b_txt.decode("utf-8"))
+                self.assertTrue(res_txt.get("ok"))
+                self.assertIn("សួស្ដី", res_txt.get("reply_khmer", ""))
+
+        class _FakeSseResp:
+            status_code = 200
+            text = ""
+
+            def iter_lines(self, decode_unicode=True):
+                yield 'data: {"candidates":[{"content":{"parts":[{"text":"រាជធានីនៃប្រទេសកម្ពុជា "}]}}]}'
+                yield 'data: {"candidates":[{"content":{"parts":[{"text":"គឺភ្នំពេញ។ครับ"}]}}]}'
+                yield "data: [DONE]"
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake_fast_sse"}, clear=False):
+            with patch("live_service.requests.post", return_value=_FakeSseResp()):
+                st_sse, hdr_sse, b_sse = _run_api_request(
+                    "POST",
+                    "/api/live-khmer-turn",
+                    body=json.dumps({"text": "តើរាជធានីកម្ពុជាឈ្មោះអ្វី?", "depth": "fast", "stream": True}).encode("utf-8"),
+                )
+                self.assertEqual(st_sse, 200)
+                self.assertIn("text/event-stream", hdr_sse.get("content-type", ""))
+                sse_body = b_sse.decode("utf-8")
+                self.assertIn('"type": "heard"', sse_body)
+                self.assertIn('"type": "delta"', sse_body)
+                self.assertIn('"type": "done"', sse_body)
+                self.assertNotRegex(sse_body, r"[\u0E00-\u0E7F]")
+
+        # 5) POST /api/live-tts enforces pure Khmer and returns audio/mpeg
         with patch("live_service._synthesize_hd_tts_safe", return_value=("MP3B64", "audio/mpeg", "edge-tts:km-KH-SreymomNeural", "")) as mock_tts_ep:
             st_tts, _ht, b_tts = _run_api_request(
                 "POST",
@@ -1031,7 +1079,7 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertIn("NEVER use ANY Thai, Malay, Indonesian, Lao", live_service.LIVE_SYSTEM_INSTRUCTION_KH)
 
         # 2) HD Khmer model list prioritizes full non-lite Flash multimodal models ahead of *-lite
-        self.assertEqual(live_service.HD_KHMER_MODELS[0], "gemini-2.5-flash")
+        self.assertEqual(live_service.HD_KHMER_MODELS[0], "gemini-3-flash-preview")
         self.assertFalse(any("-lite" in m for m in live_service.HD_KHMER_MODELS[:4]))
         prompt_txt = live_service._build_hd_khmer_turn_prompt("general", "fast", [])
         self.assertIn("km-KH", prompt_txt)
@@ -1060,7 +1108,7 @@ class TestZeroRegressionAll(unittest.TestCase):
                 )
                 self.assertEqual(st, 200)
         first_url, first_body = captured_hd[0]
-        self.assertIn("gemini-2.5-flash", first_url)
+        self.assertIn("gemini-3-flash-preview", first_url)
         self.assertEqual((first_body.get("generationConfig") or {}).get("temperature"), 0.2)
 
         # 4) Verify computeLogDbPercent, applyManualMicGain, and applyFadeOutSamples (20ms gentle fade-out)
