@@ -695,14 +695,21 @@ class TestZeroRegressionAll(unittest.TestCase):
         # Ensure real Khmer word containing 'ខា' substring (e.g. ខាង / សាខា) is NOT corrupted
         self.assertEqual(live_service.enforce_pure_khmer("ខាងលិច និង សាខាទី១"), "ខាងលិច និង សាខាទី១")
 
-        # 2) GET /live serves v4.0 Fast-KH, HD default mode, auto-fallback CTA, normalized 16kHz WAV, and no-store
+        # 2) GET /live serves v5.0 Smooth-Live, Live WS default mode, 180ms jitter buffer, clean mic (no 2.2x clip gain), camera, and no-store
         st_live, hdr_live, body_live = _run_api_request("GET", "/live")
         self.assertEqual(st_live, 200)
         self.assertIn("no-store", hdr_live.get("cache-control", ""))
         html_txt = body_live.decode("utf-8")
-        self.assertIn("v4.0 Fast-KH", html_txt)
-        self.assertIn('id="btn-engine-hd" class="engine-pill active"', html_txt)
-        self.assertIn("switchEngineMode('hd', true)", html_txt)
+        self.assertIn("v5.0 Smooth-Live", html_txt)
+        self.assertIn('id="btn-engine-ws" class="engine-pill active"', html_txt)
+        self.assertIn("switchEngineMode('ws', true)", html_txt)
+        self.assertIn("PLAYBACK_JITTER_BUFFER_SEC = 0.18", html_txt)
+        self.assertIn("silenceDurationMs: 500", html_txt)
+        self.assertIn("prefixPaddingMs: 250", html_txt)
+        self.assertIn("liveCameraVideo", html_txt)
+        self.assertIn("btn-switch-cam", html_txt)
+        self.assertNotIn("micGainNode", html_txt)
+        self.assertNotIn("setupObj.tools", html_txt)
         self.assertIn("btn-fallback-hd-now", html_txt)
         self.assertIn("encodeNormalized16kWav", html_txt)
         self.assertIn("analyzePcmStats", html_txt)
