@@ -695,12 +695,12 @@ class TestZeroRegressionAll(unittest.TestCase):
         # Ensure real Khmer word containing 'ខា' substring (e.g. ខាង / សាខា) is NOT corrupted
         self.assertEqual(live_service.enforce_pure_khmer("ខាងលិច និង សាខាទី១"), "ខាងលិច និង សាខាទី១")
 
-        # 2) GET /live serves v10.0 Instant-KH: 140Hz HPF, 300-3000Hz Voice-Band VAD, 500ms Calibration, 15ms Fade-Out + Digital-Zero Gate, 250ms HIGH Server VAD, 50ms Playback Buffer, and no-store
+        # 2) GET /live serves v10.1 Smooth-Diag: 100ms/180ms->300ms Adaptive Jitter Buffer, 85Hz HPF, 3-Level Noise Gate, Sliding-Window Compression + 1007 Fallback, Live Diagnostics, and no-store
         st_live, hdr_live, body_live = _run_api_request("GET", "/live")
         self.assertEqual(st_live, 200)
         self.assertIn("no-store", hdr_live.get("cache-control", ""))
         html_txt = body_live.decode("utf-8")
-        self.assertIn("v10.0 Instant-KH", html_txt)
+        self.assertIn("v10.1 Smooth-Diag", html_txt)
         self.assertIn('id="btn-engine-ws" class="engine-pill active"', html_txt)
         self.assertIn("switchEngineMode('ws', true)", html_txt)
         self.assertIn("LiveWsController", html_txt)
@@ -725,20 +725,28 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertIn("DEFAULT_PLAYBACK_GAIN = 1.0", html_txt)
         self.assertIn("START_SENSITIVITY_HIGH", html_txt)
         self.assertIn("END_SENSITIVITY_HIGH", html_txt)
-        self.assertIn("prefixPaddingMs: 150", html_txt)
-        self.assertIn("silenceDurationMs: 250", html_txt)
+        self.assertIn("prefixPaddingMs: 250", html_txt)
+        self.assertIn("silenceDurationMs: 400", html_txt)
         self.assertIn("allowRealtimeInputConfig", html_txt)
         self.assertIn("allowThinkingConfig", html_txt)
+        self.assertIn("allowCompressionConfig", html_txt)
+        self.assertIn("contextWindowCompression", html_txt)
+        self.assertIn("slidingWindow", html_txt)
+        self.assertIn("last1007Reason", html_txt)
         self.assertIn("closeCode === 1007", html_txt)
         self.assertIn("VOICE_CALIBRATION_MS = 500", html_txt)
-        self.assertIn("NOISE_GATE_PRE_ROLL_MS = 300", html_txt)
-        self.assertIn("NOISE_GATE_HANGOVER_MS = 260", html_txt)
-        self.assertIn("GATE_FADEOUT_SAMPLES = 240", html_txt)
-        self.assertIn("applyFadeOut15ms", html_txt)
+        self.assertIn("NOISE_GATE_GENTLE_PRE_ROLL_MS = 350", html_txt)
+        self.assertIn("NOISE_GATE_GENTLE_HANGOVER_MS = 450", html_txt)
+        self.assertIn("GATE_GENTLE_FADEOUT_SAMPLES = 320", html_txt)
+        self.assertIn("applyFadeOutSamples", html_txt)
         self.assertIn("makeDigitalZeroB64", html_txt)
+        self.assertIn("noise-gate-select", html_txt)
+        self.assertIn("បិទ (Direct Clean)", html_txt)
+        self.assertIn("ស្រាល (Default)", html_txt)
+        self.assertIn("ខ្លាំង (កន្លែងអ៊ូអរ)", html_txt)
         self.assertIn("btn-recalibrate-noise", html_txt)
         self.assertIn("recalibrateRoomNoise", html_txt)
-        self.assertIn("highpassFilter.frequency.value = 140", html_txt)
+        self.assertIn("highpassFilter.frequency.value = 85", html_txt)
         self.assertIn("voiceBandFilter.type = 'bandpass'", html_txt)
         self.assertIn("measureVoiceBandEnergy", html_txt)
         self.assertIn("btn-ws-handsfree", html_txt)
@@ -753,11 +761,19 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertIn('min="0.8" max="3.0"', html_txt)
         self.assertIn("gate-open", html_txt)
         self.assertIn("gate-zero", html_txt)
-        self.assertIn("HPF: 140Hz | VoiceVAD", html_txt)
+        self.assertIn("Think0:", html_txt)
+        self.assertIn("VAD:", html_txt)
+        self.assertIn("Comp:", html_txt)
+        self.assertIn("HPF: 85Hz", html_txt)
+        self.assertIn("PreBuf:", html_txt)
+        self.assertIn("Underruns:", html_txt)
+        self.assertIn("Last1007:", html_txt)
+        self.assertIn("RawRMS:", html_txt)
         self.assertIn("Floor:", html_txt)
-        self.assertIn("Energy:", html_txt)
-        self.assertIn("Silence:", html_txt)
+        self.assertIn("TTFA:", html_txt)
         self.assertIn("Gate:", html_txt)
+        self.assertIn("kalau", html_txt)
+        self.assertIn("fasih", html_txt)
         self.assertIn("downsampleBufferTo16kPcm16", html_txt)
         self.assertIn("arrayBufferToBase64", html_txt)
         self.assertIn("DataView", html_txt)
@@ -771,8 +787,12 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertIn("mic-diag-line", html_txt)
         self.assertIn("lowpassFilter", html_txt)
         self.assertIn("micCaptureNode", html_txt)
-        self.assertIn("PLAYBACK_JITTER_BUFFER_SEC = 0.05", html_txt)
-        self.assertIn("PCM_COALESCE_MIN_SAMPLES = 960", html_txt)
+        self.assertIn("DEFAULT_PLAYBACK_JITTER_BUFFER_SEC = 0.18", html_txt)
+        self.assertIn("MAX_PLAYBACK_JITTER_BUFFER_SEC = 0.30", html_txt)
+        self.assertIn("ADAPTIVE_PREBUFFER_STEP_SEC = 0.04", html_txt)
+        self.assertIn("underrunCount", html_txt)
+        self.assertIn("adaptivePreBufferSec", html_txt)
+        self.assertIn("PCM_COALESCE_MIN_SAMPLES = 2400", html_txt)
         self.assertIn("CAM_MAX_DIM = 512", html_txt)
         self.assertIn("CAM_WS_INTERVAL_MS = 2000", html_txt)
         self.assertIn("CAM_WS_BACKPRESSURE_LIMIT_BYTES = 32768", html_txt)
@@ -1043,7 +1063,7 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertIn("gemini-2.5-flash", first_url)
         self.assertEqual((first_body.get("generationConfig") or {}).get("temperature"), 0.2)
 
-        # 4) Verify computeLogDbPercent and applyManualMicGain (1.5x boost + [-0.95, 0.95] soft limiter)
+        # 4) Verify computeLogDbPercent, applyManualMicGain, and applyFadeOutSamples (20ms gentle fade-out)
         html_txt = live_service.get_gemini_live_html()
         m_db = re.search(
             r"function computeLogDbPercent\(rms\)\s*\{[\s\S]*?\n {6}\}",
@@ -1053,17 +1073,26 @@ class TestZeroRegressionAll(unittest.TestCase):
             r"function applyManualMicGain\(float32Chunk,\s*gainVal\)\s*\{[\s\S]*?\n {6}\}",
             html_txt,
         )
+        m_fade = re.search(
+            r"function applyFadeOutSamples\(float32Chunk,\s*fadeSamples\)\s*\{[\s\S]*?\n {6}\}",
+            html_txt,
+        )
         self.assertIsNotNone(m_db)
         self.assertIsNotNone(m_gain)
+        self.assertIsNotNone(m_fade)
         node_exe = shutil.which("node")
         if node_exe:
             js_code = (
-                "const DEFAULT_MANUAL_MIC_GAIN = 1.0, MIN_MANUAL_MIC_GAIN = 0.8, MAX_MANUAL_MIC_GAIN = 3.0;\n"
+                "const DEFAULT_MANUAL_MIC_GAIN = 1.0, MIN_MANUAL_MIC_GAIN = 0.8, MAX_MANUAL_MIC_GAIN = 3.0, GATE_GENTLE_FADEOUT_SAMPLES = 320;\n"
                 + m_db.group(0)
                 + "\n"
                 + m_gain.group(0)
+                + "\n"
+                + m_fade.group(0)
                 + "\nconst g1 = applyManualMicGain(new Float32Array([0.1, -0.1, 0.8, -0.8]), 2.0);\n"
-                + "console.log(JSON.stringify({ silent: computeLogDbPercent(0.0005), speech: computeLogDbPercent(0.05), s0: g1.samples[0], s2: g1.samples[2], s3: g1.samples[3], rms: g1.rms }));\n"
+                + "const fadeIn = new Float32Array(640).fill(0.5);\n"
+                + "const faded = applyFadeOutSamples(fadeIn, 320);\n"
+                + "console.log(JSON.stringify({ silent: computeLogDbPercent(0.0005), speech: computeLogDbPercent(0.05), s0: g1.samples[0], s2: g1.samples[2], s3: g1.samples[3], rms: g1.rms, fHead: faded[0], fMid: faded[480], fTail: faded[639] }));\n"
             )
             proc = subprocess.run([node_exe, "-e", js_code], capture_output=True, text=True, check=True)
             res = json.loads(proc.stdout.strip())
@@ -1073,6 +1102,10 @@ class TestZeroRegressionAll(unittest.TestCase):
             self.assertAlmostEqual(res["s2"], 0.95, places=3)
             self.assertAlmostEqual(res["s3"], -0.95, places=3)
             self.assertGreater(res["rms"], 0.6)
+            self.assertAlmostEqual(res["fHead"], 0.5, places=3)
+            self.assertGreater(res["fMid"], 0.2)
+            self.assertLess(res["fMid"], 0.3)
+            self.assertAlmostEqual(res["fTail"], 0.0, places=3)
 
 
 if __name__ == "__main__":
