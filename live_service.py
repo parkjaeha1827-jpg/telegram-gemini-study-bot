@@ -1814,8 +1814,8 @@ def get_gemini_live_html() -> str:
       </div>
       <div class="volume-bar" aria-label="កម្រិតស្រូបមីក្រូហ្វូន">
         <span class="volume-label">🎚️ ស្រូបមីក្រូ</span>
-        <input id="mic-gain-slider" class="volume-slider" type="range" min="1.0" max="3.0" step="0.1" value="1.5" />
-        <span id="mic-gain-value" class="volume-value">1.5x</span>
+        <input id="mic-gain-slider" class="volume-slider" type="range" min="0.8" max="3.0" step="0.1" value="1.0" />
+        <span id="mic-gain-value" class="volume-value">1.0x</span>
       </div>
       <div class="drawer-toggle-row" style="gap:10px;flex-wrap:wrap;justify-content:center;">
         <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
@@ -1832,14 +1832,15 @@ def get_gemini_live_html() -> str:
         <input id="volume-slider" class="volume-slider" type="range" min="100" max="200" step="10" value="100" />
         <span id="volume-value" class="volume-value">100%</span>
       </div>
-      <div style="display:flex;justify-content:center;margin:4px 14px 2px;">
+      <div style="display:flex;justify-content:center;gap:6px;flex-wrap:wrap;margin:4px 14px 2px;">
         <button type="button" id="btn-mic-loopback-test" class="mode-pill" title="ថតសំឡេង 2 វិនាទីឆ្លងកាត់ PCM16 រួចចាក់ស្ដាប់ខ្លួនឯងវិញ">🔊 តេស្តសំឡេងមីក្រូ (2 វិនាទី)</button>
+        <button type="button" id="btn-recalibrate-noise" class="mode-pill" title="វាស់កម្រិតសំឡេងស្ងាត់ក្នុងបន្ទប់ឡើងវិញក្នុង 0.5 វិនាទី">🔇 តម្រូវសំឡេងបន្ទប់</button>
       </div>
-      <div id="mic-diag-line" class="mic-diag-line">VAD: HIGH 350ms | Think: 0 | MicRMS: 0.000 | Gate: ZERO | Mic: Default</div>
+      <div id="mic-diag-line" class="mic-diag-line">HPF: 140Hz | VoiceVAD | Floor: 0.004 | Energy: 0.000 | Silence: 250ms | Gate: ZERO</div>
     </div>
 
     <div class="telemetry-bar">
-      <div class="model-badge" id="model-badge">🤖 v9.5 Fast-VAD</div>
+      <div class="model-badge" id="model-badge">🤖 v10.0 Instant-KH</div>
       <button type="button" id="depth-pill" class="mode-pill active" style="padding:3px 9px;font-size:10.5px;" title="ប្ដូរកម្រិតវិភាគ">⚡ លឿន &amp; ច្បាស់</button>
       <button type="button" id="btn-hd-autolisten-pill" class="mode-pill active" style="display:none;padding:3px 9px;font-size:10.5px;" title="បើក/បិទការស្ដាប់បន្តស្វ័យប្រវត្តិ">🔄 ស្ដាប់បន្តស្វ័យប្រវត្តិ</button>
       <div class="timer-badge" id="session-timer-badge">⏱ 00:00:00</div>
@@ -1867,8 +1868,8 @@ def get_gemini_live_html() -> str:
     </div>
 
     <div class="status-area">
-      <div class="status-title" id="status-text">⚡ Live ផ្ទាល់ (v9.5 Fast-VAD)</div>
-      <div class="status-sub" id="status-sub">កំពុងភ្ជាប់សំឡេងខ្មែររហ័ស (~1s Fast-VAD)...</div>
+      <div class="status-title" id="status-text">⚡ Live ផ្ទាល់ (v10.0 Instant-KH)</div>
+      <div class="status-sub" id="status-sub">កំពុងភ្ជាប់សំឡេងខ្មែររហ័ស (~0.6–1.2s Instant-KH)...</div>
       <div class="ws-talk-mode-row" id="ws-talk-mode-bar" aria-label="របៀបនិយាយ Live">
         <button type="button" id="btn-ws-handsfree" class="mode-pill active" title="និយាយដោយសេរី + Digital-Zero Noise Gate">🟢 និយាយផ្ទាល់</button>
         <button type="button" id="btn-ws-ptt" class="mode-pill" title="ចុច/សង្កត់និយាយ (Zero-Flush PTT ឆ្លើយតប < 1.2s)">🎙️ ចុចនិយាយ</button>
@@ -2006,11 +2007,11 @@ def get_gemini_live_html() -> str:
         return 'female';
       }}
 
-      // Official Concise Pure-Khmer System Instruction (<50 words for <1s Live Native Audio)
+      // Strict On-Topic Pure-Khmer System Instruction (Zero Thai, Zero <noise>, Zero filler stalling)
       function buildSystemInstruction(personaId, voiceName) {{
         const pid = PERSONA_LABELS[personaId] ? personaId : 'auto';
         const isFemale = (getVoiceGender(voiceName) === 'female');
-        const baseRule = 'និយាយតែភាសាខ្មែរកម្ពុជាសុទ្ធ។ ហាមលាយពាក្យថៃ ឬភាសាបរទេស។ ឆ្លើយចំសំណួរឱ្យរហ័ស ខ្លីច្បាស់ និងធម្មជាតិ។';
+        const baseRule = 'អ្នកគឺជាជំនួយការឆ្លាតវៃដែលនិយាយតែ ភាសាខ្មែរកម្ពុជាសុទ្ធ ១០០% (km-KH)។ មិនត្រូវប្រើពាក្យថៃ ឬភាសាបរទេសដាច់ខាត។ មិនត្រូវអើពើសំឡេងរំខាន <noise> ឡើយ។ ត្រូវឆ្លើយឱ្យចំសំណួរដែលអ្នកប្រើទើបសួរភ្លាមៗនៅក្នុងប្រយោគទី ១ ដោយខ្លីច្បាស់ ត្រឹមត្រូវ ២–៤ ប្រយោគ (ហាមឆ្លើយបង្អង់ដូច «ចាស សួរមកចាស» ពេលអ្នកប្រើបានសួរសំណួររួចហើយ និងហាមស្មានប្ដូរប្រធានបទផ្ដេសផ្ដាសដាច់ខាត)។ បើពិតជាស្ដាប់មិនយល់ពាក្យស្នូលនៃសំណួរ សូមសួរបញ្ជាក់ខ្លី ១ ប្រយោគ។';
         const depthMode = (typeof depthSelect !== 'undefined' && depthSelect) ? depthSelect.value : 'fast';
         const depthHint = (depthMode === 'short')
           ? 'ឆ្លើយ ១–២ ប្រយោគខ្លី។'
@@ -2025,7 +2026,7 @@ def get_gemini_live_html() -> str:
         return [baseRule, isFemale ? 'ប្រើពាក្យ ចាស។' : 'ប្រើពាក្យ បាទ។', depthHint, roleHint].filter(Boolean).join(' ');
       }}
 
-      // v9.5 Fast-VAD Low-Latency Audio, Handshake & Camera Constants
+      // v10.0 Instant-KH: 140Hz High-Pass + 300-3000Hz Voice-Band VAD + 250ms Server VAD + 50ms Pre-Buffer
       const CONNECT_TIMEOUT_MS = 4000;                // Hard 4s timeout before key rotation
       const MAX_CONNECT_KEYS = 3;                     // Max 3 distinct API keys per connect cycle
       const WORKLET_WATCHDOG_MS = 500;                // 500ms fallback to ScriptProcessorNode(2048)
@@ -2037,17 +2038,17 @@ def get_gemini_live_html() -> str:
       const DEFAULT_PLAYBACK_GAIN = 1.0;              // 100% clean volume -> hardware AEC cancels echo 100%
       const MIN_PLAYBACK_GAIN = 1.0;
       const MAX_PLAYBACK_GAIN = 2.0;
-      const DEFAULT_MANUAL_MIC_GAIN = 1.5;            // 1.5x default clean mic boost (slider 1.0x - 3.0x)
-      const MIN_MANUAL_MIC_GAIN = 1.0;
+      const DEFAULT_MANUAL_MIC_GAIN = 1.0;            // 1.0x clean default so room <noise> is NOT amplified
+      const MIN_MANUAL_MIC_GAIN = 0.8;
       const MAX_MANUAL_MIC_GAIN = 3.0;
-      const NOISE_GATE_PRE_ROLL_MS = 250;             // 250ms ring buffer protects Khmer syllable onset
-      const NOISE_GATE_HANGOVER_MS = 350;             // 350ms speech tail hangover before Digital-Zero
-      const NOISE_FLOOR_MAX = 0.015;                  // Capped EMA room noise floor
-      const NOISE_GATE_MIN_THRESHOLD = 0.008;         // Math.max(0.008, noiseFloor * 1.8)
+      const VOICE_CALIBRATION_MS = 500;               // 500ms auto-calibrate voiceNoiseFloor
+      const NOISE_GATE_PRE_ROLL_MS = 300;             // 300ms ring buffer protects Khmer syllable onset
+      const NOISE_GATE_HANGOVER_MS = 260;             // 260ms hangover before 15ms smooth fade-out
+      const GATE_FADEOUT_SAMPLES = 240;               // 15ms @ 16kHz smooth fade-out to zero
       const MIC_CHUNK_SAMPLES = 1280;                 // 80ms @ 16kHz
-      const PLAYBACK_JITTER_BUFFER_SEC = 0.08;        // 80ms pre-buffer -> ~120ms end-to-end playback lag
-      const PCM_COALESCE_MIN_SAMPLES = 1600;          // ~66ms @ 24kHz before scheduling AudioBuffer
-      const PCM_FLUSH_MAX_MS = 65;
+      const PLAYBACK_JITTER_BUFFER_SEC = 0.05;        // 50ms pre-buffer -> ultra-fast smooth output
+      const PCM_COALESCE_MIN_SAMPLES = 960;           // 40ms @ 24kHz before scheduling AudioBuffer
+      const PCM_FLUSH_MAX_MS = 40;
       const MAX_VALID_TTFA_MS = 15000;
 
       const statusTextEl = document.getElementById('status-text');
@@ -2087,6 +2088,7 @@ def get_gemini_live_html() -> str:
       const chkAutoListen = document.getElementById('chk-auto-listen');
       const chkNoiseSuppression = document.getElementById('chk-noise-suppression');
       const btnMicLoopbackTest = document.getElementById('btn-mic-loopback-test');
+      const btnRecalibrateNoise = document.getElementById('btn-recalibrate-noise');
       const btnSwitchHdHint = document.getElementById('btn-switch-hd-hint');
       const btnHdAutoListenPill = document.getElementById('btn-hd-autolisten-pill');
       const micDiagLineEl = document.getElementById('mic-diag-line');
@@ -2138,7 +2140,11 @@ def get_gemini_live_html() -> str:
       let sharedAudioCtx = null;
       let micStream = null;
       let micSource = null;
+      let highpassFilter = null;
       let lowpassFilter = null;
+      let voiceBandFilter = null;
+      let vadAnalyser = null;
+      let vadTimeDomainBuf = null;
       let micCaptureNode = null;
       let silentSinkGain = null;
       let scriptCaptureProcessor = null;
@@ -2155,13 +2161,17 @@ def get_gemini_live_html() -> str:
       let micEngineLabel = 'init';
       let micSampleRateHz = 0;
       let micLastRms = 0;
+      let lastVoiceEnergy = 0;
+      let voiceNoiseFloor = 0.004;
+      let calibratingUntilTs = 0;
+      let calibrationSamples = [];
+      let ttfaVoiceDropTs = 0;
       let micSentChunks = 0;
       let lastMicDiagRenderTs = 0;
       let lastNonZeroMicTs = performance.now();
       let workletWatchdogTimer = null;
       let workletFramesSeen = 0;
       let userVolumeGain = DEFAULT_PLAYBACK_GAIN;
-      let noiseFloorRms = 0.004;
       let gateState = 'ZERO'; // 'OPEN' | 'ZERO'
       let lastGateSpeechMs = 0;
       let preRollRing = [];
@@ -2237,7 +2247,7 @@ def get_gemini_live_html() -> str:
       }}
       try {{
         selectedMicDeviceId = String(localStorage.getItem('gemini_live_mic_device_id') || '').trim();
-        const savedGain = parseFloat(localStorage.getItem('gemini_live_mic_gain') || '1.5');
+        const savedGain = parseFloat(localStorage.getItem('gemini_live_mic_gain_v10') || '1.0');
         if (!isNaN(savedGain)) {{
           manualMicGain = Math.min(MAX_MANUAL_MIC_GAIN, Math.max(MIN_MANUAL_MIC_GAIN, savedGain));
         }}
@@ -2323,7 +2333,7 @@ def get_gemini_live_html() -> str:
       function updateModelBadge(name) {{
         activeModelName = (name || PRIMARY_LIVE_MODEL).replace(/^models\\//, '');
         if (modelBadgeEl) {{
-          modelBadgeEl.textContent = '🤖 v9.5 Fast-VAD • ' + activeModelName;
+          modelBadgeEl.textContent = '🤖 v10.0 Instant-KH • ' + activeModelName;
         }}
       }}
 
@@ -2365,6 +2375,7 @@ def get_gemini_live_html() -> str:
 
       function cleanSubtitleTextJs(txt) {{
         let s = String(txt || '');
+        s = s.replace(/<\\s*\\/?\\s*noise\\s*>/gi, ' ').replace(/\\[\\s*noise\\s*\\]/gi, ' ');
         s = s.replace(/\\*\\*[A-Za-z0-9\\s,'".:;!?()-]{{2,140}}\\*\\*/g, ' ');
         return stripThaiLaoHindiJs(s).replace(/[ \\t]{{2,}}/g, ' ').trim();
       }}
@@ -2779,20 +2790,71 @@ def get_gemini_live_html() -> str:
         return Math.min(100, Math.max(0, Math.round(((db + 55) / 50) * 100)));
       }}
 
+      function measureVoiceBandEnergy(fallbackRms) {{
+        if (!vadAnalyser || !vadTimeDomainBuf) {{
+          return fallbackRms || 0;
+        }}
+        try {{
+          vadAnalyser.getFloatTimeDomainData(vadTimeDomainBuf);
+          let sumSq = 0;
+          const len = vadTimeDomainBuf.length;
+          for (let i = 0; i < len; i++) {{
+            const v = vadTimeDomainBuf[i] || 0;
+            sumSq += v * v;
+          }}
+          const rawVoiceRms = len > 0 ? Math.sqrt(sumSq / len) : 0;
+          return rawVoiceRms * Math.min(2.0, Math.max(0.8, manualMicGain || 1.0));
+        }} catch (e) {{
+          return fallbackRms || 0;
+        }}
+      }}
+
+      // Smooth 15ms linear fade-out (240 samples @ 16kHz) before Digital-Zero transition
+      function applyFadeOut15ms(float32Chunk) {{
+        const len = float32Chunk ? float32Chunk.length : 0;
+        if (!len) return float32Chunk;
+        const out = new Float32Array(float32Chunk);
+        const fadeN = Math.min(len, GATE_FADEOUT_SAMPLES);
+        const startIdx = len - fadeN;
+        for (let i = 0; i < fadeN; i++) {{
+          const gain = 1.0 - ((i + 1) / fadeN);
+          out[startIdx + i] = out[startIdx + i] * gain;
+        }}
+        return out;
+      }}
+
+      function recalibrateRoomNoise() {{
+        calibratingUntilTs = performance.now() + VOICE_CALIBRATION_MS;
+        calibrationSamples = [];
+        gateState = 'ZERO';
+        preRollRing = [];
+        preRollTotalMs = 0;
+        if (btnRecalibrateNoise) {{
+          btnRecalibrateNoise.disabled = true;
+          btnRecalibrateNoise.textContent = '🔇 កំពុងវាស់ (0.5s)...';
+          setTimeout(function() {{
+            if (btnRecalibrateNoise) {{
+              btnRecalibrateNoise.disabled = false;
+              btnRecalibrateNoise.textContent = '🔇 តម្រូវសំឡេងបន្ទប់';
+            }}
+            updateMicDiagUI(true);
+          }}, VOICE_CALIBRATION_MS + 60);
+        }}
+        updateMicDiagUI(true);
+      }}
+
       function updateMicDiagUI(forceUpdate) {{
         if (!micDiagLineEl) return;
         const nowPerf = performance.now();
         if (!forceUpdate && (nowPerf - lastMicDiagRenderTs) < 200) return;
         lastMicDiagRenderTs = nowPerf;
-        const vadTxt = allowRealtimeInputConfig ? 'HIGH 350ms' : 'Default';
-        const thinkTxt = allowThinkingConfig ? '0' : 'Off';
-        const micLabelShort = String(activeMicLabel || 'Default').slice(0, 26);
+        const silTxt = allowRealtimeInputConfig ? '250ms' : 'Default';
         micDiagLineEl.textContent =
-          'VAD: ' + vadTxt +
-          ' | Think: ' + thinkTxt +
-          ' | MicRMS: ' + Number(micLastRms || 0).toFixed(3) +
-          ' | Gate: ' + gateState +
-          ' | Mic: ' + micLabelShort;
+          'HPF: 140Hz | VoiceVAD' +
+          ' | Floor: ' + Number(voiceNoiseFloor || 0).toFixed(3) +
+          ' | Energy: ' + Number(lastVoiceEnergy || 0).toFixed(3) +
+          ' | Silence: ' + silTxt +
+          ' | Gate: ' + gateState;
       }}
 
       function buildMicAudioConstraints(deviceIdOverride) {{
@@ -2961,21 +3023,41 @@ def get_gemini_live_html() -> str:
         }}
       }}
 
-      // Fast-VAD Smart Digital-Zero Noise Gate + 250ms Pre-Roll + 350ms Hangover + Manual Mic Gain (Zero mic lock!)
+      // v10.0 Voice-Band DSP VAD (300-3000Hz) + Auto-Calibrate 500ms + 2-Level Hysteresis + 300ms Pre-Roll + 260ms Hangover + 15ms Fade-Out
       function handleCaptured16kFloatChunk(raw16kFloat32) {{
         if (isEnded || isLoopbackTesting || !raw16kFloat32 || !raw16kFloat32.length) return;
         const nowPerf = performance.now();
         const gained = applyManualMicGain(raw16kFloat32, manualMicGain);
         const pcmF32 = gained.samples;
         const curRms = gained.rms || 0;
+        const voiceEnergy = measureVoiceBandEnergy(curRms);
         const chunkMs = (pcmF32.length / 16000) * 1000;
         micLastRms = curRms;
+        lastVoiceEnergy = voiceEnergy;
 
-        // Smooth room noiseFloor EMA (capped <= 0.015 so fan/room hum triggers fast Digital-Zero)
-        if (curRms <= Math.max(0.018, noiseFloorRms * 2.0)) {{
-          noiseFloorRms = Math.min(NOISE_FLOOR_MAX, noiseFloorRms * 0.94 + curRms * 0.06);
+        // 500ms Room Calibration window (initial connect or manual recalibrate)
+        if (calibratingUntilTs > 0) {{
+          if (nowPerf <= calibratingUntilTs) {{
+            calibrationSamples.push(voiceEnergy);
+          }} else {{
+            if (calibrationSamples.length > 0) {{
+              calibrationSamples.sort(function(a, b) {{ return a - b; }});
+              const cutIdx = Math.max(1, Math.floor(calibrationSamples.length * 0.7));
+              let sum = 0;
+              for (let c = 0; c < cutIdx; c++) sum += calibrationSamples[c];
+              voiceNoiseFloor = Math.min(0.03, Math.max(0.001, sum / cutIdx));
+            }}
+            calibratingUntilTs = 0;
+            calibrationSamples = [];
+            updateMicDiagUI(true);
+          }}
+        }} else if (gateState === 'ZERO' && voiceEnergy < Math.max(0.015, voiceNoiseFloor * 2.0)) {{
+          voiceNoiseFloor = Math.min(0.03, Math.max(0.001, voiceNoiseFloor * 0.96 + voiceEnergy * 0.04));
         }}
-        const speechThreshold = Math.max(NOISE_GATE_MIN_THRESHOLD, noiseFloorRms * 1.8);
+
+        // 2-Level Hysteresis on 300-3000Hz Voice-Band Energy (never triggers green on room fan <noise>!)
+        const openThreshold = Math.max(0.015, voiceNoiseFloor * 2.6);
+        const holdThreshold = Math.max(0.008, voiceNoiseFloor * 1.5);
 
         if (curRms > 0.001 || isMuted) {{
           lastNonZeroMicTs = nowPerf;
@@ -2988,6 +3070,7 @@ def get_gemini_live_html() -> str:
           gateState = 'ZERO';
           preRollRing = [];
           preRollTotalMs = 0;
+          ttfaVoiceDropTs = 0;
           if (micLevelFillEl) {{
             micLevelFillEl.style.width = '0%';
             micLevelFillEl.classList.remove('gate-open');
@@ -2999,6 +3082,8 @@ def get_gemini_live_html() -> str:
 
         let shouldSendRealAudio = false;
         let flushRingNow = false;
+        let sendChunkF32 = pcmF32;
+
         if (wsTalkMode === 'ptt') {{
           preRollRing = [];
           preRollTotalMs = 0;
@@ -3007,29 +3092,21 @@ def get_gemini_live_html() -> str:
           if (shouldSendRealAudio && !isAiSpeaking) {{
             turnTtfaRecorded = false;
           }}
-        }} else {{
-          if (curRms >= speechThreshold) {{
+        }} else if (calibratingUntilTs > 0) {{
+          gateState = 'ZERO';
+          shouldSendRealAudio = false;
+        }} else if (gateState === 'ZERO') {{
+          if (voiceEnergy > openThreshold) {{
+            gateState = 'OPEN';
+            flushRingNow = true;
             lastGateSpeechMs = nowPerf;
-            if (gateState !== 'OPEN') {{
-              gateState = 'OPEN';
-              flushRingNow = true;
-              speechEndTs = 0;
-              awaitingFirstAudioChunk = false;
-              turnTtfaRecorded = false;
-              userSpeaking = true;
-            }}
-            shouldSendRealAudio = true;
-          }} else if (gateState === 'OPEN' && (nowPerf - lastGateSpeechMs) < NOISE_GATE_HANGOVER_MS) {{
+            ttfaVoiceDropTs = 0;
+            speechEndTs = 0;
+            awaitingFirstAudioChunk = false;
+            turnTtfaRecorded = false;
+            userSpeaking = true;
             shouldSendRealAudio = true;
           }} else {{
-            if (gateState === 'OPEN') {{
-              // Exact OPEN -> ZERO transition: start True TTFA clock for fast 350ms Server VAD response!
-              speechEndTs = nowPerf;
-              awaitingFirstAudioChunk = true;
-              turnTtfaRecorded = false;
-              userSpeaking = false;
-            }}
-            gateState = 'ZERO';
             shouldSendRealAudio = false;
             preRollRing.push({{ pcm: pcmF32, ms: chunkMs }});
             preRollTotalMs += chunkMs;
@@ -3038,29 +3115,57 @@ def get_gemini_live_html() -> str:
               preRollTotalMs -= (dropped ? dropped.ms : 0);
             }}
           }}
+        }} else {{
+          // gateState === 'OPEN'
+          if (voiceEnergy > holdThreshold) {{
+            lastGateSpeechMs = nowPerf;
+            ttfaVoiceDropTs = 0;
+            speechEndTs = 0;
+            awaitingFirstAudioChunk = false;
+            shouldSendRealAudio = true;
+          }} else {{
+            // Measure True TTFA immediately when voiceEnergy drops after user's last syllable!
+            if (ttfaVoiceDropTs === 0) {{
+              ttfaVoiceDropTs = nowPerf;
+              speechEndTs = nowPerf;
+              awaitingFirstAudioChunk = true;
+              turnTtfaRecorded = false;
+            }}
+            if ((nowPerf - lastGateSpeechMs) < NOISE_GATE_HANGOVER_MS) {{
+              shouldSendRealAudio = true;
+            }} else {{
+              // End of 260ms Hangover -> 15ms smooth fade-out chunk then switch to Digital-Zero!
+              sendChunkF32 = applyFadeOut15ms(pcmF32);
+              shouldSendRealAudio = true;
+              gateState = 'ZERO';
+              userSpeaking = false;
+            }}
+          }}
         }}
 
-        // Real-Time Visual Feedback: bright green when Gate OPEN sending speech, soft gray when Digital-Zero
+        // Real-Time Visual Feedback from Voice-Band Energy: bright green ONLY when Gate OPEN on voice, gray on <noise>
         if (micLevelFillEl) {{
-          micLevelFillEl.style.width = computeLogDbPercent(curRms) + '%';
-          micLevelFillEl.classList.toggle('gate-open', !!shouldSendRealAudio);
-          micLevelFillEl.classList.toggle('gate-zero', !shouldSendRealAudio);
+          const barPct = (gateState === 'OPEN' || shouldSendRealAudio)
+            ? computeLogDbPercent(Math.max(voiceEnergy, curRms))
+            : Math.min(24, computeLogDbPercent(voiceEnergy));
+          micLevelFillEl.style.width = barPct + '%';
+          micLevelFillEl.classList.toggle('gate-open', (gateState === 'OPEN' || shouldSendRealAudio));
+          micLevelFillEl.classList.toggle('gate-zero', !(gateState === 'OPEN' || shouldSendRealAudio));
         }}
         if (!isAiSpeaking) {{
-          animateOrbLevel(shouldSendRealAudio ? Math.min(1, curRms * 5.0) : 0.03);
+          animateOrbLevel(shouldSendRealAudio ? Math.min(1, Math.max(voiceEnergy, curRms) * 5.0) : 0.03);
         }}
 
         if (LiveWsController.isReady()) {{
           if (flushRingNow && preRollRing.length > 0) {{
             for (let p = 0; p < preRollRing.length; p++) {{
-              const preB64 = encode16kFloatToInt16LeBase64(preRollRing[p].pcm);
-              sendWsAudioB64(preB64);
+              sendWsAudioB64(encode16kFloatToInt16LeBase64(preRollRing[p].pcm));
             }}
             preRollRing = [];
             preRollTotalMs = 0;
           }}
           const outB64 = shouldSendRealAudio
-            ? encode16kFloatToInt16LeBase64(pcmF32)
+            ? encode16kFloatToInt16LeBase64(sendChunkF32)
             : makeDigitalZeroB64(pcmF32.length);
           sendWsAudioB64(outB64);
         }} else if (flushRingNow) {{
@@ -3084,10 +3189,23 @@ def get_gemini_live_html() -> str:
           try {{ scriptCaptureProcessor.disconnect(); scriptCaptureProcessor.onaudioprocess = null; }} catch (e) {{}}
           scriptCaptureProcessor = null;
         }}
+        if (highpassFilter) {{
+          try {{ highpassFilter.disconnect(); }} catch (e) {{}}
+          highpassFilter = null;
+        }}
         if (lowpassFilter) {{
           try {{ lowpassFilter.disconnect(); }} catch (e) {{}}
           lowpassFilter = null;
         }}
+        if (voiceBandFilter) {{
+          try {{ voiceBandFilter.disconnect(); }} catch (e) {{}}
+          voiceBandFilter = null;
+        }}
+        if (vadAnalyser) {{
+          try {{ vadAnalyser.disconnect(); }} catch (e) {{}}
+          vadAnalyser = null;
+        }}
+        vadTimeDomainBuf = null;
         if (micSource) {{
           try {{ micSource.disconnect(); }} catch (e) {{}}
           micSource = null;
@@ -3180,12 +3298,31 @@ def get_gemini_live_html() -> str:
         workletFramesSeen = 0;
 
         micSource = ctx.createMediaStreamSource(micStream);
+        highpassFilter = ctx.createBiquadFilter();
+        highpassFilter.type = 'highpass';
+        highpassFilter.frequency.value = 140;
+        highpassFilter.Q.value = 0.707;
         lowpassFilter = ctx.createBiquadFilter();
         lowpassFilter.type = 'lowpass';
         lowpassFilter.frequency.value = Math.min(7200, Math.floor(actualRate * 0.45));
         lowpassFilter.Q.value = 0.707;
+        micSource.connect(highpassFilter);
+        highpassFilter.connect(lowpassFilter);
+
+        // Separate 300-3000Hz Voice-Band VAD Analysis Branch (immune to room fan/AC low-freq <noise>)
+        voiceBandFilter = ctx.createBiquadFilter();
+        voiceBandFilter.type = 'bandpass';
+        voiceBandFilter.frequency.value = 1000;
+        voiceBandFilter.Q.value = 0.8;
+        vadAnalyser = ctx.createAnalyser();
+        vadAnalyser.fftSize = 512;
+        vadTimeDomainBuf = new Float32Array(vadAnalyser.fftSize);
+        micSource.connect(voiceBandFilter);
+        voiceBandFilter.connect(vadAnalyser);
+
         silentSinkGain = ctx.createGain();
         silentSinkGain.gain.value = 0.00001;
+        recalibrateRoomNoise();
 
         let workletReady = false;
         if (ctx.audioWorklet && typeof ctx.audioWorklet.addModule === 'function') {{
@@ -3244,7 +3381,6 @@ def get_gemini_live_html() -> str:
               outputChannelCount: [1],
               processorOptions: {{ actualSampleRate: actualRate }}
             }});
-            micSource.connect(lowpassFilter);
             lowpassFilter.connect(micCaptureNode);
             micCaptureNode.connect(silentSinkGain);
             silentSinkGain.connect(ctx.destination);
@@ -3280,7 +3416,6 @@ def get_gemini_live_html() -> str:
         }}
 
         if (!workletReady) {{
-          micSource.connect(lowpassFilter);
           attachScriptProcessorFallback(ctx, actualRate);
         }}
 
@@ -3471,8 +3606,8 @@ def get_gemini_live_html() -> str:
                 disabled: false,
                 startOfSpeechSensitivity: 'START_SENSITIVITY_HIGH',
                 endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH',
-                prefixPaddingMs: 200,
-                silenceDurationMs: 350
+                prefixPaddingMs: 150,
+                silenceDurationMs: 250
               }}
             }};
           }}
@@ -3582,9 +3717,9 @@ def get_gemini_live_html() -> str:
                     pendingPersonaNotice = '';
                     setStatus('បានប្ដូរតួនាទីរួចរាល់', '🎭 ' + switchedName + ' — និយាយមកបានភ្លាមៗ!', 'state-listening');
                   }} else if (wsTalkMode === 'ptt') {{
-                    setStatus('🎙️ ចុចនិយាយ (Fast-VAD)', 'ចុច ឬសង្កត់ «🎙️ ចុចនិយាយ» ដើម្បីនិយាយ រួចលែងដើម្បីឱ្យ AI តបភ្លាមៗ', 'state-listening');
+                    setStatus('🎙️ ចុចនិយាយ (Instant-KH)', 'ចុច ឬសង្កត់ «🎙️ ចុចនិយាយ» ដើម្បីនិយាយ រួចលែងដើម្បីឱ្យ AI តបភ្លាមៗ (~0.5s)', 'state-listening');
                   }} else {{
-                    setStatus('កំពុងស្ដាប់...', '🟢 Fast-VAD 350ms + Digital-Zero Gate — និយាយជាខ្មែរបានភ្លាមៗ', 'state-listening');
+                    setStatus('កំពុងស្ដាប់...', '🟢 140Hz HPF + VoiceVAD 250ms — និយាយជាខ្មែរបានភ្លាមៗ', 'state-listening');
                   }}
                 }}
                 updateMicDiagUI(true);
@@ -4404,7 +4539,7 @@ def get_gemini_live_html() -> str:
                   }}
                 }}, 250);
               }} else {{
-                setStatus('សំឡេងខ្មែរច្បាស់ 100% (v9.5 Fast-VAD)', 'ចុចប៊ូតុង «🎙️ ចុចនិយាយ» ដើម្បីសួរសំណួរបន្ទាប់', 'state-listening');
+                setStatus('សំឡេងខ្មែរច្បាស់ 100% (v10.0 Instant-KH)', 'ចុចប៊ូតុង «🎙️ ចុចនិយាយ» ដើម្បីសួរសំណួរបន្ទាប់', 'state-listening');
               }}
             }}
           }};
@@ -4698,7 +4833,7 @@ def get_gemini_live_html() -> str:
             syncAutoListenUI();
           }}
           if (btnSwitchHdHint) btnSwitchHdHint.style.display = 'none';
-          if (modelBadgeEl) modelBadgeEl.textContent = '🎯 v9.5 Fast-VAD • សំឡេងខ្មែរច្បាស់ (HD)';
+          if (modelBadgeEl) modelBadgeEl.textContent = '🎯 v10.0 Instant-KH • សំឡេងខ្មែរច្បាស់ (HD)';
           if (latencyBadgeEl) latencyBadgeEl.textContent = '⚡ Turn: --- ms';
           setStatus('សំឡេងខ្មែរច្បាស់ 100% (km-KH HD)', 'ចុច «🎙️ ចុចនិយាយ» ដើម្បីនិយាយជាបន្តបន្ទាប់ ឬវាយសំណួរខាងក្រោម', 'state-listening');
           syncBottomControlsVisibility();
@@ -4731,9 +4866,9 @@ def get_gemini_live_html() -> str:
         updateMicDiagUI(true);
         if (callEngineMode === 'ws' && isSetupComplete && !isMuted && !isEnded) {{
           if (wsTalkMode === 'ptt') {{
-            setStatus('🎙️ ចុចនិយាយ (Fast-VAD)', 'ចុច ឬសង្កត់ «🎙️ ចុចនិយាយ» ដើម្បីនិយាយ រួចលែងដើម្បីឱ្យ AI តបភ្លាមៗ', 'state-listening');
+            setStatus('🎙️ ចុចនិយាយ (Instant-KH)', 'ចុច ឬសង្កត់ «🎙️ ចុចនិយាយ» ដើម្បីនិយាយ រួចលែងដើម្បីឱ្យ AI តបភ្លាមៗ (~0.5s)', 'state-listening');
           }} else {{
-            setStatus('កំពុងស្ដាប់...', '🟢 Fast-VAD 350ms + Digital-Zero Gate — និយាយជាខ្មែរបានភ្លាមៗ', 'state-listening');
+            setStatus('កំពុងស្ដាប់...', '🟢 140Hz HPF + VoiceVAD 250ms — និយាយជាខ្មែរបានភ្លាមៗ', 'state-listening');
           }}
         }}
       }}
@@ -4762,6 +4897,8 @@ def get_gemini_live_html() -> str:
         if (!wsPttActive) return;
         wsPttActive = false;
         gateState = 'ZERO';
+        preRollRing = [];
+        preRollTotalMs = 0;
         speechEndTs = performance.now();
         awaitingFirstAudioChunk = true;
         turnTtfaRecorded = false;
@@ -4777,10 +4914,10 @@ def get_gemini_live_html() -> str:
           micLevelFillEl.classList.add('gate-zero');
         }}
         updateMicDiagUI(true);
-        // Zero-Flush PTT: send pure Int16 Digital-Zero (0) so Server VAD 350ms replies in < 1.2s without closing the stream!
+        // Zero-Hangover Instant PTT: send pure Digital-Zero (0) immediately with 0ms delay!
         sendWsAudioB64(makeDigitalZeroB64(MIC_CHUNK_SAMPLES));
         if (callEngineMode === 'ws' && isSetupComplete && !isEnded) {{
-          setStatus('⏳ កំពុងឆ្លើយតបភ្លាមៗ...', '📤 កំពុងផ្ញើសញ្ញាស្ងាត់ 0 (Zero-Flush PTT) -> AI តបក្នុង ~1s', 'state-listening');
+          setStatus('⏳ កំពុងឆ្លើយតបភ្លាមៗ...', '📤 Zero-Hangover PTT -> AI តបក្នុង ~400–800 ms', 'state-listening');
         }}
       }}
 
@@ -4801,7 +4938,7 @@ def get_gemini_live_html() -> str:
           if (hdQuickTextBar) hdQuickTextBar.style.display = 'none';
           if (btnHdAutoListenPill) btnHdAutoListenPill.style.display = 'none';
           if (btnSwitchHdHint) btnSwitchHdHint.style.display = 'none';
-          if (modelBadgeEl) modelBadgeEl.textContent = '🤖 v9.5 Fast-VAD • ' + PRIMARY_LIVE_MODEL;
+          if (modelBadgeEl) modelBadgeEl.textContent = '🤖 v10.0 Instant-KH • ' + PRIMARY_LIVE_MODEL;
           if (latencyBadgeEl) latencyBadgeEl.textContent = '⚡ TTFA: --- ms';
           syncBottomControlsVisibility();
           LiveWsController.start();
@@ -4910,7 +5047,13 @@ def get_gemini_live_html() -> str:
           const g = Math.min(MAX_MANUAL_MIC_GAIN, Math.max(MIN_MANUAL_MIC_GAIN, parseFloat(micGainSlider.value) || DEFAULT_MANUAL_MIC_GAIN));
           manualMicGain = Math.round(g * 10) / 10;
           if (micGainValueEl) micGainValueEl.textContent = manualMicGain.toFixed(1) + 'x';
-          try {{ localStorage.setItem('gemini_live_mic_gain', manualMicGain.toFixed(1)); }} catch (e) {{}}
+          try {{ localStorage.setItem('gemini_live_mic_gain_v10', manualMicGain.toFixed(1)); }} catch (e) {{}}
+        }});
+      }}
+      if (btnRecalibrateNoise) {{
+        btnRecalibrateNoise.addEventListener('click', function() {{
+          unlockMobileAudioGestureSync();
+          recalibrateRoomNoise();
         }});
       }}
       if (btnEngineHd) {{
@@ -5061,7 +5204,7 @@ def get_gemini_live_html() -> str:
         }});
       }}
 
-      // Boot cleanly into ⚡ Live ផ្ទាល់ (Real-Time WebSocket) v9.5 Fast-VAD by default
+      // Boot cleanly into ⚡ Live ផ្ទាល់ (Real-Time WebSocket) v10.0 Instant-KH by default
       try {{ localStorage.removeItem('gemini_live_engine_mode'); }} catch (e) {{}}
       syncDepthUI((depthSelect && depthSelect.value) || 'fast');
       switchEngineMode('ws', true);
