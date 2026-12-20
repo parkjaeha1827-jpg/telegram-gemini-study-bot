@@ -695,15 +695,29 @@ class TestZeroRegressionAll(unittest.TestCase):
         # Ensure real Khmer word containing 'ខា' substring (e.g. ខាង / សាខា) is NOT corrupted
         self.assertEqual(live_service.enforce_pure_khmer("ខាងលិច និង សាខាទី១"), "ខាងលិច និង សាខាទី១")
 
-        # 2) GET /live serves v11.1 Fast-Turn: Peak-Relative 300ms End-of-Turn Gate, Honest GateHold/Srv/Wait Metrics, 60ms/110ms->260ms Adaptive Buffer, Fast-KH Default (SpeechRecognition km-KH + MediaRecorder + SSE + Pipelined TTS), and no-store
+        # 2) GET /live serves v12.0 Dual-Clean: live_tab_v12 Fast-KH default + desktop MediaRecorder fallback, frozen noiseFloor <= 0.012, Clock Drift Guard, audio node disconnect, 2.5m WS rotation, and no-store
         st_live, hdr_live, body_live = _run_api_request("GET", "/live")
         self.assertEqual(st_live, 200)
         self.assertIn("no-store", hdr_live.get("cache-control", ""))
         html_txt = body_live.decode("utf-8")
-        self.assertIn("v11.1 Fast-Turn", html_txt)
+        self.assertIn("v12.0 Dual-Clean", html_txt)
         self.assertIn('id="btn-engine-hd" class="engine-pill active"', html_txt)
         self.assertIn('id="btn-engine-ws" class="engine-pill"', html_txt)
-        self.assertIn("switchEngineMode('hd', true)", html_txt)
+        self.assertIn("LIVE_TAB_STORAGE_KEY = 'live_tab_v12'", html_txt)
+        self.assertIn("let bootEngineMode = 'hd'", html_txt)
+        self.assertIn("switchEngineMode(bootEngineMode, true)", html_txt)
+        self.assertIn("webSpeechBroken = true", html_txt)
+        self.assertIn("MAX_COALESCE_BACKLOG_SAMPLES = 72000", html_txt)
+        self.assertIn("MAX_SUBTITLE_TURNS = 8", html_txt)
+        self.assertIn("WS_ROTATE_INTERVAL_MS = 150000", html_txt)
+        self.assertIn("WS_ROTATE_MAX_TURNS = 6", html_txt)
+        self.assertIn("clockDrifted", html_txt)
+        self.assertIn("src.disconnect()", html_txt)
+        self.assertIn("watchdogMs", html_txt)
+        self.assertIn("(nowP - hdLastSpeechTs) >= 1100 && (nowP - hdRecordStartTs) >= 400", html_txt)
+        self.assertIn("sharedAudioCtx.resume()", html_txt)
+        with open(os.path.join(ROOT_DIR, "bot_core.py"), "r", encoding="utf-8") as _bf:
+            self.assertIn("/live?v=live120", _bf.read())
         self.assertIn("SpeechRecognition", html_txt)
         self.assertIn("webkitSpeechRecognition", html_txt)
         self.assertIn("rec.lang = 'km-KH'", html_txt)
@@ -744,7 +758,8 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertIn("slidingWindow", html_txt)
         self.assertIn("last1007Reason", html_txt)
         self.assertIn("closeCode === 1007", html_txt)
-        self.assertIn("VOICE_CALIBRATION_MS = 500", html_txt)
+        self.assertIn("VOICE_CALIBRATION_MS = 400", html_txt)
+        self.assertIn("MAX_NOISE_FLOOR_CEILING = 0.012", html_txt)
         self.assertIn("NOISE_GATE_PRE_ROLL_MS = 250", html_txt)
         self.assertIn("PEAK_RELEASE_MIN_SPEECH_MS = 250", html_txt)
         self.assertIn("PEAK_RELEASE_QUIET_MS = 300", html_txt)
@@ -777,14 +792,16 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertIn("gate-open", html_txt)
         self.assertIn("gate-zero", html_txt)
         self.assertIn("Mode:", html_txt)
-        self.assertIn("Think0:", html_txt)
-        self.assertIn("VAD:", html_txt)
-        self.assertIn("GateHold:", html_txt)
-        self.assertIn("Srv:", html_txt)
-        self.assertIn("Wait:", html_txt)
-        self.assertIn("PreBuf:", html_txt)
+        self.assertIn("Input:", html_txt)
+        self.assertIn("SentChunks:", html_txt)
+        self.assertIn("Floor:", html_txt)
+        self.assertIn("RawRMS:", html_txt)
+        self.assertIn("Gate:", html_txt)
+        self.assertIn("SessAge:", html_txt)
+        self.assertIn("Turns:", html_txt)
         self.assertIn("Underruns:", html_txt)
-        self.assertIn("Last1007:", html_txt)
+        self.assertIn("Wait:", html_txt)
+        self.assertIn("TTS1:", html_txt)
         self.assertIn("kalau", html_txt)
         self.assertIn("fasih", html_txt)
         self.assertIn("downsampleBufferTo16kPcm16", html_txt)
@@ -891,6 +908,38 @@ class TestZeroRegressionAll(unittest.TestCase):
                     self.assertEqual(mock_tts.call_count, 3)
 
         self.assertEqual(captured_mimes, ["audio/mp4", "audio/webm", "audio/wav"])
+
+        # 5) SSE stream decodes raw UTF-8 bytes directly (no Latin-1 mojibake when header omits charset=utf-8)
+        sse_evt_bytes = (
+            'data: ' + json.dumps({
+                "candidates": [{"content": {"parts": [{"text": "[[HEARD]]\nសួស្ដី\n[[REPLY]]\nសួស្ដី តើមានអ្វីឱ្យខ្ញុំជួយបានទេ?"}]}}]
+            }, ensure_ascii=False) + '\n\n'
+        ).encode("utf-8")
+
+        class _FakeSseResp:
+            status_code = 200
+            encoding = "ISO-8859-1"
+            text = ""
+            def iter_lines(self, decode_unicode=False):
+                assert decode_unicode is False
+                for ln in sse_evt_bytes.splitlines():
+                    yield ln
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake_sse_k1"}, clear=False):
+            with patch("live_service.requests.post", return_value=_FakeSseResp()):
+                events_out = [
+                    json.loads(raw.decode("utf-8")[5:].strip())
+                    for raw in live_service.iter_live_khmer_turn_sse_events({
+                        "audio_base64": "AQID" * 30,
+                        "mime_type": "audio/webm",
+                        "depth": "fast",
+                        "stream": True,
+                    })
+                ]
+        done_evts = [e for e in events_out if e.get("type") == "done"]
+        self.assertEqual(len(done_evts), 1)
+        self.assertEqual(done_evts[0].get("heard_khmer"), "សួស្ដី")
+        self.assertIn("សួស្ដី", done_evts[0].get("reply_khmer", ""))
 
     def test_10_live_v40_fast_kh_thinking_and_tts_pipeline(self):
         import live_service
