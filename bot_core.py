@@ -3989,6 +3989,27 @@ class TelegramBot:
                 self._handle_video_download(chat_id, message_id, matched_url, platform_code)
                 return
 
+        # Sticky PC Mode Interceptor (ONLY for PC_OWNER_TELEGRAM_ID when pc_mode is enabled in Upstash Redis)
+        if not photo and not document and ((text and not text.startswith("/")) or voice or audio):
+            try:
+                import feature_router as _feature_router
+                if _feature_router.dispatch_sticky_pc_message(
+                    self,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=text,
+                    caption=caption,
+                    voice=voice,
+                    audio=audio,
+                    photo=photo,
+                    document=document,
+                    reply_to_msg=reply_to_msg,
+                    user_id=(message.get("from") or {}).get("id"),
+                ):
+                    return
+            except Exception as e:
+                print(f"[StickyPC Dispatch Error] {e}")
+
         # Handle Smart Excel (.xlsx) Auto-Fill / Generator (Text, Voice, Photo, Reply, & Document)
         if self._try_handle_excel_workflow(
             chat_id=chat_id,

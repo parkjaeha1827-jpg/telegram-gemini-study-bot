@@ -56,10 +56,10 @@ BOT_CAPABILITIES = [
     {
         "category": "system",
         "command": "/pc_stop",
-        "aliases": ["/pc_continue", "/pc_autosend"],
-        "short_desc": "Emergency Abort (/pc_stop), បន្ត (/pc_continue), ឬ /pc_autosend on|off",
-        "usage": "/pc_stop | /pc_continue | /pc_autosend on|off",
-        "example": "/pc_continue",
+        "aliases": ["/pc_continue", "/pc_autosend", "/pc_off", "/exit_pc"],
+        "short_desc": "បញ្ឈប់ (/pc_stop), បន្ត (/pc_continue), បិទ PC Mode (/pc_off), ឬ /pc_autosend",
+        "usage": "/pc_stop | /pc_continue | /pc_off | /pc_autosend on|off",
+        "example": "/pc_off",
         "menu_visible": True,
         "priority": 48,
     },
@@ -363,9 +363,99 @@ def interpret_pc_voice_or_text(
 # Telegram Command, Voice Note & Callback Dispatchers
 # ---------------------------------------------------------------------------
 
-def _handle_pc_status_cmd(bot: Any, chat_id: int, message_id: Optional[int]) -> None:
+def _sticky_on_markup() -> Dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "🔴 បិទ PC Mode", "callback_data": "pc_act:mode_off:self"},
+                {"text": "📊 /pc_status", "callback_data": "pc_act:status:self"},
+            ]
+        ]
+    }
+
+
+def _sticky_task_markup(online: bool) -> Dict[str, Any]:
+    if online:
+        return {"inline_keyboard": [[{"text": "🔴 បិទ PC Mode", "callback_data": "pc_act:mode_off:self"}]]}
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "🔴 បិទ PC Mode", "callback_data": "pc_act:mode_off:self"},
+                {"text": "🔄 ឆែក /pc_status", "callback_data": "pc_act:status:self"},
+            ]
+        ]
+    }
+
+
+_PC_EXIT_PHRASES = (
+    "បិទ pc mode",
+    "បិទ pc",
+    "បិទpc",
+    "បិទការបញ្ជាកុំព្យូទ័រ",
+    "បិទបញ្ជាកុំព្យូទ័រ",
+    "ឈប់បញ្ជាកុំព្យូទ័រ",
+    "ត្រឡប់ទៅ bot ធម្មតា",
+    "ត្រលប់ទៅ bot ធម្មតា",
+    "ត្រឡប់ទៅបតធម្មតា",
+    "exit pc",
+    "pc off",
+    "turn off pc",
+    "turn off pc mode",
+    "stop pc mode",
+)
+
+
+def is_pc_exit_phrase(text: str) -> bool:
+    """Checks natural Khmer/English phrases requesting to exit Sticky PC Mode."""
+    low = " ".join(str(text or "").strip().lower().split())
+    if not low:
+        return False
+    return low in _PC_EXIT_PHRASES or any(p in low for p in _PC_EXIT_PHRASES)
+
+
+def _effective_owner_id(user_id: Any = None, chat_id: int = 0) -> str:
+    eff = user_id if user_id is not None else chat_id
+    return str(eff).strip()
+
+
+def _handle_pc_mode_on_cmd(bot: Any, chat_id: int, message_id: Optional[int], user_id: Any = None) -> None:
+    import pc_queue_adapter as _pq
+
+    eff_uid = _effective_owner_id(user_id, chat_id)
+    _pq.set_pc_mode(eff_uid, True, meta={"chat_id": int(chat_id)})
+    bot.send_message(
+        chat_id,
+        "💻 <b>បានបើក PC Mode ជាប់ហើយ</b> — ផ្ញើសារអក្សរ ឬសំឡេងផ្ទាល់បានភ្លាម (មិនបាច់ Reply <code>/pc</code> ទៀតទេ)\n\n"
+        "• ឧទាហរណ៍៖ <code>បើក Chrome រួចស្វែងរក...</code>, <code>សរសេរអត្ថបទ Word អំពី...</code>\n"
+        "• <code>/pc_stop</code> — បញ្ឈប់តែការងារកំពុងរត់ (PC Mode នៅបើកដដែល)\n"
+        "• <code>/pc_off</code> ឬ <code>បិទ pc mode</code> — ត្រឡប់ទៅ Bot ធម្មតាវិញ",
+        reply_to_message_id=message_id,
+        reply_markup=_sticky_on_markup(),
+        parse_mode="HTML",
+    )
+
+
+def _handle_pc_mode_off_cmd(bot: Any, chat_id: int, message_id: Optional[int], user_id: Any = None) -> None:
+    import pc_queue_adapter as _pq
+
+    eff_uid = _effective_owner_id(user_id, chat_id)
+    _pq.set_pc_mode(eff_uid, False, meta={"chat_id": int(chat_id)})
+    bot.send_message(
+        chat_id,
+        "✅ <b>បានបិទ PC Mode</b> — ត្រឡប់ទៅ Telegram Bot ធម្មតាវិញហើយ",
+        reply_to_message_id=message_id,
+        parse_mode="HTML",
+    )
+
+
+def _handle_pc_status_cmd(bot: Any, chat_id: int, message_id: Optional[int], user_id: Any = None) -> None:
     import pc_queue_adapter as _pq
     snap = _pq.get_status_snapshot()
+    eff_uid = _effective_owner_id(user_id, chat_id)
+    mode_rec = _pq.get_pc_mode(eff_uid)
+    sticky_on = bool(mode_rec.get("enabled"))
+    sticky_lbl = "🟢 <b>ON (ចាប់សារផ្ទាល់)</b>" if sticky_on else "⚪ <b>OFF (Bot ធម្មតា)</b>"
+
     online_lbl = "🟢 <b>Online</b>" if snap["online"] else "🔴 <b>Offline</b>"
     age_txt = f" ({snap['heartbeat_age_sec']}s មុន)" if snap["heartbeat_age_sec"] is not None else " (មិនទាន់ភ្ជាប់)"
     paused_lbl = "⏸️ បានផ្អាក (/pc_pause)" if snap["paused"] else "▶️ កំពុងបើកទទួលបញ្ជា"
@@ -382,6 +472,7 @@ def _handle_pc_status_cmd(bot: Any, chat_id: int, message_id: Optional[int]) -> 
 
     msg = (
         "💻 <b>ស្ថានភាព PC Agent (/pc_status)</b>\n\n"
+        f"• Sticky PC Mode៖ {sticky_lbl}\n"
         f"• ការតភ្ជាប់៖ {online_lbl}{age_txt}\n"
         f"• ម៉ាស៊ីន៖ <code>{_html.escape(snap['host'] or 'Unknown')}</code> ({res_txt} • {dry_lbl})\n"
         f"• ការទទួលបញ្ជា៖ {paused_lbl}\n"
@@ -390,7 +481,13 @@ def _handle_pc_status_cmd(bot: Any, chat_id: int, message_id: Optional[int]) -> 
         f"• ការងាររង់ចាំក្នុង Queue៖ <b>{snap['pending_count']}</b>\n"
         f"• Adaptive Poll៖ <code>{poll_mode_txt}</code> | Backend: <code>{_html.escape(snap['backend'])}</code>"
     )
-    bot.send_message(chat_id, msg, reply_to_message_id=message_id, parse_mode="HTML")
+    bot.send_message(
+        chat_id,
+        msg,
+        reply_to_message_id=message_id,
+        reply_markup=(_sticky_task_markup(bool(snap["online"])) if sticky_on else None),
+        parse_mode="HTML",
+    )
 
 
 def _handle_pc_screen_cmd(bot: Any, chat_id: int, message_id: Optional[int], user_id: Any = None) -> None:
@@ -441,12 +538,30 @@ def _execute_pc_command_payload(
     audio: Any = None,
     reply_to_msg: Optional[Dict[str, Any]] = None,
     user_id: Any = None,
+    auto_enable_sticky: bool = True,
+    sticky_active: Optional[bool] = None,
 ) -> None:
     import pc_queue_adapter as _pq
 
+    eff_uid = _effective_owner_id(user_id, chat_id)
     media_obj = voice or audio
     if not media_obj and isinstance(reply_to_msg, dict):
         media_obj = reply_to_msg.get("voice") or reply_to_msg.get("audio")
+
+    clean_hint = (text_arg or "").strip()
+    if clean_hint.startswith("/pc"):
+        clean_hint = clean_hint.split(None, 1)[1].strip() if len(clean_hint.split(None, 1)) > 1 else ""
+
+    if not media_obj:
+        if clean_hint.lower() in ("on", "enable", "start"):
+            _handle_pc_mode_on_cmd(bot, chat_id, message_id, user_id=user_id)
+            return
+        if clean_hint.lower() in ("off", "disable", "stop_mode") or is_pc_exit_phrase(clean_hint):
+            _handle_pc_mode_off_cmd(bot, chat_id, message_id, user_id=user_id)
+            return
+        if not clean_hint:
+            _handle_pc_mode_on_cmd(bot, chat_id, message_id, user_id=user_id)
+            return
 
     audio_bytes: Optional[bytes] = None
     mime_type = "audio/ogg"
@@ -459,24 +574,13 @@ def _execute_pc_command_payload(
             return
         mime_type = str(media_obj.get("mime_type") or ("audio/ogg" if (voice or (reply_to_msg or {}).get("voice")) else "audio/mp3"))
 
-    clean_hint = (text_arg or "").strip()
-    if clean_hint.startswith("/pc"):
-        clean_hint = clean_hint.split(None, 1)[1].strip() if len(clean_hint.split(None, 1)) > 1 else ""
-
-    if not audio_bytes and not clean_hint:
-        bot.send_message(
-            chat_id,
-            f"{PC_FORCE_REPLY_MARKER}\n\n"
-            "សូម Reply សារនេះដោយ <b>Voice Note ភាសាខ្មែរ/អង់គ្លេស</b> ឬ <b>វាយអក្សរបញ្ជា</b> ឧទាហរណ៍៖\n"
-            "• <code>បើក Chrome រួចស្វែងរកតម្លៃមាសថ្ងៃនេះ</code>\n"
-            "• <code>/pc_screen</code> (ថតអេក្រង់)\n"
-            "• <code>/pc_status</code> (មើលស្ថានភាព)\n"
-            "• <code>/pc_stop</code> (បញ្ឈប់ភ្លាមៗ)",
-            reply_to_message_id=message_id,
-            reply_markup={"force_reply": True, "selective": True},
-            parse_mode="HTML",
-        )
-        return
+    if auto_enable_sticky:
+        _pq.set_pc_mode(eff_uid, True, meta={"chat_id": int(chat_id)})
+        sticky_on_now = True
+    elif sticky_active is not None:
+        sticky_on_now = bool(sticky_active)
+    else:
+        sticky_on_now = bool(_pq.get_pc_mode(eff_uid).get("enabled"))
 
     ok, parsed, err = interpret_pc_voice_or_text(
         audio_bytes=audio_bytes,
@@ -484,10 +588,20 @@ def _execute_pc_command_payload(
         text_hint=clean_hint,
     )
     if not ok:
-        bot.send_message(chat_id, f"⚠️ មិនអាចបកប្រែបញ្ជាសំឡេងបានទេ៖ {_html.escape(err[:180])}", reply_to_message_id=message_id, parse_mode="HTML")
+        bot.send_message(
+            chat_id,
+            f"⚠️ មិនអាចបកប្រែបញ្ជាសំឡេងបានទេ៖ {_html.escape(err[:180])}",
+            reply_to_message_id=message_id,
+            reply_markup=(_sticky_on_markup() if sticky_on_now else None),
+            parse_mode="HTML",
+        )
         return
 
     heard_text = str(parsed.get("heard_text") or clean_hint).strip()
+    if audio_bytes and is_pc_exit_phrase(heard_text):
+        _handle_pc_mode_off_cmd(bot, chat_id, message_id, user_id=user_id)
+        return
+
     goal = str(parsed.get("normalized_goal") or heard_text).strip()
     intent_type = str(parsed.get("intent_type") or "desktop_task")
     quick_action = str(parsed.get("quick_action") or "")
@@ -503,11 +617,22 @@ def _execute_pc_command_payload(
         quick_params=quick_params,
     )
     if not enq.get("ok"):
-        bot.send_message(chat_id, f"⏸️ {_html.escape(str(enq.get('error') or 'ផ្អាក'))}", reply_to_message_id=message_id, parse_mode="HTML")
+        bot.send_message(
+            chat_id,
+            f"⏸️ {_html.escape(str(enq.get('error') or 'ផ្អាក'))}",
+            reply_to_message_id=message_id,
+            reply_markup=(_sticky_on_markup() if sticky_on_now else None),
+            parse_mode="HTML",
+        )
         return
 
+    is_online = bool(enq.get("online"))
     kind_lbl = f"⚡ Quick Action (<code>{_html.escape(quick_action)}</code>)" if intent_type == "quick_action" else "🖥️ Multi-Step Desktop AI Agent"
-    online_note = "" if enq.get("online") else "\n⚠️ <i>ចំណាំ៖ PC Agent កំពុង Offline — ការងារត្រូវបានរក្សាទុកក្នុង Queue។</i>"
+    online_note = (
+        ""
+        if is_online
+        else "\n⚠️ <b>PC Agent កំពុង Offline</b> — ការងារត្រូវបានរក្សាទុកក្នុង Queue (បើកភ្នាក់ងារលើ PC ឬចុចខាងក្រោមដើម្បីបិទ PC Mode)។"
+    )
     bot.send_message(
         chat_id,
         f"🎙️ <b>ខ្ញុំបានស្ដាប់ឮ៖</b> «{_html.escape(heard_text)}»\n"
@@ -515,6 +640,7 @@ def _execute_pc_command_payload(
         f"• Task ID៖ <code>{_html.escape(enq['task_id'])}</code>\n"
         f"⏳ បានបញ្ជូនទៅកុំព្យូទ័ររួចរាល់!{online_note}",
         reply_to_message_id=message_id,
+        reply_markup=(_sticky_task_markup(is_online) if (sticky_on_now or not is_online) else None),
         parse_mode="HTML",
     )
 
@@ -628,7 +754,10 @@ def dispatch_pc_command(
     first_tok = ((raw_text or "").strip().split()[0].lower().split("@", 1)[0]) if (raw_text or "").strip() else "/pc"
 
     if first_tok == "/pc_status":
-        _handle_pc_status_cmd(bot, chat_id, message_id)
+        _handle_pc_status_cmd(bot, chat_id, message_id, user_id=user_id)
+        return True
+    if first_tok in ("/pc_off", "/exit_pc"):
+        _handle_pc_mode_off_cmd(bot, chat_id, message_id, user_id=user_id)
         return True
     if first_tok == "/pc_screen":
         _handle_pc_screen_cmd(bot, chat_id, message_id, user_id=user_id)
@@ -666,6 +795,59 @@ def dispatch_pc_command(
     return True
 
 
+def try_dispatch_sticky_pc_message(
+    bot: Any,
+    chat_id: int,
+    message_id: Optional[int],
+    text: str = "",
+    caption: str = "",
+    voice: Any = None,
+    audio: Any = None,
+    photo: Any = None,
+    document: Any = None,
+    reply_to_msg: Optional[Dict[str, Any]] = None,
+    user_id: Any = None,
+) -> bool:
+    """
+    Intercepts plain Text and Voice/Audio messages ONLY for `PC_OWNER_TELEGRAM_ID`
+    while persistent Sticky PC Mode (`pc_mode:{owner_id}`) is enabled in Upstash Redis.
+    Slash commands, photos, documents, and non-owners are untouched (returns False).
+    """
+    if photo or document:
+        return False
+    raw_txt = (text or "").strip()
+    if (raw_txt or caption or "").strip().startswith("/"):
+        return False
+    if not (raw_txt or caption or voice or audio):
+        return False
+    if not is_pc_owner(user_id=user_id, chat_id=chat_id):
+        return False
+
+    import pc_queue_adapter as _pq
+    eff_uid = _effective_owner_id(user_id, chat_id)
+    mode_rec = _pq.get_pc_mode(eff_uid)
+    if not mode_rec.get("enabled"):
+        return False
+
+    if raw_txt and is_pc_exit_phrase(raw_txt):
+        _handle_pc_mode_off_cmd(bot, chat_id, message_id, user_id=user_id)
+        return True
+
+    _execute_pc_command_payload(
+        bot,
+        chat_id=chat_id,
+        message_id=message_id,
+        text_arg=raw_txt or caption,
+        voice=voice,
+        audio=audio,
+        reply_to_msg=reply_to_msg,
+        user_id=user_id,
+        auto_enable_sticky=False,
+        sticky_active=True,
+    )
+    return True
+
+
 def dispatch_pc_voice_message(
     bot: Any,
     chat_id: int,
@@ -682,7 +864,7 @@ def dispatch_pc_voice_message(
     """
     cap = (caption or "").strip()
     cap_cmd = cap.split()[0].lower().split("@", 1)[0] if cap.startswith("/") else ""
-    is_pc_cap = cap_cmd in ("/pc", "/pc_screen", "/pc_status", "/pc_stop", "/pc_pause", "/pc_resume", "/pc_continue", "/pc_autosend")
+    is_pc_cap = cap_cmd in ("/pc", "/pc_screen", "/pc_status", "/pc_stop", "/pc_pause", "/pc_resume", "/pc_continue", "/pc_autosend", "/pc_off", "/exit_pc")
     if not is_pc_cap and not is_pc_force_reply(reply_to_msg):
         return False
 
@@ -725,6 +907,28 @@ def handle_pc_callback(
     target_id = parts[2].strip()
 
     import pc_queue_adapter as _pq
+    if action_kw == "mode_off":
+        eff_uid = _effective_owner_id(user_id, chat_id)
+        _pq.set_pc_mode(eff_uid, False, meta={"chat_id": int(chat_id)})
+        if hasattr(bot, "answer_callback_query"):
+            bot.answer_callback_query(cq_id, text="✅ បានបិទ PC Mode — ត្រឡប់ទៅ Bot ធម្មតា")
+        off_txt = "✅ <b>បានបិទ PC Mode</b> — ត្រឡប់ទៅ Telegram Bot ធម្មតាវិញហើយ"
+        if message_id:
+            try:
+                if hasattr(bot, "edit_message_text"):
+                    bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=off_txt, parse_mode="HTML")
+                    return True
+            except Exception:
+                pass
+        bot.send_message(chat_id, off_txt, parse_mode="HTML")
+        return True
+
+    if action_kw == "status":
+        if hasattr(bot, "answer_callback_query"):
+            bot.answer_callback_query(cq_id, text="📊 កំពុងពិនិត្យ /pc_status...")
+        _handle_pc_status_cmd(bot, chat_id, message_id, user_id=user_id)
+        return True
+
     if action_kw == "continue":
         cont_res = _pq.enqueue_checkpoint_continuation(
             ckpt_id=target_id,

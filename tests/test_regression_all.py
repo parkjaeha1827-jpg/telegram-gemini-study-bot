@@ -2377,6 +2377,173 @@ class TestZeroRegressionAll(unittest.TestCase):
             pic_count = sum(1 for s in prs.slides for sh in s.shapes if sh.shape_type == pptx.enum.shapes.MSO_SHAPE_TYPE.PICTURE)
             self.assertEqual(pic_count, 4)
 
+    def test_20_pc_sticky_mode_and_arbitrary_app_windows_search(self):
+        import pc_queue_adapter as pqa
+
+        pc_agent_dir = os.path.join(ROOT_DIR, "pc_agent")
+        if pc_agent_dir not in sys.path:
+            sys.path.insert(0, pc_agent_dir)
+        import app_launcher as al
+
+        # 1) Persistent Sticky PC Mode storage in pc_queue_adapter (`pc_mode:{user_id}`)
+        pqa.reset_memory_store()
+        with patch.dict(
+            os.environ,
+            {"PC_QUEUE_BACKEND": "memory", "PC_OWNER_TELEGRAM_ID": "777888999", "GEMINI_API_KEY": "AIzaFakeKey123456"},
+            clear=False,
+        ):
+            self.assertFalse(pqa.get_pc_mode("777888999")["enabled"])
+            st_on = pqa.set_pc_mode("777888999", True, meta={"chat_id": 777888999})
+            self.assertTrue(st_on["enabled"])
+            self.assertTrue(pqa.get_pc_mode("777888999")["enabled"])
+            pqa.set_pc_mode("777888999", False)
+            self.assertFalse(pqa.get_pc_mode("777888999")["enabled"])
+
+            # 2) Bare `/pc` enables Sticky PC Mode; `/pc_status` shows Sticky ON; plain text + uncaptioned Voice from Owner route to PC
+            bot, sent, edited, answers, _kx = _make_mock_bot()
+            bot.handle_update({
+                "update_id": 99801,
+                "message": {"chat": {"id": 777888999}, "from": {"id": 777888999}, "message_id": 1, "text": "/pc"},
+            })
+            self.assertTrue(pqa.get_pc_mode("777888999")["enabled"])
+            self.assertTrue(any("បានបើក PC Mode ជាប់ហើយ" in body for _c, body, _k in sent))
+
+            sent.clear()
+            bot.handle_update({
+                "update_id": 99802,
+                "message": {"chat": {"id": 777888999}, "from": {"id": 777888999}, "message_id": 2, "text": "/pc_status"},
+            })
+            self.assertTrue(any("Sticky PC Mode" in body and "ON" in body for _c, body, _k in sent))
+
+            # Owner plain text (without `/pc` prefix) enqueues into PC queue while Sticky PC Mode is ON
+            sent.clear()
+            bot.handle_update({
+                "update_id": 99803,
+                "message": {"chat": {"id": 777888999}, "from": {"id": 777888999}, "message_id": 3, "text": "បើក CapCut លើកុំព្យូទ័រ"},
+            })
+            self.assertEqual(pqa.get_status_snapshot()["pending_count"], 1)
+            self.assertTrue(any("Task ID" in body for _c, body, _k in sent))
+            pqa.poll_next_task()  # consume queued task
+
+            # Owner uncaptioned Voice Note routes directly to PC Control while Sticky PC Mode is ON
+            bot.get_file_bytes = lambda _fid: b"OggS_owner_sticky_voice"
+
+            class _FakeVoiceStickyResp:
+                status_code = 200
+                text = ""
+                def json(self):
+                    return {
+                        "candidates": [{
+                            "content": {
+                                "parts": [{
+                                    "text": json.dumps({
+                                        "heard_text": "បើក Spotify",
+                                        "intent_type": "quick_action",
+                                        "normalized_goal": "open Spotify",
+                                        "quick_action": "focus_or_launch_app",
+                                        "quick_params": {"app_key": "Spotify"},
+                                    }, ensure_ascii=False)
+                                }]
+                            }
+                        }]
+                    }
+
+            with patch("requests.post", return_value=_FakeVoiceStickyResp()):
+                bot.handle_update({
+                    "update_id": 99804,
+                    "message": {
+                        "chat": {"id": 777888999},
+                        "from": {"id": 777888999},
+                        "message_id": 4,
+                        "voice": {"file_id": "v_sticky_1", "mime_type": "audio/ogg"},
+                    },
+                })
+            self.assertEqual(pqa.get_status_snapshot()["pending_count"], 1)
+            pqa.poll_next_task()
+
+            # Other slash commands (`/help`) STILL work normally even while Sticky PC Mode is ON
+            sent.clear()
+            bot.handle_update({
+                "update_id": 99805,
+                "message": {"chat": {"id": 777888999}, "from": {"id": 777888999}, "message_id": 5, "text": "/help"},
+            })
+            self.assertTrue(any("/pc" in body or "ជំនួយ" in body for _c, body, _k in sent))
+            self.assertTrue(pqa.get_pc_mode("777888999")["enabled"])
+
+            # `/pc_stop` aborts running task ONLY without disabling Sticky PC Mode
+            bot.handle_update({
+                "update_id": 99806,
+                "message": {"chat": {"id": 777888999}, "from": {"id": 777888999}, "message_id": 6, "text": "/pc_stop"},
+            })
+            self.assertTrue(pqa.get_pc_mode("777888999")["enabled"])
+
+            # Stranger (non-owner) plain text & voice MUST NOT enter PC queue even while Owner's Sticky Mode is ON
+            bot.solver.solve = lambda **kw: (True, "Normal Bot Reply For Stranger")
+            sent.clear()
+            bot.handle_update({
+                "update_id": 99807,
+                "message": {"chat": {"id": 123456}, "from": {"id": 123456}, "message_id": 7, "text": "២ បូក ២ ស្មើប៉ុន្មាន?"},
+            })
+            self.assertEqual(pqa.get_status_snapshot()["pending_count"], 0)
+
+            # Natural Khmer exit phrase ("បិទ pc mode") turns OFF Sticky PC Mode cleanly
+            sent.clear()
+            bot.handle_update({
+                "update_id": 99808,
+                "message": {"chat": {"id": 777888999}, "from": {"id": 777888999}, "message_id": 8, "text": "បិទ pc mode"},
+            })
+            self.assertFalse(pqa.get_pc_mode("777888999")["enabled"])
+            self.assertTrue(any("បានបិទ PC Mode" in body for _c, body, _k in sent))
+
+            # Owner plain text after `/pc_off` goes back to normal Bot chat instead of PC queue
+            bot.handle_update({
+                "update_id": 99809,
+                "message": {"chat": {"id": 777888999}, "from": {"id": 777888999}, "message_id": 9, "text": "/pc on"},
+            })
+            self.assertTrue(pqa.get_pc_mode("777888999")["enabled"])
+            bot.handle_update({
+                "update_id": 99810,
+                "message": {"chat": {"id": 777888999}, "from": {"id": 777888999}, "message_id": 10, "text": "/pc_off"},
+            })
+            self.assertFalse(pqa.get_pc_mode("777888999")["enabled"])
+            self.assertEqual(pqa.get_status_snapshot()["pending_count"], 0)
+
+        # 3) Arbitrary desktop app fallback -> Windows Search (`Win` -> paste -> `0.6s` -> `Enter`)
+        ws_events = []
+
+        class _FakeGuiWinSearch:
+            @staticmethod
+            def press(k):
+                ws_events.append(("press", k))
+
+        class _FakeEmptyWinMgr:
+            @staticmethod
+            def getAllWindows():
+                return []
+
+        with patch("shutil.which", return_value=None):
+            res_capcut = al.focus_or_launch_app(
+                "CapCut",
+                wait_sec=0.2,
+                pygetwindow_mod=_FakeEmptyWinMgr,
+                allowlist={},
+                pyautogui_mod=_FakeGuiWinSearch,
+                type_fn=lambda txt, press_enter=False: ws_events.append(("type", txt, press_enter)),
+                sleep_fn=lambda sec: ws_events.append(("sleep", sec)),
+            )
+        self.assertTrue(res_capcut["ok"])
+        self.assertEqual(res_capcut["mode"], "windows_search")
+        self.assertEqual(
+            ws_events[:5],
+            [
+                ("press", "win"),
+                ("sleep", 0.35),
+                ("type", "CapCut", False),
+                ("sleep", 0.6),
+                ("press", "enter"),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

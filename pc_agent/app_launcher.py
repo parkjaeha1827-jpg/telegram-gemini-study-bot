@@ -220,23 +220,77 @@ def focus_existing_window(
     return None
 
 
+def _sanitize_search_app_name(raw_name: str) -> str:
+    clean = " ".join(str(raw_name or "").strip().split())
+    clean = "".join(ch for ch in clean if ch not in '<>"|&;`$()\\/*?:' and ord(ch) >= 32)
+    return clean[:60].strip()
+
+
+def open_via_windows_search(
+    app_name: str,
+    wait_sec: float = 0.8,
+    pyautogui_mod: Any = None,
+    type_fn: Any = None,
+    sleep_fn: Any = None,
+) -> Dict[str, Any]:
+    """
+    Launches any desktop application via Windows Start Search (`Win` -> paste name -> `0.6s` -> `Enter`),
+    enabling CapCut, Canva, Photoshop, Discord, VLC, etc. without needing hardcoded paths.
+    """
+    clean_name = _sanitize_search_app_name(app_name)
+    if not clean_name:
+        return {"ok": False, "app_key": "", "mode": "invalid_name", "result": "ឈ្មោះកម្មវិធីមិនត្រឹមត្រូវ"}
+
+    sleep = sleep_fn or time.sleep
+    gui = pyautogui_mod
+    if gui is None:
+        import pyautogui as gui  # type: ignore
+
+    typer = type_fn
+    if typer is None:
+        try:
+            import desktop_agent as _da
+            typer = _da.type_unicode_text
+        except Exception:
+            typer = None
+
+    gui.press("win")
+    sleep(0.35)
+    if typer is not None:
+        typer(clean_name, press_enter=False)
+    elif hasattr(gui, "write"):
+        gui.write(clean_name, interval=0.02)
+    sleep(0.6)
+    gui.press("enter")
+    if wait_sec and float(wait_sec) > 0:
+        sleep(min(4.0, float(wait_sec)))
+
+    return {
+        "ok": True,
+        "app_key": clean_name.lower(),
+        "mode": "windows_search",
+        "result": f"បានបើកកម្មវិធី `{clean_name}` តាម Windows Search",
+    }
+
+
 def focus_or_launch_app(
     app_name_or_key: str,
     wait_sec: float = 1.0,
     pygetwindow_mod: Any = None,
     allowlist: Optional[Dict[str, Any]] = None,
+    pyautogui_mod: Any = None,
+    type_fn: Any = None,
+    sleep_fn: Any = None,
 ) -> Dict[str, Any]:
     """
     Focuses an open window for `app_name_or_key` if present, otherwise auto-discovers
-    the Windows executable (or Telegram `tg://` URI fallback) and launches it cleanly.
+    the Windows executable / URI, and falls back to `open_via_windows_search` for arbitrary apps.
     """
     canon = resolve_app_key(app_name_or_key)
     allow = allowlist if allowlist is not None else load_apps_allowlist()
     entry = allow.get(canon) if isinstance(allow, dict) else None
-    if not entry and canon not in _REG_EXE_NAMES:
-        return {"ok": False, "app_key": canon, "mode": "denied", "result": f"កម្មវិធី `{app_name_or_key}` មិនស្ថិតក្នុង apps_allowlist.json ទេ"}
+    label = str((entry or {}).get("label") or app_name_or_key or canon).strip()
 
-    label = str((entry or {}).get("label") or canon)
     focused_title = focus_existing_window(canon, pygetwindow_mod=pygetwindow_mod, allowlist=allow)
     if focused_title:
         return {
@@ -246,21 +300,41 @@ def focus_or_launch_app(
             "result": f"បានទាញផ្ទាំង {label} ({focused_title[:50]}) មកខាងមុខ",
         }
 
-    exe_path = discover_app_executable(canon, allowlist=allow)
-    if exe_path:
-        subprocess.Popen([exe_path], shell=False)
-        if wait_sec > 0:
-            time.sleep(min(4.0, float(wait_sec)))
-        return {"ok": True, "app_key": canon, "mode": "launched", "exe": exe_path, "result": f"បានបើក {label}"}
-
-    uri_fb = str((entry or {}).get("uri_fallback") or "").strip()
-    if uri_fb and hasattr(os, "startfile"):
-        try:
-            os.startfile(uri_fb)  # type: ignore[attr-defined]
+    if entry or canon in _REG_EXE_NAMES:
+        exe_path = discover_app_executable(canon, allowlist=allow)
+        if exe_path:
+            subprocess.Popen([exe_path], shell=False)
             if wait_sec > 0:
-                time.sleep(min(4.0, float(wait_sec)))
-            return {"ok": True, "app_key": canon, "mode": "uri_launched", "result": f"បានបើក {label} ({uri_fb})"}
-        except Exception:
-            pass
+                (sleep_fn or time.sleep)(min(4.0, float(wait_sec)))
+            return {"ok": True, "app_key": canon, "mode": "launched", "exe": exe_path, "result": f"បានបើក {label}"}
+
+        uri_fb = str((entry or {}).get("uri_fallback") or "").strip()
+        if uri_fb and hasattr(os, "startfile"):
+            try:
+                os.startfile(uri_fb)  # type: ignore[attr-defined]
+                if wait_sec > 0:
+                    (sleep_fn or time.sleep)(min(4.0, float(wait_sec)))
+                return {"ok": True, "app_key": canon, "mode": "uri_launched", "result": f"បានបើក {label} ({uri_fb})"}
+            except Exception:
+                pass
+    else:
+        safe_cmd = _sanitize_search_app_name(app_name_or_key)
+        if safe_cmd:
+            direct_hit = shutil.which(safe_cmd) or shutil.which(f"{safe_cmd}.exe")
+            if direct_hit:
+                subprocess.Popen([direct_hit], shell=False)
+                if wait_sec > 0:
+                    (sleep_fn or time.sleep)(min(4.0, float(wait_sec)))
+                return {"ok": True, "app_key": canon, "mode": "launched", "exe": direct_hit, "result": f"បានបើក {label}"}
+
+    # Fallback: Windows Start Search works for ANY desktop app (CapCut, Canva, Photoshop, Discord, VLC, etc.)
+    if _sanitize_search_app_name(app_name_or_key or label):
+        return open_via_windows_search(
+            str(app_name_or_key or label),
+            wait_sec=max(0.5, float(wait_sec)),
+            pyautogui_mod=pyautogui_mod,
+            type_fn=type_fn,
+            sleep_fn=sleep_fn,
+        )
 
     return {"ok": False, "app_key": canon, "mode": "not_found", "result": f"រកមិនឃើញកម្មវិធី {label} លើកុំព្យូទ័រនេះ"}

@@ -45,6 +45,7 @@ _KEY_PREFIX_TASK = "pc:task:"
 _KEY_PREFIX_CONFIRM = "pc:confirm:"
 _KEY_PREFIX_NONCE = "pc:nonce:"
 _KEY_PREFIX_CKPT = "pc:ckpt:"
+_KEY_PREFIX_PC_MODE = "pc_mode:"
 
 CONTINUATION_EXTRA_STEPS: int = 15
 
@@ -822,6 +823,49 @@ def set_pc_auto_send(enabled: bool) -> Dict[str, Any]:
     state["auto_send_telegram"] = bool(enabled)
     _kv_set_json(_KEY_STATE, state, ttl_sec=None)
     return {"ok": True, "auto_send_telegram": bool(enabled)}
+
+
+def get_pc_mode(user_id: Any) -> Dict[str, Any]:
+    """Reads persistent Sticky PC Mode (`pc_mode:{user_id}`) from Upstash Redis / KV (default disabled)."""
+    clean_uid = str(user_id or "").strip()
+    if not clean_uid:
+        return {"user_id": "", "enabled": False, "enabled_at": 0.0, "updated_at": 0.0}
+    rec = _kv_get_json(f"{_KEY_PREFIX_PC_MODE}{clean_uid}")
+    if not isinstance(rec, dict):
+        return {"user_id": clean_uid, "enabled": False, "enabled_at": 0.0, "updated_at": 0.0}
+    return {
+        "user_id": str(rec.get("user_id") or clean_uid),
+        "enabled": bool(rec.get("enabled", False)),
+        "enabled_at": float(rec.get("enabled_at") or 0.0),
+        "updated_at": float(rec.get("updated_at") or 0.0),
+        "meta": rec.get("meta") if isinstance(rec.get("meta"), dict) else {},
+    }
+
+
+def set_pc_mode(user_id: Any, enabled: bool, meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Persists Sticky PC Mode (`pc_mode:{user_id}`) in Upstash Redis / KV with NO short TTL."""
+    clean_uid = str(user_id or "").strip()
+    if not clean_uid:
+        return {"user_id": "", "enabled": False, "enabled_at": 0.0, "updated_at": 0.0}
+    now = _now()
+    existing = _kv_get_json(f"{_KEY_PREFIX_PC_MODE}{clean_uid}") or {}
+    merged_meta: Dict[str, Any] = {}
+    if isinstance(existing.get("meta"), dict):
+        merged_meta.update(existing["meta"])
+    if isinstance(meta, dict):
+        merged_meta.update(meta)
+
+    prev_enabled_at = float(existing.get("enabled_at") or 0.0)
+    enabled_at = (prev_enabled_at if (existing.get("enabled") and prev_enabled_at > 0.0) else now) if enabled else 0.0
+    rec: Dict[str, Any] = {
+        "user_id": clean_uid,
+        "enabled": bool(enabled),
+        "enabled_at": enabled_at,
+        "updated_at": now,
+        "meta": merged_meta,
+    }
+    _kv_set_json(f"{_KEY_PREFIX_PC_MODE}{clean_uid}", rec, ttl_sec=None)
+    return rec
 
 
 def create_confirmation_request(

@@ -531,8 +531,8 @@ def dispatch_slash_command(
             _safe_send_err(bot, chat_id, message_id, "⚠️ មុខងារ Code Sandbox កំពុងរវល់បណ្ដោះអាសន្ន សូមសាកល្បងម្ដងទៀត។")
         return True
 
-    # 13. Voice-Controlled Windows Desktop Agent (`/pc`, `/pc_screen`, `/pc_status`, `/pc_stop`, `/pc_pause`, `/pc_resume`, `/pc_continue`, `/pc_autosend`)
-    if cmd in ("/pc", "/pc_screen", "/pc_status", "/pc_stop", "/pc_pause", "/pc_resume", "/pc_continue", "/pc_autosend"):
+    # 13. Voice-Controlled Windows Desktop Agent (`/pc`, `/pc_screen`, `/pc_status`, `/pc_stop`, `/pc_pause`, `/pc_resume`, `/pc_continue`, `/pc_autosend`, `/pc_off`, `/exit_pc`)
+    if cmd in ("/pc", "/pc_screen", "/pc_status", "/pc_stop", "/pc_pause", "/pc_resume", "/pc_continue", "/pc_autosend", "/pc_off", "/exit_pc"):
         try:
             pc_mod = importlib.import_module("pc_control_plugin")
             pc_mod.dispatch_pc_command(
@@ -549,6 +549,64 @@ def dispatch_slash_command(
         return True
 
     return False
+
+
+def _is_other_engine_force_reply(reply_to_msg: Optional[Dict[str, Any]]) -> bool:
+    if not reply_to_msg:
+        return False
+    for mod_name, fr_fn, *_rest in INTERACTIVE_SESSION_ENGINES:
+        try:
+            mod = importlib.import_module(mod_name)
+            checker = getattr(mod, fr_fn, None)
+            if checker and checker(reply_to_msg):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def dispatch_sticky_pc_message(
+    bot: Any,
+    chat_id: int,
+    message_id: Optional[int],
+    text: str = "",
+    caption: str = "",
+    voice: Any = None,
+    audio: Any = None,
+    photo: Any = None,
+    document: Any = None,
+    reply_to_msg: Optional[Dict[str, Any]] = None,
+    user_id: Optional[int] = None,
+) -> bool:
+    """Routes Owner's plain text or voice notes to `/pc` when persistent Sticky PC Mode is active."""
+    if photo or document:
+        return False
+    if (text or caption or "").strip().startswith("/"):
+        return False
+    if reply_to_msg and _is_other_engine_force_reply(reply_to_msg):
+        return False
+    try:
+        pc_mod = importlib.import_module("pc_control_plugin")
+        if not pc_mod.is_pc_owner(user_id=user_id, chat_id=chat_id):
+            return False
+        return bool(
+            pc_mod.try_dispatch_sticky_pc_message(
+                bot,
+                chat_id=chat_id,
+                message_id=message_id,
+                text=text,
+                caption=caption,
+                voice=voice,
+                audio=audio,
+                photo=photo,
+                document=document,
+                reply_to_msg=reply_to_msg,
+                user_id=user_id,
+            )
+        )
+    except Exception as e:
+        print(f"[StickyPC Route Error] {e}")
+        return False
 
 
 def dispatch_voice_or_audio_command(
