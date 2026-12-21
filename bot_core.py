@@ -179,6 +179,7 @@ _SPECIAL_ALBUM_COMMANDS = frozenset({
     "/ppt", "/slide", "/slides", "/pptx",
     "/lesson", "/ktk",
     "/restore", "/stitch",
+    "/code", "/solve_code", "/fix_code",
 })
 _CLAIMED_MEDIA_LOCK = threading.Lock()
 _CLAIMED_MEDIA_MEM: Dict[str, Dict[str, Any]] = {}
@@ -4067,6 +4068,25 @@ class TelegramBot:
             except Exception as e:
                 print(f"[TornPaper Document Error] {e}")
 
+        # Handle Uncaptioned Image Document via Smart Image-to-Code Auto-Detect (isolated)
+        if document and str(document.get("mime_type") or "").startswith("image/") and not caption:
+            try:
+                doc_size = int(document.get("file_size") or 0)
+                if doc_size <= 8 * 1024 * 1024:
+                    doc_bytes = self.get_file_bytes(str(document.get("file_id") or ""))
+                    if doc_bytes and len(doc_bytes) >= 128:
+                        import feature_router as _feature_router
+                        if _feature_router.dispatch_smart_uncaptioned_code_image(
+                            self,
+                            chat_id=chat_id,
+                            message_id=message_id,
+                            image_bytes=doc_bytes,
+                            mime_type=str(document.get("mime_type") or "image/png"),
+                        ):
+                            return
+            except Exception as e:
+                print(f"[ImageToCode Document AutoDetect Error] {e}")
+
         # Handle Read-Aloud Document (PDF / Word .docx / .doc / .txt / .md / Image Document with read caption)
         if document and caption:
             try:
@@ -4357,12 +4377,6 @@ class TelegramBot:
 
             self.send_chat_action(chat_id, "typing")
 
-            self.send_message(
-                chat_id,
-                "🔍 *កំពុងពិនិត្យរូបភាព និងគិតដោះស្រាយយ៉ាងម៉ត់ចត់...*\n_សូមរង់ចាំបន្តិច ប្រព័ន្ធ Gemini Flash High Reasoning កំពុងវិភាគ និង Render រូបមន្ត KaTeX (១ លំហាត់ = ១ ទំព័រ)... ⏳_",
-                reply_to_message_id=message_id
-            )
-
             image_bytes = self.get_file_bytes(file_id)
             if not image_bytes:
                 self.send_message(
@@ -4371,6 +4385,28 @@ class TelegramBot:
                     reply_to_message_id=message_id
                 )
                 return
+
+            # Smart Auto-Detect for uncaptioned screenshots (CODE / IDE Error / Flowchart / UI -> Image-to-Code)
+            # Math equations and uncertain images pass straight through (`False`) to KaTeX Solver below.
+            if not caption:
+                try:
+                    import feature_router as _feature_router
+                    if _feature_router.dispatch_smart_uncaptioned_code_image(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        image_bytes=image_bytes,
+                        mime_type="image/jpeg",
+                    ):
+                        return
+                except Exception as e:
+                    print(f"[ImageToCode Photo AutoDetect Error] {e}")
+
+            self.send_message(
+                chat_id,
+                "🔍 *កំពុងពិនិត្យរូបភាព និងគិតដោះស្រាយយ៉ាងម៉ត់ចត់...*\n_សូមរង់ចាំបន្តិច ប្រព័ន្ធ Gemini Flash High Reasoning កំពុងវិភាគ និង Render រូបមន្ត KaTeX (១ លំហាត់ = ១ ទំព័រ)... ⏳_",
+                reply_to_message_id=message_id
+            )
 
             default_photo_prompt = (
                 "សូមដោះស្រាយលំហាត់ក្នុងរូបភាពនេះឱ្យបានចប់សព្វគ្រប់ ១០០% គ្រប់លំហាត់ទាំងអស់ "

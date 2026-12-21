@@ -219,6 +219,7 @@ MEDIA_CAPTION_ROUTES: Tuple[Tuple[frozenset, str, Optional[str], str, str, str],
     (frozenset({"/meeting", "/meet", "/minute", "/knh"}), "meeting_minutes_engine", "dispatch_meeting_command", "MeetingMinutes Photo Caption Error", "⚠️ មុខងារបង្កើតកំណត់ហេតុប្រជុំមានបញ្ហា", "full_uid"),
     (frozenset({"/ppt", "/slide", "/slides", "/pptx"}), "ppt_slide_engine", "dispatch_ppt_command", "PPTSlide Photo Caption Error", "⚠️ មុខងារបង្កើតស្លាយ PowerPoint មានបញ្ហា", "full_uid"),
     (frozenset({"/essay", "/somner", "/teng", "/taeng"}), "khmer_essay_engine", "dispatch_essay_command", "KhmerEssay Photo Caption Error", "⚠️ មុខងារបង្កើតតែងសេចក្ដីខ្មែរមានបញ្ហា", "full_uid"),
+    (frozenset({"/code", "/solve_code", "/fix_code"}), "image_to_code_service", "dispatch_code_command", "ImageToCode Photo Caption Error", "⚠️ មុខងារបម្លែងរូបភាពជាកូដមានបញ្ហា", "full_uid"),
     (frozenset({"/lesson", "/ktk"}), "__self__", "dispatch_lesson_hub_command", "LessonHub Photo Caption Error", "⚠️ មុខងារកិច្ចតែងការមានបញ្ហា", "full_uid"),
 )
 
@@ -231,6 +232,7 @@ INTERACTIVE_SESSION_ENGINES: Tuple[Tuple[str, str, str, str, str, str, str], ...
     ("meeting_minutes_engine", "is_meeting_force_reply", "is_meeting_session_active", "dispatch_meeting_command", "/meeting", "MeetingMinutes", "មុខងារបង្កើតកំណត់ហេតុប្រជុំ"),
     ("khmer_essay_engine", "is_essay_menu_or_force_reply", "is_essay_session_active", "dispatch_essay_command", "/essay", "KhmerEssay", "មុខងារបង្កើតតែងសេចក្ដីខ្មែរ"),
     ("ppt_slide_engine", "is_ppt_force_reply", "is_ppt_session_active", "dispatch_ppt_command", "/ppt", "PPTSlide", "មុខងារបង្កើតស្លាយ PowerPoint"),
+    ("image_to_code_service", "is_code_force_reply", "is_code_session_active", "dispatch_code_command", "/code", "ImageToCode", "មុខងារបម្លែងរូបភាពជាកូដ"),
 )
 
 
@@ -531,6 +533,25 @@ def dispatch_slash_command(
             _safe_send_err(bot, chat_id, message_id, "⚠️ មុខងារ Code Sandbox កំពុងរវល់បណ្ដោះអាសន្ន សូមសាកល្បងម្ដងទៀត។")
         return True
 
+    # 12b. Image-to-Code Vision Command (`/code`, `/solve_code`, `/fix_code`)
+    if cmd in ("/code", "/solve_code", "/fix_code"):
+        try:
+            ic_mod = importlib.import_module("image_to_code_service")
+            ic_mod.dispatch_code_command(
+                bot,
+                chat_id=chat_id,
+                message_id=message_id,
+                raw_text=text,
+                photo=photo,
+                document=document,
+                reply_to_msg=reply_to_msg,
+                update_id=update_id,
+            )
+        except Exception as e:
+            print(f"[ImageToCode Command Error] {e}")
+            _safe_send_err(bot, chat_id, message_id, "⚠️ មុខងារបម្លែងរូបភាពជាកូដ (/code) កំពុងរវល់បណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត។")
+        return True
+
     # 13. Voice-Controlled Windows Desktop Agent (`/pc`, `/pc_screen`, `/pc_status`, `/pc_stop`, `/pc_pause`, `/pc_resume`, `/pc_continue`, `/pc_autosend`, `/pc_off`, `/exit_pc`)
     if cmd in ("/pc", "/pc_screen", "/pc_status", "/pc_stop", "/pc_pause", "/pc_resume", "/pc_continue", "/pc_autosend", "/pc_off", "/exit_pc"):
         try:
@@ -714,7 +735,52 @@ def dispatch_photo_or_doc_caption_or_reply(
                 _safe_send_err(bot, chat_id, message_id, f"⚠️ {label_kh}មានបញ្ហា៖ {type(e).__name__}: {str(e)[:180]}")
             return True
 
+    # 3. Natural-language Image-to-Code caption ("សរសេរកូដ", "កែ error", "python", "html", "debug", ...)
+    if caption:
+        try:
+            ic_mod = importlib.import_module("image_to_code_service")
+            if ic_mod.is_explicit_code_caption(caption):
+                if mg and claim_media_fn is not None:
+                    claim_media_fn(chat_id, mg, cmd="/code_nat", msg_date=msg_date)
+                ic_mod.dispatch_code_command(
+                    bot,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    raw_text=caption,
+                    photo=photo,
+                    document=img_doc,
+                    reply_to_msg=reply_to_msg,
+                    update_id=update_id,
+                )
+                return True
+        except Exception as e:
+            print(f"[ImageToCode Natural Caption Error] {e}")
+
     return False
+
+
+def dispatch_smart_uncaptioned_code_image(
+    bot: Any,
+    chat_id: int,
+    message_id: Any,
+    image_bytes: bytes,
+    mime_type: str = "image/jpeg",
+) -> bool:
+    """Isolated Smart Auto-Detect hook checking uncaptioned screenshots before KaTeX Solver."""
+    try:
+        ic_mod = importlib.import_module("image_to_code_service")
+        return bool(
+            ic_mod.try_handle_smart_uncaptioned_code_image(
+                bot,
+                chat_id=chat_id,
+                message_id=message_id,
+                image_bytes=image_bytes,
+                mime_type=mime_type,
+            )
+        )
+    except Exception as e:
+        print(f"[ImageToCode Smart AutoDetect Error] {e}")
+        return False
 
 
 def dispatch_active_session_media(

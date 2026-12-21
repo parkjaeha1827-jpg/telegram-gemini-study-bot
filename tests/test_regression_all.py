@@ -2544,6 +2544,186 @@ class TestZeroRegressionAll(unittest.TestCase):
             ],
         )
 
+    def test_21_image_to_code_routing_escaping_and_katex_safety(self):
+        import feature_router
+        import help_registry
+        import image_to_code_service as itc
+        import pc_queue_adapter as pqa
+
+        # 1) Help discovery + Route integrity check
+        audit = feature_router.audit_route_integrity()
+        self.assertEqual(audit["media_cmd_conflicts"], [])
+        caps = help_registry.build_capability_registry()
+        self.assertIn("/code", {c.get("command") for c in caps})
+
+        # 2) Photo + /code, Reply + /code python, Image document + natural caption ("កែ error នេះ")
+        #    MUST escape <, >, & and split long multi-chunk code without breaking <pre><code> tags
+        long_cpp_lines = "\n".join(f"    std::cout << \"Line {i} & value < 10 > 0\" << std::endl;" for i in range(110))
+        sample_cpp_reply = (
+            "📌 **សង្ខេបបញ្ហា៖** ឃើញ Syntax Error ក្នុង `std::cout`\n\n"
+            "💻 **កូដពេញលេញអាចរត់បាន**\n"
+            "```cpp\n"
+            "#include <iostream>\n"
+            "int main() {\n"
+            f"{long_cpp_lines}\n"
+            "    return 0;\n"
+            "}\n"
+            "```\n\n"
+            "🔍 **មូលហេតុដែលកែ៖** ខ្វះ semicolon `;`។"
+        )
+        sample_py_reply = (
+            "📌 **សង្ខេបបញ្ហា៖** បូកពី 1 ដល់ n & ពិនិត្យ < 100\n\n"
+            "```python\n"
+            "def sum_to(n: int) -> int:\n"
+            "    return n * (n + 1) // 2 if 0 < n < 1000 else 0\n"
+            "print(sum_to(10))\n"
+            "```"
+        )
+
+        # Verify code_formatter chunking leaves balanced <pre><code> tags and escapes <, >, &
+        import code_formatter as cf
+        chunks = cf.format_code_message_chunks(sample_cpp_reply, max_chars=2200)
+        self.assertGreater(len(chunks), 1)
+        for ch in chunks:
+            self.assertEqual(ch.count("<pre><code"), ch.count("</code></pre>"), f"Broken pre/code tag in chunk: {ch[:120]}")
+            self.assertIn("&lt;", ch)
+            self.assertNotIn("<iostream>", ch)
+
+        bot, sent, _ed, _ans, katex_calls = _make_mock_bot()
+        sent_docs = []
+        bot.send_document = lambda *a, **kw: sent_docs.append((kw.get("filename") or (a[2] if len(a) > 2 else ""), kw.get("file_bytes") or (a[1] if len(a) > 1 else b""))) or "doc_fid_1"
+
+        vision_prompts = []
+
+        class _FakeCodeVisionResp:
+            def __init__(self, reply_txt):
+                self._txt = reply_txt
+                self.status_code = 200
+                self.text = ""
+            def json(self):
+                return {"candidates": [{"content": {"parts": [{"text": self._txt}]}}]}
+
+        def _fake_vision_post(url, json=None, **kw):
+            txt_parts = [p.get("text", "") for c in (json or {}).get("contents", []) for p in c.get("parts", []) if "text" in p]
+            joined_prompt = "\n".join(txt_parts)
+            vision_prompts.append(joined_prompt)
+            if "គោលដៅ៖ `cpp`" in joined_prompt or '"កែ error' in joined_prompt:
+                return _FakeCodeVisionResp(sample_cpp_reply)
+            return _FakeCodeVisionResp(sample_py_reply)
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaFakeKey1234567890", "PC_QUEUE_BACKEND": "memory", "PC_OWNER_TELEGRAM_ID": "777888999"}, clear=False):
+            with patch("requests.post", side_effect=_fake_vision_post):
+                # 2a) Photo + caption /code (with Sticky PC Mode ON — MUST still go to Bot, NOT PC queue!)
+                pqa.reset_memory_store()
+                pqa.set_pc_mode("777888999", True)
+                sent.clear()
+                sent_docs.clear()
+                bot.handle_update({
+                    "update_id": 99901,
+                    "message": {
+                        "chat": {"id": 777888999},
+                        "from": {"id": 777888999},
+                        "message_id": 1,
+                        "caption": "/code python",
+                        "photo": [{"file_id": "code_photo_1"}],
+                    },
+                })
+                self.assertEqual(pqa.get_status_snapshot()["pending_count"], 0)
+                self.assertEqual(len(katex_calls), 0)
+                self.assertEqual(len(sent_docs), 1)
+                self.assertTrue(any("<pre><code class=\"language-python\">" in body and "&lt;" in body for _c, body, _k in sent))
+
+                # 2b) Reply `/code cpp` on an earlier photo while Sticky PC Mode ON -> Bot handles it cleanly!
+                sent.clear()
+                sent_docs.clear()
+                bot.handle_update({
+                    "update_id": 99902,
+                    "message": {
+                        "chat": {"id": 777888999},
+                        "from": {"id": 777888999},
+                        "message_id": 2,
+                        "text": "/code cpp",
+                        "reply_to_message": {"message_id": 1, "photo": [{"file_id": "replied_code_photo"}]},
+                    },
+                })
+                self.assertEqual(pqa.get_status_snapshot()["pending_count"], 0)
+                self.assertEqual(len(katex_calls), 0)
+                self.assertTrue(any("<pre><code class=\"language-cpp\">" in body and "&lt;iostream&gt;" in body for _c, body, _k in sent))
+
+                # 2c) Image Document (image/png) + natural caption ("កែ error នេះ") -> routes to Image-to-Code
+                sent.clear()
+                sent_docs.clear()
+                bot.handle_update({
+                    "update_id": 99903,
+                    "message": {
+                        "chat": {"id": 777888999},
+                        "from": {"id": 777888999},
+                        "message_id": 3,
+                        "caption": "កែ error នេះ",
+                        "document": {"file_id": "err_png_1", "mime_type": "image/png", "file_size": 4096},
+                    },
+                })
+                self.assertEqual(len(katex_calls), 0)
+                self.assertTrue(any("<pre><code" in body for _c, body, _k in sent))
+
+            # 3) Plain uncaptioned math photo vs Smart Auto-Detect CODE photo (>= 128 bytes)
+            bot.get_file_bytes = lambda _fid: b"\x89PNG\r\n\x1a\n" + (b"\x00" * 200)
+            sent.clear()
+            katex_calls.clear()
+
+            def _smart_mock_post(url, json=None, **kw):
+                txt_parts = [p.get("text", "") for c in (json or {}).get("contents", []) for p in c.get("parts", []) if "text" in p]
+                joined = "\n".join(txt_parts)
+                if "Classify this image" in joined:
+                    return _FakeCodeVisionResp("MATH" if "math" in url else "MATH")
+                return _FakeCodeVisionResp(sample_py_reply)
+
+            # When classifier says MATH -> KaTeX Math Solver runs 100%
+            with patch("image_to_code_service.classify_uncaptioned_image", return_value="MATH"):
+                bot.handle_update({
+                    "update_id": 99904,
+                    "message": {"chat": {"id": 91234}, "message_id": 4, "photo": [{"file_id": "uncap_math_1"}]},
+                })
+            self.assertEqual(len(katex_calls), 1)
+
+            # When classifier says CODE -> routes to Image-to-Code, KaTeX NOT called!
+            katex_calls.clear()
+            sent.clear()
+            with patch("image_to_code_service.classify_uncaptioned_image", return_value="CODE"):
+                with patch("requests.post", side_effect=_fake_vision_post):
+                    bot.handle_update({
+                        "update_id": 99905,
+                        "message": {"chat": {"id": 91234}, "message_id": 5, "photo": [{"file_id": "uncap_code_1"}]},
+                    })
+            self.assertEqual(len(katex_calls), 0)
+            self.assertTrue(any("<pre><code class=\"language-python\">" in body for _c, body, _k in sent))
+
+            # 4) Blurry image + >8MB size guard + Vercel requirements.txt purity
+            sent.clear()
+            bot.handle_update({
+                "update_id": 99906,
+                "message": {
+                    "chat": {"id": 91234},
+                    "message_id": 6,
+                    "caption": "/code",
+                    "document": {"file_id": "huge_img", "mime_type": "image/jpeg", "file_size": 9 * 1024 * 1024},
+                },
+            })
+            self.assertTrue(any("8MB" in body for _c, body, _k in sent))
+
+            with patch("requests.post", return_value=_FakeCodeVisionResp("[UNREADABLE_IMAGE]\nរូបភាពព្រិលពេក")):
+                sent.clear()
+                bot.handle_update({
+                    "update_id": 99907,
+                    "message": {"chat": {"id": 91234}, "message_id": 7, "caption": "/code", "photo": [{"file_id": "blur_img"}]},
+                })
+            self.assertTrue(any("ព្រិល" in body for _c, body, _k in sent))
+
+        with open(os.path.join(ROOT_DIR, "requirements.txt"), "r", encoding="utf-8") as rf:
+            v_reqs = rf.read().lower()
+        for desktop_pkg in ("pystray", "pygetwindow", "pyautogui", "mss", "pyperclip", "pycaw", "pywin32", "psutil"):
+            self.assertNotIn(desktop_pkg, v_reqs)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
