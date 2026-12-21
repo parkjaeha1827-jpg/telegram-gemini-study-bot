@@ -13,6 +13,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import ctypes
 import hashlib
 import hmac
@@ -28,7 +29,7 @@ import time
 import urllib.parse
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 AGENT_DIR = str(Path(__file__).resolve().parent)
 if AGENT_DIR not in sys.path:
@@ -36,6 +37,11 @@ if AGENT_DIR not in sys.path:
 
 import desktop_agent as _da  # noqa: E402
 import tray_manager as _tm  # noqa: E402
+import voice_listener as _vl  # noqa: E402
+import voice_widget as _vw  # noqa: E402
+
+# Shared execution lock preventing concurrent Mouse/Keyboard overlap between Telegram /pc and Local Voice
+EXECUTION_LOCK = threading.Lock()
 
 
 IDLE_POLL_INTERVAL_SEC: float = 1.5
@@ -485,14 +491,89 @@ def run_single_task(
     dry_run: bool = False,
     max_steps: int = DEFAULT_MAX_STEPS,
     auto_send_telegram: Optional[bool] = None,
+    confirm_fn: Optional[Callable[[str, str, bytes], bool]] = None,
+    notify_text_fn: Optional[Callable[[str], None]] = None,
+    notify_photo_fn: Optional[Callable[[bytes, str], None]] = None,
+    progress_fn: Optional[Callable[[str], None]] = None,
+    abort_check_fn: Optional[Callable[[], bool]] = None,
+    acquire_exec_lock: bool = True,
 ) -> Tuple[str, str]:
     """Executes quick action, Fast-Path direct Office generator, or multi-step desktop vision task."""
+    ctx = EXECUTION_LOCK if acquire_exec_lock else nullcontext()
+    with ctx:
+        return _run_single_task_locked(
+            task=task,
+            base_url=base_url,
+            bot_token=bot_token,
+            owner_chat_id=owner_chat_id,
+            dry_run=dry_run,
+            max_steps=max_steps,
+            auto_send_telegram=auto_send_telegram,
+            confirm_fn=confirm_fn,
+            notify_text_fn=notify_text_fn,
+            notify_photo_fn=notify_photo_fn,
+            progress_fn=progress_fn,
+            abort_check_fn=abort_check_fn,
+        )
+
+
+def _run_single_task_locked(
+    task: Dict[str, Any],
+    base_url: str,
+    bot_token: str,
+    owner_chat_id: int,
+    dry_run: bool = False,
+    max_steps: int = DEFAULT_MAX_STEPS,
+    auto_send_telegram: Optional[bool] = None,
+    confirm_fn: Optional[Callable[[str, str, bytes], bool]] = None,
+    notify_text_fn: Optional[Callable[[str], None]] = None,
+    notify_photo_fn: Optional[Callable[[bytes, str], None]] = None,
+    progress_fn: Optional[Callable[[str], None]] = None,
+    abort_check_fn: Optional[Callable[[], bool]] = None,
+) -> Tuple[str, str]:
+    """Inner serialized task runner guarded by `EXECUTION_LOCK`."""
     task_id = str(task.get("task_id") or "")
     goal = str(task.get("goal") or task.get("heard_text") or "").strip()
     intent_type = str(task.get("intent_type") or "desktop_task")
     quick_action = str(task.get("quick_action") or "").strip()
     quick_params = task.get("quick_params") if isinstance(task.get("quick_params"), dict) else {}
     target_chat = int(task.get("chat_id") or owner_chat_id)
+    is_local_voice = str(task.get("source") or "") == "local_voice"
+
+    def _emit_text(msg: str) -> None:
+        if notify_text_fn is not None:
+            try:
+                notify_text_fn(msg)
+            except Exception:
+                pass
+        elif not is_local_voice:
+            send_telegram_text(bot_token, target_chat, msg)
+
+    def _emit_photo(jpeg: bytes, caption: str) -> None:
+        if notify_photo_fn is not None:
+            try:
+                notify_photo_fn(jpeg, caption)
+            except Exception:
+                pass
+        elif not is_local_voice:
+            send_telegram_photo(bot_token, target_chat, jpeg, caption=caption)
+
+    def _emit_progress(msg: str) -> None:
+        if progress_fn is not None:
+            try:
+                progress_fn(msg)
+            except Exception:
+                pass
+
+    def _is_aborted() -> bool:
+        if abort_check_fn is not None:
+            try:
+                return bool(abort_check_fn())
+            except Exception:
+                return False
+        if is_local_voice:
+            return False
+        return _check_abort(base_url, task_id)
 
     allowed_dirs = _da.get_allowed_dirs()
     apps_allow = _da.load_apps_allowlist()
@@ -501,9 +582,9 @@ def run_single_task(
     if intent_type == "quick_action" and quick_action:
         if quick_action == "screenshot":
             jpeg, sw, sh = _da.capture_screen_jpeg()
-            send_telegram_photo(bot_token, target_chat, jpeg, caption=f"📸 អេក្រង់បច្ចុប្បន្ន ({sw}x{sh})")
+            _emit_photo(jpeg, f"📸 អេក្រង់បច្ចុប្បន្ន ({sw}x{sh})")
             _da.append_audit_log({"task_id": task_id, "step": 1, "action": "screenshot", "dry_run": dry_run, "status": "done"})
-            return "done", "បានផ្ញើរូបថតអេក្រង់រួចរាល់"
+            return "done", "បានថតអេក្រង់រួចរាល់" if is_local_voice else "បានផ្ញើរូបថតអេក្រង់រួចរាល់"
 
         safety, reason = _da.evaluate_action_safety(
             quick_action,
@@ -514,8 +595,27 @@ def run_single_task(
             auto_send_telegram=auto_send_telegram,
         )
         if safety == "block":
-            send_telegram_text(bot_token, target_chat, f"⛔ បានរារាំងសកម្មភាព៖ {reason}")
+            _emit_text(f"⛔ បានរារាំងសកម្មភាព៖ {reason}")
             return "failed", reason
+
+        if safety == "confirm":
+            if confirm_fn is not None:
+                approved = bool(confirm_fn(quick_action, reason or quick_action, b""))
+            elif not is_local_voice:
+                preview_q = _da.capture_screen_jpeg()[0]
+                approved = _request_and_wait_confirmation(
+                    base_url=base_url,
+                    bot_token=bot_token,
+                    chat_id=target_chat,
+                    task_id=task_id,
+                    action=quick_action,
+                    reason=reason or quick_action,
+                    annotated_jpeg=preview_q,
+                )
+            else:
+                approved = False
+            if not approved:
+                return "aborted", "ម្ចាស់ម៉ាស៊ីនមិនបានអនុញ្ញាត (ឬផុតកំណត់ 60s)"
 
         sw, sh = _da.get_screen_size()
         res = _da.execute_desktop_action(
@@ -528,7 +628,7 @@ def run_single_task(
             apps_allowlist=apps_allow,
         )
         _da.append_audit_log({"task_id": task_id, "step": 1, "action": quick_action, "dry_run": dry_run, "result": res.get("result")})
-        send_telegram_text(bot_token, target_chat, f"✅ {res.get('result', 'រួចរាល់')}")
+        _emit_text(f"✅ {res.get('result', 'រួចរាល់')}")
         return ("done" if res.get("ok") else "failed"), str(res.get("result") or "")
 
     cont_ctx = task.get("continuation_context") if isinstance(task.get("continuation_context"), dict) else {}
@@ -536,11 +636,8 @@ def run_single_task(
     # Fast-Path Direct Execution for Word / Excel / Illustrated PowerPoint (skips initial Vision loop -> 3x-5x faster)
     fast_kind = "" if (dry_run or cont_ctx) else _da.detect_fast_office_intent(goal)
     if fast_kind:
-        send_telegram_text(
-            bot_token,
-            target_chat,
-            f"⚡ <b>កំពុងបង្កើត ({fast_kind.upper()}) ដោយផ្ទាល់...</b>\n• គោលដៅ៖ {goal[:220]}",
-        )
+        _emit_progress(f"កំពុងបង្កើត ({fast_kind.upper()}) ដោយផ្ទាល់...")
+        _emit_text(f"⚡ <b>កំពុងបង្កើត ({fast_kind.upper()}) ដោយផ្ទាល់...</b>\n• គោលដៅ៖ {goal[:220]}")
         fast_res = _da.execute_fast_office_task(
             goal=goal,
             kind=fast_kind,
@@ -567,12 +664,7 @@ def run_single_task(
             })
             final_jpeg, _, _ = _da.capture_screen_jpeg()
             fname_badge = f"\n📁 <b>ឯកសារ៖</b> <code>{os.path.basename(fpath)}</code>" if fpath else ""
-            send_telegram_photo(
-                bot_token,
-                target_chat,
-                final_jpeg,
-                caption=f"✅ <b>រួចរាល់!</b>\n{fast_res.get('result', '')}{fname_badge}",
-            )
+            _emit_photo(final_jpeg, f"✅ <b>រួចរាល់!</b>\n{fast_res.get('result', '')}{fname_badge}")
             return "done", str(fast_res.get("result") or "")
         agent_log(f"[PC Agent Fast-Path Fallback] kind={fast_kind} err={fast_res.get('result')}", "warning")
 
@@ -598,16 +690,13 @@ def run_single_task(
 
     tracker = _da.RepeatActionTracker(max_repeats=3)
     history: List[Dict[str, Any]] = []
-    send_telegram_text(
-        bot_token,
-        target_chat,
-        f"🤖 ចាប់ផ្ដើមការងារ៖ <b>{goal}</b> ({'🧪 DRY-RUN' if dry_run else '🖥️ LIVE'} • {effective_max_steps} ជំហាន)",
-    )
+    _emit_progress(f"កំពុងចាប់ផ្ដើម៖ {goal[:120]}")
+    _emit_text(f"🤖 ចាប់ផ្ដើមការងារ៖ <b>{goal}</b> ({'🧪 DRY-RUN' if dry_run else '🖥️ LIVE'} • {effective_max_steps} ជំហាន)")
 
     last_jpeg = b""
     last_win_title = ""
     for step_idx in range(1, effective_max_steps + 1):
-        if _check_abort(base_url, task_id):
+        if _is_aborted():
             _da.append_audit_log({"task_id": task_id, "step": step_idx, "action": "abort", "status": "aborted"})
             _da.save_session_state({
                 "last_task_id": task_id,
@@ -617,8 +706,8 @@ def run_single_task(
                 "last_active_app": last_win_title,
                 "last_status": "aborted",
             })
-            send_telegram_text(bot_token, target_chat, "🛑 បានបញ្ឈប់ការងារភ្លាមៗតាម `/pc_stop`!")
-            return "aborted", "បានបញ្ឈប់ដោយ /pc_stop"
+            _emit_text("🛑 បានបញ្ឈប់ការងារភ្លាមៗ!")
+            return "aborted", "បានបញ្ឈប់ការងារ"
 
         jpeg, sw, sh = _da.capture_screen_jpeg()
         last_jpeg = jpeg
@@ -638,16 +727,18 @@ def run_single_task(
         )
         if not ok_plan:
             _da.append_audit_log({"task_id": task_id, "step": step_idx, "action": "plan_error", "error": err_plan})
-            send_telegram_photo(bot_token, target_chat, jpeg, caption=f"⚠️ Gemini Vision កំហុស៖ {err_plan[:300]}")
+            _emit_photo(jpeg, f"⚠️ Gemini Vision កំហុស៖ {err_plan[:300]}")
             return "failed", err_plan
 
         action = str(plan.get("action") or "").strip().lower()
         params = plan.get("params") if isinstance(plan.get("params"), dict) else {}
         summary_kh = str(plan.get("summary_khmer") or action).strip()
 
-        _send_heartbeat(base_url, dry_run=dry_run, active_task_id=task_id, current_step=step_idx, max_steps=effective_max_steps, step_summary=summary_kh)
-        if step_idx in (1, 4, 8, 12, 16, 20, 24) or action in ("create_word_doc", "append_word_doc", "create_excel_workbook", "update_excel_workbook", "create_powerpoint_deck", "append_powerpoint_slides", "telegram_prepare_message"):
-            send_telegram_text(bot_token, target_chat, f"⏳ <b>ជំហាន {step_idx}/{effective_max_steps}៖</b> {summary_kh[:180]}")
+        _emit_progress(f"ជំហាន {step_idx}/{effective_max_steps}៖ {summary_kh[:140]}")
+        if not is_local_voice:
+            _send_heartbeat(base_url, dry_run=dry_run, active_task_id=task_id, current_step=step_idx, max_steps=effective_max_steps, step_summary=summary_kh)
+            if step_idx in (1, 4, 8, 12, 16, 20, 24) or action in ("create_word_doc", "append_word_doc", "create_excel_workbook", "update_excel_workbook", "create_powerpoint_deck", "append_powerpoint_slides", "telegram_prepare_message"):
+                _emit_text(f"⏳ <b>ជំហាន {step_idx}/{effective_max_steps}៖</b> {summary_kh[:180]}")
 
         if tracker.record(action, params):
             msg = f"🛑 ផ្អាកដោយស្វ័យប្រវត្តិ (Anti-Stuck)៖ សកម្មភាព `{action}` កើតឡើងដដែលៗ ៣ ដងជាប់គ្នា!"
@@ -660,7 +751,7 @@ def run_single_task(
                 "last_active_app": win_title,
                 "last_status": "failed",
             })
-            send_telegram_photo(bot_token, target_chat, jpeg, caption=msg)
+            _emit_photo(jpeg, msg)
             return "failed", msg
 
         safety, reason = _da.evaluate_action_safety(
@@ -673,7 +764,7 @@ def run_single_task(
         )
         if safety == "block":
             _da.append_audit_log({"task_id": task_id, "step": step_idx, "action": action, "status": "blocked", "reason": reason})
-            send_telegram_photo(bot_token, target_chat, jpeg, caption=f"⛔ បានរារាំងជំហានគ្រោះថ្នាក់៖ {reason}")
+            _emit_photo(jpeg, f"⛔ បានរារាំងជំហានគ្រោះថ្នាក់៖ {reason}")
             return "failed", reason
 
         tx = params.get("x", params.get("x1", 500))
@@ -682,11 +773,9 @@ def run_single_task(
 
         if dry_run:
             _da.append_audit_log({"task_id": task_id, "step": step_idx, "action": action, "params": params, "dry_run": True})
-            send_telegram_photo(
-                bot_token,
-                target_chat,
+            _emit_photo(
                 preview_img,
-                caption=(
+                (
                     f"🧪 <b>DRY-RUN Preview (ជំហាន {step_idx})</b>\n"
                     f"• សកម្មភាព៖ <code>{action}</code> ({summary_kh})\n"
                     f"• Safety: <code>{safety}</code> {reason}"
@@ -695,15 +784,20 @@ def run_single_task(
             return "done", f"[DRY-RUN] {summary_kh}"
 
         if safety == "confirm":
-            approved = _request_and_wait_confirmation(
-                base_url=base_url,
-                bot_token=bot_token,
-                chat_id=target_chat,
-                task_id=task_id,
-                action=action,
-                reason=reason or summary_kh,
-                annotated_jpeg=preview_img,
-            )
+            if confirm_fn is not None:
+                approved = bool(confirm_fn(action, reason or summary_kh, preview_img))
+            elif not is_local_voice:
+                approved = _request_and_wait_confirmation(
+                    base_url=base_url,
+                    bot_token=bot_token,
+                    chat_id=target_chat,
+                    task_id=task_id,
+                    action=action,
+                    reason=reason or summary_kh,
+                    annotated_jpeg=preview_img,
+                )
+            else:
+                approved = False
             _da.append_audit_log({"task_id": task_id, "step": step_idx, "action": action, "confirm": approved, "reason": reason})
             if not approved:
                 return "aborted", "ម្ចាស់ម៉ាស៊ីនមិនបានអនុញ្ញាត (ឬផុតកំណត់ 60s)"
@@ -737,7 +831,7 @@ def run_single_task(
             })
             final_jpeg, _, _ = _da.capture_screen_jpeg()
             files_note = ("\n📁 <b>ឯកសារ៖</b>\n" + "\n".join(f"• <code>{os.path.basename(f)}</code>" for f in created_files[-3:])) if created_files else ""
-            send_telegram_photo(bot_token, target_chat, final_jpeg, caption=f"✅ <b>រួចរាល់!</b>\n{exec_res.get('result', '')}{files_note}")
+            _emit_photo(final_jpeg, f"✅ <b>រួចរាល់!</b>\n{exec_res.get('result', '')}{files_note}")
             return "done", str(exec_res.get("result") or "")
         if term == "need_help":
             _da.save_session_state({
@@ -749,7 +843,7 @@ def run_single_task(
                 "last_status": "need_help",
             })
             final_jpeg, _, _ = _da.capture_screen_jpeg()
-            send_telegram_photo(bot_token, target_chat, final_jpeg, caption=f"🆘 <b>ត្រូវការជំនួយ៖</b>\n{exec_res.get('result', '')}")
+            _emit_photo(final_jpeg, f"🆘 <b>ត្រូវការជំនួយ៖</b>\n{exec_res.get('result', '')}")
             return "need_help", str(exec_res.get("result") or "")
         time.sleep(0.45)
 
@@ -763,6 +857,14 @@ def run_single_task(
         "last_active_app": last_win_title,
         "last_status": "checkpoint",
     })
+    if is_local_voice:
+        msg_local = (
+            f"⏸️ បានឈប់សម្រាកបណ្ដោះអាសន្ន (ជំហាន {effective_max_steps}/{effective_max_steps}) — "
+            "និយាយ «បន្តធ្វើទៀត» ដើម្បីបន្ត ១៥ ជំហានបន្ថែម!"
+        )
+        _emit_text(msg_local)
+        return "checkpoint", msg_local
+
     ckpt_id = "latest"
     try:
         res_code, res_data = _api_request(
@@ -804,11 +906,354 @@ def run_single_task(
     return "checkpoint", msg_limit
 
 
+class LocalVoiceOrchestrator:
+    """
+    Coordinates the Direct On-Screen Voice Assistant:
+      - Floating `tkinter` VoiceOverlayWidget
+      - Global Hotkey (`F9` / `PC_VOICE_HOTKEY`)
+      - Mic capture with Auto-Silence Stop (`1.2s-1.5s`)
+      - Optional Hands-Free RMS wake-word monitor (`PC_VOICE_HANDS_FREE`)
+      - Direct Gemini Audio-to-Action JSON (Zero Vercel Roundtrip)
+      - Shared `EXECUTION_LOCK` preventing mouse/keyboard overlap with Telegram `/pc`
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        bot_token: str,
+        owner_chat_id: int,
+        stop_event: threading.Event,
+        local_state: Dict[str, Any],
+        dry_run: bool = False,
+        max_steps: int = DEFAULT_MAX_STEPS,
+        enable_widget: Optional[bool] = None,
+        enable_hotkey: bool = True,
+        recorder: Optional[_vl.LocalMicrophoneRecorder] = None,
+    ) -> None:
+        self.base_url = base_url
+        self.bot_token = bot_token
+        self.owner_chat_id = int(owner_chat_id)
+        self.stop_event = stop_event
+        self.local_state = local_state
+        self.dry_run = bool(dry_run)
+        self.max_steps = int(max_steps)
+
+        self._widget_enabled = _parse_bool_env("PC_VOICE_WIDGET", default=True) if enable_widget is None else bool(enable_widget)
+        self._hotkey_spec = (os.environ.get("PC_VOICE_HOTKEY") or "F9").strip() or "F9"
+        self._hands_free_on = _parse_bool_env("PC_VOICE_HANDS_FREE", default=False)
+        self._wake_phrases = _vl.parse_wake_phrases()
+        self._sounds_on = _parse_bool_env("PC_VOICE_SOUNDS", default=True)
+        self._tts_on = _parse_bool_env("PC_VOICE_TTS", default=False)
+
+        self._state_lock = threading.Lock()
+        self._listening = False
+        self._working = False
+        self._tts_speaking = False
+        self._manual_stop_event = threading.Event()
+        self._cancel_listen_event = threading.Event()
+        self._task_abort_event = threading.Event()
+
+        self._tray: Optional[_tm.SystemTrayController] = None
+        self.recorder = recorder or _vl.LocalMicrophoneRecorder()
+        self.widget = _vw.VoiceOverlayWidget(
+            on_toggle_listen=self.toggle_listen,
+            on_stop_task=self.stop_current,
+            on_toggle_hands_free=self.toggle_hands_free,
+            initial_hands_free=self._hands_free_on,
+            hotkey_label=self._hotkey_spec,
+            enabled=self._widget_enabled,
+        )
+        self.hands_free = _vl.HandsFreeMonitor(
+            on_utterance=self._on_hands_free_utterance,
+            is_busy_fn=self.is_busy,
+            on_mic_error=self._on_mic_error,
+        )
+        self.hotkey = _vl.GlobalHotkeyManager(
+            hotkey_spec=self._hotkey_spec,
+            on_trigger=self.on_hotkey_pressed,
+        ) if enable_hotkey else None
+
+    def bind_tray(self, tray: Optional[_tm.SystemTrayController]) -> None:
+        self._tray = tray
+
+    def is_busy(self) -> bool:
+        return bool(self._listening or self._working or self._tts_speaking or EXECUTION_LOCK.locked())
+
+    def start(self) -> Dict[str, Any]:
+        w_ok = False
+        hk_ok = False
+        hk_info = ""
+        try:
+            w_ok = self.widget.start()
+        except Exception as exc:
+            agent_log(f"[PC Voice Widget Warning] {exc}", "warning")
+        if self.hotkey is not None:
+            try:
+                hk_ok, hk_info = self.hotkey.start()
+                if not hk_ok:
+                    agent_log(f"[PC Voice Hotkey Warning] {hk_info}", "warning")
+            except Exception as exc:
+                agent_log(f"[PC Voice Hotkey Warning] {exc}", "warning")
+        if self._hands_free_on:
+            self.hands_free.set_enabled(True)
+        return {"widget": w_ok, "hotkey": hk_ok, "hotkey_spec": hk_info or self._hotkey_spec, "hands_free": self._hands_free_on}
+
+    def stop(self) -> None:
+        self._cancel_listen_event.set()
+        self._manual_stop_event.set()
+        self._task_abort_event.set()
+        try:
+            self.hands_free.stop()
+        except Exception:
+            pass
+        if self.hotkey is not None:
+            try:
+                self.hotkey.stop()
+            except Exception:
+                pass
+        try:
+            self.widget.stop()
+        except Exception:
+            pass
+
+    def toggle_widget_visibility(self) -> bool:
+        vis = self.widget.toggle_visible()
+        agent_log(f"[PC Voice] Widget visibility -> {vis}")
+        return vis
+
+    def toggle_hands_free(self) -> bool:
+        self._hands_free_on = not self._hands_free_on
+        self.hands_free.set_enabled(self._hands_free_on)
+        self.widget.set_hands_free(self._hands_free_on)
+        if self._tray is not None:
+            self._tray.set_hands_free_state(self._hands_free_on)
+        state_lbl = "បើក Auto (Hands-Free)" if self._hands_free_on else "បិទ Auto (Hands-Free)"
+        self.widget.set_status("ready", state_lbl, auto_hide=True)
+        agent_log(f"[PC Voice] Hands-Free toggled -> {self._hands_free_on}")
+        return self._hands_free_on
+
+    def on_hotkey_pressed(self) -> None:
+        if not self.widget.visible and self.widget.active:
+            self.widget.show()
+        self.toggle_listen()
+
+    def stop_current(self) -> None:
+        was_active = bool(self._listening or self._working or EXECUTION_LOCK.locked())
+        self._cancel_listen_event.set()
+        self._manual_stop_event.set()
+        self._task_abort_event.set()
+        if was_active:
+            _vl.play_sound_chime("stop", enabled=self._sounds_on)
+            self.widget.set_status("muted", "⏹ បានបញ្ឈប់ការងារភ្លាមៗ", auto_hide=True)
+            agent_log("[PC Voice] Stop requested by user.")
+        else:
+            self.widget.set_status("ready", "", auto_hide=True)
+
+    def toggle_listen(self) -> None:
+        with self._state_lock:
+            if self._listening:
+                # Second press while listening: stop capture & analyze immediately if spoken
+                self._manual_stop_event.set()
+                return
+            if self._working:
+                self.widget.set_status("working", "⏳ កំពុងដំណើរការការងារ... ចុច ⏹ ដើម្បីបញ្ឈប់", auto_hide=False)
+                return
+            self._listening = True
+            self._manual_stop_event.clear()
+            self._cancel_listen_event.clear()
+
+        if not self.widget.visible and self.widget.active:
+            self.widget.show()
+
+        threading.Thread(target=self._capture_and_run, name="dara_voice_capture", daemon=True).start()
+
+    def _on_mic_error(self, err_kh: str) -> None:
+        _vl.play_sound_chime("error", enabled=self._sounds_on)
+        self.widget.set_status("muted", err_kh or "⚠️ មីក្រូហ្វូនមានបញ្ហា", auto_hide=True)
+        if self._tray is not None:
+            self._tray.set_hands_free_state(False)
+        self.widget.set_hands_free(False)
+        agent_log(f"[PC Voice Mic Error] {err_kh}", "warning")
+
+    def _capture_and_run(self) -> None:
+        try:
+            self.widget.set_status("listening", f"🔴 សូមនិយាយ... ({self._hotkey_spec} ដើម្បីបញ្ឈប់)", auto_hide=False)
+            _vl.play_sound_chime("start", enabled=self._sounds_on, async_play=False)
+            ok, wav_bytes, reason, err_kh = self.recorder.record_until_silence(
+                manual_stop_event=self._manual_stop_event,
+                cancel_event=self._cancel_listen_event,
+            )
+        finally:
+            with self._state_lock:
+                self._listening = False
+            self.hands_free.trigger_cooldown()
+
+        if not ok:
+            if reason == "cancelled":
+                self.widget.set_status("ready", "បានបោះបង់ការស្ដាប់", auto_hide=True)
+                return
+            self._on_mic_error(err_kh)
+            return
+
+        if not wav_bytes or reason == "no_speech":
+            self.widget.set_status("ready", "មិនឮសំឡេងនិយាយទេ", auto_hide=True)
+            return
+
+        self.process_wav_command(wav_bytes, from_hands_free=False)
+
+    def _on_hands_free_utterance(self, wav_bytes: bytes) -> None:
+        if self.is_busy() or not self._hands_free_on:
+            return
+        threading.Thread(
+            target=self.process_wav_command,
+            args=(wav_bytes, True),
+            name="dara_hf_utterance",
+            daemon=True,
+        ).start()
+
+    def _on_local_confirm(self, action: str, reason: str, _preview: bytes = b"") -> bool:
+        if not self.widget.active:
+            agent_log(f"[PC Voice Confirm Denied] Headless mode cannot prompt for {action}", "warning")
+            return False
+        if not self.widget.visible:
+            self.widget.show()
+        return self.widget.request_confirmation(
+            action=action,
+            reason=reason,
+            timeout_sec=CONFIRM_WAIT_TIMEOUT_SEC,
+            abort_check=lambda: self._task_abort_event.is_set() or self.stop_event.is_set(),
+        )
+
+    def process_wav_command(
+        self,
+        wav_bytes: bytes,
+        from_hands_free: bool = False,
+        session_state: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[str, str]:
+        with self._state_lock:
+            if self._working:
+                return "busy", "កំពុងរវល់"
+            self._working = True
+
+        try:
+            if not from_hands_free:
+                self.widget.set_status("working", "🟡 កំពុងវិភាគសំឡេង...", auto_hide=False)
+
+            sess = session_state if session_state is not None else _da.load_session_state()
+            ok_parse, parsed, err_parse = _da.parse_audio_command_to_goal(wav_bytes, session_state=sess)
+            if not ok_parse:
+                if not from_hands_free:
+                    _vl.play_sound_chime("error", enabled=self._sounds_on)
+                    self.widget.set_status("muted", f"⚠️ {err_parse[:160]}", auto_hide=True)
+                agent_log(f"[PC Voice Parse Error] {err_parse}", "warning")
+                return "failed", err_parse
+
+            heard_text = str(parsed.get("heard_text") or "").strip()
+            intent_type = str(parsed.get("intent_type") or "desktop_task").strip().lower()
+            goal = str(parsed.get("goal") or heard_text).strip()
+            quick_action = str(parsed.get("quick_action") or "").strip()
+            quick_params = parsed.get("quick_params") if isinstance(parsed.get("quick_params"), dict) else {}
+
+            if intent_type == "noise" or (not goal and not quick_action):
+                if not from_hands_free:
+                    self.widget.set_status("ready", "ស្ដាប់មិនច្បាស់ — សូមសាកម្ដងទៀត", auto_hide=True)
+                return "ignored", "noise"
+
+            if from_hands_free:
+                matched, stripped_cmd = _vl.matches_wake_phrase(heard_text, self._wake_phrases)
+                if not matched:
+                    agent_log(f"[PC Voice HandsFree Ignored] No wake phrase in: {heard_text[:80]}")
+                    return "ignored", "no_wake_phrase"
+                if not stripped_cmd:
+                    agent_log(f"[PC Voice HandsFree Wake] Matched wake phrase alone: {heard_text}")
+                    with self._state_lock:
+                        self._working = False
+                    self.toggle_listen()
+                    return "wake", heard_text
+                goal = stripped_cmd
+                if intent_type == "quick_action" and quick_action == "focus_or_launch_app" and not quick_params.get("app_key"):
+                    intent_type = "desktop_task"
+
+            if intent_type == "stop":
+                self._task_abort_event.set()
+                _vl.play_sound_chime("stop", enabled=self._sounds_on)
+                self.widget.set_status("muted", f"🎤 {heard_text}\n⏹ បានបញ្ឈប់តាមសំឡេង", auto_hide=True)
+                return "aborted", "stopped"
+
+            agent_log(f"[PC Voice] Heard={heard_text!r} Intent={intent_type} Goal={goal!r}")
+            self._task_abort_event.clear()
+            if EXECUTION_LOCK.locked():
+                self.widget.set_status("working", f"🎤 {heard_text}\n🟡 កំពុងរង់ចាំការងារមុនចប់...", auto_hide=False)
+            else:
+                self.widget.set_status("working", f"🎤 {heard_text}", auto_hide=False)
+
+            if self._tray is not None:
+                self._tray.set_status("working", paused=bool(self.local_state.get("paused")))
+
+            task_obj = {
+                "task_id": f"voice_{int(time.time() * 1000)}",
+                "source": "local_voice",
+                "goal": goal,
+                "heard_text": heard_text,
+                "intent_type": intent_type,
+                "quick_action": quick_action,
+                "quick_params": quick_params,
+                "chat_id": self.owner_chat_id,
+            }
+
+            status, summary = run_single_task(
+                task=task_obj,
+                base_url=self.base_url,
+                bot_token=self.bot_token,
+                owner_chat_id=self.owner_chat_id,
+                dry_run=self.dry_run,
+                max_steps=self.max_steps,
+                auto_send_telegram=self.local_state.get("auto_send_telegram"),
+                confirm_fn=self._on_local_confirm,
+                notify_text_fn=lambda txt: self.widget.set_status("working", f"🎤 {heard_text}\n{txt}", auto_hide=False),
+                notify_photo_fn=lambda _jpg, cap: self.widget.set_status("working", f"🎤 {heard_text}\n{cap}", auto_hide=False),
+                progress_fn=lambda msg: self.widget.set_status("working", f"🎤 {heard_text}\n⚙️ {msg}", auto_hide=False),
+                abort_check_fn=lambda: self._task_abort_event.is_set() or self.stop_event.is_set(),
+                acquire_exec_lock=True,
+            )
+
+            clean_sum = str(summary or "").replace("<b>", "").replace("</b>", "").replace("<code>", "").replace("</code>", "")
+            if status == "done":
+                _vl.play_sound_chime("done", enabled=self._sounds_on)
+                self.widget.set_status("ready", f"🎤 {heard_text}\n✅ {clean_sum[:190]}", auto_hide=True)
+                _vl.speak_khmer_tts(
+                    clean_sum,
+                    enabled=self._tts_on,
+                    on_start=lambda: setattr(self, "_tts_speaking", True),
+                    on_end=lambda: (setattr(self, "_tts_speaking", False), self.hands_free.trigger_cooldown(2.0)),
+                )
+            elif status == "aborted":
+                _vl.play_sound_chime("stop", enabled=self._sounds_on)
+                self.widget.set_status("muted", f"⏹ {clean_sum[:180]}", auto_hide=True)
+            else:
+                _vl.play_sound_chime("error", enabled=self._sounds_on)
+                self.widget.set_status("muted", f"⚠️ {clean_sum[:180]}", auto_hide=True)
+
+            return status, summary
+        except Exception as exc:
+            err_txt = f"{type(exc).__name__}: {str(exc)[:140]}"
+            agent_log(f"[PC Voice Task Error] {err_txt}", "error")
+            _vl.play_sound_chime("error", enabled=self._sounds_on)
+            self.widget.set_status("muted", f"❌ {err_txt}", auto_hide=True)
+            return "failed", err_txt
+        finally:
+            with self._state_lock:
+                self._working = False
+            if self._tray is not None:
+                self._tray.set_status("paused" if self.local_state.get("paused") else "online", paused=bool(self.local_state.get("paused")))
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Windows Desktop Vision Agent (/pc)")
     parser.add_argument("--dry-run", action="store_true", help="Plan and draw red target preview only (no clicks/keys)")
     parser.add_argument("--once", action="store_true", help="Poll once and exit (debug)")
     parser.add_argument("--no-tray", action="store_true", help="Run silently without System Tray icon")
+    parser.add_argument("--no-widget", action="store_true", help="Disable floating on-screen voice widget")
     args = parser.parse_args(argv)
 
     setup_pc_agent_logging()
@@ -846,6 +1291,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     stop_event = threading.Event()
     local_state: Dict[str, Any] = {"paused": False, "auto_send_telegram": None}
 
+    voice_orch = LocalVoiceOrchestrator(
+        base_url=base_url,
+        bot_token=bot_token,
+        owner_chat_id=owner_chat_id,
+        stop_event=stop_event,
+        local_state=local_state,
+        dry_run=bool(args.dry_run),
+        max_steps=max_steps,
+        enable_widget=(not args.once and not args.no_widget and _parse_bool_env("PC_VOICE_WIDGET", default=True)),
+        enable_hotkey=(not args.once),
+    )
+
     def _on_tray_toggle_pause() -> bool:
         local_state["paused"] = not bool(local_state["paused"])
         _send_heartbeat(base_url, dry_run=bool(args.dry_run), max_steps=max_steps, set_paused=local_state["paused"])
@@ -862,8 +1319,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         on_exit=_on_tray_exit,
         initial_paused=False,
         enabled=(not args.once and not args.no_tray),
+        on_toggle_widget=voice_orch.toggle_widget_visibility,
+        on_toggle_hands_free=voice_orch.toggle_hands_free,
+        initial_hands_free=voice_orch._hands_free_on,
     )
     tray_started = tray.start()
+    voice_orch.bind_tray(tray)
+    voice_info = voice_orch.start() if not args.once else {"widget": False, "hotkey": False, "hands_free": False}
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
@@ -873,7 +1335,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     agent_log(
         f"[PC Agent] Started host={socket.gethostname()} dry_run={args.dry_run} tray={tray_started} "
-        f"keep_awake={keep_awake} max_steps={max_steps} poll_idle={IDLE_POLL_INTERVAL_SEC}s poll_active={ACTIVE_POLL_INTERVAL_SEC}s"
+        f"voice_widget={voice_info.get('widget')} hotkey={voice_info.get('hotkey')}({voice_info.get('hotkey_spec', '')}) "
+        f"hands_free={voice_info.get('hands_free')} keep_awake={keep_awake} max_steps={max_steps} "
+        f"poll_idle={IDLE_POLL_INTERVAL_SEC}s poll_active={ACTIVE_POLL_INTERVAL_SEC}s"
     )
     agent_log(f"[PC Agent] Gemini { _da.describe_loaded_gemini_keys() }")
 
@@ -938,6 +1402,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             sleep_sec = compute_next_poll_interval(has_task, last_task_activity_ts)
             stop_event.wait(timeout=sleep_sec)
     finally:
+        voice_orch.stop()
         tray.stop()
         if keep_awake:
             apply_keep_awake(False)

@@ -792,6 +792,98 @@ def plan_next_step(
     )
 
 
+def parse_audio_command_to_goal(
+    wav_bytes: bytes,
+    session_state: Optional[Dict[str, Any]] = None,
+    api_key: Optional[str] = None,
+    vision_model: Optional[str] = None,
+) -> Tuple[bool, Dict[str, Any], str]:
+    """
+    Sends 16kHz mono PCM WAV audio directly to Gemini (`AQ.` + `AIza` rotation)
+    to transcribe Khmer/English speech and classify Goal + Intent JSON in ONE call.
+    """
+    if not wav_bytes:
+        return False, {}, "គ្មានទិន្នន័យសំឡេងសម្រាប់វិភាគ"
+
+    session_ctx = format_session_context_for_prompt(session_state)
+    sys_prompt = (
+        "អ្នកគឺជាប្រព័ន្ធស្ដាប់សំឡេង និងបកប្រែបំណង (Direct Voice-to-Action Parser) សម្រាប់កុំព្យូទ័រ Windows។\n"
+        "ចូរស្ដាប់សំឡេងភាសាខ្មែរ ឬអង់គ្លេស (ឬចម្រុះខ្មែរ-អង់គ្លេស) ក្នុង Audio ហើយឆ្លើយជា JSON តែមួយគត់៖\n"
+        "{\n"
+        '  "heard_text": "<អត្ថបទពិតដែលស្ដាប់ឮជាខ្មែរ/អង់គ្លេស>",\n'
+        '  "intent_type": "quick_action|desktop_task|stop|noise",\n'
+        '  "goal": "<គោលដៅច្បាស់លាស់សម្រាប់ប្រព័ន្ធអនុវត្ត>",\n'
+        '  "quick_action": "<ឈ្មោះ quick_action បើ intent_type=quick_action ឬ empty>",\n'
+        '  "quick_params": {}\n'
+        "}\n\n"
+        "ច្បាប់បំប្លែង៖\n"
+        "1) ប្រសិនបើមានតែសំឡេងរំខាន ក្អក ដកដង្ហើម ឬស្ដាប់មិនច្បាស់គ្មានន័យ -> `intent_type`: `\"noise\"`, `heard_text`: `\"\"`, `goal`: `\"\"`។\n"
+        "2) ប្រសិនបើបញ្ជាឱ្យបញ្ឈប់ការងារ («បញ្ឈប់», «ឈប់ធ្វើ», «stop», «cancel», «abort») -> `intent_type`: `\"stop\"`។\n"
+        "3) ប្រសិនបើជាសកម្មភាពខ្លីភ្លាមៗ (`quick_action`)៖\n"
+        "   - បើកកម្មវិធីតែមួយ («បើក Chrome», «បើក Word», «បើក CapCut», «បើក Telegram») -> `quick_action`: `\"focus_or_launch_app\"`, `quick_params`: `{\"app_key\": \"<ឈ្មោះកម្មវិធី>\"}`\n"
+        "   - បើកវេបសាយ HTTPS -> `quick_action`: `\"open_url\"`, `quick_params`: `{\"url\": \"https://...\"}`\n"
+        "   - សំឡេង / មេឌៀ -> `volume_up`, `volume_down`, `volume_mute`, `volume_set` (`{\"level\": 60}`), `media_play_pause`, `media_next`\n"
+        "   - ព័ត៌មានម៉ាស៊ីន / ថតអេក្រង់ -> `system_info` ឬ `screenshot`\n"
+        "4) រាល់ការងារបង្កើត/កែឯកសារ Word/Excel/PowerPoint, ស្វែងរក Google/YouTube លើ Chrome, ផ្ញើសារ Telegram, បន្តការងារមុន («បន្តធ្វើ», «បន្ថែម ២ ជួរទៀត»), ឬការងារច្រើនជំហាន -> `intent_type`: `\"desktop_task\"` និងសរសេរ `goal` ឱ្យពេញលេញច្បាស់លាស់។\n"
+        "5) ត្រូវថតចម្លងពាក្យហៅបើមាន (ដូចជា «សួស្ដីកុំព្យូទ័រ» ឬ «hey pc») ចូលក្នុង `heard_text` ផង។"
+    )
+    user_txt = "សូមស្ដាប់ Audio នេះ ហើយបំប្លែងជា JSON៖"
+    if session_ctx:
+        user_txt = f"{session_ctx}\n\n{user_txt}"
+
+    audio_b64 = base64.b64encode(wav_bytes).decode("ascii")
+    user_parts = [
+        {"inlineData": {"mimeType": "audio/wav", "data": audio_b64}},
+        {"text": user_txt},
+    ]
+
+    model_override = (os.environ.get("PC_VOICE_MODEL") or vision_model or "").strip() or None
+    ok, parsed, err = _call_gemini_rest_json(
+        system_instruction=sys_prompt,
+        user_parts=user_parts,
+        required_key=None,
+        api_key=api_key,
+        vision_model=model_override,
+        max_output_tokens=1024,
+        temperature=0.1,
+        timeout_sec=(5.0, 20.0),
+    )
+    if not ok or not isinstance(parsed, dict):
+        return False, {}, err or "Gemini Audio មិនអាចវិភាគសំឡេងបានទេ"
+
+    if not any(k in parsed for k in ("intent_type", "goal", "heard_text")):
+        return False, {}, "Gemini Audio InvalidJSON"
+
+    heard = str(parsed.get("heard_text") or "").strip()
+    intent_type = str(parsed.get("intent_type") or "").strip().lower()
+    goal = str(parsed.get("goal") or heard).strip()
+    quick_action = str(parsed.get("quick_action") or "").strip()
+    quick_params = parsed.get("quick_params") if isinstance(parsed.get("quick_params"), dict) else {}
+
+    if intent_type not in ("quick_action", "desktop_task", "stop", "noise"):
+        intent_type = "quick_action" if quick_action else ("desktop_task" if goal else "noise")
+
+    if intent_type == "stop" or goal.lower() in ("stop", "cancel", "abort", "បញ្ឈប់", "ឈប់"):
+        intent_type = "stop"
+
+    if intent_type == "noise" and not goal and not heard:
+        return True, {
+            "heard_text": "",
+            "intent_type": "noise",
+            "goal": "",
+            "quick_action": "",
+            "quick_params": {},
+        }, ""
+
+    return True, {
+        "heard_text": heard,
+        "intent_type": intent_type,
+        "goal": goal,
+        "quick_action": quick_action,
+        "quick_params": quick_params,
+    }, ""
+
+
 # ---------------------------------------------------------------------------
 # Fast-Path Structured Office Generators (1 Text API Call -> No Vision Loop)
 # ---------------------------------------------------------------------------

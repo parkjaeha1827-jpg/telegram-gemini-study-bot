@@ -2724,6 +2724,266 @@ class TestZeroRegressionAll(unittest.TestCase):
         for desktop_pkg in ("pystray", "pygetwindow", "pyautogui", "mss", "pyperclip", "pycaw", "pywin32", "psutil"):
             self.assertNotIn(desktop_pkg, v_reqs)
 
+    def test_22_pc_local_direct_voice_assistant(self):
+        import array
+        import io
+        import tempfile
+        import threading
+        import time
+        import wave
+
+        pc_agent_dir = os.path.join(ROOT_DIR, "pc_agent")
+        if pc_agent_dir not in sys.path:
+            sys.path.insert(0, pc_agent_dir)
+        import desktop_agent as da
+        import pc_agent as pa
+        import tray_manager as tm
+        import voice_listener as vl
+        import voice_widget as vw
+
+        # 1) WAV silence-detection (`SilenceDetector`) & `matches_wake_phrase`
+        quiet_frame = array.array("h", [0] * 1600).tobytes()       # 100ms silence @ 16kHz
+        loud_frame = array.array("h", [4500] * 1600).tobytes()     # 100ms speech @ 16kHz
+        det = vl.SilenceDetector(
+            sample_rate=16000,
+            frame_ms=100,
+            rms_threshold=320.0,
+            silence_sec=1.3,
+            max_duration_sec=25.0,
+            min_speech_ms=200,
+            pre_roll_frames=2,
+            ignore_initial_ms=0,
+            adaptive=False,
+        )
+        # 2 quiet -> 5 loud -> 13 quiet (= 1.3s silence stop)
+        stopped_reason = ""
+        for chunk in ([quiet_frame] * 2) + ([loud_frame] * 5) + ([quiet_frame] * 20):
+            res = det.feed(chunk)
+            if res["done"]:
+                stopped_reason = res["reason"]
+                break
+        self.assertEqual(stopped_reason, "silence")
+        self.assertTrue(det.heard_speech)
+        wav_bytes = det.get_wav_bytes()
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            self.assertEqual(wf.getnchannels(), 1)
+            self.assertEqual(wf.getsampwidth(), 2)
+            self.assertEqual(wf.getframerate(), 16000)
+            self.assertGreaterEqual(wf.getnframes(), 1600 * 18)
+
+        # Wake-phrase matching (Khmer spelling variants + English + non-match)
+        m1, rem1 = vl.matches_wake_phrase("សួស្ដីកុំព្យូទ័រ បើក Chrome រក AI")
+        self.assertTrue(m1)
+        self.assertEqual(rem1, "បើក Chrome រក AI")
+        m2, rem2 = vl.matches_wake_phrase("សួស្តី កុំព្យូទ័រ, បង្កើតស្លាយ ៥ ទំព័រ")
+        self.assertTrue(m2)
+        self.assertIn("បង្កើតស្លាយ", rem2)
+        m3, rem3 = vl.matches_wake_phrase("Hey PC, open Word")
+        self.assertTrue(m3)
+        self.assertEqual(rem3, "open Word")
+        m4, _rem4 = vl.matches_wake_phrase("ម៉ោងប៉ុន្មានហើយថ្ងៃនេះ")
+        self.assertFalse(m4)
+
+        # Hotkey spec normalization
+        self.assertEqual(vl.normalize_hotkey_spec("F9"), "<f9>")
+        self.assertEqual(vl.normalize_hotkey_spec("Ctrl+Alt+Space"), "<ctrl>+<alt>+<space>")
+
+        # 2) Mocked Gemini Audio-to-Goal parsing (`AQ.` Vertex Express + `AIza` AI Studio)
+        seen_urls = []
+        seen_inline_mimes = []
+
+        class _FakeAudioResp:
+            def __init__(self, status_code, payload=None, text=""):
+                self.status_code = status_code
+                self._payload = payload or {}
+                self.text = text
+
+            def json(self):
+                return self._payload
+
+        def _audio_post_aq_then_aiza(url, headers=None, json=None, **kw):
+            seen_urls.append(url)
+            for c in (json or {}).get("contents", []):
+                for p in c.get("parts", []):
+                    if "inlineData" in p:
+                        seen_inline_mimes.append(p["inlineData"]["mimeType"])
+            if "aiplatform.googleapis.com" in url and headers.get("x-goog-api-key", "").startswith("AQ."):
+                return _FakeAudioResp(
+                    200,
+                    {
+                        "candidates": [{
+                            "content": {
+                                "parts": [{
+                                    "text": '{"heard_text": "បើក Chrome", "intent_type": "quick_action", "goal": "open Chrome", "quick_action": "focus_or_launch_app", "quick_params": {"app_key": "chrome"}}'
+                                }]
+                            }
+                        }]
+                    },
+                )
+            if headers.get("x-goog-api-key", "").startswith("AQ."):
+                return _FakeAudioResp(400, text="try publisher url")
+            return _FakeAudioResp(429, text="rate limited")
+
+        with patch.dict(
+            os.environ,
+            {"GEMINI_API_KEYS": "AQ.FakeVertexExpressKey123456,AIzaFakeStudioKey123456", "GEMINI_API_KEY": ""},
+            clear=False,
+        ):
+            with patch("requests.post", side_effect=_audio_post_aq_then_aiza):
+                ok_aq, res_aq, err_aq = da.parse_audio_command_to_goal(wav_bytes)
+        self.assertTrue(ok_aq, err_aq)
+        self.assertEqual(res_aq["intent_type"], "quick_action")
+        self.assertEqual(res_aq["quick_action"], "focus_or_launch_app")
+        self.assertIn("audio/wav", seen_inline_mimes)
+        self.assertTrue(any("aiplatform.googleapis.com" in u for u in seen_urls))
+
+        with patch.dict(
+            os.environ,
+            {"GEMINI_API_KEYS": "AIzaFakeStudioOnlyKey123456", "GEMINI_API_KEY": ""},
+            clear=False,
+        ):
+            with patch(
+                "requests.post",
+                return_value=_FakeAudioResp(
+                    200,
+                    {
+                        "candidates": [{
+                            "content": {
+                                "parts": [{
+                                    "text": '{"heard_text": "បង្កើតរបាយការណ៍ Word", "intent_type": "desktop_task", "goal": "បង្កើតរបាយការណ៍ Word អំពីបរិស្ថាន", "quick_action": "", "quick_params": {}}'
+                                }]
+                            }
+                        }]
+                    },
+                ),
+            ):
+                ok_ai, res_ai, err_ai = da.parse_audio_command_to_goal(wav_bytes)
+        self.assertTrue(ok_ai, err_ai)
+        self.assertEqual(res_ai["intent_type"], "desktop_task")
+        self.assertIn("បរិស្ថាន", res_ai["goal"])
+
+        # 3) Shared Execution Lock prevents Local Voice + Telegram /pc from executing simultaneously
+        active_counter = {"cur": 0, "max": 0}
+        cnt_lock = threading.Lock()
+
+        def _slow_exec(*args, **kwargs):
+            with cnt_lock:
+                active_counter["cur"] += 1
+                active_counter["max"] = max(active_counter["max"], active_counter["cur"])
+            time.sleep(0.18)
+            with cnt_lock:
+                active_counter["cur"] -= 1
+            return {"ok": True, "result": "ok", "terminal_state": "done"}
+
+        stop_ev = threading.Event()
+        orch = pa.LocalVoiceOrchestrator(
+            base_url="https://example.invalid",
+            bot_token="",
+            owner_chat_id=777888999,
+            stop_event=stop_ev,
+            local_state={"paused": False, "auto_send_telegram": None},
+            dry_run=False,
+            enable_widget=False,
+            enable_hotkey=False,
+        )
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaFakeKeyUnit123456"}, clear=False):
+            with patch.object(da, "execute_desktop_action", side_effect=_slow_exec):
+                with patch.object(
+                    da,
+                    "parse_audio_command_to_goal",
+                    return_value=(
+                        True,
+                        {
+                            "heard_text": "បង្កើនសំឡេង",
+                            "intent_type": "quick_action",
+                            "goal": "volume_up",
+                            "quick_action": "volume_up",
+                            "quick_params": {},
+                        },
+                        "",
+                    ),
+                ):
+                    with patch.object(pa, "send_telegram_text"):
+                        t_tg = threading.Thread(
+                            target=pa.run_single_task,
+                            kwargs={
+                                "task": {"task_id": "tg_1", "goal": "volume up", "intent_type": "quick_action", "quick_action": "volume_up"},
+                                "base_url": "https://example.invalid",
+                                "bot_token": "",
+                                "owner_chat_id": 777888999,
+                            },
+                        )
+                        t_voice = threading.Thread(target=orch.process_wav_command, args=(wav_bytes, False))
+                        t_tg.start()
+                        t_voice.start()
+                        t_tg.join(timeout=5.0)
+                        t_voice.join(timeout=5.0)
+
+        self.assertEqual(active_counter["max"], 1, "Shared EXECUTION_LOCK must serialize Telegram /pc & Local Voice")
+
+        # 4) Missing-mic fallback does NOT crash + Widget position clamp/persist + Tray compatibility
+        class _MissingMicSD:
+            @staticmethod
+            def query_devices(kind=None):
+                raise OSError("No Input Device")
+
+        ok_mic, mic_err = vl.check_microphone_available(sounddevice_mod=_MissingMicSD)
+        self.assertFalse(ok_mic)
+        self.assertTrue("មីក្រូហ្វូន" in mic_err or "Microphone" in mic_err)
+
+        rec_missing = vl.LocalMicrophoneRecorder(sounddevice_mod=_MissingMicSD)
+        ok_rec, rec_wav, rec_reason, rec_err = rec_missing.record_until_silence()
+        self.assertFalse(ok_rec)
+        self.assertEqual(rec_wav, b"")
+        self.assertEqual(rec_reason, "mic_unavailable")
+        self.assertTrue(len(rec_err) > 0)
+
+        # Widget position clamping & persistence + headless no-op safety
+        cx, cy = vw.clamp_widget_position(5000, 4000, 1920, 1080)
+        self.assertLessEqual(cx, 1920)
+        self.assertLessEqual(cy, 1080)
+        with tempfile.TemporaryDirectory() as td:
+            pos_file = os.path.join(td, "widget_pos.json")
+            self.assertTrue(vw.save_widget_position(120, 85, pos_path=pos_file))
+            self.assertEqual(vw.load_widget_position(pos_path=pos_file, screen_w=1920, screen_h=1080), (120, 85))
+
+        noop_widget = vw.VoiceOverlayWidget(enabled=False)
+        self.assertFalse(noop_widget.start())
+        self.assertFalse(noop_widget.request_confirmation("delete_file", "test", timeout_sec=5.0))
+
+        # Tray controller backward compatibility with voice callbacks
+        tray = tm.SystemTrayController(
+            log_path="NUL",
+            on_toggle_pause=lambda: False,
+            on_exit=lambda: None,
+            enabled=False,
+            on_toggle_widget=lambda: True,
+            on_toggle_hands_free=lambda: True,
+            initial_hands_free=False,
+        )
+        tray.set_hands_free_state(True)
+        self.assertTrue(tray._hands_free)
+
+        # 5) Root Vercel requirements.txt MUST stay free of desktop/audio/GUI packages
+        with open(os.path.join(ROOT_DIR, "requirements.txt"), "r", encoding="utf-8") as rf:
+            v_reqs = rf.read().lower()
+        for pkg in (
+            "sounddevice",
+            "numpy",
+            "pynput",
+            "pyaudio",
+            "pystray",
+            "pygetwindow",
+            "pyautogui",
+            "mss",
+            "pyperclip",
+            "pycaw",
+            "pywin32",
+            "psutil",
+        ):
+            self.assertNotIn(pkg, v_reqs)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

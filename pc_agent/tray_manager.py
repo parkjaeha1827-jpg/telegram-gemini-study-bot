@@ -73,10 +73,16 @@ class SystemTrayController:
         on_exit: Callable[[], None],
         initial_paused: bool = False,
         enabled: bool = True,
+        on_toggle_widget: Optional[Callable[[], bool]] = None,
+        on_toggle_hands_free: Optional[Callable[[], bool]] = None,
+        initial_hands_free: bool = False,
     ) -> None:
         self.log_path = log_path
         self._on_toggle_pause = on_toggle_pause
         self._on_exit = on_exit
+        self._on_toggle_widget = on_toggle_widget
+        self._on_toggle_hands_free = on_toggle_hands_free
+        self._hands_free = bool(initial_hands_free)
         self._paused = bool(initial_paused)
         self._status = "paused" if self._paused else "online"
         self._enabled = bool(enabled)
@@ -94,8 +100,21 @@ class SystemTrayController:
     def _pause_menu_label(self, _item: Any = None) -> str:
         return "Resume Agent" if self._paused else "Pause Agent"
 
+    def _hands_free_menu_label(self, _item: Any = None) -> str:
+        return f"Hands-Free Voice: {'ON' if self._hands_free else 'OFF'}"
+
     def _status_menu_label(self, _item: Any = None) -> str:
         return self.get_status_label()
+
+    def set_hands_free_state(self, enabled: bool) -> None:
+        with self._lock:
+            self._hands_free = bool(enabled)
+            icon = self._icon
+        if icon is not None:
+            try:
+                icon.update_menu()
+            except Exception:
+                pass
 
     def start(self) -> bool:
         if not self._enabled or sys.platform != "win32":
@@ -107,14 +126,23 @@ class SystemTrayController:
             return False
 
         try:
-            menu = pystray.Menu(
+            items = [
                 pystray.MenuItem(self._status_menu_label, lambda _i, _it: None, enabled=False),
                 pystray.Menu.SEPARATOR,
+            ]
+            if self._on_toggle_widget is not None:
+                items.append(pystray.MenuItem("Show/Hide Voice Bar", self._handle_toggle_widget))
+            if self._on_toggle_hands_free is not None:
+                items.append(pystray.MenuItem(self._hands_free_menu_label, self._handle_toggle_hands_free))
+            if self._on_toggle_widget is not None or self._on_toggle_hands_free is not None:
+                items.append(pystray.Menu.SEPARATOR)
+            items.extend([
                 pystray.MenuItem("Open Log", self._handle_open_log),
                 pystray.MenuItem(self._pause_menu_label, self._handle_toggle_pause),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("Exit PC Agent", self._handle_exit),
-            )
+            ])
+            menu = pystray.Menu(*items)
             icon = pystray.Icon(
                 name="dara_pc_agent",
                 icon=build_tray_icon_image(self._status),
@@ -155,6 +183,21 @@ class SystemTrayController:
 
     def _handle_open_log(self, _icon: Any = None, _item: Any = None) -> None:
         open_log_file(self.log_path)
+
+    def _handle_toggle_widget(self, _icon: Any = None, _item: Any = None) -> None:
+        if self._on_toggle_widget is not None:
+            try:
+                self._on_toggle_widget()
+            except Exception:
+                pass
+
+    def _handle_toggle_hands_free(self, _icon: Any = None, _item: Any = None) -> None:
+        if self._on_toggle_hands_free is not None:
+            try:
+                new_hf = bool(self._on_toggle_hands_free())
+                self.set_hands_free_state(new_hf)
+            except Exception:
+                pass
 
     def _handle_toggle_pause(self, _icon: Any = None, _item: Any = None) -> None:
         try:
