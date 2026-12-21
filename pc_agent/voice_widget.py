@@ -28,9 +28,11 @@ SUBTITLE_AUTO_HIDE_MS = 6000
 CONFIRM_TIMEOUT_DEFAULT_SEC = 60.0
 
 STATUS_META: Dict[str, Tuple[str, str]] = {
-    "ready": ("🟢 រួចរាល់", "#22C55E"),
+    "ready": ("🟢 Standby", "#22C55E"),
     "listening": ("🔴 កំពុងស្ដាប់...", "#EF4444"),
-    "working": ("🟡 កំពុងធ្វើការ...", "#F59E0B"),
+    "thinking": ("🔵 កំពុងគិត...", "#3B82F6"),
+    "speaking": ("🟣 កំពុងនិយាយ...", "#A855F7"),
+    "working": ("🟡 កំពុងធ្វើតាមជំហាន...", "#F59E0B"),
     "muted": ("⚪ បានបិទសំឡេង / កំហុស", "#94A3B8"),
 }
 
@@ -40,7 +42,7 @@ def clamp_widget_position(
     y: int,
     screen_w: int,
     screen_h: int,
-    width: int = 340,
+    width: int = 410,
     height: int = 56,
 ) -> Tuple[int, int]:
     """Clamps floating widget `(x, y)` strictly inside visible desktop bounds."""
@@ -95,11 +97,23 @@ class VoiceOverlayWidget:
         hotkey_label: str = "F9",
         enabled: bool = True,
         pos_path: Optional[str] = None,
+        on_toggle_live: Optional[Callable[[], bool]] = None,
+        on_toggle_mode: Optional[Callable[[], str]] = None,
+        on_toggle_tts: Optional[Callable[[], bool]] = None,
+        initial_live_active: bool = False,
+        initial_exec_mode: str = "human",
+        initial_tts_enabled: bool = True,
     ) -> None:
         self._on_toggle_listen = on_toggle_listen
         self._on_stop_task = on_stop_task
         self._on_toggle_hands_free = on_toggle_hands_free
+        self._on_toggle_live = on_toggle_live
+        self._on_toggle_mode = on_toggle_mode
+        self._on_toggle_tts = on_toggle_tts
         self._hands_free = bool(initial_hands_free)
+        self._live_active = bool(initial_live_active)
+        self._exec_mode = "fast" if str(initial_exec_mode or "").lower() == "fast" else "human"
+        self._tts_enabled = bool(initial_tts_enabled)
         self._hotkey_label = str(hotkey_label or "F9")
         self._enabled = bool(enabled)
         self._pos_path = pos_path or DEFAULT_WIDGET_POS_PATH
@@ -115,11 +129,15 @@ class VoiceOverlayWidget:
         # Tkinter thread-owned objects
         self._root: Any = None
         self._dot_label: Any = None
+        self._live_btn: Any = None
         self._listen_btn: Any = None
+        self._mode_btn: Any = None
+        self._tts_btn: Any = None
         self._stop_btn: Any = None
         self._auto_btn: Any = None
         self._sub_win: Any = None
         self._sub_title_lbl: Any = None
+        self._sub_user_lbl: Any = None
         self._sub_body_lbl: Any = None
         self._hide_after_id: Any = None
         self._drag_offset = (0, 0)
@@ -150,7 +168,37 @@ class VoiceOverlayWidget:
             norm = "ready"
         self._status = norm
         if self._active:
-            self._queue.put(("status", (norm, subtitle, bool(auto_hide))))
+            self._queue.put(("status", (norm, subtitle, bool(auto_hide), None)))
+
+    def set_chat_subtitle(
+        self,
+        status: str,
+        user_text: str = "",
+        ai_text: str = "",
+        auto_hide: bool = False,
+    ) -> None:
+        """Updates the 2-line Mini Chat Subtitle (`អ្នក៖ ...` / `AI៖ ...`) safely."""
+        norm = (status or self._status).strip().lower()
+        if norm not in STATUS_META:
+            norm = "ready"
+        self._status = norm
+        if self._active:
+            self._queue.put(("status", (norm, ai_text, bool(auto_hide), user_text)))
+
+    def set_live_active(self, active: bool) -> None:
+        self._live_active = bool(active)
+        if self._active:
+            self._queue.put(("live_active", self._live_active))
+
+    def set_execution_mode(self, mode: str) -> None:
+        self._exec_mode = "fast" if str(mode or "").lower() == "fast" else "human"
+        if self._active:
+            self._queue.put(("exec_mode", self._exec_mode))
+
+    def set_tts_enabled(self, enabled: bool) -> None:
+        self._tts_enabled = bool(enabled)
+        if self._active:
+            self._queue.put(("tts_enabled", self._tts_enabled))
 
     def show_subtitle(self, text: str, status: Optional[str] = None, auto_hide: bool = False) -> None:
         st = (status or self._status).strip().lower()
@@ -158,7 +206,7 @@ class VoiceOverlayWidget:
             st = "ready"
         self._status = st
         if self._active:
-            self._queue.put(("status", (st, str(text or ""), bool(auto_hide))))
+            self._queue.put(("status", (st, str(text or ""), bool(auto_hide), None)))
 
     def set_hands_free(self, enabled: bool) -> None:
         self._hands_free = bool(enabled)
@@ -290,49 +338,31 @@ class VoiceOverlayWidget:
                 drag_w.bind("<B1-Motion>", self._on_drag)
                 drag_w.bind("<ButtonRelease-1>", self._end_drag)
 
-            listen_btn = tk.Button(
+            live_btn = tk.Button(
                 outer,
-                text=f"🎙️ និយាយ ({self._hotkey_label})",
-                command=self._handle_listen_click,
-                bg="#1D4ED8",
-                fg="#F8FAFC",
-                activebackground="#2563EB",
-                activeforeground="#FFFFFF",
-                relief="flat",
-                bd=0,
-                padx=9,
-                pady=4,
-                font=("Khmer OS Battambang", 9, "bold"),
-                cursor="hand2",
-            )
-            listen_btn.pack(side="left", padx=(4, 3), pady=5)
-            self._listen_btn = listen_btn
-
-            stop_btn = tk.Button(
-                outer,
-                text="⏹ បញ្ឈប់",
-                command=self._handle_stop_click,
-                bg="#334155",
-                fg="#E2E8F0",
-                activebackground="#DC2626",
+                text="💬 Live",
+                command=self._handle_live_click,
+                bg="#7C3AED" if self._live_active else "#2563EB",
+                fg="#FFFFFF",
+                activebackground="#6D28D9",
                 activeforeground="#FFFFFF",
                 relief="flat",
                 bd=0,
                 padx=8,
                 pady=4,
-                font=("Khmer OS Battambang", 9),
+                font=("Segoe UI", 9, "bold"),
                 cursor="hand2",
             )
-            stop_btn.pack(side="left", padx=2, pady=5)
-            self._stop_btn = stop_btn
+            live_btn.pack(side="left", padx=(4, 2), pady=5)
+            self._live_btn = live_btn
 
-            auto_btn = tk.Button(
+            listen_btn = tk.Button(
                 outer,
-                text="🔁 Auto",
-                command=self._handle_auto_click,
-                bg="#059669" if self._hands_free else "#1E293B",
-                fg="#FFFFFF" if self._hands_free else "#94A3B8",
-                activebackground="#10B981",
+                text=f"🎙️ ({self._hotkey_label})",
+                command=self._handle_listen_click,
+                bg="#1D4ED8",
+                fg="#F8FAFC",
+                activebackground="#2563EB",
                 activeforeground="#FFFFFF",
                 relief="flat",
                 bd=0,
@@ -341,7 +371,79 @@ class VoiceOverlayWidget:
                 font=("Segoe UI", 8, "bold"),
                 cursor="hand2",
             )
-            auto_btn.pack(side="left", padx=2, pady=5)
+            listen_btn.pack(side="left", padx=2, pady=5)
+            self._listen_btn = listen_btn
+
+            mode_btn = tk.Button(
+                outer,
+                text="⚡" if self._exec_mode == "fast" else "🚶",
+                command=self._handle_mode_click,
+                bg="#1E293B",
+                fg="#FACC15" if self._exec_mode == "fast" else "#38BDF8",
+                activebackground="#334155",
+                activeforeground="#FFFFFF",
+                relief="flat",
+                bd=0,
+                padx=6,
+                pady=4,
+                font=("Segoe UI", 9, "bold"),
+                cursor="hand2",
+            )
+            mode_btn.pack(side="left", padx=1, pady=5)
+            self._mode_btn = mode_btn
+
+            tts_btn = tk.Button(
+                outer,
+                text="🔊" if self._tts_enabled else "🔇",
+                command=self._handle_tts_click,
+                bg="#1E293B",
+                fg="#A78BFA" if self._tts_enabled else "#64748B",
+                activebackground="#334155",
+                activeforeground="#FFFFFF",
+                relief="flat",
+                bd=0,
+                padx=6,
+                pady=4,
+                font=("Segoe UI", 9),
+                cursor="hand2",
+            )
+            tts_btn.pack(side="left", padx=1, pady=5)
+            self._tts_btn = tts_btn
+
+            stop_btn = tk.Button(
+                outer,
+                text="⏹",
+                command=self._handle_stop_click,
+                bg="#334155",
+                fg="#E2E8F0",
+                activebackground="#DC2626",
+                activeforeground="#FFFFFF",
+                relief="flat",
+                bd=0,
+                padx=7,
+                pady=4,
+                font=("Segoe UI", 9, "bold"),
+                cursor="hand2",
+            )
+            stop_btn.pack(side="left", padx=2, pady=5)
+            self._stop_btn = stop_btn
+
+            auto_btn = tk.Button(
+                outer,
+                text="🔁",
+                command=self._handle_auto_click,
+                bg="#059669" if self._hands_free else "#1E293B",
+                fg="#FFFFFF" if self._hands_free else "#94A3B8",
+                activebackground="#10B981",
+                activeforeground="#FFFFFF",
+                relief="flat",
+                bd=0,
+                padx=6,
+                pady=4,
+                font=("Segoe UI", 9),
+                cursor="hand2",
+            )
+            auto_btn.pack(side="left", padx=1, pady=5)
             self._auto_btn = auto_btn
 
             hide_btn = tk.Button(
@@ -354,14 +456,14 @@ class VoiceOverlayWidget:
                 activeforeground="#F8FAFC",
                 relief="flat",
                 bd=0,
-                padx=7,
+                padx=6,
                 pady=2,
                 font=("Segoe UI", 11, "bold"),
                 cursor="hand2",
             )
-            hide_btn.pack(side="left", padx=(2, 4), pady=4)
+            hide_btn.pack(side="left", padx=(1, 4), pady=4)
 
-            # Subtitle drawer popup window
+            # Mini Chat Subtitle drawer popup window (supports 2-line User / AI chat preview)
             sub_win = tk.Toplevel(root)
             sub_win.withdraw()
             sub_win.overrideredirect(True)
@@ -379,7 +481,7 @@ class VoiceOverlayWidget:
 
             sub_title = tk.Label(
                 sub_frame,
-                text="🟢 រួចរាល់",
+                text="🟢 Standby",
                 fg="#86EFAC",
                 bg="#1E293B",
                 font=("Khmer OS Battambang", 9, "bold"),
@@ -387,13 +489,23 @@ class VoiceOverlayWidget:
                 justify="left",
             )
             sub_title.pack(fill="x")
+            sub_user = tk.Label(
+                sub_frame,
+                text="",
+                fg="#93C5FD",
+                bg="#1E293B",
+                font=("Khmer OS Battambang", 9),
+                wraplength=340,
+                anchor="w",
+                justify="left",
+            )
             sub_body = tk.Label(
                 sub_frame,
                 text="",
-                fg="#E2E8F0",
+                fg="#F1F5F9",
                 bg="#1E293B",
                 font=("Khmer OS Battambang", 9),
-                wraplength=310,
+                wraplength=340,
                 anchor="w",
                 justify="left",
             )
@@ -401,6 +513,7 @@ class VoiceOverlayWidget:
 
             self._sub_win = sub_win
             self._sub_title_lbl = sub_title
+            self._sub_user_lbl = sub_user
             self._sub_body_lbl = sub_body
 
             self._active = True
@@ -481,9 +594,33 @@ class VoiceOverlayWidget:
             except Exception:
                 pass
 
+    def _handle_live_click(self) -> None:
+        if self._on_toggle_live is not None:
+            def _toggle() -> None:
+                res = bool(self._on_toggle_live())
+                self.set_live_active(res)
+
+            threading.Thread(target=_toggle, name="dara_widget_live", daemon=True).start()
+
     def _handle_listen_click(self) -> None:
         if self._on_toggle_listen is not None:
             threading.Thread(target=self._on_toggle_listen, name="dara_widget_listen", daemon=True).start()
+
+    def _handle_mode_click(self) -> None:
+        if self._on_toggle_mode is not None:
+            def _toggle() -> None:
+                res = str(self._on_toggle_mode() or "human")
+                self.set_execution_mode(res)
+
+            threading.Thread(target=_toggle, name="dara_widget_mode", daemon=True).start()
+
+    def _handle_tts_click(self) -> None:
+        if self._on_toggle_tts is not None:
+            def _toggle() -> None:
+                res = bool(self._on_toggle_tts())
+                self.set_tts_enabled(res)
+
+            threading.Thread(target=_toggle, name="dara_widget_tts", daemon=True).start()
 
     def _handle_stop_click(self) -> None:
         if self._on_stop_task is not None:
@@ -497,26 +634,42 @@ class VoiceOverlayWidget:
 
             threading.Thread(target=_toggle, name="dara_widget_auto", daemon=True).start()
 
-    def _apply_status_ui(self, status: str, subtitle: Optional[str], auto_hide: bool) -> None:
+    def _apply_status_ui(self, status: str, subtitle: Optional[str], auto_hide: bool, user_text: Optional[str] = None) -> None:
         lbl_txt, color = STATUS_META.get(status, STATUS_META["ready"])
         try:
             self._dot_label.configure(fg=color)
             if status == "listening":
-                self._listen_btn.configure(text="⏹ កំពុងស្ដាប់...", bg="#DC2626")
+                self._listen_btn.configure(text="🔴 ...", bg="#DC2626")
+            elif status == "thinking":
+                self._listen_btn.configure(text="🔵 ...", bg="#2563EB")
+            elif status == "speaking":
+                self._listen_btn.configure(text="🟣 ...", bg="#7C3AED")
             elif status == "working":
-                self._listen_btn.configure(text="⏳ កំពុងធ្វើការ...", bg="#B45309")
+                self._listen_btn.configure(text="⏳ ...", bg="#B45309")
             else:
-                self._listen_btn.configure(text=f"🎙️ និយាយ ({self._hotkey_label})", bg="#1D4ED8")
+                self._listen_btn.configure(text=f"🎙️ ({self._hotkey_label})", bg="#1D4ED8")
 
             self._cancel_auto_hide()
-            if subtitle is not None and str(subtitle).strip() and self._visible:
+            has_user = bool(user_text and str(user_text).strip())
+            has_ai = bool(subtitle is not None and str(subtitle).strip())
+            if (has_user or has_ai) and self._visible:
                 self._sub_title_lbl.configure(text=lbl_txt, fg=color)
-                self._sub_body_lbl.configure(text=str(subtitle).strip()[:280])
+                if has_user:
+                    self._sub_user_lbl.configure(text=f"អ្នក៖ {str(user_text).strip()[:160]}")
+                    self._sub_user_lbl.pack(fill="x", pady=(2, 0), before=self._sub_body_lbl)
+                else:
+                    self._sub_user_lbl.pack_forget()
+                if has_ai:
+                    prefix = "AI៖ " if has_user else ""
+                    self._sub_body_lbl.configure(text=f"{prefix}{str(subtitle).strip()[:260]}")
+                    self._sub_body_lbl.pack(fill="x", pady=(2, 0))
+                else:
+                    self._sub_body_lbl.pack_forget()
                 self._reposition_subtitle()
                 self._sub_win.deiconify()
                 if auto_hide:
                     self._hide_after_id = self._root.after(SUBTITLE_AUTO_HIDE_MS, self._hide_subtitle)
-            elif subtitle == "":
+            elif subtitle == "" and not has_user:
                 self._hide_subtitle()
         except Exception:
             pass
@@ -655,8 +808,32 @@ class VoiceOverlayWidget:
                     self._root.quit()
                     return
                 if kind == "status":
-                    st, sub, auto_hide = payload
-                    self._apply_status_ui(st, sub, auto_hide)
+                    st, sub, auto_hide, u_txt = payload
+                    self._apply_status_ui(st, sub, auto_hide, u_txt)
+                elif kind == "live_active":
+                    la = bool(payload)
+                    self._live_active = la
+                    if self._live_btn is not None:
+                        self._live_btn.configure(
+                            text="💬 Live ON" if la else "💬 Live",
+                            bg="#7C3AED" if la else "#2563EB",
+                        )
+                elif kind == "exec_mode":
+                    md = str(payload or "human")
+                    self._exec_mode = md
+                    if self._mode_btn is not None:
+                        self._mode_btn.configure(
+                            text="⚡" if md == "fast" else "🚶",
+                            fg="#FACC15" if md == "fast" else "#38BDF8",
+                        )
+                elif kind == "tts_enabled":
+                    te = bool(payload)
+                    self._tts_enabled = te
+                    if self._tts_btn is not None:
+                        self._tts_btn.configure(
+                            text="🔊" if te else "🔇",
+                            fg="#A78BFA" if te else "#64748B",
+                        )
                 elif kind == "hands_free":
                     hf = bool(payload)
                     self._hands_free = hf

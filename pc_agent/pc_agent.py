@@ -36,8 +36,10 @@ if AGENT_DIR not in sys.path:
     sys.path.insert(0, AGENT_DIR)
 
 import desktop_agent as _da  # noqa: E402
+import live_voice_chat as _lvc  # noqa: E402
 import tray_manager as _tm  # noqa: E402
 import voice_listener as _vl  # noqa: E402
+import voice_speaker as _vs  # noqa: E402
 import voice_widget as _vw  # noqa: E402
 
 # Shared execution lock preventing concurrent Mouse/Keyboard overlap between Telegram /pc and Local Voice
@@ -944,6 +946,7 @@ class LocalVoiceOrchestrator:
         self._wake_phrases = _vl.parse_wake_phrases()
         self._sounds_on = _parse_bool_env("PC_VOICE_SOUNDS", default=True)
         self._tts_on = _parse_bool_env("PC_VOICE_TTS", default=False)
+        self._live_chat_mode = _parse_bool_env("PC_LIVE_CHAT_MODE", default=True)
 
         self._state_lock = threading.Lock()
         self._listening = False
@@ -955,6 +958,7 @@ class LocalVoiceOrchestrator:
 
         self._tray: Optional[_tm.SystemTrayController] = None
         self.recorder = recorder or _vl.LocalMicrophoneRecorder()
+        self.speaker = _vs.VoiceSpeaker(on_error=self._on_tts_error)
         self.widget = _vw.VoiceOverlayWidget(
             on_toggle_listen=self.toggle_listen,
             on_stop_task=self.stop_current,
@@ -962,6 +966,23 @@ class LocalVoiceOrchestrator:
             initial_hands_free=self._hands_free_on,
             hotkey_label=self._hotkey_spec,
             enabled=self._widget_enabled,
+            on_toggle_live=self.toggle_live_chat,
+            on_toggle_mode=self.toggle_execution_mode,
+            on_toggle_tts=self.toggle_tts,
+            initial_live_active=False,
+            initial_exec_mode="human",
+            initial_tts_enabled=self.speaker.enabled,
+        )
+        self.live_chat = _lvc.LiveVoiceChatSession(
+            recorder=self.recorder,
+            speaker=self.speaker,
+            widget=self.widget,
+            execute_task_fn=self._execute_voice_task,
+            stop_event=self.stop_event,
+            on_log=agent_log,
+            on_state_change=self._on_live_state_change,
+            on_abort_active_task=lambda: self._task_abort_event.set(),
+            sounds_enabled=self._sounds_on,
         )
         self.hands_free = _vl.HandsFreeMonitor(
             on_utterance=self._on_hands_free_utterance,
@@ -977,7 +998,14 @@ class LocalVoiceOrchestrator:
         self._tray = tray
 
     def is_busy(self) -> bool:
-        return bool(self._listening or self._working or self._tts_speaking or EXECUTION_LOCK.locked())
+        return bool(
+            self._listening
+            or self._working
+            or self._tts_speaking
+            or self.speaker.is_speaking
+            or self.live_chat.active
+            or EXECUTION_LOCK.locked()
+        )
 
     def start(self) -> Dict[str, Any]:
         w_ok = False
@@ -1003,6 +1031,14 @@ class LocalVoiceOrchestrator:
         self._manual_stop_event.set()
         self._task_abort_event.set()
         try:
+            self.live_chat.stop("បានបិទ")
+        except Exception:
+            pass
+        try:
+            self.speaker.stop_speaking()
+        except Exception:
+            pass
+        try:
             self.hands_free.stop()
         except Exception:
             pass
@@ -1015,6 +1051,59 @@ class LocalVoiceOrchestrator:
             self.widget.stop()
         except Exception:
             pass
+
+    def _on_tts_error(self, err_kh: str) -> None:
+        agent_log(f"[PC Voice TTS Warning] {err_kh}", "warning")
+        self.widget.set_status("muted", err_kh, auto_hide=True)
+
+    def _on_live_state_change(self, active: bool) -> None:
+        if self._tray is not None:
+            self._tray.set_status("working" if active else ("paused" if self.local_state.get("paused") else "online"))
+
+    def toggle_live_chat(self) -> bool:
+        if not self.widget.visible and self.widget.active:
+            self.widget.show()
+        if not self.live_chat.active and (self._listening or self._working):
+            self.stop_current()
+        res = self.live_chat.toggle()
+        agent_log(f"[PC LiveChat] Active -> {res}")
+        return res
+
+    def toggle_execution_mode(self) -> str:
+        mode = self.live_chat.toggle_execution_mode()
+        agent_log(f"[PC Voice Mode] -> {mode}")
+        return mode
+
+    def toggle_tts(self) -> bool:
+        on = self.speaker.toggle_enabled()
+        self.widget.set_tts_enabled(on)
+        self.widget.set_status("ready", "🔊 បើកសំឡេង AI" if on else "🔇 បិទសំឡេង AI", auto_hide=True)
+        agent_log(f"[PC Voice TTS] -> {on}")
+        return on
+
+    def _execute_voice_task(
+        self,
+        task_obj: Dict[str, Any],
+        progress_cb: Optional[Callable[[str], None]] = None,
+    ) -> Tuple[str, str]:
+        self._task_abort_event.clear()
+        if EXECUTION_LOCK.locked():
+            self.widget.set_status("working", "🟡 កំពុងរង់ចាំការងារមុនចប់...", auto_hide=False)
+        return run_single_task(
+            task=task_obj,
+            base_url=self.base_url,
+            bot_token=self.bot_token,
+            owner_chat_id=self.owner_chat_id,
+            dry_run=self.dry_run,
+            max_steps=self.max_steps,
+            auto_send_telegram=self.local_state.get("auto_send_telegram"),
+            confirm_fn=self._on_local_confirm,
+            notify_text_fn=(lambda txt: progress_cb(txt)) if progress_cb else None,
+            notify_photo_fn=(lambda _jpg, cap: progress_cb(cap)) if progress_cb else None,
+            progress_fn=progress_cb,
+            abort_check_fn=lambda: self._task_abort_event.is_set() or self.stop_event.is_set(),
+            acquire_exec_lock=True,
+        )
 
     def toggle_widget_visibility(self) -> bool:
         vis = self.widget.toggle_visible()
@@ -1035,13 +1124,24 @@ class LocalVoiceOrchestrator:
     def on_hotkey_pressed(self) -> None:
         if not self.widget.visible and self.widget.active:
             self.widget.show()
+        if self._live_chat_mode:
+            if not self.live_chat.active:
+                self.live_chat.start()
+            else:
+                self.live_chat.barge_in_or_stop_capture()
+            return
         self.toggle_listen()
 
     def stop_current(self) -> None:
-        was_active = bool(self._listening or self._working or EXECUTION_LOCK.locked())
+        was_active = bool(
+            self._listening or self._working or self.live_chat.active or self.speaker.is_speaking or EXECUTION_LOCK.locked()
+        )
         self._cancel_listen_event.set()
         self._manual_stop_event.set()
         self._task_abort_event.set()
+        self.speaker.stop_speaking()
+        if self.live_chat.active:
+            self.live_chat.stop("⏹ បានបញ្ឈប់ Live Chat & ការងារ")
         if was_active:
             _vl.play_sound_chime("stop", enabled=self._sounds_on)
             self.widget.set_status("muted", "⏹ បានបញ្ឈប់ការងារភ្លាមៗ", auto_hide=True)
@@ -1050,6 +1150,11 @@ class LocalVoiceOrchestrator:
             self.widget.set_status("ready", "", auto_hide=True)
 
     def toggle_listen(self) -> None:
+        if self.live_chat.active:
+            self.live_chat.barge_in_or_stop_capture()
+            return
+        if self.speaker.is_speaking:
+            self.speaker.stop_speaking()
         with self._state_lock:
             if self._listening:
                 # Second press while listening: stop capture & analyze immediately if spoken

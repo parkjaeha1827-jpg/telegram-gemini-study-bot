@@ -165,6 +165,8 @@ class SilenceDetector:
         pre_roll_frames: int = 3,
         ignore_initial_ms: int = 120,
         adaptive: bool = True,
+        ambient_calibration_ms: int = 0,
+        noise_multiplier: float = 2.2,
     ) -> None:
         self.sample_rate = max(8000, int(sample_rate))
         self.frame_ms = max(20, int(frame_ms))
@@ -175,6 +177,8 @@ class SilenceDetector:
         self.pre_roll_frames = max(0, int(pre_roll_frames))
         self.ignore_initial_ms = max(0, int(ignore_initial_ms))
         self.adaptive = bool(adaptive)
+        self.ambient_calibration_ms = max(0, int(ambient_calibration_ms))
+        self.noise_multiplier = max(1.3, float(noise_multiplier))
 
         self.total_ms: float = 0.0
         self.speech_ms: float = 0.0
@@ -188,7 +192,7 @@ class SilenceDetector:
     def _effective_threshold(self) -> float:
         if not self.adaptive or self._noise_samples == 0:
             return self.rms_threshold
-        return max(self.rms_threshold, min(1800.0, self._noise_floor * 2.2))
+        return max(self.rms_threshold, min(2200.0, self._noise_floor * self.noise_multiplier))
 
     def feed(self, pcm_chunk: bytes) -> Dict[str, Any]:
         chunk_bytes = bytes(pcm_chunk or b"")
@@ -199,8 +203,14 @@ class SilenceDetector:
 
         rms = compute_pcm16_rms(chunk_bytes)
         in_warmup = self.total_ms <= float(self.ignore_initial_ms)
+        calib_end = float(self.ignore_initial_ms + self.ambient_calibration_ms)
+        loud_override = rms >= max(900.0, self.rms_threshold * 3.0)
 
-        if in_warmup:
+        if in_warmup or (self.ambient_calibration_ms > 0 and self.total_ms <= calib_end and not self.heard_speech and not loud_override):
+            if not in_warmup and self.adaptive:
+                self._noise_samples += 1
+                alpha = min(0.35, 1.0 / float(self._noise_samples))
+                self._noise_floor = ((1.0 - alpha) * self._noise_floor) + (alpha * rms)
             if not self.heard_speech and self.pre_roll_frames > 0:
                 self._pre_roll.append(chunk_bytes)
                 if len(self._pre_roll) > self.pre_roll_frames:
@@ -465,10 +475,15 @@ class LocalMicrophoneRecorder:
         on_level: Optional[Callable[[float, bool], None]] = None,
         max_duration_override: Optional[float] = None,
         silence_sec_override: Optional[float] = None,
+        ambient_calibration_ms: int = 0,
+        idle_no_speech_timeout_sec: Optional[float] = None,
+        suppress_while_fn: Optional[Callable[[], bool]] = None,
+        pre_roll_frames: int = 3,
     ) -> Tuple[bool, bytes, str, str]:
         """
-        Records audio until silence (`1.2s-1.5s`), `max_duration_sec` (`25s`), manual stop,
-        or cancellation.
+        Records audio until silence (`1.2s-1.5s`), `max_duration_sec` (`25s`), idle no-speech
+        timeout, manual stop, or cancellation. Supports adaptive ambient calibration and
+        optional echo-suppression gating while AI speaks.
         Returns `(ok, wav_bytes, stop_reason, error_kh)`.
         """
         ok_mic, mic_msg = check_microphone_available(sounddevice_mod=self._sd_override)
@@ -483,12 +498,21 @@ class LocalMicrophoneRecorder:
             return False, b"", "mic_unavailable", f"មិនអាចផ្ទុក sounddevice៖ {exc}"
 
         block_frames = max(160, int(round((self.sample_rate * self.frame_ms) / 1000.0)))
+        env_sil = (os.environ.get("PC_SILENCE_TIMEOUT") or "").strip()
+        default_sil = float(env_sil) if env_sil else self.silence_sec
         detector = SilenceDetector(
             sample_rate=self.sample_rate,
             frame_ms=self.frame_ms,
             rms_threshold=self.rms_threshold,
-            silence_sec=self.silence_sec if silence_sec_override is None else float(silence_sec_override),
+            silence_sec=default_sil if silence_sec_override is None else float(silence_sec_override),
             max_duration_sec=self.max_duration_sec if max_duration_override is None else float(max_duration_override),
+            pre_roll_frames=pre_roll_frames,
+            ambient_calibration_ms=ambient_calibration_ms,
+        )
+        idle_limit_ms = (
+            max(1000.0, float(idle_no_speech_timeout_sec) * 1000.0)
+            if idle_no_speech_timeout_sec is not None
+            else None
         )
 
         stop_reason = ""
@@ -507,6 +531,8 @@ class LocalMicrophoneRecorder:
                         break
 
                     raw_data, _overflow = stream.read(block_frames)
+                    if suppress_while_fn is not None and suppress_while_fn():
+                        continue
                     chunk = bytes(raw_data)
                     res = detector.feed(chunk)
                     if on_level is not None:
@@ -517,11 +543,14 @@ class LocalMicrophoneRecorder:
                     if res["done"]:
                         stop_reason = str(res["reason"] or "silence")
                         break
+                    if idle_limit_ms is not None and not detector.heard_speech and detector.total_ms >= idle_limit_ms:
+                        stop_reason = "idle_timeout"
+                        break
         except Exception as exc:
             return False, b"", "mic_error", f"មិនអាចថតសំឡេងពីមីក្រូហ្វូន ({type(exc).__name__}: {str(exc)[:100]})"
 
         if not detector.heard_speech:
-            return True, b"", "no_speech", ""
+            return True, b"", stop_reason or "no_speech", ""
 
         return True, detector.get_wav_bytes(), stop_reason or "silence", ""
 

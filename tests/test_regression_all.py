@@ -2984,6 +2984,215 @@ class TestZeroRegressionAll(unittest.TestCase):
         ):
             self.assertNotIn(pkg, v_reqs)
 
+    def test_23_two_way_khmer_live_voice_chat(self):
+        import array
+        import io
+        import tempfile
+        import threading
+        import wave
+
+        pc_agent_dir = os.path.join(ROOT_DIR, "pc_agent")
+        if pc_agent_dir not in sys.path:
+            sys.path.insert(0, pc_agent_dir)
+        import gemini_live_bridge as glb
+        import live_voice_chat as lvc
+        import pc_agent as pa
+        import voice_listener as vl
+        import voice_speaker as vs
+        import voice_widget as vw
+
+        # 1) Adaptive Ambient-Noise VAD calibration + pre-roll + silence-stop
+        noise_frame = array.array("h", [420] * 1600).tobytes()     # 100ms ambient fan (~420 RMS)
+        speech_frame = array.array("h", [4200] * 1600).tobytes()   # 100ms human voice (~4200 RMS)
+        det = vl.SilenceDetector(
+            sample_rate=16000,
+            frame_ms=100,
+            rms_threshold=300.0,
+            silence_sec=1.4,
+            max_duration_sec=25.0,
+            min_speech_ms=200,
+            pre_roll_frames=4,
+            ignore_initial_ms=100,
+            adaptive=True,
+            ambient_calibration_ms=400,
+            noise_multiplier=2.2,
+        )
+        # Feed 500ms warmup+ambient noise -> MUST NOT falsely trigger speech!
+        for _ in range(5):
+            r = det.feed(noise_frame)
+            self.assertFalse(r["heard_speech"])
+        # Adaptive threshold raised above 420 * 2.2 = 924 -> another noisy frame stays quiet
+        r_extra_noise = det.feed(noise_frame)
+        self.assertFalse(r_extra_noise["is_speech"])
+        self.assertFalse(det.heard_speech)
+
+        # Feed real speech + 1.4s ambient noise -> captures pre-roll + stops cleanly on silence
+        stopped_reason = ""
+        for chunk in ([speech_frame] * 4) + ([noise_frame] * 20):
+            res = det.feed(chunk)
+            if res["done"]:
+                stopped_reason = res["reason"]
+                break
+        self.assertEqual(stopped_reason, "silence")
+        self.assertTrue(det.heard_speech)
+        wav_bytes = det.get_wav_bytes()
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            self.assertEqual(wf.getframerate(), 16000)
+            # 4 pre-roll + 4 speech + 14 silence = 22 frames (22 * 1600 = 35200 frames)
+            self.assertGreaterEqual(wf.getnframes(), 1600 * 20)
+
+        # 2) voice_glossary.txt loading & prompt injection + conversation history trimming
+        glossary_default = lvc.load_voice_glossary()
+        self.assertIn("Chrome", glossary_default)
+        self.assertIn("Telegram", glossary_default)
+
+        with tempfile.TemporaryDirectory() as td:
+            g_path = os.path.join(td, "custom_glossary.txt")
+            with open(g_path, "w", encoding="utf-8") as gf:
+                gf.write("# comment ignored\n\nកញ្ញា ស្រីនាង\nFigma\nFigma\n")
+            custom_terms = lvc.load_voice_glossary(g_path)
+            self.assertEqual(custom_terms, ["កញ្ញា ស្រីនាង", "Figma"])
+
+        many_turns = [{"user": f"u{i}", "assistant": f"a{i}"} for i in range(1, 13)]
+        trimmed = lvc.trim_conversation_history(many_turns, max_turns=8)
+        self.assertEqual(len(trimmed), 8)
+        self.assertEqual(trimmed[0]["user"], "u5")
+        self.assertEqual(trimmed[-1]["user"], "u12")
+
+        captured_sys = []
+        captured_user = []
+
+        class _FakeLiveTurnResp:
+            status_code = 200
+            text = ""
+            def json(self):
+                return {
+                    "candidates": [{
+                        "content": {
+                            "parts": [{
+                                "text": '{"transcript_kh": "ផ្ញើសារទៅ កញ្ញា ស្រីនាង", "reply_speech_kh": "តើអ្នកចង់ផ្ញើសារអ្វីទៅ កញ្ញា ស្រីនាង?", "intent": "clarify", "goal": "", "execution_mode": "human", "risky_hint": false}'
+                            }]
+                        }
+                    }]
+                }
+
+        def _cap_live_post(url, json=None, **kw):
+            captured_sys.append((((json or {}).get("systemInstruction") or {}).get("parts") or [{}])[0].get("text", ""))
+            for c in (json or {}).get("contents", []):
+                for p in c.get("parts", []):
+                    if "text" in p:
+                        captured_user.append(p["text"])
+            return _FakeLiveTurnResp()
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaFakeLiveChatTest123456"}, clear=False):
+            with patch("requests.post", side_effect=_cap_live_post):
+                ok_t, turn_t, err_t = lvc.parse_live_chat_audio_turn(
+                    wav_bytes=wav_bytes,
+                    history=trimmed,
+                    glossary_terms=custom_terms,
+                    execution_mode="human",
+                )
+        self.assertTrue(ok_t, err_t)
+        self.assertEqual(turn_t["intent"], "clarify")
+        self.assertIn("កញ្ញា ស្រីនាង", captured_sys[0])
+        self.assertIn("u12", captured_user[0])
+
+        # 3) Echo-suppression gating & Barge-In `stop_speaking()` + TTS voice selector + error fallback
+        self.assertTrue(vs.should_suppress_mic_trigger(True, headphones_mode=False))
+        self.assertFalse(vs.should_suppress_mic_trigger(True, headphones_mode=True))
+        self.assertFalse(vs.should_suppress_mic_trigger(False, headphones_mode=False))
+        self.assertEqual(vs.choose_tts_voice("សួស្ដី ម៉ោងប៉ុន្មានហើយ", khmer_voice="km-KH-PisethNeural"), "km-KH-PisethNeural")
+        self.assertEqual(vs.choose_tts_voice("Open Google Chrome now", khmer_voice="km-KH-PisethNeural"), "en-US-AndrewNeural")
+
+        tts_errors = []
+        spk = vs.VoiceSpeaker(enabled=True, voice="km-KH-PisethNeural", on_error=lambda m: tts_errors.append(m))
+        with patch.object(spk, "_synthesize_to_mp3", side_effect=RuntimeError("No internet")):
+            spk.speak("សួស្ដី", interrupt=True, wait=True)
+        self.assertEqual(len(tts_errors), 1)
+        self.assertFalse(spk.is_speaking)
+
+        # Barge-in cuts active generation immediately
+        gen_before = spk._generation
+        spk.is_speaking_event.set()
+        spk.stop_speaking()
+        self.assertGreater(spk._generation, gen_before)
+        self.assertFalse(spk.is_speaking)
+
+        # 4) LiveVoiceChatSession intent routing (`chat`, `clarify`, `action`, `stop`, `end_session`)
+        spoken_msgs = []
+        executed_tasks = []
+        aborted_flags = []
+        widget_stub = vw.VoiceOverlayWidget(enabled=False)
+
+        class _MockRecorder:
+            def record_until_silence(self, **kw):
+                return True, b"", "no_speech", ""
+
+        spk_mock = vs.VoiceSpeaker(enabled=True)
+        spk_mock.speak = lambda text, interrupt=True, wait=False, **kw: (spoken_msgs.append(text), True)[1]
+        spk_mock.stop_speaking = lambda: None
+
+        def _mock_exec(task_obj, progress_cb):
+            executed_tasks.append(task_obj)
+            if progress_cb:
+                progress_cb("កំពុងបំពេញទិន្នន័យ")
+            return "done", "បានបើក Chrome រួចរាល់"
+
+        sess = lvc.LiveVoiceChatSession(
+            recorder=_MockRecorder(),
+            speaker=spk_mock,
+            widget=widget_stub,
+            execute_task_fn=_mock_exec,
+            on_abort_active_task=lambda: aborted_flags.append(True),
+            sounds_enabled=False,
+        )
+
+        # chat -> speaks, does NOT execute task
+        d1 = sess.handle_parsed_turn({"transcript_kh": "ម៉ោងប៉ុន្មានហើយ?", "reply_speech_kh": "ម៉ោង ៦ ល្ងាចហើយ។", "intent": "chat"})
+        self.assertEqual(d1, "continue")
+        self.assertEqual(len(executed_tasks), 0)
+        self.assertIn("ម៉ោង ៦ ល្ងាចហើយ។", spoken_msgs[-1])
+
+        # clarify -> asks question & remembers context
+        d2 = sess.handle_parsed_turn({"transcript_kh": "ផ្ញើសារទៅតារា", "reply_speech_kh": "តើផ្ញើសារអ្វីដែរ?", "intent": "clarify"})
+        self.assertEqual(d2, "continue")
+        self.assertEqual(len(executed_tasks), 0)
+        self.assertEqual(len(sess.history), 2)
+
+        # action -> runs execute_task_fn & speaks summary
+        d3 = sess.handle_parsed_turn({
+            "transcript_kh": "បើក Chrome",
+            "reply_speech_kh": "បាទ កំពុងបើក Chrome",
+            "intent": "action",
+            "goal": "open Chrome",
+            "execution_mode": "human",
+            "quick_action": "focus_or_launch_app",
+            "quick_params": {"app_key": "chrome"},
+        })
+        self.assertEqual(d3, "continue")
+        self.assertEqual(len(executed_tasks), 1)
+        self.assertEqual(executed_tasks[0]["execution_mode"], "human")
+
+        # stop -> calls abort callback
+        d4 = sess.handle_parsed_turn({"transcript_kh": "បញ្ឈប់", "reply_speech_kh": "បានបញ្ឈប់ហើយ", "intent": "stop"})
+        self.assertEqual(d4, "continue")
+        self.assertEqual(aborted_flags, [True])
+
+        # end_session -> exits Live Chat loop
+        d5 = sess.handle_parsed_turn({"transcript_kh": "អរគុណហើយ បញ្ចប់ការជជែក", "reply_speech_kh": "បាទ សូមអរគុណ!", "intent": "end_session"})
+        self.assertEqual(d5, "end")
+
+        # 5) Experimental Native Live Bridge defaults OFF & rejects AQ. keys gracefully
+        self.assertEqual(glb.is_native_live_supported("AIzaFakeKey123456", experimental_flag=False), (False, "experimental_disabled"))
+        self.assertEqual(glb.is_native_live_supported("AQ.FakeVertexKey123456", experimental_flag=True), (False, "aq_key_websocket_unsupported"))
+        self.assertEqual(glb.is_native_live_supported("AIzaFakeKey123456", experimental_flag=True), (True, "ok"))
+
+        # 6) Root requirements.txt has NO new Windows/Audio/TTS dependencies added
+        with open(os.path.join(ROOT_DIR, "requirements.txt"), "r", encoding="utf-8") as rf:
+            v_reqs = rf.read().lower()
+        for pkg in ("sounddevice", "numpy", "pynput", "pyaudio", "pystray", "pygetwindow", "pyautogui", "mss", "pyperclip", "pycaw", "pywin32", "psutil"):
+            self.assertNotIn(pkg, v_reqs)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
