@@ -1937,6 +1937,12 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertTrue(any("aiplatform.googleapis.com" in u for u in da._gemini_generate_urls("gemini-2.5-flash", "AQ.FakeVertexKey")))
         self.assertTrue(any("aiplatform.googleapis.com" in u for u in pcp._gemini_generate_urls("gemini-2.5-flash", "AQ.FakeVertexKey")))
         self.assertTrue(any("generativelanguage.googleapis.com" in u for u in pcp._gemini_generate_urls("gemini-2.5-flash", "AIzaFakeStudioKey")))
+        self.assertTrue(da._gemini_generate_urls("gemini-3-flash-preview", "AQ.FakeVertexKey")[0].startswith("https://generativelanguage.googleapis.com/"))
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "your-gemini-api-key-here", "GEMINI_API_KEYS": "AQ.TestKeyAlpha123456789\n  AQ.TestKeyBeta123456789"}, clear=False):
+            gathered = da._gather_pc_gemini_keys()
+            self.assertEqual(gathered, ["AQ.TestKeyAlpha123456789", "AQ.TestKeyBeta123456789"])
+            self.assertEqual(da.describe_loaded_gemini_keys(gathered), "2 key(s): AQ-VertexExpress")
 
         self.assertEqual(pa.DEFAULT_MAX_STEPS, 20)
 

@@ -222,12 +222,13 @@ def _extract_json_dict(raw_text: str) -> Optional[Dict[str, Any]]:
 def _gemini_generate_urls(model_name: str, api_key: str) -> List[str]:
     clean_model = model_name[len("models/"):] if model_name.startswith("models/") else model_name
     clean_key = (api_key or "").strip()
+    primary = f"https://generativelanguage.googleapis.com/v1beta/models/{clean_model}:generateContent?key={clean_key}"
     if clean_key.startswith("AQ."):
         return [
-            f"https://aiplatform.googleapis.com/v1beta1/publishers/google/models/{clean_model}:generateContent?key={clean_key}",
-            f"https://generativelanguage.googleapis.com/v1beta/models/{clean_model}:generateContent?key={clean_key}",
+            primary,
+            f"https://aiplatform.googleapis.com/v1/publishers/google/models/{clean_model}:generateContent?key={clean_key}",
         ]
-    return [f"https://generativelanguage.googleapis.com/v1beta/models/{clean_model}:generateContent?key={clean_key}"]
+    return [primary]
 
 
 def interpret_pc_voice_or_text(

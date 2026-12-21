@@ -468,6 +468,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     owner_chat_id = int(owner_id_str) if owner_id_str.lstrip("-").isdigit() else 0
 
     print(f"[PC Agent] Started host={socket.gethostname()} dry_run={args.dry_run} poll_idle={IDLE_POLL_INTERVAL_SEC}s poll_active={ACTIVE_POLL_INTERVAL_SEC}s heartbeat={HEARTBEAT_INTERVAL_SEC}s", flush=True)
+    print(f"[PC Agent] Gemini { _da.describe_loaded_gemini_keys() }", flush=True)
 
     last_hb_ts = 0.0
     last_task_activity_ts = 0.0

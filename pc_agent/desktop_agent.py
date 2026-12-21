@@ -22,7 +22,24 @@ import urllib.parse
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
-DEFAULT_VISION_MODEL = "gemini-2.5-flash"
+DEFAULT_VISION_MODEL = "gemini-3-flash-preview"
+VISION_FALLBACK_MODELS: Tuple[str, ...] = (
+    "gemini-3-flash-preview",
+    "gemini-3.5-flash",
+    "gemini-3.6-flash",
+    "gemini-3.7-flash",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash",
+)
+_PLACEHOLDER_KEY_TOKENS: Tuple[str, ...] = (
+    "your-",
+    "replace",
+    "changeme",
+    "example",
+    "xxxx",
+    "<",
+    ">",
+)
 SENSITIVE_WINDOW_KEYWORDS: Tuple[str, ...] = (
     "bank",
     "pay",
@@ -436,17 +453,43 @@ def _extract_json_obj(raw: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+def _is_placeholder_key(val: str) -> bool:
+    low = (val or "").strip().lower()
+    if len(low) < 16:
+        return True
+    return any(tok in low for tok in _PLACEHOLDER_KEY_TOKENS)
+
+
+def _classify_key_type(api_key: str) -> str:
+    k = (api_key or "").strip()
+    if k.startswith("AQ."):
+        return "AQ-VertexExpress"
+    if k.startswith("AIza"):
+        return "AIza-AIStudio"
+    return "Custom"
+
+
+def describe_loaded_gemini_keys(keys: Optional[Sequence[str]] = None) -> str:
+    klist = list(keys) if keys is not None else _gather_pc_gemini_keys()
+    if not klist:
+        return "0 key(s)"
+    types = list(dict.fromkeys(_classify_key_type(k) for k in klist))
+    return f"{len(klist)} key(s): {'+'.join(types)}"
+
+
 def _gather_pc_gemini_keys(explicit_key: Optional[str] = None) -> List[str]:
     keys: List[str] = []
     if explicit_key and str(explicit_key).strip():
-        keys.append(str(explicit_key).strip())
+        cand = str(explicit_key).strip()
+        if not _is_placeholder_key(cand):
+            keys.append(cand)
     for env_name in ["GEMINI_API_KEYS", "GEMINI_API_KEY"] + [f"GEMINI_API_KEY_{i}" for i in range(1, 11)]:
         raw = (os.environ.get(env_name) or "").strip()
         if not raw:
             continue
         for tok in re.split(r"[\s,;]+", raw):
             c = tok.strip().strip('"').strip("'")
-            if c and c not in keys:
+            if c and not _is_placeholder_key(c) and c not in keys:
                 keys.append(c)
     return keys
 
@@ -454,12 +497,20 @@ def _gather_pc_gemini_keys(explicit_key: Optional[str] = None) -> List[str]:
 def _gemini_generate_urls(model: str, api_key: str) -> List[str]:
     clean_model = model[len("models/"):] if model.startswith("models/") else model
     clean_key = (api_key or "").strip()
+    primary = f"https://generativelanguage.googleapis.com/v1beta/models/{clean_model}:generateContent?key={clean_key}"
     if clean_key.startswith("AQ."):
         return [
-            f"https://aiplatform.googleapis.com/v1beta1/publishers/google/models/{clean_model}:generateContent?key={clean_key}",
-            f"https://generativelanguage.googleapis.com/v1beta/models/{clean_model}:generateContent?key={clean_key}",
+            primary,
+            f"https://aiplatform.googleapis.com/v1/publishers/google/models/{clean_model}:generateContent?key={clean_key}",
         ]
-    return [f"https://generativelanguage.googleapis.com/v1beta/models/{clean_model}:generateContent?key={clean_key}"]
+    return [primary]
+
+
+def _get_vision_model_chain(vision_model: Optional[str] = None) -> List[str]:
+    configured = (vision_model or os.environ.get("PC_VISION_MODEL") or DEFAULT_VISION_MODEL).strip()
+    if configured.startswith("models/"):
+        configured = configured[len("models/"):]
+    return list(dict.fromkeys([configured, *VISION_FALLBACK_MODELS]))
 
 
 def plan_next_step(
@@ -474,16 +525,14 @@ def plan_next_step(
     api_key: Optional[str] = None,
     vision_model: Optional[str] = None,
 ) -> Tuple[bool, Dict[str, Any], str]:
-    """Calls Gemini Vision REST API (supporting `AQ.` Vertex Express & `AIza` keys) from Windows PC."""
+    """Calls Gemini Vision REST API (supporting `AQ.` Vertex Express & `AIza` keys + model fallback) from Windows PC."""
     import requests
 
     keys = _gather_pc_gemini_keys(api_key)
     if not keys:
-        return False, {}, "GEMINI_API_KEY មិនទាន់បានកំណត់ក្នុង pc_agent/.env ទេ"
+        return False, {}, "GEMINI_API_KEY / GEMINI_API_KEYS មិនទាន់បានកំណត់ត្រឹមត្រូវក្នុង pc_agent/.env ទេ"
 
-    model = (vision_model or os.environ.get("PC_VISION_MODEL") or DEFAULT_VISION_MODEL).strip()
-    if model.startswith("models/"):
-        model = model[len("models/"):]
+    model_chain = _get_vision_model_chain(vision_model)
 
     hist_txt = "\n".join(
         f"- ជំហាន {h.get('step')}: {h.get('action')} {json.dumps(h.get('params', {}), ensure_ascii=False)} -> {h.get('result', '')}"
@@ -527,67 +576,74 @@ def plan_next_step(
         + "សូមសម្រេចជំហានបន្ទាប់តែ ១ ជំហានជា JSON៖"
     )
 
-    gen_cfg: Dict[str, Any] = {
+    base_gen_cfg: Dict[str, Any] = {
         "temperature": 0.1,
         "maxOutputTokens": 900,
         "responseMimeType": "application/json",
     }
-    if not _is_lite_model(model):
-        gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
 
-    payload = {
-        "systemInstruction": {"parts": [{"text": system_instruction}]},
-        "contents": [
-            {
-                "role": "user",
-                "parts": [
-                    {"inlineData": {"mimeType": "image/jpeg", "data": base64.b64encode(screenshot_jpeg).decode("ascii")}},
-                    {"text": user_prompt},
-                ],
-            }
-        ],
-        "generationConfig": gen_cfg,
-    }
+    contents_block = [
+        {
+            "role": "user",
+            "parts": [
+                {"inlineData": {"mimeType": "image/jpeg", "data": base64.b64encode(screenshot_jpeg).decode("ascii")}},
+                {"text": user_prompt},
+            ],
+        }
+    ]
 
     last_err = ""
-    for k in keys:
-        for url in _gemini_generate_urls(model, k):
-            try:
-                cur_payload = json.loads(json.dumps(payload))
-                resp = requests.post(
-                    url,
-                    headers={"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": k},
-                    json=cur_payload,
-                    timeout=(5.0, 22.0),
-                )
-                if resp.status_code == 400 and "thinkingConfig" in cur_payload.get("generationConfig", {}):
-                    cur_payload["generationConfig"].pop("thinkingConfig", None)
+    for model in model_chain:
+        gen_cfg = dict(base_gen_cfg)
+        if not _is_lite_model(model):
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+
+        model_404 = False
+        for k in keys:
+            if model_404:
+                break
+            for url in _gemini_generate_urls(model, k):
+                try:
+                    cur_payload: Dict[str, Any] = {
+                        "systemInstruction": {"parts": [{"text": system_instruction}]},
+                        "contents": contents_block,
+                        "generationConfig": dict(gen_cfg),
+                    }
                     resp = requests.post(
                         url,
                         headers={"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": k},
                         json=cur_payload,
                         timeout=(5.0, 22.0),
                     )
-                if resp.status_code == 404 and k.startswith("AQ."):
-                    last_err = "Vertex404"
-                    continue
-                if resp.status_code != 200:
-                    last_err = f"Gemini HTTP {resp.status_code}: {(resp.text or '')[:140]}"
-                    if resp.status_code in (429, 401, 403, 503):
+                    if resp.status_code == 400 and "thinkingConfig" in cur_payload.get("generationConfig", {}):
+                        cur_payload["generationConfig"].pop("thinkingConfig", None)
+                        resp = requests.post(
+                            url,
+                            headers={"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": k},
+                            json=cur_payload,
+                            timeout=(5.0, 22.0),
+                        )
+                    if resp.status_code == 404:
+                        last_err = f"{model}:HTTP404"
+                        model_404 = True
+                        continue
+                    if resp.status_code != 200:
+                        last_err = f"{model}:HTTP{resp.status_code}: {(resp.text or '')[:140]}"
+                        if resp.status_code in (400, 401, 403, 429, 503):
+                            continue
                         break
-                    return False, {}, last_err
-                data = resp.json() or {}
-                parts_txt: List[str] = []
-                for cand in data.get("candidates") or []:
-                    for p in ((cand.get("content") or {}).get("parts") or []):
-                        if isinstance(p, dict) and p.get("text") and not p.get("thought"):
-                            parts_txt.append(str(p["text"]))
-                parsed = _extract_json_obj("\n".join(parts_txt))
-                if not parsed or not parsed.get("action"):
-                    return False, {}, "Gemini Vision មិនបានត្រឡប់ JSON Action ត្រឹមត្រូវទេ"
-                return True, parsed, ""
-            except Exception as exc:
-                last_err = f"{type(exc).__name__}: {str(exc)[:100]}"
+                    data = resp.json() or {}
+                    parts_txt: List[str] = []
+                    for cand in data.get("candidates") or []:
+                        for p in ((cand.get("content") or {}).get("parts") or []):
+                            if isinstance(p, dict) and p.get("text") and not p.get("thought"):
+                                parts_txt.append(str(p["text"]))
+                    parsed = _extract_json_obj("\n".join(parts_txt))
+                    if parsed and parsed.get("action"):
+                        return True, parsed, ""
+                    last_err = f"{model}:InvalidJSON"
+                except Exception as exc:
+                    last_err = f"{model}:{type(exc).__name__}: {str(exc)[:100]}"
     return False, {}, last_err or "Gemini Vision កំពុងរវល់"
 
 
