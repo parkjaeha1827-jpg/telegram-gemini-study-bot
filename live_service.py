@@ -2069,7 +2069,7 @@ def get_gemini_live_html() -> str:
   <div class="top-header">
     <div class="top-bar">
       <div class="engine-switch" role="tablist" aria-label="របៀបសន្ទនា">
-        <button type="button" id="btn-engine-hd" class="engine-pill active" title="ស្ដាប់ខ្មែរច្បាស់ (v12.0 Fast-KH) + Live Speech Preview">🎯 ស្ដាប់ខ្មែរច្បាស់ (Fast-KH)</button>
+        <button type="button" id="btn-engine-hd" class="engine-pill active" title="ស្ដាប់ខ្មែរច្បាស់ (v12.1 Fast-KH) + Live Speech Preview">🎯 ស្ដាប់ខ្មែរច្បាស់ (Fast-KH)</button>
         <button type="button" id="btn-engine-ws" class="engine-pill" title="សន្ទនាផ្ទាល់ WebSocket (Beta)">⚡ Live ផ្ទាល់ (Beta)</button>
       </div>
       <div class="top-actions">
@@ -2106,8 +2106,8 @@ def get_gemini_live_html() -> str:
           <option value="">🎙️ មីក្រូហ្វូនលំនាំដើម (Default)</option>
         </select>
         <select id="noise-gate-select" class="persona-pill" title="🫧 កម្រិត Noise Gate" aria-label="កម្រិត Noise Gate">
-          <option value="off">🟢 Noise Gate: បិទ (Direct Clean)</option>
-          <option value="gentle" selected>🫧 Noise Gate: ស្រាល (Default)</option>
+          <option value="off" selected>🟢 Noise Gate: បិទ (Direct Clean)</option>
+          <option value="gentle">🫧 Noise Gate: ស្រាល</option>
           <option value="strong">🔇 Noise Gate: ខ្លាំង (កន្លែងអ៊ូអរ)</option>
         </select>
       </div>
@@ -2135,11 +2135,11 @@ def get_gemini_live_html() -> str:
         <button type="button" id="btn-mic-loopback-test" class="mode-pill" title="ថតសំឡេង 2 វិនាទីឆ្លងកាត់ PCM16 រួចចាក់ស្ដាប់ខ្លួនឯងវិញ">🔊 តេស្តសំឡេងមីក្រូ (2 វិនាទី)</button>
         <button type="button" id="btn-recalibrate-noise" class="mode-pill" title="វាស់កម្រិតសំឡេងស្ងាត់ក្នុងបន្ទប់ឡើងវិញក្នុង 0.5 វិនាទី">🔇 តម្រូវសំឡេងបន្ទប់</button>
       </div>
-      <div id="mic-diag-line" class="mic-diag-line">v12.0 | Mode: FastKH | Input: MediaRec | SentChunks: 0 | Floor: 0.004 | RawRMS: 0.000 | Gate: ZERO | SessAge: 0s | Turns: 0 | Underruns: 0 | Wait: ---ms | TTS1: ---ms</div>
+      <div id="mic-diag-line" class="mic-diag-line">v12.1 | ActiveWS: 0 | ActiveSrc: 0 | TTS: off | SinkGain: 0.00001 | RawRMS: 0.000 | Gate: OFF | Think0: ON | Last1007: none | Wait: ---ms | Srv: ---ms | Turn: ---ms</div>
     </div>
 
     <div class="telemetry-bar">
-      <div class="model-badge" id="model-badge">🎯 v12.0 Dual-Clean</div>
+      <div class="model-badge" id="model-badge">🎯 v12.1 SingleVoice</div>
       <button type="button" id="depth-pill" class="mode-pill active" style="padding:3px 9px;font-size:10.5px;" title="ប្ដូរកម្រិតវិភាគ">⚡ លឿន &amp; ច្បាស់</button>
       <button type="button" id="btn-hd-autolisten-pill" class="mode-pill active" style="display:inline-flex;padding:3px 9px;font-size:10.5px;" title="បើក/បិទការស្ដាប់បន្តស្វ័យប្រវត្តិ">🔄 ស្ដាប់បន្តស្វ័យប្រវត្តិ</button>
       <div class="timer-badge" id="session-timer-badge">⏱ 00:00:00</div>
@@ -2167,7 +2167,7 @@ def get_gemini_live_html() -> str:
     </div>
 
     <div class="status-area">
-      <div class="status-title" id="status-text">🎯 ស្ដាប់ខ្មែរច្បាស់ (v12.0 Dual-Clean)</div>
+      <div class="status-title" id="status-text">🎯 ស្ដាប់ខ្មែរច្បាស់ (v12.1 SingleVoice)</div>
       <div class="status-sub" id="status-sub">ចុច «🎙️ ចុចនិយាយ» ដើម្បីនិយាយខ្មែរច្បាស់ (Live Preview + Fast TTS)...</div>
       <div class="ws-talk-mode-row" id="ws-talk-mode-bar" style="display:none;" aria-label="របៀបនិយាយ Live">
         <button type="button" id="btn-ws-handsfree" class="mode-pill active" title="និយាយដោយសេរី + 85Hz HPF &amp; 3-Level Noise Gate">🟢 និយាយផ្ទាល់</button>
@@ -2176,7 +2176,7 @@ def get_gemini_live_html() -> str:
       <div class="mic-meter-wrap" title="កម្រិតសំឡេងមីក្រូហ្វូនផ្ទាល់">
         <div class="mic-level-fill gate-zero" id="mic-level-fill"></div>
       </div>
-      <div class="mic-silent-hint" id="mic-silent-hint">⚠️ មីក្រូហ្វូនមិនទាន់ចាប់សំឡេង</div>
+      <div class="mic-silent-hint" id="mic-silent-hint">⚠️ មីក្រូហ្វូនស្ងាត់ — ចុច «⚙️ ការកំណត់» ជ្រើសមីក្រូផ្សេង ឬពិនិត្យ Mute</div>
     </div>
 
     <div class="subtitles-card" id="subtitles-card">
@@ -2194,7 +2194,7 @@ def get_gemini_live_html() -> str:
         <button type="button" id="btn-switch-hd-hint" style="display:none;margin-top:6px;padding:6px 10px;border-radius:10px;border:1px solid rgba(56,189,248,0.5);background:rgba(2,132,199,0.22);color:#e0f2fe;font-family:inherit;font-size:11.5px;font-weight:700;cursor:pointer;width:100%;">🎯 ប្ដូរទៅ «ស្ដាប់ខ្មែរច្បាស់» សម្រាប់ភាសាខ្មែរត្រឹមត្រូវជាង</button>
       </div>
     </div>
-    <div id="fastkh-diag-line" class="mic-diag-line" style="width:100%;margin:0;">v12.0 | Mode: FastKH | Input: MediaRec | SentChunks: 0 | Floor: 0.004 | RawRMS: 0.000 | Gate: ZERO | SessAge: 0s | Turns: 0 | Underruns: 0 | Wait: ---ms | TTS1: ---ms</div>
+    <div id="fastkh-diag-line" class="mic-diag-line" style="width:100%;margin:0;">v12.1 | ActiveWS: 0 | ActiveSrc: 0 | TTS: off | SinkGain: 0.00001 | RawRMS: 0.000 | Gate: OFF | Think0: ON | Last1007: none | Wait: ---ms | Srv: ---ms | Turn: ---ms</div>
 
     <div class="quick-text-bar" id="hd-quick-text-bar">
       <input type="text" id="hd-text-input" class="quick-text-input" placeholder="✍️ ឬវាយសំណួរទីនេះបើនៅកន្លែងអ៊ូអរ..." />
@@ -2233,7 +2233,7 @@ def get_gemini_live_html() -> str:
         <span class="ctrl-label" id="lbl-camera">កាមេរ៉ា</span>
       </div>
       <div class="ctrl-col" id="ws-ptt-col" style="display:none;">
-        <button type="button" id="btn-ws-ptt-hold" class="hd-talk-btn" style="min-height:48px;min-width:136px;padding:0 14px;font-size:12.5px;" title="ចុច ឬសង្កត់ដើម្បីនិយាយ">🎙️ ចុចនិយាយ</button>
+        <button type="button" id="btn-ws-ptt-hold" class="hd-talk-btn" style="min-height:52px;min-width:152px;padding:0 18px;font-size:13.5px;margin:0 auto;" title="ចុច ឬសង្កត់ដើម្បីនិយាយ">🎙️ ចុចនិយាយ</button>
       </div>
       <div class="ctrl-col">
         <button type="button" id="btn-interrupt" class="interrupt-btn" title="ផ្ដាច់សំឡេង AI ភ្លាមៗ">✋ កាត់</button>
@@ -2311,7 +2311,7 @@ def get_gemini_live_html() -> str:
       function buildSystemInstruction(personaId, voiceName) {{
         const pid = PERSONA_LABELS[personaId] ? personaId : 'auto';
         const isFemale = (getVoiceGender(voiceName) === 'female');
-        const baseRule = 'និយាយតែ ភាសាខ្មែរកម្ពុជាសុទ្ធ ១០០% (km-KH)។ ហាមដាច់ខាតពាក្យថៃ ឡាវ ម៉ាឡេ ឬឥណ្ឌូនេស៊ី (ហាម kalau, fasih, jadi, dan, yang, bisa, tidak, ครับ, ค่ะ)។ មិនអើពើសំឡេងរំខាន <noise>។ ឆ្លើយចំសំណួរភ្លាមៗក្នុង ១–៣ ប្រយោគខ្លីច្បាស់ លើកលែងអ្នកប្រើសុំលម្អិត ឬរឿងវែង។';
+        const baseRule = 'និយាយតែភាសាខ្មែរកម្ពុជាសុទ្ធ។ ហាមលាយពាក្យថៃ/ម៉ាឡេ/បរទេស។ ឆ្លើយចំសំណួរឱ្យខ្លីច្បាស់ ១–២ ប្រយោគភ្លាមៗ (លើកលែងតែអ្នកប្រើសុំលម្អិត)។';
         const depthMode = (typeof depthSelect !== 'undefined' && depthSelect) ? depthSelect.value : 'fast';
         const depthHint = (depthMode === 'short')
           ? 'ឆ្លើយ ១ ប្រយោគខ្លី។'
@@ -2329,8 +2329,9 @@ def get_gemini_live_html() -> str:
         return [baseRule, isFemale ? 'ប្រើពាក្យ ចាស។' : 'ប្រើពាក្យ បាទ។', depthHint, roleHint].filter(Boolean).join(' ');
       }}
 
-      // v12.0 Dual-Clean: Default Fast-KH + Desktop MediaRecorder Fallback + Turn-2 Lockup Fix + Clock Drift Guard + 150s WS Rotation
-      const LIVE_TAB_STORAGE_KEY = 'live_tab_v12';
+      // v12.1 SingleVoice: Strict activeSessionId Mutex + Monotonic Playback + Default Noise Gate OFF + Honest Wait/Srv/Turn
+      const LIVE_TAB_STORAGE_KEY = 'live_tab_v121';
+      const NOISE_GATE_STORAGE_KEY = 'gemini_live_noise_gate_v121';
       const CONNECT_TIMEOUT_MS = 4000;                // Hard 4s timeout before key rotation
       const MAX_CONNECT_KEYS = 3;                     // Max 3 distinct API keys per connect cycle
       const WORKLET_WATCHDOG_MS = 500;                // 500ms fallback to ScriptProcessorNode(2048)
@@ -2357,8 +2358,8 @@ def get_gemini_live_html() -> str:
       const NOISE_GATE_STRONG_HANGOVER_MS = 300;
       const GATE_STRONG_FADEOUT_SAMPLES = 240;
       const MIC_CHUNK_SAMPLES = 1280;                 // 80ms @ 16kHz
-      const DEFAULT_PLAYBACK_JITTER_BUFFER_SEC = 0.11;// 110ms adaptive pre-buffer
-      const MAX_PLAYBACK_JITTER_BUFFER_SEC = 0.26;
+      const DEFAULT_PLAYBACK_JITTER_BUFFER_SEC = 0.12;// 120ms monotonic pre-buffer
+      const MAX_PLAYBACK_JITTER_BUFFER_SEC = 0.24;
       const ADAPTIVE_PREBUFFER_STEP_SEC = 0.04;
       const PCM_COALESCE_MIN_SAMPLES = 1440;          // 60ms @ 24kHz
       const PCM_FLUSH_MAX_MS = 60;
@@ -2366,6 +2367,7 @@ def get_gemini_live_html() -> str:
       const MAX_SUBTITLE_TURNS = 8;                   // Bounded subtitle history (zero DOM/GC bloat)
       const WS_ROTATE_INTERVAL_MS = 150000;           // Proactive 150s (2.5m) WS rotation while idle
       const WS_ROTATE_MAX_TURNS = 6;                  // Or every 6 completed turns while idle
+      const MIN_USER_SPEECH_FOR_WAIT_MS = 250;        // Measure Wait only after real >=250ms user speech
       const MAX_VALID_TTFA_MS = 15000;
       const MAX_VALID_TURN_MS = 45000;
 
@@ -2479,7 +2481,7 @@ def get_gemini_live_html() -> str:
       let selectedMicDeviceId = '';
       let activeMicLabel = 'Default';
       let manualMicGain = DEFAULT_MANUAL_MIC_GAIN;
-      let noiseGateLevel = 'gentle'; // 'off' | 'gentle' | 'strong'
+      let noiseGateLevel = 'off'; // 'off' (Default Direct Clean) | 'gentle' | 'strong'
       let wsTalkMode = 'handsfree'; // 'handsfree' | 'ptt'
       let wsPttActive = false;
       let wsPttDownTs = 0;
@@ -2494,13 +2496,15 @@ def get_gemini_live_html() -> str:
       let micSentChunks = 0;
       let lastMicDiagRenderTs = 0;
       let lastNonZeroMicTs = performance.now();
+      let setupCompleteEpochMs = 0;
       let workletWatchdogTimer = null;
       let workletFramesSeen = 0;
       let userVolumeGain = DEFAULT_PLAYBACK_GAIN;
-      let gateState = 'ZERO'; // 'OPEN' | 'ZERO' | 'DIRECT'
+      let gateState = 'DIRECT'; // 'OPEN' | 'ZERO' | 'DIRECT'
       let lastGateSpeechMs = 0;
       let turnPeakEnergy = 0;
       let turnSpeechStartMs = 0;
+      let userSpeechConfirmed = false;
       let quietSinceMs = 0;
       let tLastSpeechMs = 0;
       let tGateZeroMs = 0;
@@ -2512,7 +2516,9 @@ def get_gemini_live_html() -> str:
       let preRollTotalMs = 0;
       const zeroPcmB64Cache = {{}};
 
-      // WS state
+      // Strict Single-Voice Session Mutex & WS state
+      let activeSessionId = 0;
+      let activeWsCount = 0;
       let ws = null;
       let wsGeneration = 0;
       let connectTimeoutTimer = null;
@@ -2524,6 +2530,8 @@ def get_gemini_live_html() -> str:
       let wsCarryoverSummary = '';
       let wsIsRotating = false;
       let wsSubtitleTurns = [];
+      let hdActiveAbortCtrl = null;
+      let isFastKhTtsPlaying = false;
 
       // HD Controller state
       let hdMediaRecorder = null;
@@ -2606,10 +2614,11 @@ def get_gemini_live_html() -> str:
         if (!isNaN(savedGain)) {{
           manualMicGain = Math.min(MAX_MANUAL_MIC_GAIN, Math.max(MIN_MANUAL_MIC_GAIN, savedGain));
         }}
-        const savedGate = String(localStorage.getItem('gemini_live_noise_gate_v101') || 'gentle').trim();
+        const savedGate = String(localStorage.getItem(NOISE_GATE_STORAGE_KEY) || 'off').trim();
         if (savedGate === 'off' || savedGate === 'gentle' || savedGate === 'strong') {{
           noiseGateLevel = savedGate;
         }}
+        gateState = (noiseGateLevel === 'off') ? 'DIRECT' : 'ZERO';
       }} catch (e) {{}}
       if (micGainSlider) micGainSlider.value = manualMicGain.toFixed(1);
       if (micGainValueEl) micGainValueEl.textContent = manualMicGain.toFixed(1) + 'x';
@@ -2696,7 +2705,7 @@ def get_gemini_live_html() -> str:
       function updateModelBadge(name) {{
         activeModelName = (name || PRIMARY_LIVE_MODEL).replace(/^models\\//, '');
         if (modelBadgeEl) {{
-          modelBadgeEl.textContent = '🤖 v12.0 Dual-Clean • ' + activeModelName;
+          modelBadgeEl.textContent = '🤖 v12.1 SingleVoice • ' + activeModelName;
         }}
       }}
 
@@ -2876,6 +2885,39 @@ def get_gemini_live_html() -> str:
       let pcmCoalesceSamples = 0;
       let pcmFlushTimer = null;
 
+      // Strict Single-Session Cleanup: cancels every socket, WebAudio source, <audio>, SpeechSynthesis & Fast-KH fetch
+      function cleanupAllAudioAndSockets(closeReason) {{
+        LiveWsController.clearConnectTimeout();
+        isSetupComplete = false;
+        setupCompleteEpochMs = 0;
+        if (ws) {{
+          try {{
+            ws.onopen = null;
+            ws.onmessage = null;
+            ws.onerror = null;
+            ws.onclose = null;
+            ws.close(1000, closeReason || 'SessionCleanup');
+          }} catch (e) {{}}
+          ws = null;
+        }}
+        activeWsCount = 0;
+        if (hdActiveAbortCtrl) {{
+          try {{ hdActiveAbortCtrl.abort(); }} catch (e) {{}}
+          hdActiveAbortCtrl = null;
+        }}
+        try {{
+          if (typeof stopFastKhSpeechRecognition === 'function') stopFastKhSpeechRecognition(false);
+        }} catch (e) {{}}
+        try {{
+          if (typeof stopHdPlayback === 'function') stopHdPlayback();
+        }} catch (e) {{}}
+        try {{
+          if (window.speechSynthesis) window.speechSynthesis.cancel();
+        }} catch (e) {{}}
+        isFastKhTtsPlaying = false;
+        stopAiPlayback(false);
+      }}
+
       // Clean Instant Stop on serverContent.interrupted or manual ✋ កាត់
       function stopAiPlayback(isManualInterrupt) {{
         nextPlayTime = 0;
@@ -2891,6 +2933,7 @@ def get_gemini_live_html() -> str:
         tFirstAudioMs = 0;
         turnPeakEnergy = 0;
         turnSpeechStartMs = 0;
+        userSpeechConfirmed = false;
         quietSinceMs = 0;
         gateState = (noiseGateLevel === 'off') ? 'DIRECT' : 'ZERO';
         userSpeaking = false;
@@ -3036,7 +3079,12 @@ def get_gemini_live_html() -> str:
         return btoa(binary);
       }}
 
-      function flushPlaybackCoalesceBuffer(isTurnEnd) {{
+      function flushPlaybackCoalesceBuffer(isTurnEnd, expectedSid) {{
+        if (typeof expectedSid === 'number' && expectedSid !== activeSessionId) {{
+          pcmCoalesceChunks = [];
+          pcmCoalesceSamples = 0;
+          return;
+        }}
         if (pcmFlushTimer) {{
           clearTimeout(pcmFlushTimer);
           pcmFlushTimer = null;
@@ -3047,6 +3095,7 @@ def get_gemini_live_html() -> str:
           return;
         }}
         if (pcmCoalesceSamples <= 0) {{
+          // NEVER reset nextPlayTime = 0 while activePlaybackSources.size > 0!
           if (isTurnEnd && activePlaybackSources.size === 0) {{
             nextPlayTime = 0;
             turnAudioScheduled = false;
@@ -3068,10 +3117,12 @@ def get_gemini_live_html() -> str:
         pcmCoalesceSamples = 0;
 
         const nowCtx = sharedAudioCtx.currentTime;
-        const clockDrifted = (nextPlayTime > 0 && (nextPlayTime < (nowCtx - 0.05) || nextPlayTime > (nowCtx + 1.5)));
-        const isMidTurnUnderrun = (turnAudioScheduled && !turnServerComplete && (activePlaybackSources.size === 0 || nextPlayTime < nowCtx + 0.01));
-        const needsPrime = (!turnAudioScheduled || activePlaybackSources.size === 0 || nextPlayTime < nowCtx + 0.01 || clockDrifted);
-        if (isMidTurnUnderrun) {{
+        const hasActive = (activePlaybackSources.size > 0);
+        // Strictly monotonic: NEVER jump nextPlayTime backward while activePlaybackSources.size > 0!
+        const idleClockStale = (!hasActive && nextPlayTime > 0 && (nextPlayTime < (nowCtx - 0.05) || nextPlayTime > (nowCtx + 10.0)));
+        const isMidTurnUnderrun = (turnAudioScheduled && !turnServerComplete && (!hasActive || nextPlayTime < nowCtx + 0.01));
+        const needsPrime = (!turnAudioScheduled || !hasActive || nextPlayTime < nowCtx + 0.01 || idleClockStale);
+        if (isMidTurnUnderrun && hasActive) {{
           underrunCount++;
           adaptivePreBufferSec = Math.min(
             MAX_PLAYBACK_JITTER_BUFFER_SEC,
@@ -3085,8 +3136,9 @@ def get_gemini_live_html() -> str:
             turnAudioScheduled = true;
             turnServerComplete = false;
           }}
-          // Adaptive 110ms–260ms Pre-Buffer + 140ms Clock Drift Guard for zero-stutter output
-          nextPlayTime = clockDrifted ? (nowCtx + 0.14) : (nowCtx + Math.max(0.14, adaptivePreBufferSec));
+          if (!hasActive || nextPlayTime < nowCtx + 0.01) {{
+            nextPlayTime = nowCtx + adaptivePreBufferSec;
+          }}
           const fadeN = Math.min(24, merged.length);
           for (let f = 0; f < fadeN; f++) merged[f] *= (f / fadeN);
           updateMicDiagUI(false);
@@ -3099,9 +3151,11 @@ def get_gemini_live_html() -> str:
         src.buffer = audioBuf;
         src.connect(playbackCompressor);
         activePlaybackSources.add(src);
+        const schedSid = activeSessionId;
         src.onended = function() {{
           activePlaybackSources.delete(src);
           try {{ src.disconnect(); }} catch (e) {{}}
+          if (schedSid !== activeSessionId) return;
           if (activePlaybackSources.size === 0 && pcmCoalesceSamples === 0) {{
             nextPlayTime = 0;
             if (turnServerComplete) {{
@@ -3112,25 +3166,29 @@ def get_gemini_live_html() -> str:
             }}
           }}
         }};
-        src.start(nextPlayTime);
-        nextPlayTime += audioBuf.duration;
+        const startAt = (nextPlayTime > nowCtx) ? nextPlayTime : (nowCtx + adaptivePreBufferSec);
+        src.start(startAt);
+        nextPlayTime = startAt + audioBuf.duration;
 
         const chunkRms = Math.sqrt(sumSq / Math.max(1, merged.length));
         animateOrbLevel(Math.min(1, chunkRms * 4.2));
       }}
 
-      // Decode Base64 24kHz 16-bit LE Mono PCM -> coalesce >=1440 samples (60ms) & schedule with 110ms-260ms Adaptive Pre-Buffer
-      function enqueuePcm24k(base64Pcm) {{
+      // Decode Base64 24kHz 16-bit LE Mono PCM -> coalesce >=1440 samples (60ms) & schedule monotonically (120ms-240ms Pre-Buffer)
+      function enqueuePcm24k(base64Pcm, expectedSid) {{
+        if (typeof expectedSid === 'number' && expectedSid !== activeSessionId) return;
         const ctx = getSharedAudioCtx();
         if (!ctx || !playbackCompressor || isEnded) return;
 
         const nowMs = Date.now();
 
-        // Honest 3-Part Latency Split (no fake 22ms): t_last_speech -> t_gate_zero (GateHold) -> t_first_audio (Srv)
+        // Honest Latency: measure Wait ONLY after real confirmed user speech (>= 250ms) or PTT release!
         if (!turnTtfaRecorded) {{
-          tFirstAudioMs = nowMs;
-          const refSpeechMs = tLastSpeechMs > 0 ? tLastSpeechMs : (speechEndTs > 0 ? speechEndTs : 0);
+          const refSpeechMs = userSpeechConfirmed
+            ? (tLastSpeechMs > 0 ? tLastSpeechMs : (speechEndTs > 0 ? speechEndTs : 0))
+            : 0;
           if (refSpeechMs > 0) {{
+            tFirstAudioMs = nowMs;
             curTurnEndSpeechTs = refSpeechMs;
             const waitMs = Math.max(1, Math.round(nowMs - refSpeechMs));
             const gateHoldMs = (tGateZeroMs > 0 && tGateZeroMs >= refSpeechMs) ? Math.round(tGateZeroMs - refSpeechMs) : 0;
@@ -3152,6 +3210,7 @@ def get_gemini_live_html() -> str:
           tGateZeroMs = 0;
           turnPeakEnergy = 0;
           turnSpeechStartMs = 0;
+          userSpeechConfirmed = false;
           quietSinceMs = 0;
           userSpeaking = false;
           updateMicDiagUI(true);
@@ -3179,11 +3238,13 @@ def get_gemini_live_html() -> str:
           pcmCoalesceSamples -= droppedChunk.length;
         }}
 
+        const flushSid = activeSessionId;
         if (pcmCoalesceSamples >= PCM_COALESCE_MIN_SAMPLES) {{
-          flushPlaybackCoalesceBuffer(false);
+          flushPlaybackCoalesceBuffer(false, flushSid);
         }} else if (!pcmFlushTimer) {{
           pcmFlushTimer = setTimeout(function() {{
-            flushPlaybackCoalesceBuffer(false);
+            if (flushSid !== activeSessionId) return;
+            flushPlaybackCoalesceBuffer(false, flushSid);
           }}, PCM_FLUSH_MAX_MS);
         }}
 
@@ -3286,31 +3347,36 @@ def get_gemini_live_html() -> str:
       }}
 
       function buildUnifiedDiagString() {{
-        const modeTxt = (callEngineMode === 'ws') ? 'Live' : 'FastKH';
-        const inputTxt = (callEngineMode === 'hd')
-          ? (fastKhInputModeLabel || (webSpeechBroken ? 'MediaRec' : 'WebSpeech'))
-          : 'PCM16';
-        const sessAgeSec = wsSessionConnectedAtMs > 0
-          ? Math.max(0, Math.round((Date.now() - wsSessionConnectedAtMs) / 1000))
-          : (sessionStartEpochMs > 0 ? Math.max(0, Math.round((Date.now() - sessionStartEpochMs) / 1000)) : 0);
-        const turnsCount = (callEngineMode === 'ws') ? (wsCompletedTurns || 0) : (fastKhHistory ? Math.floor(fastKhHistory.length / 2) : 0);
+        const ttsTxt = isFastKhTtsPlaying
+          ? 'edge-playing'
+          : (hdIsThinking ? 'fetching' : 'off');
+        const sinkGainTxt = silentSinkGain && silentSinkGain.gain
+          ? Number(silentSinkGain.gain.value).toFixed(5)
+          : '0.00001';
+        const gateDiagTxt = (noiseGateLevel === 'off') ? 'OFF' : ('ON(' + noiseGateLevel + ')');
+        const thinkTxt = allowThinkingConfig ? 'OFF(0)' : 'OFF';
         const waitTxt = (callEngineMode === 'hd')
           ? (fastKhTotalMs > 0 ? (fastKhTotalMs + 'ms') : '---ms')
           : (lastWaitMs > 0 ? (lastWaitMs + 'ms') : '---ms');
-        const tts1Txt = (fastKhTts1Ms > 0) ? (fastKhTts1Ms + 'ms') : '---ms';
+        const srvTxt = (callEngineMode === 'hd')
+          ? (fastKhLlmMs > 0 ? (fastKhLlmMs + 'ms') : '---ms')
+          : (lastSrvMs > 0 ? (lastSrvMs + 'ms') : '---ms');
+        const turnTxt = (callEngineMode === 'hd')
+          ? (fastKhTts1Ms > 0 ? (fastKhTts1Ms + 'ms') : '---ms')
+          : (lastMeasuredTurnMs > 0 ? (lastMeasuredTurnMs + 'ms') : '---ms');
         return (
-          'v12.0' +
-          ' | Mode: ' + modeTxt +
-          ' | Input: ' + inputTxt +
-          ' | SentChunks: ' + micSentChunks +
-          ' | Floor: ' + Number(voiceNoiseFloor || 0).toFixed(3) +
+          'v12.1' +
+          ' | ActiveWS: ' + activeWsCount +
+          ' | ActiveSrc: ' + activePlaybackSources.size +
+          ' | TTS: ' + ttsTxt +
+          ' | SinkGain: ' + sinkGainTxt +
           ' | RawRMS: ' + Number(micLastRms || 0).toFixed(3) +
-          ' | Gate: ' + (gateState || 'ZERO') +
-          ' | SessAge: ' + sessAgeSec + 's' +
-          ' | Turns: ' + turnsCount +
-          ' | Underruns: ' + underrunCount +
+          ' | Gate: ' + gateDiagTxt +
+          ' | Think0: ' + thinkTxt +
+          ' | Last1007: ' + (last1007Reason || 'none') +
           ' | Wait: ' + waitTxt +
-          ' | TTS1: ' + tts1Txt
+          ' | Srv: ' + srvTxt +
+          ' | Turn: ' + turnTxt
         );
       }}
 
@@ -3562,10 +3628,10 @@ def get_gemini_live_html() -> str:
         const activePreRollMs = NOISE_GATE_PRE_ROLL_MS;
         const activeFadeSamples = GATE_STRONG_FADEOUT_SAMPLES;
 
-        if (curRms > 0.001 || isMuted) {{
+        if (curRms >= 0.0005 || isMuted || !setupCompleteEpochMs) {{
           lastNonZeroMicTs = performance.now();
           if (micSilentHintEl) micSilentHintEl.classList.remove('visible');
-        }} else if (!isMuted && (performance.now() - lastNonZeroMicTs) >= 6000) {{
+        }} else if (!isMuted && setupCompleteEpochMs > 0 && (performance.now() - lastNonZeroMicTs) >= 2000) {{
           if (micSilentHintEl) micSilentHintEl.classList.add('visible');
         }}
 
@@ -3601,6 +3667,7 @@ def get_gemini_live_html() -> str:
           gateState = shouldSendRealAudio ? 'OPEN' : 'ZERO';
           if (shouldSendRealAudio && !isAiSpeaking) {{
             if (turnSpeechStartMs === 0) turnSpeechStartMs = nowMs;
+            userSpeechConfirmed = true;
             tLastSpeechMs = nowMs;
             tGateZeroMs = 0;
             turnTtfaRecorded = false;
@@ -3614,12 +3681,16 @@ def get_gemini_live_html() -> str:
           if (vadEnergy > openThreshold && !isAiSpeaking) {{
             if (!userSpeaking) {{
               turnSpeechStartMs = nowMs;
+              userSpeechConfirmed = false;
               turnPeakEnergy = vadEnergy;
               tGateZeroMs = 0;
               tFirstAudioMs = 0;
               turnTtfaRecorded = false;
             }}
             userSpeaking = true;
+            if (turnSpeechStartMs > 0 && (nowMs - turnSpeechStartMs) >= MIN_USER_SPEECH_FOR_WAIT_MS) {{
+              userSpeechConfirmed = true;
+            }}
             turnPeakEnergy = Math.max(turnPeakEnergy, vadEnergy);
             tLastSpeechMs = nowMs;
             lastSpeechMs = nowMs;
@@ -3630,15 +3701,23 @@ def get_gemini_live_html() -> str:
           }} else if (userSpeaking && !isAiSpeaking) {{
             turnPeakEnergy = Math.max(turnPeakEnergy, vadEnergy);
             const spokeMsOff = (turnSpeechStartMs > 0) ? (nowMs - turnSpeechStartMs) : 0;
+            if (spokeMsOff >= MIN_USER_SPEECH_FOR_WAIT_MS) userSpeechConfirmed = true;
             const releaseThrOff = (spokeMsOff > PEAK_RELEASE_MIN_SPEECH_MS)
               ? Math.max(holdThreshold, voiceNoiseFloor * 1.6, turnPeakEnergy * 0.22)
               : holdThreshold;
             if (vadEnergy < releaseThrOff) {{
               if (quietSinceMs === 0) quietSinceMs = nowMs;
               if ((nowMs - quietSinceMs) >= PEAK_RELEASE_QUIET_MS) {{
-                tGateZeroMs = nowMs;
-                speechEndTs = tLastSpeechMs || nowMs;
-                awaitingFirstAudioChunk = true;
+                if (userSpeechConfirmed) {{
+                  tGateZeroMs = nowMs;
+                  speechEndTs = tLastSpeechMs || nowMs;
+                  awaitingFirstAudioChunk = true;
+                }} else {{
+                  tLastSpeechMs = 0;
+                  tGateZeroMs = 0;
+                  speechEndTs = 0;
+                  awaitingFirstAudioChunk = false;
+                }}
                 userSpeaking = false;
                 turnPeakEnergy = 0;
                 turnSpeechStartMs = 0;
@@ -3660,6 +3739,7 @@ def get_gemini_live_html() -> str:
             gateState = 'OPEN';
             flushRingNow = true;
             turnSpeechStartMs = nowMs;
+            userSpeechConfirmed = false;
             turnPeakEnergy = vadEnergy;
             quietSinceMs = 0;
             tLastSpeechMs = nowMs;
@@ -3688,6 +3768,7 @@ def get_gemini_live_html() -> str:
           turnPeakEnergy = Math.max(turnPeakEnergy, vadEnergy);
           if (turnSpeechStartMs === 0) turnSpeechStartMs = nowMs;
           const spokeMs = nowMs - turnSpeechStartMs;
+          if (spokeMs >= MIN_USER_SPEECH_FOR_WAIT_MS) userSpeechConfirmed = true;
           const peakDropThreshold = (spokeMs > PEAK_RELEASE_MIN_SPEECH_MS)
             ? Math.max(holdThreshold, voiceNoiseFloor * 1.6, turnPeakEnergy * 0.22)
             : holdThreshold;
@@ -3711,9 +3792,16 @@ def get_gemini_live_html() -> str:
               sendChunkF32 = applyFadeOutSamples(pcmF32, activeFadeSamples);
               shouldSendRealAudio = true;
               gateState = 'ZERO';
-              tGateZeroMs = nowMs;
-              speechEndTs = tLastSpeechMs || nowMs;
-              awaitingFirstAudioChunk = true;
+              if (userSpeechConfirmed) {{
+                tGateZeroMs = nowMs;
+                speechEndTs = tLastSpeechMs || nowMs;
+                awaitingFirstAudioChunk = true;
+              }} else {{
+                tLastSpeechMs = 0;
+                tGateZeroMs = 0;
+                speechEndTs = 0;
+                awaitingFirstAudioChunk = false;
+              }}
               userSpeaking = false;
               turnPeakEnergy = 0;
               turnSpeechStartMs = 0;
@@ -4083,7 +4171,7 @@ def get_gemini_live_html() -> str:
             if (part.inlineData && part.inlineData.data) {{
               const mt = (part.inlineData.mimeType || '').toLowerCase();
               if (!mt || mt.startsWith('audio/pcm') || mt.startsWith('audio/')) {{
-                enqueuePcm24k(part.inlineData.data);
+                enqueuePcm24k(part.inlineData.data, activeSessionId);
               }}
             }} else if (part.text && !outTr && !usedOutputTranscriptionThisTurn) {{
               const pTxt = String(part.text).trim();
@@ -4140,7 +4228,7 @@ def get_gemini_live_html() -> str:
           if (sharedAudioCtx && sharedAudioCtx.state === 'suspended') {{
             sharedAudioCtx.resume().catch(function() {{}});
           }}
-          flushPlaybackCoalesceBuffer(true);
+          flushPlaybackCoalesceBuffer(true, activeSessionId);
           updateMicDiagUI(true);
           if (activePlaybackSources.size === 0 && pcmCoalesceSamples === 0) {{
             maybeRotateWsSessionIfIdle();
@@ -4161,6 +4249,7 @@ def get_gemini_live_html() -> str:
         closeSocketOnly: function(code, reason) {{
           LiveWsController.clearConnectTimeout();
           isSetupComplete = false;
+          setupCompleteEpochMs = 0;
           if (ws) {{
             try {{
               ws.onopen = null;
@@ -4171,16 +4260,17 @@ def get_gemini_live_html() -> str:
             }} catch (e) {{}}
             ws = null;
           }}
+          activeWsCount = 0;
         }},
         stop: function() {{
+          activeSessionId++;
           wsGeneration++;
           wsPttActive = false;
-          gateState = 'ZERO';
+          gateState = (noiseGateLevel === 'off') ? 'DIRECT' : 'ZERO';
           preRollRing = [];
           preRollTotalMs = 0;
-          LiveWsController.closeSocketOnly(1000, 'LiveWsStop');
+          cleanupAllAudioAndSockets('LiveWsStop');
           stopSessionDurationTimer(false);
-          stopAiPlayback(false);
           turnOffCamera();
           disconnectMicNodesOnly();
           if (micStream) {{
@@ -4242,7 +4332,8 @@ def get_gemini_live_html() -> str:
         }},
         connectAttempt: async function(attemptIdx, failedKeyHash, failReason, retried1007) {{
           if (isEnded || !isCallActive || callEngineMode !== 'ws') return;
-          LiveWsController.closeSocketOnly(1000, 'NewConnectAttempt');
+          const mySid = ++activeSessionId;
+          cleanupAllAudioAndSockets('NewConnectAttempt');
           wsGeneration++;
           const myGen = wsGeneration;
 
@@ -4270,11 +4361,11 @@ def get_gemini_live_html() -> str:
             micOk = results[0] && results[1];
             tokenInfo = results[2];
           }} catch (err) {{
-            if (myGen !== wsGeneration || isEnded || callEngineMode !== 'ws') return;
+            if (mySid !== activeSessionId || myGen !== wsGeneration || isEnded || callEngineMode !== 'ws') return;
             LiveWsController.failAndStop((err && err.exhausted) ? 'WS 429 (Quota Exhausted)' : ((err && err.message) ? err.message : 'Token Error'));
             return;
           }}
-          if (myGen !== wsGeneration || isEnded || callEngineMode !== 'ws' || !micOk || !tokenInfo || !tokenInfo.wsUrl) return;
+          if (mySid !== activeSessionId || myGen !== wsGeneration || isEnded || callEngineMode !== 'ws' || !micOk || !tokenInfo || !tokenInfo.wsUrl) return;
 
           const chosenModel = (tokenInfo.model || PRIMARY_LIVE_MODEL).replace(/^models\\//, '');
           const fullModel = 'models/' + chosenModel;
@@ -4287,7 +4378,9 @@ def get_gemini_live_html() -> str:
           let socket = null;
           try {{
             socket = new WebSocket(tokenInfo.wsUrl);
+            activeWsCount = 1;
           }} catch (err) {{
+            activeWsCount = 0;
             LiveWsController.failAndStop('WS Init Error');
             return;
           }}
@@ -4295,7 +4388,7 @@ def get_gemini_live_html() -> str:
 
           // Hard 4-second connect timeout -> rotate to next API key (max 3 keys)
           connectTimeoutTimer = setTimeout(function() {{
-            if (ws !== socket || wsGeneration !== myGen || isSetupComplete || isEnded || callEngineMode !== 'ws') return;
+            if (mySid !== activeSessionId || ws !== socket || wsGeneration !== myGen || isSetupComplete || isEnded || callEngineMode !== 'ws') return;
             LiveWsController.closeSocketOnly(4000, 'Timeout4s');
             if ((attemptIdx + 1) < MAX_CONNECT_KEYS) {{
               LiveWsController.connectAttempt(attemptIdx + 1, curKeyHash, 'handshake_timeout_4s', false);
@@ -4305,7 +4398,7 @@ def get_gemini_live_html() -> str:
           }}, CONNECT_TIMEOUT_MS);
 
           socket.onopen = function() {{
-            if (ws !== socket || wsGeneration !== myGen || isEnded || callEngineMode !== 'ws') return;
+            if (mySid !== activeSessionId || ws !== socket || wsGeneration !== myGen || isEnded || callEngineMode !== 'ws') return;
             hideAlert();
             try {{
               socket.send(LiveWsController.buildSetupPayload(fullModel, selectedVoice, instructionText));
@@ -4320,7 +4413,7 @@ def get_gemini_live_html() -> str:
           }};
 
           socket.onmessage = async function(event) {{
-            if (ws !== socket || wsGeneration !== myGen || isEnded || callEngineMode !== 'ws') return;
+            if (mySid !== activeSessionId || ws !== socket || wsGeneration !== myGen || isEnded || callEngineMode !== 'ws') return;
             try {{
               let rawText = event.data;
               if (rawText instanceof Blob) {{
@@ -4328,11 +4421,14 @@ def get_gemini_live_html() -> str:
               }} else if (rawText instanceof ArrayBuffer) {{
                 rawText = new TextDecoder('utf-8').decode(rawText);
               }}
+              if (mySid !== activeSessionId || ws !== socket || wsGeneration !== myGen) return;
               const msg = JSON.parse(rawText);
 
               if (msg.setupComplete) {{
                 LiveWsController.clearConnectTimeout();
                 isSetupComplete = true;
+                setupCompleteEpochMs = Date.now();
+                lastNonZeroMicTs = performance.now();
                 wsSessionConnectedAtMs = Date.now();
                 const rotatedCleanly = !!wsIsRotating;
                 wsIsRotating = false;
@@ -4349,6 +4445,7 @@ def get_gemini_live_html() -> str:
                 tFirstAudioMs = 0;
                 turnPeakEnergy = 0;
                 turnSpeechStartMs = 0;
+                userSpeechConfirmed = false;
                 quietSinceMs = 0;
                 gateState = (noiseGateLevel === 'off') ? 'DIRECT' : 'ZERO';
                 userSpeaking = false;
@@ -4377,7 +4474,7 @@ def get_gemini_live_html() -> str:
                   }} else if (wsTalkMode === 'ptt') {{
                     setStatus('🎙️ ចុចនិយាយ (Fast-Turn)', 'ចុច ឬសង្កត់ «🎙️ ចុចនិយាយ» ដើម្បីនិយាយ រួចលែងដើម្បីឱ្យ AI តបភ្លាមៗ', 'state-listening');
                   }} else {{
-                    setStatus('កំពុងស្ដាប់...', '🟢 v12.0 Dual-Clean — និយាយជាខ្មែរបានភ្លាមៗ', 'state-listening');
+                    setStatus('កំពុងស្ដាប់...', '🟢 v12.1 SingleVoice (Direct Clean) — និយាយជាខ្មែរបានភ្លាមៗ', 'state-listening');
                   }}
                 }}
                 updateMicDiagUI(true);
@@ -4394,11 +4491,13 @@ def get_gemini_live_html() -> str:
           socket.onerror = function() {{}};
 
           socket.onclose = function(ev) {{
-            if (ws !== socket || wsGeneration !== myGen || isEnded || callEngineMode !== 'ws') return;
+            if (mySid !== activeSessionId || ws !== socket || wsGeneration !== myGen || isEnded || callEngineMode !== 'ws') return;
             LiveWsController.clearConnectTimeout();
             const wasReady = isSetupComplete;
             isSetupComplete = false;
+            setupCompleteEpochMs = 0;
             ws = null;
+            activeWsCount = 0;
             stopAiPlayback(false);
             if (isCameraOn) updateCameraBadgeUI(false);
 
@@ -4491,7 +4590,8 @@ def get_gemini_live_html() -> str:
         isEnded = false;
         callEngineMode = 'ws';
         syncBottomControlsVisibility();
-        stopAiPlayback(false);
+        activeSessionId++;
+        cleanupAllAudioAndSockets('ManualReconnect');
         const prevKeyHash = (tokenInfo && tokenInfo.keyHash) ? tokenInfo.keyHash : '';
         LiveWsController.connectAttempt(0, prevKeyHash, 'manual_reconnect', false);
       }}
@@ -5160,10 +5260,14 @@ def get_gemini_live_html() -> str:
         return chunks.filter(Boolean);
       }}
 
-      async function fetchHdTtsAudio(chunkText, voiceName) {{
+      async function fetchHdTtsAudio(chunkText, voiceName, sessionAbortSignal) {{
         let timerId = null;
         try {{
           const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+          if (ctrl && sessionAbortSignal) {{
+            if (sessionAbortSignal.aborted) return null;
+            sessionAbortSignal.addEventListener('abort', function() {{ try {{ ctrl.abort(); }} catch (e) {{}} }}, {{ once: true }});
+          }}
           if (ctrl) {{
             timerId = setTimeout(function() {{ try {{ ctrl.abort(); }} catch (e) {{}} }}, 5000);
           }}
@@ -5225,8 +5329,14 @@ def get_gemini_live_html() -> str:
 
       async function submitHdAudioBlob(blob, mimeType, optionalText, optionalSttMs, optionalInputLabel) {{
         if (!isCallActive || isEnded || callEngineMode !== 'hd') return;
+        const mySid = activeSessionId;
         const mySeq = ++hdTurnSeq;
         const myPlaySeq = ++hdPlaybackSeq;
+        if (hdActiveAbortCtrl) {{
+          try {{ hdActiveAbortCtrl.abort(); }} catch (e) {{}}
+        }}
+        hdActiveAbortCtrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+        const turnSignal = hdActiveAbortCtrl ? hdActiveAbortCtrl.signal : undefined;
         // Strict Anti-Echo: stop any open SpeechRecognition or MediaRecorder before AI thinks/speaks
         stopFastKhSpeechRecognition(false);
         stopHdRecording(false);
@@ -5258,7 +5368,7 @@ def get_gemini_live_html() -> str:
         try {{
           const audioB64 = blob ? await blobToBase64(blob) : '';
           const imageB64 = isCameraOn ? await captureCameraJpegBase64(512, 0.72) : '';
-          if (mySeq !== hdTurnSeq || !isCallActive || isEnded || callEngineMode !== 'hd') return;
+          if (mySid !== activeSessionId || mySeq !== hdTurnSeq || !isCallActive || isEnded || callEngineMode !== 'hd') return;
 
           const cleanMime = String(mimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm';
           const selectedVoice = (voiceSelect && voiceSelect.value) ? voiceSelect.value : 'Aoede';
@@ -5285,9 +5395,10 @@ def get_gemini_live_html() -> str:
           const resp = await fetch('/api/live-khmer-turn', {{
             method: 'POST',
             headers: {{ 'Content-Type': 'application/json' }},
-            body: JSON.stringify(reqBody)
+            body: JSON.stringify(reqBody),
+            signal: turnSignal
           }});
-          if (mySeq !== hdTurnSeq || !isCallActive || isEnded || callEngineMode !== 'hd') return;
+          if (mySid !== activeSessionId || mySeq !== hdTurnSeq || !isCallActive || isEnded || callEngineMode !== 'hd') return;
 
           // Pipelined Sentence-1 TTS Queue (starts Sentence-1 TTS while Sentence 2-3 still stream!)
           const ttsJobs = [];
@@ -5300,19 +5411,20 @@ def get_gemini_live_html() -> str:
           let tts1AudioStarted = false;
 
           const onFinishAudio = function() {{
-            if (myPlaySeq !== hdPlaybackSeq) return;
+            isFastKhTtsPlaying = false;
+            if (mySid !== activeSessionId || myPlaySeq !== hdPlaybackSeq) return;
             animateOrbLevel(0.04);
             // Anti-Echo Auto-Listen: only start next listening turn 300ms AFTER all TTS completes
             if (isCallActive && !isEnded && callEngineMode === 'hd' && !hdIsRecording && !hdIsThinking) {{
               if (chkAutoListen && chkAutoListen.checked) {{
                 setStatus('កំពុងបើកមីក្រូបន្ត...', '🔄 និយាយសំណួរបន្ទាប់បានភ្លាមៗ...', 'state-listening');
                 setTimeout(function() {{
-                  if (myPlaySeq === hdPlaybackSeq && isCallActive && !isEnded && callEngineMode === 'hd' && !hdIsRecording && !hdIsThinking) {{
+                  if (mySid === activeSessionId && myPlaySeq === hdPlaybackSeq && isCallActive && !isEnded && callEngineMode === 'hd' && !hdIsRecording && !hdIsThinking) {{
                     startHdRecording();
                   }}
                 }}, 300);
               }} else {{
-                setStatus('🎯 ស្ដាប់ខ្មែរច្បាស់ (v12.0 Dual-Clean)', 'ចុចប៊ូតុង «🎙️ ចុចនិយាយ» ដើម្បីសួរសំណួរបន្ទាប់', 'state-listening');
+                setStatus('🎯 ស្ដាប់ខ្មែរច្បាស់ (v12.1 SingleVoice)', 'ចុចប៊ូតុង «🎙️ ចុចនិយាយ» ដើម្បីសួរសំណួរបន្ទាប់', 'state-listening');
               }}
             }}
           }};
@@ -5321,7 +5433,7 @@ def get_gemini_live_html() -> str:
             if (ttsPlaying) return;
             ttsPlaying = true;
             try {{
-              while (myPlaySeq === hdPlaybackSeq && mySeq === hdTurnSeq && isCallActive && !isEnded && callEngineMode === 'hd') {{
+              while (mySid === activeSessionId && myPlaySeq === hdPlaybackSeq && mySeq === hdTurnSeq && isCallActive && !isEnded && callEngineMode === 'hd') {{
                 if (ttsIndex >= ttsJobs.length) {{
                   if (ttsStreamDone) {{
                     onFinishAudio();
@@ -5332,7 +5444,7 @@ def get_gemini_live_html() -> str:
                 }}
                 const curJob = ttsJobs[ttsIndex++];
                 const ttsData = await curJob.promise;
-                if (myPlaySeq !== hdPlaybackSeq || mySeq !== hdTurnSeq || !isCallActive || isEnded || callEngineMode !== 'hd') return;
+                if (mySid !== activeSessionId || myPlaySeq !== hdPlaybackSeq || mySeq !== hdTurnSeq || !isCallActive || isEnded || callEngineMode !== 'hd') return;
                 if (!tts1AudioStarted) {{
                   tts1AudioStarted = true;
                   fastKhTts1Ms = Math.round(performance.now() - (curJob.startedPerf || turnStartPerf));
@@ -5347,6 +5459,8 @@ def get_gemini_live_html() -> str:
                 if (ttsData && ttsData.audio_base64) {{
                   try {{
                     unlockHdAudioOnGesture();
+                    isFastKhTtsPlaying = true;
+                    updateFastKhDiagUI();
                     setStatus('កំពុងឆ្លើយតប...', '🔊 ចុច «🔇 ផ្អាកសំឡេង» បើចង់ឈប់ស្ដាប់មុនចប់', 'state-speaking');
                     const watchdogMs = Math.max(4500, Math.min(18000, ((curJob.text || '').length * 160) + 2500));
                     await new Promise(function(resolvePlay) {{
@@ -5355,9 +5469,12 @@ def get_gemini_live_html() -> str:
                       const finishPlay = function() {{
                         if (settled) return;
                         settled = true;
+                        isFastKhTtsPlaying = false;
                         if (wdTimer) {{ clearTimeout(wdTimer); wdTimer = null; }}
-                        hdAudioPlayer.onended = null;
-                        hdAudioPlayer.onerror = null;
+                        if (hdAudioPlayer) {{
+                          hdAudioPlayer.onended = null;
+                          hdAudioPlayer.onerror = null;
+                        }}
                         resolvePlay();
                       }};
                       wdTimer = setTimeout(finishPlay, watchdogMs);
@@ -5368,15 +5485,19 @@ def get_gemini_live_html() -> str:
                       if (p && typeof p.catch === 'function') p.catch(finishPlay);
                     }});
                     continue;
-                  }} catch (playErr) {{}}
+                  }} catch (playErr) {{ isFastKhTtsPlaying = false; }}
                 }}
+                if (mySid !== activeSessionId || myPlaySeq !== hdPlaybackSeq || callEngineMode !== 'hd') return;
+                isFastKhTtsPlaying = true;
                 speakFallbackKhmer(curJob.text);
                 await new Promise(function(r) {{
                   setTimeout(r, Math.min(4500, Math.max(900, curJob.text.length * 65)));
                 }});
+                isFastKhTtsPlaying = false;
               }}
             }} finally {{
               ttsPlaying = false;
+              isFastKhTtsPlaying = false;
             }}
           }}
 
@@ -5388,7 +5509,7 @@ def get_gemini_live_html() -> str:
               firstTtsReqStarted = true;
               firstTtsPerf = startedPerf;
             }}
-            const promise = fetchHdTtsAudio(cleanChunk, selectedVoice);
+            const promise = fetchHdTtsAudio(cleanChunk, selectedVoice, turnSignal);
             ttsJobs.push({{ text: cleanChunk, promise: promise, startedPerf: startedPerf }});
             pumpTtsQueue();
           }}
@@ -5435,7 +5556,7 @@ def get_gemini_live_html() -> str:
                   try {{ evt = JSON.parse(payloadTxt); }} catch (e) {{ continue; }}
                   if (evt.model_used) {{
                     fastKhDiagModel = evt.model_used;
-                    if (modelBadgeEl) modelBadgeEl.textContent = '🎯 v12.0 Dual-Clean • ' + evt.model_used;
+                    if (modelBadgeEl) modelBadgeEl.textContent = '🎯 v12.1 SingleVoice • ' + evt.model_used;
                   }}
                   if (evt.type === 'heard' && evt.heard_khmer) {{
                     finalHeard = stripThaiLaoHindiJs(cleanSubtitleTextJs(evt.heard_khmer));
@@ -5470,7 +5591,7 @@ def get_gemini_live_html() -> str:
             if (mySeq !== hdTurnSeq || !isCallActive || isEnded || callEngineMode !== 'hd') return;
             if (data && data.model_used) {{
               fastKhDiagModel = data.model_used;
-              if (modelBadgeEl) modelBadgeEl.textContent = '🎯 v12.0 Dual-Clean • ' + data.model_used;
+              if (modelBadgeEl) modelBadgeEl.textContent = '🎯 v12.1 SingleVoice • ' + data.model_used;
             }}
             finalHeard = stripThaiLaoHindiJs(cleanSubtitleTextJs(String((data && data.heard_khmer) || optionalText || '').trim()));
             finalReply = stripThaiLaoHindiJs(cleanSubtitleTextJs(String((data && data.reply_khmer) || '').trim()));
@@ -5604,7 +5725,7 @@ def get_gemini_live_html() -> str:
             if (!isCallActive || isEnded || callEngineMode !== 'hd' || blobs.length === 0) return;
             const fullBlob = new Blob(blobs, {{ type: actualMime }});
             if (fullBlob.size < 400) {{
-              setStatus('🎯 ស្ដាប់ខ្មែរច្បាស់ (v12.0 Dual-Clean)', 'សំឡេងខ្លីពេក — សូមចុច «🎙️ ចុចនិយាយ» និយាយឱ្យច្បាស់បន្តិច');
+              setStatus('🎯 ស្ដាប់ខ្មែរច្បាស់ (v12.1 SingleVoice)', 'សំឡេងខ្លីពេក — សូមចុច «🎙️ ចុចនិយាយ» និយាយឱ្យច្បាស់បន្តិច');
               return;
             }}
             submitHdAudioBlob(fullBlob, actualMime, '', 0, 'MediaRec');
@@ -5799,7 +5920,7 @@ def get_gemini_live_html() -> str:
           fastKhSpeechRec = null;
           if (errCode === 'aborted' || rec._manualCancel) return;
           if (errCode === 'no-speech') {{
-            setStatus('🎯 ស្ដាប់ខ្មែរច្បាស់ (v12.0 Dual-Clean)', 'មិនទាន់ឮសំឡេង — ចុច «🎙️ ចុចនិយាយ» ម្ដងទៀត', 'state-listening');
+            setStatus('🎯 ស្ដាប់ខ្មែរច្បាស់ (v12.1 SingleVoice)', 'មិនទាន់ឮសំឡេង — ចុច «🎙️ ចុចនិយាយ» ម្ដងទៀត', 'state-listening');
             return;
           }}
           // Automatic fallback to Path 2 (MediaRecorder) when WebSpeech unavailable/blocked on Desktop/WebView
@@ -5886,9 +6007,9 @@ def get_gemini_live_html() -> str:
             syncAutoListenUI();
           }}
           if (btnSwitchHdHint) btnSwitchHdHint.style.display = 'none';
-          if (modelBadgeEl) modelBadgeEl.textContent = '🎯 v12.0 Dual-Clean • ' + fastKhDiagModel;
+          if (modelBadgeEl) modelBadgeEl.textContent = '🎯 v12.1 SingleVoice • ' + fastKhDiagModel;
           if (latencyBadgeEl) latencyBadgeEl.textContent = '⚡ Wait: --- ms';
-          setStatus('🎯 ស្ដាប់ខ្មែរច្បាស់ (v12.0 Dual-Clean)', 'ចុច «🎙️ ចុចនិយាយ» ដើម្បីនិយាយខ្មែរ (Live Preview + Fast TTS)', 'state-listening');
+          setStatus('🎯 ស្ដាប់ខ្មែរច្បាស់ (v12.1 SingleVoice)', 'ចុច «🎙️ ចុចនិយាយ» ដើម្បីនិយាយខ្មែរ (Live Preview + Fast TTS)', 'state-listening');
           updateFastKhDiagUI();
           syncBottomControlsVisibility();
         }},
@@ -5964,6 +6085,7 @@ def get_gemini_live_html() -> str:
         gateState = 'ZERO';
         preRollRing = [];
         preRollTotalMs = 0;
+        userSpeechConfirmed = true;
         tLastSpeechMs = nowMs;
         tGateZeroMs = nowMs;
         tFirstAudioMs = 0;
@@ -5995,6 +6117,8 @@ def get_gemini_live_html() -> str:
       function switchEngineMode(nextMode, forceInit) {{
         const targetMode = (nextMode === 'ws') ? 'ws' : 'hd';
         if (!forceInit && targetMode === callEngineMode && isCallActive && !isEnded) return;
+        activeSessionId++;
+        cleanupAllAudioAndSockets('ModeSwitch');
         callEngineMode = targetMode;
         if (!forceInit) {{
           try {{ localStorage.setItem(LIVE_TAB_STORAGE_KEY, (targetMode === 'ws') ? 'ws_live' : 'fast_kh'); }} catch (e) {{}}
@@ -6013,7 +6137,7 @@ def get_gemini_live_html() -> str:
           if (hdQuickTextBar) hdQuickTextBar.style.display = 'none';
           if (btnHdAutoListenPill) btnHdAutoListenPill.style.display = 'none';
           if (btnSwitchHdHint) btnSwitchHdHint.style.display = 'none';
-          if (modelBadgeEl) modelBadgeEl.textContent = '🤖 v12.0 Dual-Clean • ' + PRIMARY_LIVE_MODEL;
+          if (modelBadgeEl) modelBadgeEl.textContent = '🤖 v12.1 SingleVoice • ' + PRIMARY_LIVE_MODEL;
           if (latencyBadgeEl) latencyBadgeEl.textContent = '⚡ Wait: --- ms';
           updateMicDiagUI(true);
           syncBottomControlsVisibility();
@@ -6029,6 +6153,8 @@ def get_gemini_live_html() -> str:
 
         isCallActive = false;
         isEnded = true;
+        activeSessionId++;
+        cleanupAllAudioAndSockets('ForceHangup');
         releaseWakeLock();
         LiveWsController.stop();
         KhmerHdController.stop();
@@ -6117,12 +6243,12 @@ def get_gemini_live_html() -> str:
       }}
       if (noiseGateSelect) {{
         noiseGateSelect.addEventListener('change', function() {{
-          const v = String(noiseGateSelect.value || 'gentle').trim();
-          noiseGateLevel = (v === 'off' || v === 'strong') ? v : 'gentle';
+          const v = String(noiseGateSelect.value || 'off').trim();
+          noiseGateLevel = (v === 'gentle' || v === 'strong') ? v : 'off';
           gateState = (noiseGateLevel === 'off') ? 'DIRECT' : 'ZERO';
           preRollRing = [];
           preRollTotalMs = 0;
-          try {{ localStorage.setItem('gemini_live_noise_gate_v101', noiseGateLevel); }} catch (e) {{}}
+          try {{ localStorage.setItem(NOISE_GATE_STORAGE_KEY, noiseGateLevel); }} catch (e) {{}}
           updateMicDiagUI(true);
         }});
       }}
@@ -6298,14 +6424,14 @@ def get_gemini_live_html() -> str:
         }});
       }}
 
-      // Boot cleanly using live_tab_v12 (strict default 'fast_kh' -> 🎯 ស្ដាប់ខ្មែរច្បាស់; 1-click Tab 2 for ⚡ Live ផ្ទាល់)
+      // Boot cleanly using live_tab_v121 (strict default 'fast_kh' -> 🎯 ស្ដាប់ខ្មែរច្បាស់; 1-click Tab 2 for ⚡ Live ផ្ទាល់)
       let bootEngineMode = 'hd';
       try {{
         localStorage.removeItem('gemini_live_engine_mode');
         localStorage.removeItem('gemini_live_mode');
-        localStorage.setItem('gemini_live_ui_version', 'v12.0');
-        const savedTabV12 = localStorage.getItem(LIVE_TAB_STORAGE_KEY);
-        if (savedTabV12 === 'ws_live') {{
+        localStorage.setItem('gemini_live_ui_version', 'v12.1');
+        const savedTab = localStorage.getItem(LIVE_TAB_STORAGE_KEY);
+        if (savedTab === 'ws_live') {{
           bootEngineMode = 'ws';
         }} else {{
           localStorage.setItem(LIVE_TAB_STORAGE_KEY, 'fast_kh');
