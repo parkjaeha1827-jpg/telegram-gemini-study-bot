@@ -548,6 +548,21 @@ def _run_single_task_locked(
     intent_type = str(task.get("intent_type") or "desktop_task")
     quick_action = str(task.get("quick_action") or "").strip()
     quick_params = task.get("quick_params") if isinstance(task.get("quick_params"), dict) else {}
+    if quick_action or intent_type in ("quick_action", "clarify", "chat", "live_chat"):
+        try:
+            _norm_task = _da.normalize_voice_app_intent(
+                transcript=str(task.get("heard_text") or goal),
+                goal=goal,
+                intent=intent_type,
+                quick_action=quick_action,
+                quick_params=quick_params,
+            )
+            intent_type = str(_norm_task.get("intent") or intent_type)
+            goal = str(_norm_task.get("goal") or goal)
+            quick_action = str(_norm_task.get("quick_action") or quick_action)
+            quick_params = _norm_task.get("quick_params") if isinstance(_norm_task.get("quick_params"), dict) else quick_params
+        except Exception:
+            pass
     target_chat = int(task.get("chat_id") or owner_chat_id)
     is_local_voice = str(task.get("source") or "") == "local_voice"
 
@@ -1273,6 +1288,11 @@ class LocalVoiceOrchestrator:
                     self.widget.set_status("ready", "ស្ដាប់មិនច្បាស់ — សូមសាកម្ដងទៀត", auto_hide=True)
                 return "ignored", "noise"
 
+            agent_log(
+                f"[VoiceRoute] transcript={heard_text!r} intent={intent_type} "
+                f"quick_action={quick_action!r} extracted_app={parsed.get('extracted_app', '')!r} "
+                f"resolved={parsed.get('resolved_app', '')!r}"
+            )
             if intent_type == "clarify":
                 clar_msg = f"ស្ដាប់មិនទាន់ច្បាស់ («{heard_text[:60]}») — សូមនិយាយម្ដងទៀតឱ្យច្បាស់"
                 self.widget.set_status("ready", clar_msg, auto_hide=True)
@@ -1292,7 +1312,7 @@ class LocalVoiceOrchestrator:
                     self.toggle_listen()
                     return "wake", heard_text
                 goal = stripped_cmd
-                if intent_type == "quick_action" and quick_action == "focus_or_launch_app" and not quick_params.get("app_key"):
+                if intent_type == "quick_action" and quick_action == "focus_or_launch_app" and not _ac.extract_app_param(quick_params):
                     intent_type = "desktop_task"
 
             if intent_type == "stop":

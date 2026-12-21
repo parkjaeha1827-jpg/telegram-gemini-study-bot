@@ -146,6 +146,88 @@ _CLEAN_VER_RE = re.compile(r"\b(?:v?\d+(?:\.\d+)+|x64|x86|64-bit|32-bit)\b", re.
 _SPACE_PUNCT_RE = re.compile(r"[\s\-_.:,;!?/\\()\[\]{}\"']+")
 
 
+_APP_PARAM_KEYS: Tuple[str, ...] = (
+    "app_key",
+    "app_name",
+    "app",
+    "name",
+    "target",
+    "program",
+    "application",
+    "query",
+)
+
+_OPEN_CMD_PREFIX_RE = re.compile(
+    r"^(?:(?:សូម|ជួយ|អាច|មេត្តា)\s*)*(?:ចូលទៅកាន់|ចូលកម្មវិធី|បើកកម្មវិធី|ចូលទៅ|បើក|ចូល|(?:please\s+|can\s+you\s+|could\s+you\s+)*(?:open|launch|start|run)(?:\s+the)?(?:\s+(?:app|application|program))?(?=\s|$))",
+    re.IGNORECASE,
+)
+_CLOSE_CMD_PREFIX_RE = re.compile(
+    r"^(?:(?:សូម|ជួយ|អាច|មេត្តា)\s*)*(?:បិទកម្មវិធី|បិទ|(?:please\s+|can\s+you\s+)*(?:close|quit|exit)(?:\s+the)?(?:\s+(?:app|application|program))?(?=\s|$))",
+    re.IGNORECASE,
+)
+_KH_LEADING_FILLER_RE = re.compile(
+    r"^(?:កម្មវិធី|ប្រូក្រាម|app|application|program|ឱ្យខ្ញុំ|ឲ្យខ្ញុំ|ទៅ|មើល|នូវ|the|a|an)\b\s*|^(?:កម្មវិធី|ប្រូក្រាម)\s*",
+    re.IGNORECASE,
+)
+_TRAILING_FILLER_RE = re.compile(
+    r"(?:\s*(?:ផង|មើល|ទៅ|ឱ្យខ្ញុំ|ឲ្យខ្ញុំ|ឱ្យផង|ឲ្យផង|លើកុំព្យូទ័រ|លើម៉ាស៊ីន|ម៉ោ|មក|ណា|ហ្នឹង|ដែរ|បន្តិច|ភ្លាម|កម្មវិធី)|\s+\b(?:please|now|for me|thanks|thank you|app|application|program)\b)+[\s.!?,។៕៖\"']*$",
+    re.IGNORECASE,
+)
+_MULTISTEP_HINT_RE = re.compile(
+    r"(?:រួច|ហើយ|ស្វែងរក|សរសេរ|បង្កើត|ផ្ញើសារ|search|create|write|send\s+message|and\s+then)",
+    re.IGNORECASE,
+)
+
+
+def extract_app_param(params: Optional[Dict[str, Any]]) -> str:
+    """Reads app target uniformly across `app_key`, `app_name`, `app`, `name`, `target`, `program`, etc."""
+    if not isinstance(params, dict):
+        return ""
+    for k in _APP_PARAM_KEYS:
+        val = params.get(k)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return ""
+
+
+def _strip_polite_app_tokens(raw_tail: str) -> str:
+    s = str(raw_tail or "").strip(" \t\r\n.,!?:;។៕\"'")
+    for _ in range(4):
+        prev = s
+        s = _KH_LEADING_FILLER_RE.sub("", s).strip(" \t\r\n.,!?:;។៕\"'")
+        s = _TRAILING_FILLER_RE.sub("", s).strip(" \t\r\n.,!?:;។៕\"'")
+        if s == prev:
+            break
+    return s
+
+
+def extract_app_from_command(text: str, allow_multistep: bool = False) -> Tuple[str, str]:
+    """
+    Deterministically extracts `(verb, app_name)` (`verb` in `'open' | 'close' | ''`) from
+    Khmer/English transcripts like `'សូមបើក PowerPoint'`, `'បើកកម្មវិធី Word ផង'`, `'open Chrome'`, `'បិទ Notepad'`.
+    Returns `('', '')` when the sentence is multi-step (unless `allow_multistep=True`) or unrelated.
+    """
+    clean = " ".join(str(text or "").strip().split())
+    if not clean:
+        return "", ""
+    if not allow_multistep and _MULTISTEP_HINT_RE.search(clean):
+        return "", ""
+
+    m_open = _OPEN_CMD_PREFIX_RE.match(clean)
+    if m_open:
+        tail = clean[m_open.end():].strip()
+        app = _strip_polite_app_tokens(tail)
+        return "open", app
+
+    m_close = _CLOSE_CMD_PREFIX_RE.match(clean)
+    if m_close:
+        tail = clean[m_close.end():].strip()
+        app = _strip_polite_app_tokens(tail)
+        return "close", app
+
+    return "", ""
+
+
 def normalize_app_token(text: str) -> str:
     s = str(text or "").strip().lower()
     s = _CLEAN_VER_RE.sub(" ", s)
@@ -219,10 +301,10 @@ def _infer_canonical_key(name: str, path_hint: str = "") -> str:
             ac = compact_app_token(al)
             if ac and (low_n == ac or low_b == ac):
                 return canon
-    # Partial checks for major suite names
+    # Partial checks for major suite names (keep Chrome PWAs out unless chrome.exe)
     if "telegram" in low_n or "telegram" in low_b:
         return "telegram"
-    if "googlechrome" in low_n or low_b == "chrome":
+    if low_n in ("chrome", "googlechrome") or low_b == "chrome":
         return "chrome"
     if "microsoftword" in low_n or low_b == "winword":
         return "word"

@@ -485,7 +485,7 @@ def evaluate_action_safety(
         preview = str(prms.get("message_preview") or prms.get("text") or "").strip()
         return "confirm", f"បញ្ជាក់ការផ្ញើសារ Telegram ទៅ {rec}៖ «{preview[:120]}»"
 
-    if act in _RISKY_ACTIONS:
+    if act in _RISKY_ACTIONS or act in ("shutdown_pc", "poweroff", "power_off", "restart_pc", "reboot_pc") or (act.startswith("close_") and act != "close_tab"):
         return "confirm", f"សកម្មភាពហានិភ័យ៖ {act}"
 
     win_low = (active_window_title or "").lower()
@@ -843,6 +843,124 @@ def _build_stt_grounding_hints(installed_apps: Optional[Sequence[str]] = None) -
     return "\n".join(parts)
 
 
+def normalize_voice_app_intent(
+    transcript: str,
+    goal: str,
+    intent: str,
+    quick_action: str = "",
+    quick_params: Optional[Dict[str, Any]] = None,
+    reply_speech_kh: str = "",
+    confidence: str = "high",
+    catalog: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Deterministic rescue & normalization for voice/text open/close app commands:
+      1) Normalizes `open_app`, `launch_app`, `open_<app>`, `close_<app>`, `shutdown_pc`
+      2) Unifies parameter keys (`app_key`, `app_name`, `app`, `name`, `target`, `program`)
+      3) Rescues empty `quick_params` OR misclassified `clarify`/`chat` when `transcript`
+         explicitly names a command like `'សូមបើក PowerPoint'`
+      4) Resolves via `app_catalog.resolve_installed_app` (allowing clear unindexed names to
+         continue cleanly to `open_via_windows_search` fallback)
+    """
+    import app_catalog as _ac
+
+    tr = str(transcript or "").strip()
+    gl = str(goal or tr).strip()
+    qact = str(quick_action or "").strip()
+    qlow = qact.lower()
+    qparams: Dict[str, Any] = dict(quick_params) if isinstance(quick_params, dict) else {}
+    cur_intent = str(intent or "").strip().lower()
+    reply_kh = str(reply_speech_kh or "").strip()
+    conf = str(confidence or "high").strip().lower()
+
+    # 1) Normalize safety & dynamic quick_action names (`open_excel`, `open_app`, `launch_app`, `shutdown_pc`)
+    if qlow in ("shutdown_pc", "poweroff", "power_off"):
+        qact = "shutdown"
+        qlow = "shutdown"
+    elif qlow in ("restart_pc", "reboot_pc"):
+        qact = "restart"
+        qlow = "restart"
+    elif qlow in ("open_app", "launch_app", "start_app", "open", "launch", "focus_app"):
+        qact = "focus_or_launch_app"
+        qlow = "focus_or_launch_app"
+    elif qlow.startswith(("open_", "launch_", "start_")) and qlow not in ("open_url", "open_file"):
+        suffix = qact.split("_", 1)[1].replace("_", " ").strip()
+        qact = "focus_or_launch_app"
+        qlow = "focus_or_launch_app"
+        if suffix and not _ac.extract_app_param(qparams):
+            qparams["app_name"] = suffix
+            qparams["app_key"] = suffix
+    elif qlow.startswith("close_") and qlow != "close_app":
+        suffix = qact.split("_", 1)[1].replace("_", " ").strip()
+        qact = "close_app"
+        qlow = "close_app"
+        if suffix and not _ac.extract_app_param(qparams):
+            qparams["app_name"] = suffix
+            qparams["app_key"] = suffix
+
+    app_req = _ac.extract_app_param(qparams)
+    extracted_app = ""
+
+    # 2) Fill missing app name deterministically when action is open/close app
+    if qlow in ("focus_or_launch_app", "close_app") and not app_req:
+        _v, det_app = _ac.extract_app_from_command(tr or gl, allow_multistep=True)
+        if not det_app and gl and gl != tr:
+            _v2, det_app = _ac.extract_app_from_command(gl, allow_multistep=True)
+        if det_app:
+            app_req = det_app
+            extracted_app = det_app
+
+    # 3) Rescue misclassified clarify / chat when transcript (or resolved action) clearly commands open/close <app>
+    if cur_intent in ("clarify", "chat", ""):
+        if qlow in ("focus_or_launch_app", "close_app") and app_req:
+            cur_intent = "action"
+        else:
+            det_verb, det_app = _ac.extract_app_from_command(tr or gl, allow_multistep=False)
+            if not det_app and gl and gl != tr:
+                det_verb, det_app = _ac.extract_app_from_command(gl, allow_multistep=False)
+            if det_verb in ("open", "close") and det_app:
+                cur_intent = "action"
+                qact = "close_app" if det_verb == "close" else "focus_or_launch_app"
+                qlow = qact
+                app_req = det_app
+                extracted_app = det_app
+
+    resolved_name = ""
+    if qlow in ("focus_or_launch_app", "close_app") and app_req:
+        cat_res = _ac.resolve_installed_app(app_req, catalog=catalog)
+        if cat_res.get("ambiguous") and cat_res.get("candidates"):
+            cands = ", ".join(str(c.get("name") or "") for c in cat_res["candidates"] if c.get("name"))
+            cur_intent = "clarify"
+            reply_kh = f"តើអ្នកចង់{'បិទ' if qlow == 'close_app' else 'បើក'}កម្មវិធីមួយណា៖ {cands}?"
+        else:
+            if cat_res.get("ok") and isinstance(cat_res.get("match"), dict):
+                resolved_name = str(cat_res["match"].get("name") or app_req).strip()
+                target_val = resolved_name
+            else:
+                # Clear explicit app name not in JSON -> preserve name so Windows Search fallback runs!
+                resolved_name = app_req
+                target_val = app_req
+            qparams["app_name"] = target_val
+            qparams["app_key"] = target_val
+            if cur_intent in ("action", "quick_action", "desktop_task"):
+                verb_kh = "បិទ" if qlow == "close_app" else "បើក"
+                if not reply_kh or "បញ្ជាក់ឈ្មោះកម្មវិធី" in reply_kh or "មួយណា" in reply_kh or "អ្វី" in reply_kh:
+                    reply_kh = f"បាទ កំពុង{verb_kh} {target_val} ឱ្យអ្នក..."
+                if not gl:
+                    gl = f"{verb_kh} {target_val}"
+
+    return {
+        "intent": cur_intent,
+        "goal": gl,
+        "quick_action": qact,
+        "quick_params": qparams,
+        "reply_speech_kh": reply_kh,
+        "extracted_app": extracted_app or app_req,
+        "resolved_app": resolved_name,
+        "confidence": conf,
+    }
+
+
 def parse_audio_command_to_goal(
     wav_bytes: bytes,
     session_state: Optional[Dict[str, Any]] = None,
@@ -869,16 +987,16 @@ def parse_audio_command_to_goal(
         '  "confidence": "high|medium|low",\n'
         '  "intent_type": "quick_action|desktop_task|clarify|stop|noise",\n'
         '  "goal": "<corrected_goal — គោលដៅច្បាស់លាស់សម្រាប់ប្រព័ន្ធអនុវត្ត>",\n'
-        '  "quick_action": "<ឈ្មោះ quick_action បើ intent_type=quick_action ឬ empty>",\n'
-        '  "quick_params": {}\n'
+        '  "quick_action": "<focus_or_launch_app|close_app|open_url|screenshot|volume_set|volume_up|volume_down|volume_mute|media_play_pause|media_next|system_info ឬ empty>",\n'
+        '  "quick_params": {"app_name": "<ឈ្មោះកម្មវិធីពិត បើបើក/បិទកម្មវិធី>"}\n'
         "}\n\n"
         "ច្បាប់សំខាន់ៗ៖\n"
         "1) រក្សាឈ្មោះមនុស្សជាខ្មែរ/អង់គ្លេសឱ្យត្រូវ (ឧ. «អេង ចាន់ថា»)។ បើឮសំឡេងស្រដៀងកម្មវិធីក្នុងបញ្ជីខាងលើ (ឧ. «ទាក់ទាំដ្រាម» ក្នុងបរិបទបើក/ចូលឆាត) ត្រូវកែជាឈ្មោះកម្មវិធីត្រឹមត្រូវ (`Telegram`)។\n"
-        "2) ប្រសិនបើមានតែសំឡេងរំខាន ក្អក ឬស្ងាត់ -> `intent_type`: `\"noise\"`, `confidence`: `\"low\"`។\n"
-        "3) ប្រសិនបើសំឡេងតិចពេក/មិនច្បាស់ពិបាកស្មាន (`confidence=\"low\"` តែមានសំឡេងមនុស្ស) -> `intent_type`: `\"clarify\"` ដើម្បីឱ្យប្រព័ន្ធសួរបញ្ជាក់ជំនួសឱ្យការអនុវត្តខុស។\n"
-        "4) បញ្ឈប់ការងារ («បញ្ឈប់», «ឈប់ធ្វើ», «stop», «cancel», «abort») -> `intent_type`: `\"stop\"`។\n"
-        "5) `quick_action`៖ បើកកម្មវិធីតែមួយ -> `focus_or_launch_app` (`{\"app_key\": \"<ឈ្មោះកម្មវិធីពិត>\"}`), បើក URL HTTPS -> `open_url`, សំឡេង -> `volume_up`/`volume_down`/`volume_mute`/`volume_set`, ម៉ាស៊ីន -> `system_info`/`screenshot`។\n"
-        "6) Word/Excel/PowerPoint, Chrome Search, Telegram Chat, បន្តការងារមុន -> `intent_type`: `\"desktop_task\"` និង `goal` ច្បាស់លាស់។"
+        "2) ពេលអ្នកប្រើនិយាយឈ្មោះកម្មវិធីច្បាស់លាស់ (PowerPoint, Word, Excel, Chrome, Telegram, Notepad, Calculator, VS Code, CapCut ។ល។) ត្រូវឆ្លើយ `intent_type: \"quick_action\"`, `quick_action: \"focus_or_launch_app\"`, `quick_params: {\"app_name\": \"<ឈ្មោះកម្មវិធីពេញ>\"}` ភ្លាមៗ — ហាមឆ្លើយ `clarify` ឬទុក `quick_params` ទទេឡើយ!\n"
+        "3) ប្រសិនបើមានតែសំឡេងរំខាន ក្អក ឬស្ងាត់ -> `intent_type`: `\"noise\"`, `confidence`: `\"low\"`។\n"
+        "4) ប្រសិនបើសំឡេងតិចពេក/មិនច្បាស់ និងគ្មានឈ្មោះកម្មវិធីច្បាស់ (`confidence=\"low\"`) -> `intent_type`: `\"clarify\"`។\n"
+        "5) បញ្ឈប់ការងារ («បញ្ឈប់», «ឈប់ធ្វើ», «stop», «cancel», «abort») -> `intent_type`: `\"stop\"`។\n"
+        "6) Word/Excel/PowerPoint content creation, Chrome Search, Telegram Chat, បន្តការងារមុន -> `intent_type`: `\"desktop_task\"` និង `goal` ច្បាស់លាស់។"
     )
     user_txt = "សូមស្ដាប់ Audio នេះ ហើយបំប្លែងជា JSON៖"
     if session_ctx:
@@ -937,14 +1055,29 @@ def parse_audio_command_to_goal(
             "quick_params": {},
         }, ""
 
+    norm_res = normalize_voice_app_intent(
+        transcript=heard or raw_tr,
+        goal=goal,
+        intent=intent_type,
+        quick_action=quick_action,
+        quick_params=quick_params,
+        confidence=conf,
+    )
+    if norm_res["intent"] == "action":
+        intent_type = "quick_action" if norm_res["quick_action"] else "desktop_task"
+    elif norm_res["intent"] == "clarify":
+        intent_type = "clarify"
+
     return True, {
         "raw_transcript": raw_tr,
         "heard_text": heard,
         "confidence": conf,
         "intent_type": intent_type,
-        "goal": goal,
-        "quick_action": quick_action,
-        "quick_params": quick_params,
+        "goal": norm_res["goal"],
+        "quick_action": norm_res["quick_action"],
+        "quick_params": norm_res["quick_params"],
+        "extracted_app": norm_res["extracted_app"],
+        "resolved_app": norm_res["resolved_app"],
     }, ""
 
 
@@ -1266,18 +1399,24 @@ def execute_desktop_action(
         time.sleep(secs)
         return {"ok": True, "result": f"waited {secs:.1f}s", "terminal_state": ""}
 
-    if act in ("open_app", "focus_or_launch_app"):
+    if act in ("open_app", "launch_app", "start_app", "focus_or_launch_app") or (act.startswith(("open_", "launch_", "start_")) and act not in ("open_url", "open_file")):
+        import app_catalog as _ac
         import app_launcher as _al
-        app_req = str(prms.get("app_key") or prms.get("app") or prms.get("name") or "").strip()
+        app_req = _ac.extract_app_param(prms)
+        if not app_req and act.startswith(("open_", "launch_", "start_")) and act not in ("open_app", "launch_app", "start_app"):
+            app_req = act.split("_", 1)[1].replace("_", " ").strip()
         allow = apps_allowlist if apps_allowlist is not None else _al.load_apps_allowlist()
         res_al = _al.focus_or_launch_app(app_req, wait_sec=float(prms.get("wait_sec") or 1.0), allowlist=allow)
         if res_al.get("ambiguous"):
             return {"ok": False, "result": str(res_al.get("result") or ""), "terminal_state": "need_help"}
         return {"ok": bool(res_al.get("ok")), "result": str(res_al.get("result") or ""), "terminal_state": ""}
 
-    if act == "close_app":
+    if act == "close_app" or act.startswith("close_"):
+        import app_catalog as _ac
         import app_launcher as _al
-        app_req = str(prms.get("app_key") or prms.get("app") or prms.get("name") or "").strip()
+        app_req = _ac.extract_app_param(prms)
+        if not app_req and act != "close_app":
+            app_req = act.split("_", 1)[1].replace("_", " ").strip()
         allow = apps_allowlist if apps_allowlist is not None else _al.load_apps_allowlist()
         res_cl = _al.close_app_window(app_req, allowlist=allow)
         return {"ok": bool(res_cl.get("ok")), "result": str(res_cl.get("result") or ""), "terminal_state": ""}

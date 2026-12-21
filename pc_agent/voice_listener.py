@@ -176,6 +176,13 @@ def parse_wake_phrases(raw: Optional[str] = None) -> List[str]:
     return items or list(DEFAULT_WAKE_PHRASES)
 
 
+def extract_app_from_command(text: str, allow_multistep: bool = False) -> Tuple[str, str]:
+    """Extracts `(verb, app_name)` deterministically from Khmer/English voice commands."""
+    import app_catalog as _ac
+
+    return _ac.extract_app_from_command(text, allow_multistep=allow_multistep)
+
+
 def _normalize_phrase_text(text: str) -> str:
     s = str(text or "").strip().lower()
     # Normalize Khmer subscript ta/da variation in "សួស្ដី" vs "សួស្តី"

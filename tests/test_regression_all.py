@@ -3378,6 +3378,193 @@ class TestZeroRegressionAll(unittest.TestCase):
         for pkg in ("sounddevice", "numpy", "pynput", "rapidfuzz", "pyaudio", "pystray", "pygetwindow", "pyautogui", "mss", "pyperclip", "pycaw", "pywin32", "psutil"):
             self.assertNotIn(pkg, v_reqs)
 
+    def test_25_open_app_deterministic_rescue_and_powerpoint_resolution(self):
+        from unittest import mock
+        pc_dir = os.path.join(ROOT_DIR, "pc_agent")
+        if pc_dir not in sys.path:
+            sys.path.insert(0, pc_dir)
+        import app_catalog
+        import app_launcher
+        import desktop_agent
+        import live_voice_chat
+        import voice_listener
+        import pc_agent
+
+        # 1. Deterministic extractor handles Khmer + English open/close phrases
+        samples = [
+            ("សូមបើក PowerPoint", "open", "PowerPoint"),
+            ("ជួយបើកកម្មវិធី Word ផង", "open", "Word"),
+            ("ចូលកម្មវិធី Telegram", "open", "Telegram"),
+            ("open Chrome", "open", "Chrome"),
+            ("launch VS Code", "open", "VS Code"),
+            ("សូមបិទ Notepad", "close", "Notepad"),
+        ]
+        for text, exp_verb, exp_app in samples:
+            verb, app_raw = voice_listener.extract_app_from_command(text)
+            self.assertEqual(verb, exp_verb, text)
+            self.assertEqual(app_raw.lower(), exp_app.lower(), text)
+
+        # Garbled / non-app text should not invent an app
+        self.assertEqual(app_catalog.extract_app_from_command("ម៉ម... បើក..."), ("", ""))
+        self.assertEqual(app_catalog.extract_app_from_command(""), ("", ""))
+
+        sample_catalog = [
+            {
+                "name": "Microsoft PowerPoint",
+                "canonical": "powerpoint",
+                "exe_name": "POWERPNT.EXE",
+                "launch_cmd": r"C:\Program Files\Microsoft Office\root\Office16\POWERPNT.EXE",
+                "kind": "desktop",
+                "aliases": ["powerpoint", "ppt", "microsoft powerpoint", "ផៅវើភ័ញ", "ស្លាយ"],
+            },
+            {
+                "name": "Microsoft Word",
+                "canonical": "word",
+                "exe_name": "WINWORD.EXE",
+                "launch_cmd": r"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE",
+                "kind": "desktop",
+                "aliases": ["word", "microsoft word", "វើដ"],
+            },
+            {
+                "name": "Microsoft Excel",
+                "canonical": "excel",
+                "exe_name": "EXCEL.EXE",
+                "launch_cmd": r"C:\Program Files\Microsoft Office\root\Office16\EXCEL.EXE",
+                "kind": "desktop",
+                "aliases": ["excel", "microsoft excel", "អ៊ិចសែល"],
+            },
+            {
+                "name": "Google Chrome",
+                "canonical": "chrome",
+                "exe_name": "chrome.exe",
+                "launch_cmd": r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                "kind": "desktop",
+                "aliases": ["chrome", "google chrome", "ក្រូម"],
+            },
+            {
+                "name": "Telegram Desktop",
+                "canonical": "telegram",
+                "exe_name": "Telegram.exe",
+                "launch_cmd": r"C:\Users\PC\AppData\Roaming\Telegram Desktop\Telegram.exe",
+                "kind": "desktop",
+                "aliases": ["telegram", "តេលេក្រាម"],
+            },
+        ]
+
+        # 2. Rescue empty quick_params, variant keys, or misclassified clarify/chat when transcript is clear
+        for case_intent, case_action, case_params in [
+            ("quick_action", "open_app", {}),
+            ("action", "focus_or_launch_app", {"app": "PowerPoint"}),
+            ("action", "launch_app", {"target": "PowerPoint"}),
+            ("clarify", "", {}),
+            ("chat", "", {}),
+        ]:
+            norm = desktop_agent.normalize_voice_app_intent(
+                transcript="សូមបើក PowerPoint",
+                goal="សូមបើក PowerPoint",
+                intent=case_intent,
+                quick_action=case_action,
+                quick_params=case_params,
+                catalog=sample_catalog,
+            )
+            self.assertEqual(norm["quick_action"], "focus_or_launch_app", (case_intent, case_action, case_params))
+            self.assertEqual(norm["quick_params"].get("app_key"), "Microsoft PowerPoint")
+            self.assertEqual(norm["quick_params"].get("app_name"), "Microsoft PowerPoint")
+            self.assertIn(norm["intent"], ("quick_action", "action"))
+
+        # 3. LiveVoiceChatSession handles empty open_app params on "សូមបើក PowerPoint" cleanly without clarify
+        captured_tasks = []
+
+        class _DummySpeaker:
+            enabled = False
+            is_speaking = False
+            def speak(self, *a, **kw):
+                pass
+            def stop_speaking(self):
+                pass
+
+        class _DummyWidget:
+            def set_status(self, *a, **kw):
+                pass
+            def set_chat_subtitle(self, *a, **kw):
+                pass
+            def set_execution_mode(self, *a, **kw):
+                pass
+
+        def fake_exec_task(task_obj, on_milestone=None):
+            captured_tasks.append(dict(task_obj))
+            return "done", "បានបើកកម្មវិធី Microsoft PowerPoint រួចហើយ។"
+
+        with mock.patch.object(app_catalog, "load_installed_apps_catalog", return_value=sample_catalog):
+            session = live_voice_chat.LiveVoiceChatSession(
+                recorder=None,
+                speaker=_DummySpeaker(),
+                widget=_DummyWidget(),
+                execute_task_fn=fake_exec_task,
+                sounds_enabled=False,
+            )
+            turn_state = session.handle_parsed_turn(
+                {
+                    "transcript_kh": "សូមបើក PowerPoint",
+                    "intent": "clarify",
+                    "quick_action": "open_app",
+                    "quick_params": {},
+                    "reply_speech_kh": "សូមបញ្ជាក់ឈ្មោះកម្មវិធីដែលត្រូវបើក។",
+                }
+            )
+        self.assertEqual(turn_state, "continue")
+        self.assertTrue(captured_tasks)
+        self.assertEqual(captured_tasks[-1]["quick_action"], "focus_or_launch_app")
+        self.assertEqual(app_catalog.extract_app_param(captured_tasks[-1]["quick_params"]), "Microsoft PowerPoint")
+        self.assertNotIn("សូមបញ្ជាក់ឈ្មោះកម្មវិធី", session.history[-1]["assistant"])
+
+        # 4. Unindexed clear app name falls back to open_via_windows_search instead of empty clarify,
+        # while truly empty name still returns empty prompt
+        with mock.patch.object(app_catalog, "load_installed_apps_catalog", return_value=sample_catalog):
+            with mock.patch.object(
+                app_launcher,
+                "open_via_windows_search",
+                return_value={"ok": True, "app_key": "Obsidian", "mode": "windows_search", "result": "Opened Obsidian"},
+            ) as mock_ws:
+                res_unindexed = app_launcher.focus_or_launch_app("Obsidian")
+                self.assertTrue(res_unindexed["ok"])
+                mock_ws.assert_called_once()
+            res_empty = app_launcher.focus_or_launch_app("")
+            self.assertFalse(res_empty["ok"])
+            self.assertEqual(res_empty["mode"], "empty")
+
+        # 5. pc_agent._run_single_task_locked normalizes open_app + {} + heard_text="សូមបើក PowerPoint"
+        called_exec_args = []
+
+        def fake_da_exec(action, params=None, **kwargs):
+            called_exec_args.append((action, dict(params or {})))
+            return {"ok": True, "result": "បានបើក PowerPoint"}
+
+        with mock.patch.object(app_catalog, "load_installed_apps_catalog", return_value=sample_catalog):
+            with mock.patch.object(pc_agent._da, "execute_desktop_action", side_effect=fake_da_exec):
+                with mock.patch.object(pc_agent._da, "load_session_state", return_value={}):
+                    with mock.patch.object(pc_agent._da, "save_session_state"):
+                        st_res, msg_res = pc_agent.run_single_task(
+                            task={
+                                "task_id": "t_ppt_rescue",
+                                "goal": "សូមបើក PowerPoint",
+                                "heard_text": "សូមបើក PowerPoint",
+                                "intent_type": "quick_action",
+                                "quick_action": "open_app",
+                                "quick_params": {},
+                                "source": "local_voice",
+                            },
+                            base_url="http://127.0.0.1:9999",
+                            bot_token="dummy",
+                            owner_chat_id=12345,
+                            notify_text_fn=lambda _m: None,
+                            abort_check_fn=lambda: False,
+                        )
+        self.assertEqual(st_res, "done")
+        self.assertTrue(called_exec_args)
+        self.assertEqual(called_exec_args[-1][0], "focus_or_launch_app")
+        self.assertEqual(called_exec_args[-1][1].get("app_key"), "Microsoft PowerPoint")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

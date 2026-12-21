@@ -151,22 +151,23 @@ def parse_live_chat_audio_turn(
         '  "reply_speech_kh": "<ចម្លើយខ្លីធម្មជាតិ 1-2 ប្រយោគសម្រាប់អានឮជាខ្មែរ>",\n'
         '  "intent": "chat|action|clarify|continue|stop|end_session|noise",\n'
         '  "goal": "<គោលដៅការងារជាក់លាក់ បើ intent=action ឬ continue>",\n'
-        f'  "execution_mode": "{pref_mode}|human|fast",\n'
+        '  "execution_mode": "{pref_mode}|human|fast",\n'
         '  "risky_hint": false,\n'
-        '  "quick_action": "<ឈ្មោះ quick_action បើជាសកម្មភាពភ្លាមៗ>",\n'
-        '  "quick_params": {}\n'
+        '  "quick_action": "<focus_or_launch_app|close_app|open_url|screenshot|volume_set|volume_up|volume_down|volume_mute|media_play_pause|media_next|system_info ឬ empty>",\n'
+        '  "quick_params": {"app_name": "<ឈ្មោះកម្មវិធីពិត បើបើក/បិទកម្មវិធី>"}\n'
         "}\n\n"
         "ច្បាប់វិភាគ intent៖\n"
         "1) រក្សាឈ្មោះមនុស្សឱ្យត្រូវ (ឧ. «អេង ចាន់ថា»)។ បើឮសំឡេងស្រដៀងកម្មវិធីក្នុងបញ្ជីខាងលើ (ឧ. «ទាក់ទាំដ្រាម» ក្នុងបរិបទបើក/ចូលឆាត) ត្រូវកែជាឈ្មោះកម្មវិធីត្រឹមត្រូវ (`Telegram`)។\n"
-        "2) `noise`: មានតែសំឡេងរំខាន/ស្ងាត់/ក្អក (`confidence=\"low\"`)។\n"
-        "3) បើមានសំឡេងមនុស្សតែស្ដាប់មិនច្បាស់/តិចពេក (`confidence=\"low\"`) -> ដាក់ `intent=\"clarify\"` ហើយសួរបញ្ជាក់ខ្លីក្នុង `reply_speech_kh` ជំនួសឱ្យការរត់បញ្ជាខុស!\n"
-        "4) `end_session`: អ្នកប្រើនិយាយលា ឬបញ្ជាបញ្ចប់ («បញ្ចប់ការជជែក», «ឈប់ស្ដាប់», «អរគុណហើយ», «stop listening»)។\n"
-        "5) `stop`: អ្នកប្រើបញ្ជាបញ្ឈប់ការងារកំពុងធ្វើ («បញ្ឈប់», «ឈប់ធ្វើ», «stop», «cancel»)។\n"
-        "6) `chat`: សំណួរទូទៅ ជជែកលេង សួរចំណេះដឹង ដោយមិនប៉ះ Mouse/Keyboard (ឆ្លើយក្នុង `reply_speech_kh` ជាខ្មែរធម្មជាតិខ្លីច្បាស់)។\n"
-        "7) `clarify`: បញ្ជាការងារស្រពិចស្រពិល ខ្វះឈ្មោះអ្នកទទួល/ឯកសារ/កម្មវិធី -> សួរបញ្ជាក់ខ្លីក្នុង `reply_speech_kh` ដើម្បីរង់ចាំចម្លើយជុំបន្ទាប់។\n"
-        "8) `action` ឬ `continue`: បញ្ជាធ្វើការងារលើ PC (បើក/បិទកម្មវិធី Chrome/Word/Excel/PowerPoint/Telegram/កម្មវិធីផ្សេងទៀត, បង្កើតឯកសារ/ស្លាយ, ផ្ញើសារ, កែការងារមុន) -> "
+        "2) ពេលអ្នកប្រើនិយាយឈ្មោះកម្មវិធីច្បាស់លាស់ (PowerPoint, Word, Excel, Chrome, Telegram, Notepad, Calculator, VS Code, CapCut ។ល។) ត្រូវឆ្លើយ `intent: \"action\"`, `quick_action: \"focus_or_launch_app\"`, `quick_params: {\"app_name\": \"<ឈ្មោះកម្មវិធីពេញ>\"}` ភ្លាមៗ — ហាមឆ្លើយ `clarify` ឬទុក `quick_params` ទទេឡើយ!\n"
+        "3) `noise`: មានតែសំឡេងរំខាន/ស្ងាត់/ក្អក (`confidence=\"low\"`)។\n"
+        "4) បើមានសំឡេងមនុស្សតែស្ដាប់មិនច្បាស់/តិចពេក និងគ្មានឈ្មោះកម្មវិធី (`confidence=\"low\"`) -> ដាក់ `intent=\"clarify\"` ហើយសួរបញ្ជាក់ខ្លីក្នុង `reply_speech_kh` ជំនួសឱ្យការរត់បញ្ជាខុស!\n"
+        "5) `end_session`: អ្នកប្រើនិយាយលា ឬបញ្ជាបញ្ចប់ («បញ្ចប់ការជជែក», «ឈប់ស្ដាប់», «អរគុណហើយ», «stop listening»)។\n"
+        "6) `stop`: អ្នកប្រើបញ្ជាបញ្ឈប់ការងារកំពុងធ្វើ («បញ្ឈប់», «ឈប់ធ្វើ», «stop», «cancel»)។\n"
+        "7) `chat`: សំណួរទូទៅ ជជែកលេង សួរចំណេះដឹង ដោយមិនប៉ះ Mouse/Keyboard (ឆ្លើយក្នុង `reply_speech_kh` ជាខ្មែរធម្មជាតិខ្លីច្បាស់)។\n"
+        "8) `clarify`: បញ្ជាការងារស្រពិចស្រពិល ខ្វះឈ្មោះអ្នកទទួល/ឯកសារ ឬមានកម្មវិធីស្រដៀងគ្នាច្រើន -> សួរបញ្ជាក់ខ្លីក្នុង `reply_speech_kh` ដើម្បីរង់ចាំចម្លើយជុំបន្ទាប់។\n"
+        "9) `action` ឬ `continue`: បញ្ជាធ្វើការងារលើ PC (បើក/បិទកម្មវិធី, បង្កើតឯកសារ Word/Excel/PowerPoint/ស្លាយ, ផ្ញើសារ, កែការងារមុន) -> "
         "សរសេរការឆ្លើយទទួលខ្លីៗក្នុង `reply_speech_kh` (ឧ. «ចា៎/បាទ កំពុងបើក Telegram ឱ្យអ្នក...») និងបញ្ជាក់ `goal` ឱ្យច្បាស់។\n"
-        f"9) Default `execution_mode` គឺ `{pref_mode}` លើកលែងអ្នកប្រើសុំឱ្យធ្វើលឿន (`fast`) ឬធ្វើដូចមនុស្ស (`human`)។"
+        f"10) Default `execution_mode` គឺ `{pref_mode}` លើកលែងអ្នកប្រើសុំឱ្យធ្វើលឿន (`fast`) ឬធ្វើដូចមនុស្ស (`human`)។"
     )
 
     prompt_blocks: List[str] = []
@@ -235,17 +236,29 @@ def parse_live_chat_audio_turn(
         if not reply_kh:
             reply_kh = "សំឡេងមិនសូវច្បាស់ — តើអ្នកអាចនិយាយម្ដងទៀតឱ្យច្បាស់បន្តិចបានទេ?"
 
+    norm_res = _da.normalize_voice_app_intent(
+        transcript=transcript or raw_tr,
+        goal=goal,
+        intent=intent,
+        quick_action=quick_action,
+        quick_params=quick_params,
+        reply_speech_kh=reply_kh,
+        confidence=conf,
+    )
+
     return True, {
         "raw_transcript": raw_tr,
         "transcript_kh": transcript,
         "confidence": conf,
-        "reply_speech_kh": reply_kh,
-        "intent": intent,
-        "goal": goal,
+        "reply_speech_kh": norm_res["reply_speech_kh"],
+        "intent": norm_res["intent"],
+        "goal": norm_res["goal"],
         "execution_mode": mode,
         "risky_hint": risky_hint,
-        "quick_action": quick_action,
-        "quick_params": quick_params,
+        "quick_action": norm_res["quick_action"],
+        "quick_params": norm_res["quick_params"],
+        "extracted_app": norm_res["extracted_app"],
+        "resolved_app": norm_res["resolved_app"],
     }, ""
 
 
@@ -435,13 +448,37 @@ class LiveVoiceChatSession:
         Executes a single parsed Live Chat turn (`chat`, `clarify`, `action`, `continue`,
         `stop`, `end_session`, `noise`) and returns next loop directive (`continue` | `end`).
         """
-        intent = str(parsed.get("intent") or "chat").strip().lower()
-        transcript = str(parsed.get("transcript_kh") or "").strip()
-        reply_kh = str(parsed.get("reply_speech_kh") or "").strip()
-        goal = str(parsed.get("goal") or transcript).strip()
+        raw_intent = str(parsed.get("intent") or "chat").strip().lower()
+        transcript = str(parsed.get("transcript_kh") or parsed.get("raw_transcript") or parsed.get("transcript") or "").strip()
+        raw_reply_kh = str(parsed.get("reply_speech_kh") or "").strip()
+        raw_goal = str(parsed.get("goal") or transcript).strip()
+        raw_qact = str(parsed.get("quick_action") or "").strip()
+        raw_qparams = parsed.get("quick_params") if isinstance(parsed.get("quick_params"), dict) else {}
+
+        # Always run deterministic app-intent rescue & parameter unification (protects direct tests too)
+        norm = _da.normalize_voice_app_intent(
+            transcript=transcript,
+            goal=raw_goal,
+            intent=raw_intent,
+            quick_action=raw_qact,
+            quick_params=raw_qparams,
+            reply_speech_kh=raw_reply_kh,
+            confidence=str(parsed.get("confidence") or "high"),
+        )
+        intent = norm["intent"]
+        reply_kh = norm["reply_speech_kh"]
+        goal = norm["goal"]
+        qact = norm["quick_action"]
+        qparams = norm["quick_params"]
         mode = str(parsed.get("execution_mode") or self.execution_mode).strip().lower()
         if mode not in ("human", "fast"):
             mode = self.execution_mode
+
+        self._log(
+            f"[VoiceRoute] transcript={transcript!r} intent={intent} quick_action={qact!r} "
+            f"extracted_app={norm.get('extracted_app', '')!r} resolved={norm.get('resolved_app', '')!r}",
+            "info",
+        )
 
         if intent == "noise" or (not transcript and not reply_kh):
             return "continue"
@@ -484,9 +521,9 @@ class LiveVoiceChatSession:
             "source": "local_voice",
             "goal": goal,
             "heard_text": transcript,
-            "intent_type": "quick_action" if parsed.get("quick_action") else "desktop_task",
-            "quick_action": str(parsed.get("quick_action") or "").strip(),
-            "quick_params": parsed.get("quick_params") if isinstance(parsed.get("quick_params"), dict) else {},
+            "intent_type": "quick_action" if qact else "desktop_task",
+            "quick_action": qact,
+            "quick_params": qparams,
             "execution_mode": mode,
         }
 
