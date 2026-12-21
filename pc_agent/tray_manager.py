@@ -76,12 +76,14 @@ class SystemTrayController:
         on_toggle_widget: Optional[Callable[[], bool]] = None,
         on_toggle_hands_free: Optional[Callable[[], bool]] = None,
         initial_hands_free: bool = False,
+        on_rescan_apps: Optional[Callable[[], None]] = None,
     ) -> None:
         self.log_path = log_path
         self._on_toggle_pause = on_toggle_pause
         self._on_exit = on_exit
         self._on_toggle_widget = on_toggle_widget
         self._on_toggle_hands_free = on_toggle_hands_free
+        self._on_rescan_apps = on_rescan_apps
         self._hands_free = bool(initial_hands_free)
         self._paused = bool(initial_paused)
         self._status = "paused" if self._paused else "online"
@@ -134,7 +136,9 @@ class SystemTrayController:
                 items.append(pystray.MenuItem("Show/Hide Voice Bar", self._handle_toggle_widget))
             if self._on_toggle_hands_free is not None:
                 items.append(pystray.MenuItem(self._hands_free_menu_label, self._handle_toggle_hands_free))
-            if self._on_toggle_widget is not None or self._on_toggle_hands_free is not None:
+            if self._on_rescan_apps is not None:
+                items.append(pystray.MenuItem("Rescan Installed Apps", self._handle_rescan_apps))
+            if self._on_toggle_widget is not None or self._on_toggle_hands_free is not None or self._on_rescan_apps is not None:
                 items.append(pystray.Menu.SEPARATOR)
             items.extend([
                 pystray.MenuItem("Open Log", self._handle_open_log),
@@ -198,6 +202,10 @@ class SystemTrayController:
                 self.set_hands_free_state(new_hf)
             except Exception:
                 pass
+
+    def _handle_rescan_apps(self, _icon: Any = None, _item: Any = None) -> None:
+        if self._on_rescan_apps is not None:
+            threading.Thread(target=self._on_rescan_apps, name="dara_tray_rescan", daemon=True).start()
 
     def _handle_toggle_pause(self, _icon: Any = None, _item: Any = None) -> None:
         try:

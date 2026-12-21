@@ -30,7 +30,7 @@ import voice_speaker as _vs
 DEFAULT_GLOSSARY_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "voice_glossary.txt")
 DEFAULT_HISTORY_TURNS = 8
 DEFAULT_LIVE_IDLE_TIMEOUT_SEC = 12.0
-DEFAULT_SILENCE_TIMEOUT_SEC = 1.4
+DEFAULT_SILENCE_TIMEOUT_SEC = 1.8
 
 _END_SESSION_HINTS = (
     "បញ្ចប់ការជជែក",
@@ -122,11 +122,12 @@ def parse_live_chat_audio_turn(
     execution_mode: str = "human",
     api_key: Optional[str] = None,
     vision_model: Optional[str] = None,
+    installed_apps: Optional[Sequence[str]] = None,
 ) -> Tuple[bool, Dict[str, Any], str]:
     """
     Sends 16kHz mono WAV (`audio/wav`) + conversation history + `session_state.json` +
-    `voice_glossary.txt` directly to Gemini (`AQ.` + `AIza` rotation) in ONE API call.
-    Returns `(ok, normalized_turn_dict, error_kh)`.
+    real Windows Installed Apps + `voice_glossary.txt` directly to Gemini (`AQ.` + `AIza` rotation)
+    at `temperature=0.0` in ONE API call. Returns `(ok, normalized_turn_dict, error_kh)`.
     """
     if not wav_bytes:
         return False, {}, "គ្មានទិន្នន័យសំឡេង"
@@ -136,12 +137,17 @@ def parse_live_chat_audio_turn(
     sess_txt = _da.format_session_context_for_prompt(session_state)
     pref_mode = "fast" if str(execution_mode or "").strip().lower() == "fast" else "human"
     glossary_line = ", ".join(terms[:50]) if terms else "Word, Excel, PowerPoint, Chrome, Telegram"
+    grounding_hints = _da._build_stt_grounding_hints(installed_apps=installed_apps)
 
     sys_prompt = (
         "អ្នកគឺជាជំនួយការ AI ជជែកផ្ទាល់លើអេក្រង់កុំព្យូទ័រ (Two-Way Khmer Live Voice Chat)។\n"
-        "ចូរស្ដាប់សំឡេងខ្មែរ/អង់គ្លេសរបស់អ្នកប្រើ ដោយផ្អែកលើប្រវត្តិការសន្ទនា និងស្ថានភាពឯកសារថ្មីៗ រួចឆ្លើយជា JSON តែមួយគត់៖\n"
+        f"{grounding_hints}\n"
+        f"ពាក្យគន្លឹះបន្ថែម (Glossary Hints): {glossary_line}\n\n"
+        "ចូរស្ដាប់សំឡេងខ្មែរ/អង់គ្លេសរបស់អ្នកប្រើដោយប្រុងប្រយ័ត្នបំផុត (ហាមស្មានពាក្យផ្ដេសផ្ដាស) រួចឆ្លើយជា JSON តែមួយគត់៖\n"
         "{\n"
-        '  "transcript_kh": "<អត្ថបទដែលស្ដាប់ឮជាខ្មែរ/អង់គ្លេស>",\n'
+        '  "raw_transcript": "<ពាក្យពិតដែលស្ដាប់ឮជាខ្មែរ/អង់គ្លេស>",\n'
+        '  "transcript_kh": "<អត្ថបទកែតម្រូវឈ្មោះកម្មវិធីត្រឹមត្រូវ>",\n'
+        '  "confidence": "high|medium|low",\n'
         '  "reply_speech_kh": "<ចម្លើយខ្លីធម្មជាតិ 1-2 ប្រយោគសម្រាប់អានឮជាខ្មែរ>",\n'
         '  "intent": "chat|action|clarify|continue|stop|end_session|noise",\n'
         '  "goal": "<គោលដៅការងារជាក់លាក់ បើ intent=action ឬ continue>",\n'
@@ -150,16 +156,17 @@ def parse_live_chat_audio_turn(
         '  "quick_action": "<ឈ្មោះ quick_action បើជាសកម្មភាពភ្លាមៗ>",\n'
         '  "quick_params": {}\n'
         "}\n\n"
-        f"ពាក្យគន្លឹះ & ឈ្មោះញឹកញាប់ (Glossary Hints): {glossary_line}\n"
         "ច្បាប់វិភាគ intent៖\n"
-        "1) `noise`: មានតែសំឡេងរំខាន/ស្ងាត់/មិនច្បាស់។\n"
-        "2) `end_session`: អ្នកប្រើនិយាយលា ឬបញ្ជាបញ្ចប់ («បញ្ចប់ការជជែក», «ឈប់ស្ដាប់», «អរគុណហើយ», «stop listening»)។\n"
-        "3) `stop`: អ្នកប្រើបញ្ជាបញ្ឈប់ការងារកំពុងធ្វើ («បញ្ឈប់», «ឈប់ធ្វើ», «stop», «cancel»)។\n"
-        "4) `chat`: សំណួរទូទៅ ជជែកលេង សួរចំណេះដឹង ដោយមិនប៉ះ Mouse/Keyboard (ឆ្លើយក្នុង `reply_speech_kh` ជាខ្មែរធម្មជាតិខ្លីច្បាស់)។\n"
-        "5) `clarify`: បញ្ជាការងារស្រពិចស្រពិល ខ្វះឈ្មោះអ្នកទទួល/ឯកសារ/កម្មវិធី -> សួរបញ្ជាក់ខ្លីក្នុង `reply_speech_kh` ដើម្បីរង់ចាំចម្លើយជុំបន្ទាប់។\n"
-        "6) `action` ឬ `continue`: បញ្ជាធ្វើការងារលើ PC (បើកកម្មវិធី Chrome/Word/Excel/PowerPoint/Telegram, បង្កើតឯកសារ/ស្លាយ, ផ្ញើសារ, កែការងារមុន) -> "
-        "សរសេរការឆ្លើយទទួលខ្លីៗក្នុង `reply_speech_kh` (ឧ. «ចា៎/បាទ កំពុងបើក Chrome ឱ្យអ្នក...») និងបញ្ជាក់ `goal` ឱ្យច្បាស់។\n"
-        f"7) Default `execution_mode` គឺ `{pref_mode}` លើកលែងអ្នកប្រើសុំឱ្យធ្វើលឿន (`fast`) ឬធ្វើដូចមនុស្ស (`human`)។"
+        "1) រក្សាឈ្មោះមនុស្សឱ្យត្រូវ (ឧ. «អេង ចាន់ថា»)។ បើឮសំឡេងស្រដៀងកម្មវិធីក្នុងបញ្ជីខាងលើ (ឧ. «ទាក់ទាំដ្រាម» ក្នុងបរិបទបើក/ចូលឆាត) ត្រូវកែជាឈ្មោះកម្មវិធីត្រឹមត្រូវ (`Telegram`)។\n"
+        "2) `noise`: មានតែសំឡេងរំខាន/ស្ងាត់/ក្អក (`confidence=\"low\"`)។\n"
+        "3) បើមានសំឡេងមនុស្សតែស្ដាប់មិនច្បាស់/តិចពេក (`confidence=\"low\"`) -> ដាក់ `intent=\"clarify\"` ហើយសួរបញ្ជាក់ខ្លីក្នុង `reply_speech_kh` ជំនួសឱ្យការរត់បញ្ជាខុស!\n"
+        "4) `end_session`: អ្នកប្រើនិយាយលា ឬបញ្ជាបញ្ចប់ («បញ្ចប់ការជជែក», «ឈប់ស្ដាប់», «អរគុណហើយ», «stop listening»)។\n"
+        "5) `stop`: អ្នកប្រើបញ្ជាបញ្ឈប់ការងារកំពុងធ្វើ («បញ្ឈប់», «ឈប់ធ្វើ», «stop», «cancel»)។\n"
+        "6) `chat`: សំណួរទូទៅ ជជែកលេង សួរចំណេះដឹង ដោយមិនប៉ះ Mouse/Keyboard (ឆ្លើយក្នុង `reply_speech_kh` ជាខ្មែរធម្មជាតិខ្លីច្បាស់)។\n"
+        "7) `clarify`: បញ្ជាការងារស្រពិចស្រពិល ខ្វះឈ្មោះអ្នកទទួល/ឯកសារ/កម្មវិធី -> សួរបញ្ជាក់ខ្លីក្នុង `reply_speech_kh` ដើម្បីរង់ចាំចម្លើយជុំបន្ទាប់។\n"
+        "8) `action` ឬ `continue`: បញ្ជាធ្វើការងារលើ PC (បើក/បិទកម្មវិធី Chrome/Word/Excel/PowerPoint/Telegram/កម្មវិធីផ្សេងទៀត, បង្កើតឯកសារ/ស្លាយ, ផ្ញើសារ, កែការងារមុន) -> "
+        "សរសេរការឆ្លើយទទួលខ្លីៗក្នុង `reply_speech_kh` (ឧ. «ចា៎/បាទ កំពុងបើក Telegram ឱ្យអ្នក...») និងបញ្ជាក់ `goal` ឱ្យច្បាស់។\n"
+        f"9) Default `execution_mode` គឺ `{pref_mode}` លើកលែងអ្នកប្រើសុំឱ្យធ្វើលឿន (`fast`) ឬធ្វើដូចមនុស្ស (`human`)។"
     )
 
     prompt_blocks: List[str] = []
@@ -175,27 +182,32 @@ def parse_live_chat_audio_turn(
         {"text": "\n\n".join(prompt_blocks)},
     ]
 
-    model_override = (os.environ.get("PC_VOICE_MODEL") or vision_model or "").strip() or None
+    model_chain = _da._get_audio_model_chain(vision_model)
     ok, parsed, err = _da._call_gemini_rest_json(
         system_instruction=sys_prompt,
         user_parts=user_parts,
         required_key=None,
         api_key=api_key,
-        vision_model=model_override,
+        vision_model=vision_model,
         max_output_tokens=1024,
-        temperature=0.2,
+        temperature=0.0,
         timeout_sec=(5.0, 20.0),
+        model_chain_override=model_chain,
     )
     if not ok or not isinstance(parsed, dict):
         return False, {}, err or "Gemini Live Chat មិនអាចវិភាគសំឡេងបានទេ"
 
-    if not any(k in parsed for k in ("intent", "reply_speech_kh", "transcript_kh", "goal")):
+    if not any(k in parsed for k in ("intent", "reply_speech_kh", "transcript_kh", "raw_transcript", "goal")):
         return False, {}, "Gemini Live Chat InvalidJSON"
 
-    transcript = str(parsed.get("transcript_kh") or parsed.get("heard_text") or "").strip()
+    raw_tr = str(parsed.get("raw_transcript") or parsed.get("transcript_kh") or parsed.get("heard_text") or "").strip()
+    transcript = str(parsed.get("transcript_kh") or parsed.get("heard_text") or raw_tr).strip()
+    conf = str(parsed.get("confidence") or "high").strip().lower()
+    if conf not in ("high", "medium", "low"):
+        conf = "medium"
     reply_kh = str(parsed.get("reply_speech_kh") or "").strip()
     intent = str(parsed.get("intent") or "").strip().lower()
-    goal = str(parsed.get("goal") or transcript).strip()
+    goal = str(parsed.get("goal") or parsed.get("corrected_goal") or transcript).strip()
     mode = str(parsed.get("execution_mode") or pref_mode).strip().lower()
     if mode not in ("human", "fast"):
         mode = pref_mode
@@ -218,9 +230,15 @@ def parse_live_chat_audio_turn(
 
     if intent == "stop" or low_t in ("stop", "cancel", "abort", "បញ្ឈប់", "ឈប់ធ្វើ"):
         intent = "stop"
+    elif conf == "low" and intent in ("action", "continue"):
+        intent = "clarify"
+        if not reply_kh:
+            reply_kh = "សំឡេងមិនសូវច្បាស់ — តើអ្នកអាចនិយាយម្ដងទៀតឱ្យច្បាស់បន្តិចបានទេ?"
 
     return True, {
+        "raw_transcript": raw_tr,
         "transcript_kh": transcript,
+        "confidence": conf,
         "reply_speech_kh": reply_kh,
         "intent": intent,
         "goal": goal,

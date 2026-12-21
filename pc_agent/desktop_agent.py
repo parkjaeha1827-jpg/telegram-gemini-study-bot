@@ -31,6 +31,14 @@ VISION_FALLBACK_MODELS: Tuple[str, ...] = (
     "gemini-3.1-flash-lite",
     "gemini-2.5-flash",
 )
+DEFAULT_AUDIO_MODEL = "gemini-3-flash-preview"
+AUDIO_FALLBACK_MODELS: Tuple[str, ...] = (
+    "gemini-3-flash-preview",
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3.6-flash",
+    "gemini-2.5-flash",
+)
 _PLACEHOLDER_KEY_TOKENS: Tuple[str, ...] = (
     "your-",
     "replace",
@@ -629,6 +637,18 @@ def _get_vision_model_chain(vision_model: Optional[str] = None) -> List[str]:
     return list(dict.fromkeys([configured, *VISION_FALLBACK_MODELS]))
 
 
+def _get_audio_model_chain(audio_model: Optional[str] = None) -> List[str]:
+    configured = (
+        audio_model
+        or os.environ.get("PC_AUDIO_MODEL")
+        or os.environ.get("PC_VOICE_MODEL")
+        or DEFAULT_AUDIO_MODEL
+    ).strip()
+    if configured.startswith("models/"):
+        configured = configured[len("models/"):]
+    return list(dict.fromkeys([configured, *AUDIO_FALLBACK_MODELS]))
+
+
 def _call_gemini_rest_json(
     system_instruction: str,
     user_parts: List[Dict[str, Any]],
@@ -638,6 +658,7 @@ def _call_gemini_rest_json(
     max_output_tokens: int = 3072,
     temperature: float = 0.2,
     timeout_sec: Tuple[float, float] = (5.0, 22.0),
+    model_chain_override: Optional[Sequence[str]] = None,
 ) -> Tuple[bool, Dict[str, Any], str]:
     """Shared Gemini REST JSON call with `AQ.`/`AIza` multi-key & model fallback."""
     import requests
@@ -646,7 +667,7 @@ def _call_gemini_rest_json(
     if not keys:
         return False, {}, "GEMINI_API_KEY / GEMINI_API_KEYS មិនទាន់បានកំណត់ត្រឹមត្រូវក្នុង pc_agent/.env ទេ"
 
-    model_chain = _get_vision_model_chain(vision_model)
+    model_chain = list(model_chain_override) if model_chain_override else _get_vision_model_chain(vision_model)
     base_gen_cfg: Dict[str, Any] = {
         "temperature": float(temperature),
         "maxOutputTokens": int(max_output_tokens),
@@ -792,40 +813,72 @@ def plan_next_step(
     )
 
 
+def _build_stt_grounding_hints(installed_apps: Optional[Sequence[str]] = None) -> str:
+    app_names: List[str] = []
+    if installed_apps is not None:
+        app_names = [str(a).strip() for a in installed_apps if str(a).strip()]
+    else:
+        try:
+            import app_catalog as _ac
+            app_names = _ac.get_installed_apps_summary(max_apps=80)
+        except Exception:
+            app_names = []
+
+    glossary_lines: List[str] = []
+    try:
+        import live_voice_chat as _lvc
+        glossary_lines = _lvc.load_voice_glossary(max_terms=45)
+    except Exception:
+        pass
+
+    parts = [
+        "បញ្ជីកម្មវិធីពិតលើកុំព្យូទ័រ (Installed Apps): " + (", ".join(app_names[:80]) if app_names else "Telegram, Chrome, Word, Excel, PowerPoint, VS Code, CapCut, Notepad, Calculator, Settings, File Explorer"),
+        "ការផ្គូផ្គងសំឡេងខ្មែរ/អង់គ្លេស (Phonetic Aliases): "
+        "«តេលេក្រាម/តេឡេក្រាម/ទាក់ទាំដ្រាម»=Telegram | «ក្រូម/ក្រោម»=Google Chrome | "
+        "«វើដ/វើត»=Word | «អ៊ិចសែល/អេចសែល»=Excel | «ផៅវើភ័ញ/ផៅវើផញ/ស្លាយ»=PowerPoint | "
+        "«វីអេសកូដ»=VS Code | «ខេបខាត់/ខាប់ខាត់»=CapCut | «ណូតផេត»=Notepad | «ម៉ាស៊ីនគិតលេខ»=Calculator",
+    ]
+    if glossary_lines:
+        parts.append("ពាក្យគន្លឹះបន្ថែម (Voice Glossary): " + ", ".join(glossary_lines[:45]))
+    return "\n".join(parts)
+
+
 def parse_audio_command_to_goal(
     wav_bytes: bytes,
     session_state: Optional[Dict[str, Any]] = None,
     api_key: Optional[str] = None,
     vision_model: Optional[str] = None,
+    installed_apps: Optional[Sequence[str]] = None,
 ) -> Tuple[bool, Dict[str, Any], str]:
     """
-    Sends 16kHz mono PCM WAV audio directly to Gemini (`AQ.` + `AIza` rotation)
-    to transcribe Khmer/English speech and classify Goal + Intent JSON in ONE call.
+    Sends 16kHz mono PCM WAV audio directly to Gemini (`AQ.` + `AIza` rotation) at `temperature=0.0`
+    with real Installed Windows Apps grounding to transcribe Khmer/English speech & intent cleanly.
     """
     if not wav_bytes:
         return False, {}, "គ្មានទិន្នន័យសំឡេងសម្រាប់វិភាគ"
 
     session_ctx = format_session_context_for_prompt(session_state)
+    grounding_ctx = _build_stt_grounding_hints(installed_apps=installed_apps)
     sys_prompt = (
-        "អ្នកគឺជាប្រព័ន្ធស្ដាប់សំឡេង និងបកប្រែបំណង (Direct Voice-to-Action Parser) សម្រាប់កុំព្យូទ័រ Windows។\n"
-        "ចូរស្ដាប់សំឡេងភាសាខ្មែរ ឬអង់គ្លេស (ឬចម្រុះខ្មែរ-អង់គ្លេស) ក្នុង Audio ហើយឆ្លើយជា JSON តែមួយគត់៖\n"
+        "អ្នកគឺជាប្រព័ន្ធស្ដាប់សំឡេងខ្មែរ/អង់គ្លេសសុក្រឹត្យខ្ពស់ (Grounded Direct Voice-to-Action Parser) សម្រាប់ Windows PC។\n"
+        f"{grounding_ctx}\n\n"
+        "ចូរស្ដាប់ Audio ដោយប្រុងប្រយ័ត្នបំផុត ហាមស្មានពាក្យផ្ដេសផ្ដាស ហើយឆ្លើយជា JSON តែមួយគត់៖\n"
         "{\n"
-        '  "heard_text": "<អត្ថបទពិតដែលស្ដាប់ឮជាខ្មែរ/អង់គ្លេស>",\n'
-        '  "intent_type": "quick_action|desktop_task|stop|noise",\n'
-        '  "goal": "<គោលដៅច្បាស់លាស់សម្រាប់ប្រព័ន្ធអនុវត្ត>",\n'
+        '  "raw_transcript": "<ពាក្យពិតដែលអ្នកប្រើនិយាយជាខ្មែរ/អង់គ្លេស ឬទទេបើស្ងាត់>",\n'
+        '  "heard_text": "<អត្ថបទដែលកែតម្រូវឈ្មោះកម្មវិធីត្រឹមត្រូវ>",\n'
+        '  "confidence": "high|medium|low",\n'
+        '  "intent_type": "quick_action|desktop_task|clarify|stop|noise",\n'
+        '  "goal": "<corrected_goal — គោលដៅច្បាស់លាស់សម្រាប់ប្រព័ន្ធអនុវត្ត>",\n'
         '  "quick_action": "<ឈ្មោះ quick_action បើ intent_type=quick_action ឬ empty>",\n'
         '  "quick_params": {}\n'
         "}\n\n"
-        "ច្បាប់បំប្លែង៖\n"
-        "1) ប្រសិនបើមានតែសំឡេងរំខាន ក្អក ដកដង្ហើម ឬស្ដាប់មិនច្បាស់គ្មានន័យ -> `intent_type`: `\"noise\"`, `heard_text`: `\"\"`, `goal`: `\"\"`។\n"
-        "2) ប្រសិនបើបញ្ជាឱ្យបញ្ឈប់ការងារ («បញ្ឈប់», «ឈប់ធ្វើ», «stop», «cancel», «abort») -> `intent_type`: `\"stop\"`។\n"
-        "3) ប្រសិនបើជាសកម្មភាពខ្លីភ្លាមៗ (`quick_action`)៖\n"
-        "   - បើកកម្មវិធីតែមួយ («បើក Chrome», «បើក Word», «បើក CapCut», «បើក Telegram») -> `quick_action`: `\"focus_or_launch_app\"`, `quick_params`: `{\"app_key\": \"<ឈ្មោះកម្មវិធី>\"}`\n"
-        "   - បើកវេបសាយ HTTPS -> `quick_action`: `\"open_url\"`, `quick_params`: `{\"url\": \"https://...\"}`\n"
-        "   - សំឡេង / មេឌៀ -> `volume_up`, `volume_down`, `volume_mute`, `volume_set` (`{\"level\": 60}`), `media_play_pause`, `media_next`\n"
-        "   - ព័ត៌មានម៉ាស៊ីន / ថតអេក្រង់ -> `system_info` ឬ `screenshot`\n"
-        "4) រាល់ការងារបង្កើត/កែឯកសារ Word/Excel/PowerPoint, ស្វែងរក Google/YouTube លើ Chrome, ផ្ញើសារ Telegram, បន្តការងារមុន («បន្តធ្វើ», «បន្ថែម ២ ជួរទៀត»), ឬការងារច្រើនជំហាន -> `intent_type`: `\"desktop_task\"` និងសរសេរ `goal` ឱ្យពេញលេញច្បាស់លាស់។\n"
-        "5) ត្រូវថតចម្លងពាក្យហៅបើមាន (ដូចជា «សួស្ដីកុំព្យូទ័រ» ឬ «hey pc») ចូលក្នុង `heard_text` ផង។"
+        "ច្បាប់សំខាន់ៗ៖\n"
+        "1) រក្សាឈ្មោះមនុស្សជាខ្មែរ/អង់គ្លេសឱ្យត្រូវ (ឧ. «អេង ចាន់ថា»)។ បើឮសំឡេងស្រដៀងកម្មវិធីក្នុងបញ្ជីខាងលើ (ឧ. «ទាក់ទាំដ្រាម» ក្នុងបរិបទបើក/ចូលឆាត) ត្រូវកែជាឈ្មោះកម្មវិធីត្រឹមត្រូវ (`Telegram`)។\n"
+        "2) ប្រសិនបើមានតែសំឡេងរំខាន ក្អក ឬស្ងាត់ -> `intent_type`: `\"noise\"`, `confidence`: `\"low\"`។\n"
+        "3) ប្រសិនបើសំឡេងតិចពេក/មិនច្បាស់ពិបាកស្មាន (`confidence=\"low\"` តែមានសំឡេងមនុស្ស) -> `intent_type`: `\"clarify\"` ដើម្បីឱ្យប្រព័ន្ធសួរបញ្ជាក់ជំនួសឱ្យការអនុវត្តខុស។\n"
+        "4) បញ្ឈប់ការងារ («បញ្ឈប់», «ឈប់ធ្វើ», «stop», «cancel», «abort») -> `intent_type`: `\"stop\"`។\n"
+        "5) `quick_action`៖ បើកកម្មវិធីតែមួយ -> `focus_or_launch_app` (`{\"app_key\": \"<ឈ្មោះកម្មវិធីពិត>\"}`), បើក URL HTTPS -> `open_url`, សំឡេង -> `volume_up`/`volume_down`/`volume_mute`/`volume_set`, ម៉ាស៊ីន -> `system_info`/`screenshot`។\n"
+        "6) Word/Excel/PowerPoint, Chrome Search, Telegram Chat, បន្តការងារមុន -> `intent_type`: `\"desktop_task\"` និង `goal` ច្បាស់លាស់។"
     )
     user_txt = "សូមស្ដាប់ Audio នេះ ហើយបំប្លែងជា JSON៖"
     if session_ctx:
@@ -837,38 +890,47 @@ def parse_audio_command_to_goal(
         {"text": user_txt},
     ]
 
-    model_override = (os.environ.get("PC_VOICE_MODEL") or vision_model or "").strip() or None
+    model_chain = _get_audio_model_chain(vision_model)
     ok, parsed, err = _call_gemini_rest_json(
         system_instruction=sys_prompt,
         user_parts=user_parts,
         required_key=None,
         api_key=api_key,
-        vision_model=model_override,
+        vision_model=vision_model,
         max_output_tokens=1024,
-        temperature=0.1,
+        temperature=0.0,
         timeout_sec=(5.0, 20.0),
+        model_chain_override=model_chain,
     )
     if not ok or not isinstance(parsed, dict):
         return False, {}, err or "Gemini Audio មិនអាចវិភាគសំឡេងបានទេ"
 
-    if not any(k in parsed for k in ("intent_type", "goal", "heard_text")):
+    if not any(k in parsed for k in ("intent_type", "goal", "heard_text", "raw_transcript")):
         return False, {}, "Gemini Audio InvalidJSON"
 
-    heard = str(parsed.get("heard_text") or "").strip()
+    raw_tr = str(parsed.get("raw_transcript") or parsed.get("heard_text") or "").strip()
+    heard = str(parsed.get("heard_text") or raw_tr).strip()
+    conf = str(parsed.get("confidence") or "high").strip().lower()
+    if conf not in ("high", "medium", "low"):
+        conf = "medium"
     intent_type = str(parsed.get("intent_type") or "").strip().lower()
-    goal = str(parsed.get("goal") or heard).strip()
+    goal = str(parsed.get("goal") or parsed.get("corrected_goal") or heard).strip()
     quick_action = str(parsed.get("quick_action") or "").strip()
     quick_params = parsed.get("quick_params") if isinstance(parsed.get("quick_params"), dict) else {}
 
-    if intent_type not in ("quick_action", "desktop_task", "stop", "noise"):
+    if intent_type not in ("quick_action", "desktop_task", "clarify", "stop", "noise"):
         intent_type = "quick_action" if quick_action else ("desktop_task" if goal else "noise")
 
     if intent_type == "stop" or goal.lower() in ("stop", "cancel", "abort", "បញ្ឈប់", "ឈប់"):
         intent_type = "stop"
+    elif conf == "low" and intent_type not in ("noise", "stop"):
+        intent_type = "clarify"
 
     if intent_type == "noise" and not goal and not heard:
         return True, {
+            "raw_transcript": "",
             "heard_text": "",
+            "confidence": "low",
             "intent_type": "noise",
             "goal": "",
             "quick_action": "",
@@ -876,7 +938,9 @@ def parse_audio_command_to_goal(
         }, ""
 
     return True, {
+        "raw_transcript": raw_tr,
         "heard_text": heard,
+        "confidence": conf,
         "intent_type": intent_type,
         "goal": goal,
         "quick_action": quick_action,
@@ -1204,10 +1268,24 @@ def execute_desktop_action(
 
     if act in ("open_app", "focus_or_launch_app"):
         import app_launcher as _al
-        app_req = str(prms.get("app_key") or prms.get("app") or "").strip()
+        app_req = str(prms.get("app_key") or prms.get("app") or prms.get("name") or "").strip()
         allow = apps_allowlist if apps_allowlist is not None else _al.load_apps_allowlist()
         res_al = _al.focus_or_launch_app(app_req, wait_sec=float(prms.get("wait_sec") or 1.0), allowlist=allow)
+        if res_al.get("ambiguous"):
+            return {"ok": False, "result": str(res_al.get("result") or ""), "terminal_state": "need_help"}
         return {"ok": bool(res_al.get("ok")), "result": str(res_al.get("result") or ""), "terminal_state": ""}
+
+    if act == "close_app":
+        import app_launcher as _al
+        app_req = str(prms.get("app_key") or prms.get("app") or prms.get("name") or "").strip()
+        allow = apps_allowlist if apps_allowlist is not None else _al.load_apps_allowlist()
+        res_cl = _al.close_app_window(app_req, allowlist=allow)
+        return {"ok": bool(res_cl.get("ok")), "result": str(res_cl.get("result") or ""), "terminal_state": ""}
+
+    if act == "refresh_apps_catalog":
+        import app_catalog as _ac
+        res_cat = _ac.scan_installed_apps(include_system_scans=True)
+        return {"ok": True, "result": f"បានស្កេនកម្មវិធីលើម៉ាស៊ីនសរុប {res_cat.get('count', 0)} កម្មវិធី", "terminal_state": "done"}
 
     if act == "chrome_open":
         import app_launcher as _al

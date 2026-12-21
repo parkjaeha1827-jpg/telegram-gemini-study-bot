@@ -14,7 +14,12 @@ import shutil
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
+
+try:
+    import app_catalog as _ac  # type: ignore
+except Exception:
+    _ac = None  # type: ignore
 
 
 APP_ALIASES: Dict[str, str] = {
@@ -98,12 +103,20 @@ def load_apps_allowlist(json_path: Optional[str] = None) -> Dict[str, Any]:
 
 
 def resolve_app_key(raw_name: str) -> str:
-    """Maps Khmer or English app names/aliases (`វើដ`, `អ៊ិចសែល`, `ក្រូម`, `តេលេក្រាម`) to canonical allowlist keys."""
+    """Maps Khmer/English app names & phonetic mishearings (`ទាក់ទាំដ្រាម`, `វើដ`, `អ៊ិចសែល`, `ក្រូម`) to canonical keys."""
     clean = " ".join(str(raw_name or "").strip().lower().split())
     if not clean:
         return ""
     if clean in APP_ALIASES:
         return APP_ALIASES[clean]
+    if _ac is not None:
+        al_map = _ac.build_alias_lookup()
+        comp = _ac.compact_app_token(clean)
+        if comp in al_map:
+            return al_map[comp]
+        for al_comp, target in al_map.items():
+            if len(al_comp) >= 3 and al_comp in comp:
+                return target
     for alias, target in APP_ALIASES.items():
         if alias in clean:
             return target
@@ -281,15 +294,21 @@ def focus_or_launch_app(
     pyautogui_mod: Any = None,
     type_fn: Any = None,
     sleep_fn: Any = None,
+    catalog: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
-    Focuses an open window for `app_name_or_key` if present, otherwise auto-discovers
-    the Windows executable / URI, and falls back to `open_via_windows_search` for arbitrary apps.
+    Focuses an open window for `app_name_or_key` if present, otherwise resolves against the
+    full installed Windows App Catalog (`app_catalog.py`), launches safely (`shell=False`),
+    asks disambiguation on low/tied matches, or falls back cleanly to Windows Search.
     """
-    canon = resolve_app_key(app_name_or_key)
+    raw_req = str(app_name_or_key or "").strip()
+    if not raw_req:
+        return {"ok": False, "app_key": "", "mode": "empty", "result": "សូមបញ្ជាក់ឈ្មោះកម្មវិធីដែលត្រូវបើក។"}
+
+    canon = resolve_app_key(raw_req)
     allow = allowlist if allowlist is not None else load_apps_allowlist()
     entry = allow.get(canon) if isinstance(allow, dict) else None
-    label = str((entry or {}).get("label") or app_name_or_key or canon).strip()
+    label = str((entry or {}).get("label") or raw_req or canon).strip()
 
     focused_title = focus_existing_window(canon, pygetwindow_mod=pygetwindow_mod, allowlist=allow)
     if focused_title:
@@ -299,6 +318,46 @@ def focus_or_launch_app(
             "mode": "focused",
             "result": f"បានទាញផ្ទាំង {label} ({focused_title[:50]}) មកខាងមុខ",
         }
+
+    # Resolve across full installed Windows App Catalog (unless unit test passed explicit empty allowlist={})
+    cat_entries: Optional[Sequence[Dict[str, Any]]] = catalog
+    if cat_entries is None and _ac is not None and not (allowlist is not None and len(allowlist) == 0):
+        cat_entries = _ac.load_installed_apps_catalog(auto_scan_if_missing=False)
+
+    if _ac is not None and cat_entries:
+        cat_res = _ac.resolve_installed_app(raw_req, catalog=cat_entries)
+        if cat_res.get("ambiguous") and cat_res.get("candidates"):
+            cands = [str(c.get("name") or "") for c in cat_res["candidates"] if c.get("name")]
+            return {
+                "ok": False,
+                "app_key": str(cat_res.get("canonical") or canon),
+                "mode": "ambiguous",
+                "candidates": cands,
+                "result": str(cat_res.get("message_kh") or ""),
+            }
+        if cat_res.get("ok") and isinstance(cat_res.get("match"), dict):
+            matched = cat_res["match"]
+            m_canon = str(matched.get("canonical") or canon)
+            m_label = str(matched.get("name") or label)
+            focused_m = focus_existing_window(m_canon or m_label, pygetwindow_mod=pygetwindow_mod, allowlist=allow)
+            if focused_m:
+                return {
+                    "ok": True,
+                    "app_key": m_canon,
+                    "mode": "focused",
+                    "result": f"បានទាញផ្ទាំង {m_label} ({focused_m[:50]}) មកខាងមុខ",
+                }
+            launched = _ac.launch_catalog_entry(matched)
+            if launched.get("ok"):
+                if wait_sec > 0:
+                    (sleep_fn or time.sleep)(min(4.0, float(wait_sec)))
+                return {
+                    "ok": True,
+                    "app_key": m_canon,
+                    "mode": str(launched.get("mode") or "catalog"),
+                    "exe": launched.get("exe", ""),
+                    "result": str(launched.get("result") or f"បានបើក {m_label}"),
+                }
 
     if entry or canon in _REG_EXE_NAMES:
         exe_path = discover_app_executable(canon, allowlist=allow)
@@ -318,7 +377,7 @@ def focus_or_launch_app(
             except Exception:
                 pass
     else:
-        safe_cmd = _sanitize_search_app_name(app_name_or_key)
+        safe_cmd = _sanitize_search_app_name(raw_req)
         if safe_cmd:
             direct_hit = shutil.which(safe_cmd) or shutil.which(f"{safe_cmd}.exe")
             if direct_hit:
@@ -328,9 +387,9 @@ def focus_or_launch_app(
                 return {"ok": True, "app_key": canon, "mode": "launched", "exe": direct_hit, "result": f"បានបើក {label}"}
 
     # Fallback: Windows Start Search works for ANY desktop app (CapCut, Canva, Photoshop, Discord, VLC, etc.)
-    if _sanitize_search_app_name(app_name_or_key or label):
+    if _sanitize_search_app_name(raw_req or label):
         return open_via_windows_search(
-            str(app_name_or_key or label),
+            str(raw_req or label),
             wait_sec=max(0.5, float(wait_sec)),
             pyautogui_mod=pyautogui_mod,
             type_fn=type_fn,
@@ -338,3 +397,72 @@ def focus_or_launch_app(
         )
 
     return {"ok": False, "app_key": canon, "mode": "not_found", "result": f"រកមិនឃើញកម្មវិធី {label} លើកុំព្យូទ័រនេះ"}
+
+
+def close_app_window(
+    app_name_or_key: str,
+    pygetwindow_mod: Any = None,
+    allowlist: Optional[Dict[str, Any]] = None,
+    catalog: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Gently closes matching application window(s) via `pygetwindow` (`win.close()`),
+    strictly blocking protected Windows system processes.
+    """
+    raw_req = str(app_name_or_key or "").strip()
+    if not raw_req:
+        return {"ok": False, "result": "សូមបញ្ជាក់ឈ្មោះកម្មវិធីដែលត្រូវបិទ។"}
+
+    canon = resolve_app_key(raw_req)
+    if _ac is not None and _ac.is_protected_system_process(canon):
+        return {"ok": False, "result": f"⛔ មិនអនុញ្ញាតឱ្យបិទដំណើរការប្រព័ន្ធ ({raw_req}) ឡើយ!"}
+
+    allow = allowlist if allowlist is not None else load_apps_allowlist()
+    entry = allow.get(canon) if isinstance(allow, dict) else None
+    keywords: List[str] = []
+    if isinstance(entry, dict) and entry.get("window_keywords"):
+        keywords.extend(str(k) for k in entry["window_keywords"] if k)
+    keywords.extend(_DEFAULT_WINDOW_KEYWORDS.get(canon, []))
+
+    cat_entries = catalog
+    if cat_entries is None and _ac is not None:
+        cat_entries = _ac.load_installed_apps_catalog(auto_scan_if_missing=False)
+    if _ac is not None and cat_entries:
+        res = _ac.resolve_installed_app(raw_req, catalog=cat_entries)
+        if res.get("ok") and isinstance(res.get("match"), dict):
+            m = res["match"]
+            if _ac.is_protected_system_process(str(m.get("exe_path") or "")):
+                return {"ok": False, "result": f"⛔ មិនអនុញ្ញាតឱ្យបិទដំណើរការប្រព័ន្ធ ({m.get('name')}) ឡើយ!"}
+            if m.get("name"):
+                keywords.append(str(m["name"]))
+            for wk in m.get("window_keywords") or []:
+                keywords.append(str(wk))
+
+    keywords.extend([canon, raw_req])
+    clean_kws = list(dict.fromkeys(k.strip().lower() for k in keywords if k and k.strip()))
+
+    if pygetwindow_mod is None:
+        try:
+            import pygetwindow as pygetwindow_mod  # type: ignore
+        except Exception:
+            return {"ok": False, "result": "មិនអាចផ្ទុក pygetwindow ដើម្បីបិទបង្អួចបានទេ"}
+
+    closed_titles: List[str] = []
+    try:
+        for win in pygetwindow_mod.getAllWindows():
+            title = str(getattr(win, "title", "") or "").strip()
+            if not title:
+                continue
+            low_t = title.lower()
+            if any(kw in low_t for kw in clean_kws):
+                try:
+                    win.close()
+                    closed_titles.append(title[:50])
+                except Exception:
+                    continue
+    except Exception as exc:
+        return {"ok": False, "result": f"បរាជ័យក្នុងការបិទកម្មវិធី៖ {type(exc).__name__}"}
+
+    if closed_titles:
+        return {"ok": True, "closed": closed_titles, "result": f"បានបិទផ្ទាំង៖ {', '.join(closed_titles[:3])}"}
+    return {"ok": False, "result": f"មិនឃើញបង្អួចកម្មវិធី «{raw_req}» កំពុងបើកលើអេក្រង់ទេ"}

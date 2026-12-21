@@ -35,6 +35,7 @@ AGENT_DIR = str(Path(__file__).resolve().parent)
 if AGENT_DIR not in sys.path:
     sys.path.insert(0, AGENT_DIR)
 
+import app_catalog as _ac  # noqa: E402
 import desktop_agent as _da  # noqa: E402
 import live_voice_chat as _lvc  # noqa: E402
 import tray_manager as _tm  # noqa: E402
@@ -447,6 +448,7 @@ def _send_heartbeat(
     max_steps: int = DEFAULT_MAX_STEPS,
     step_summary: str = "",
     set_paused: Optional[bool] = None,
+    include_apps: bool = True,
 ) -> Dict[str, Any]:
     sw, sh = _da.get_screen_size()
     try:
@@ -460,6 +462,13 @@ def _send_heartbeat(
             "max_steps": max_steps,
             "step_summary": step_summary,
         }
+        if include_apps and current_step == 0:
+            try:
+                apps_sum = _ac.get_installed_apps_summary(max_apps=150)
+                if apps_sum:
+                    hb_payload["installed_apps_summary"] = apps_sum
+            except Exception:
+                pass
         if set_paused is not None:
             hb_payload["set_paused"] = bool(set_paused)
         code, data = _api_request(
@@ -1264,6 +1273,13 @@ class LocalVoiceOrchestrator:
                     self.widget.set_status("ready", "ស្ដាប់មិនច្បាស់ — សូមសាកម្ដងទៀត", auto_hide=True)
                 return "ignored", "noise"
 
+            if intent_type == "clarify":
+                clar_msg = f"ស្ដាប់មិនទាន់ច្បាស់ («{heard_text[:60]}») — សូមនិយាយម្ដងទៀតឱ្យច្បាស់"
+                self.widget.set_status("ready", clar_msg, auto_hide=True)
+                if self.speaker.enabled:
+                    self.speaker.speak("សំឡេងមិនទាន់ច្បាស់ សូមនិយាយម្ដងទៀត", interrupt=True, wait=False)
+                return "clarify", clar_msg
+
             if from_hands_free:
                 matched, stripped_cmd = _vl.matches_wake_phrase(heard_text, self._wake_phrases)
                 if not matched:
@@ -1418,6 +1434,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         agent_log("[PC Agent Tray] Exit requested by user.")
         stop_event.set()
 
+    def _on_rescan_apps() -> None:
+        try:
+            res_scan = _ac.scan_installed_apps(include_system_scans=True)
+            cnt = int(res_scan.get("count") or 0)
+            agent_log(f"[PC Agent] Rescanned installed Windows apps: {cnt} app(s)")
+            voice_orch.widget.set_status("ready", f"✅ បានស្កេនកម្មវិធីលើម៉ាស៊ីន ({cnt})", auto_hide=True)
+            _send_heartbeat(base_url, dry_run=bool(args.dry_run), max_steps=max_steps, include_apps=True)
+        except Exception as exc:
+            agent_log(f"[PC Agent] Rescan Apps Error: {exc}", "warning")
+
     tray = _tm.SystemTrayController(
         log_path=LOG_FILE_PATH,
         on_toggle_pause=_on_tray_toggle_pause,
@@ -1427,10 +1453,22 @@ def main(argv: Optional[List[str]] = None) -> int:
         on_toggle_widget=voice_orch.toggle_widget_visibility,
         on_toggle_hands_free=voice_orch.toggle_hands_free,
         initial_hands_free=voice_orch._hands_free_on,
+        on_rescan_apps=_on_rescan_apps,
     )
     tray_started = tray.start()
     voice_orch.bind_tray(tray)
     voice_info = voice_orch.start() if not args.once else {"widget": False, "hotkey": False, "hands_free": False}
+
+    if not args.once:
+        def _bg_initial_app_scan() -> None:
+            try:
+                res_scan = _ac.scan_installed_apps(include_system_scans=True)
+                agent_log(f"[PC Agent] Indexed {res_scan.get('count', 0)} installed Windows apps.")
+                _send_heartbeat(base_url, dry_run=bool(args.dry_run), max_steps=max_steps, include_apps=True)
+            except Exception as exc:
+                agent_log(f"[PC Agent] Initial app scan warning: {exc}", "warning")
+
+        threading.Thread(target=_bg_initial_app_scan, name="dara_bg_app_scan", daemon=True).start()
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:

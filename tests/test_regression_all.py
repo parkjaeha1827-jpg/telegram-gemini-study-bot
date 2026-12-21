@@ -3193,6 +3193,191 @@ class TestZeroRegressionAll(unittest.TestCase):
         for pkg in ("sounddevice", "numpy", "pynput", "pyaudio", "pystray", "pygetwindow", "pyautogui", "mss", "pyperclip", "pycaw", "pywin32", "psutil"):
             self.assertNotIn(pkg, v_reqs)
 
+    def test_24_khmer_stt_grounding_and_windows_app_catalog(self):
+        import array
+        import math
+        import tempfile
+        import threading
+        import pc_queue_adapter as pqa
+
+        pc_agent_dir = os.path.join(ROOT_DIR, "pc_agent")
+        if pc_agent_dir not in sys.path:
+            sys.path.insert(0, pc_agent_dir)
+        import app_catalog as ac
+        import app_launcher as al
+        import desktop_agent as da
+        import live_voice_chat as lvc
+        import pc_agent as pa
+        import voice_listener as vl
+
+        # 1) app_catalog phonetic aliases + fuzzy matching + ambiguity guard + safe no-shell launch
+        mock_catalog = [
+            {"name": "Telegram Desktop", "canonical": "telegram", "exe_path": __file__, "aliases": ["Telegram Desktop", "telegram", "តេលេក្រាម", "ទាក់ទាំដ្រាម"], "source": "allowlist"},
+            {"name": "Microsoft Word", "canonical": "word", "exe_path": __file__, "aliases": ["Microsoft Word", "word", "វើដ", "វើត"], "source": "allowlist"},
+            {"name": "Microsoft Excel", "canonical": "excel", "exe_path": __file__, "aliases": ["Microsoft Excel", "excel", "អ៊ិចសែល", "អេចសែល"], "source": "allowlist"},
+            {"name": "CapCut", "canonical": "capcut", "exe_path": __file__, "aliases": ["CapCut", "capcut", "ខេបខាត់"], "source": "shortcut"},
+            {"name": "Adobe Photoshop", "canonical": "photoshop", "exe_path": __file__, "aliases": ["Adobe Photoshop", "photoshop"], "source": "registry_uninstall"},
+            {"name": "Photos App", "canonical": "photos", "app_id": "Microsoft.Windows.Photos!App", "aliases": ["Photos App", "photos"], "source": "uwp_startapps"},
+        ]
+
+        r_tg = ac.resolve_installed_app("ទាក់ទាំដ្រាម", catalog=mock_catalog)
+        self.assertTrue(r_tg["ok"])
+        self.assertEqual(r_tg["canonical"], "telegram")
+
+        r_wd = ac.resolve_installed_app("វើត", catalog=mock_catalog)
+        self.assertTrue(r_wd["ok"])
+        self.assertEqual(r_wd["canonical"], "word")
+
+        r_ex = ac.resolve_installed_app("អេចសែល", catalog=mock_catalog)
+        self.assertTrue(r_ex["ok"])
+        self.assertEqual(r_ex["canonical"], "excel")
+
+        r_cc = ac.resolve_installed_app("ខេបខាត់", catalog=mock_catalog)
+        self.assertTrue(r_cc["ok"])
+        self.assertEqual(r_cc["canonical"], "capcut")
+
+        # Empty app name returns clear error without crashing (`កម្មវិធី ''` fixed)
+        r_emp = ac.resolve_installed_app("", catalog=mock_catalog)
+        self.assertFalse(r_emp["ok"])
+        res_empty_launch = al.focus_or_launch_app("", catalog=mock_catalog)
+        self.assertFalse(res_empty_launch["ok"])
+        self.assertEqual(res_empty_launch["mode"], "empty")
+
+        # Ambiguous/low-score query yields candidates instead of guessing wrong app
+        r_amb = ac.resolve_installed_app("xyz_not_real_ph", catalog=mock_catalog)
+        self.assertFalse(r_amb["ok"])
+
+        r_photo_amb = ac.resolve_installed_app("phot", catalog=mock_catalog)
+        self.assertFalse(r_photo_amb["ok"])
+        self.assertTrue(r_photo_amb["ambiguous"])
+        self.assertGreaterEqual(len(r_photo_amb["candidates"]), 2)
+
+        # Safe no-shell Popen invocation + UWP shell:AppsFolder + protected process guard
+        popen_calls = []
+
+        def _fake_popen(args, shell=True):
+            popen_calls.append((list(args), shell))
+            return None
+
+        res_uwp = ac.launch_catalog_entry({"name": "Photos", "app_id": "Microsoft.Windows.Photos!App"}, popen_fn=_fake_popen)
+        self.assertTrue(res_uwp["ok"])
+        self.assertEqual(popen_calls[-1][0], ["explorer.exe", r"shell:AppsFolder\Microsoft.Windows.Photos!App"])
+        self.assertIs(popen_calls[-1][1], False)
+
+        # Block closing protected Windows system processes
+        self.assertTrue(ac.is_protected_system_process("explorer.exe"))
+        self.assertTrue(ac.is_protected_system_process("csrss.exe"))
+        self.assertFalse(al.close_app_window("explorer")["ok"])
+
+        # Block unverified .lnk outside Start Menu / Desktop
+        with tempfile.TemporaryDirectory() as td:
+            bad_lnk = os.path.join(td, "evil.lnk")
+            with open(bad_lnk, "wb") as bf:
+                bf.write(b"dummy")
+            self.assertFalse(ac.is_safe_verified_shortcut(bad_lnk))
+
+        # 2) Audio DSP cleanup (DC offset + ~80Hz HPF + soft peak norm + 0.25s tail padding, no clipping)
+        n_samp = 8000  # 0.5s @ 16kHz
+        noisy_samples = [
+            int(max(-32767, min(32767, 3000 + 800 * math.sin(2 * math.pi * 25 * i / 16000) + 1200 * math.sin(2 * math.pi * 1000 * i / 16000))))
+            for i in range(n_samp)
+        ]
+        raw_pcm = array.array("h", noisy_samples).tobytes()
+        clean_pcm = vl.preprocess_pcm16_audio(raw_pcm, sample_rate=16000, pad_tail_sec=0.25)
+        self.assertEqual(len(clean_pcm), (n_samp + 4000) * 2)  # +0.25s tail silence padding
+        clean_arr = array.array("h")
+        clean_arr.frombytes(clean_pcm[: n_samp * 2])
+        dc_after = abs(sum(clean_arr) / float(len(clean_arr)))
+        self.assertLess(dc_after, 400.0)
+        self.assertLessEqual(max(abs(v) for v in clean_arr), 32767)
+
+        # Bluetooth HFP detection & mic resolver
+        self.assertTrue(vl._is_bluetooth_hfp_device("AirPods Hands-Free AG Audio", 8000))
+        self.assertFalse(vl._is_bluetooth_hfp_device("Digital Microphone (Cirrus Logic High Definition Audio)", 48000))
+
+        # 3) Gemini Audio STT (`temperature=0.0`, installed_apps prompt injection, low-confidence -> clarify)
+        wav_bytes = vl.encode_pcm16_wav(clean_pcm, 16000, 1)
+        seen_payloads = []
+
+        class _FakeLowConfResp:
+            status_code = 200
+            text = ""
+            def json(self):
+                return {
+                    "candidates": [{
+                        "content": {
+                            "parts": [{
+                                "text": '{"raw_transcript": "ម៉ម... បើក...", "transcript_kh": "បើក...", "heard_text": "បើក...", "confidence": "low", "intent": "action", "intent_type": "desktop_task", "goal": "delete everything", "reply_speech_kh": ""}'
+                            }]
+                        }
+                    }]
+                }
+
+        def _cap_ground_post(url, json=None, **kw):
+            seen_payloads.append(json or {})
+            return _FakeLowConfResp()
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaFakeGroundKey123456"}, clear=False):
+            with patch("requests.post", side_effect=_cap_ground_post):
+                ok_lc, res_lc, err_lc = lvc.parse_live_chat_audio_turn(
+                    wav_bytes=wav_bytes,
+                    installed_apps=["Telegram Desktop", "CapCut", "Microsoft Word"],
+                )
+        self.assertTrue(ok_lc, err_lc)
+        self.assertEqual(res_lc["intent"], "clarify", "Low-confidence action must clarify instead of running!")
+        self.assertEqual(seen_payloads[0]["generationConfig"]["temperature"], 0.0)
+        sys_txt = seen_payloads[0]["systemInstruction"]["parts"][0]["text"]
+        self.assertIn("CapCut", sys_txt)
+        self.assertIn("ទាក់ទាំដ្រាម", sys_txt)
+
+        # Low-confidence on single-turn VoiceOrchestrator MUST NOT call run_single_task
+        orch = pa.LocalVoiceOrchestrator(
+            base_url="https://example.invalid",
+            bot_token="",
+            owner_chat_id=777888999,
+            stop_event=threading.Event(),
+            local_state={"paused": False, "auto_send_telegram": None},
+            enable_widget=False,
+            enable_hotkey=False,
+        )
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaFakeGroundKey123456"}, clear=False):
+            with patch("requests.post", side_effect=_cap_ground_post):
+                with patch.object(pa, "run_single_task", side_effect=AssertionError("Low-conf audio MUST NOT execute task!")):
+                    st_v, _msg_v = orch.process_wav_command(wav_bytes, from_hands_free=False)
+        self.assertEqual(st_v, "clarify")
+
+        # 4) Cloud Heartbeat Installed Apps sync + /pc_apps + /pc_apps_refresh + requirements.txt purity
+        pqa.reset_memory_store()
+        with patch.dict(
+            os.environ,
+            {"PC_QUEUE_BACKEND": "memory", "PC_OWNER_TELEGRAM_ID": "777888999"},
+            clear=False,
+        ):
+            pqa.record_heartbeat({"host": "WIN-TEST", "installed_apps_summary": ["Telegram Desktop", "Google Chrome", "CapCut"]})
+            snap = pqa.get_status_snapshot()
+            self.assertEqual(snap["installed_apps_count"], 3)
+
+            bot, sent, _ed, _an, _kx = _make_mock_bot()
+            bot.handle_update({
+                "update_id": 99950,
+                "message": {"chat": {"id": 777888999}, "from": {"id": 777888999}, "message_id": 1, "text": "/pc_apps cap"},
+            })
+            self.assertTrue(any("CapCut" in body and "Telegram" not in body for _c, body, _k in sent))
+
+            sent.clear()
+            bot.handle_update({
+                "update_id": 99951,
+                "message": {"chat": {"id": 777888999}, "from": {"id": 777888999}, "message_id": 2, "text": "/pc_apps_refresh"},
+            })
+            polled = pqa.poll_next_task()
+            self.assertIsNotNone(polled.get("task"))
+            self.assertEqual(polled["task"]["quick_action"], "refresh_apps_catalog")
+
+        with open(os.path.join(ROOT_DIR, "requirements.txt"), "r", encoding="utf-8") as rf:
+            v_reqs = rf.read().lower()
+        for pkg in ("sounddevice", "numpy", "pynput", "rapidfuzz", "pyaudio", "pystray", "pygetwindow", "pyautogui", "mss", "pyperclip", "pycaw", "pywin32", "psutil"):
+            self.assertNotIn(pkg, v_reqs)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

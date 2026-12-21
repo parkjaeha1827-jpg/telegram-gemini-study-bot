@@ -63,6 +63,16 @@ BOT_CAPABILITIES = [
         "menu_visible": True,
         "priority": 48,
     },
+    {
+        "category": "system",
+        "command": "/pc_apps",
+        "aliases": ["/pc_apps_refresh"],
+        "short_desc": "មើលបញ្ជីកម្មវិធីលើ PC (/pc_apps) ឬស្កេនឡើងវិញ (/pc_apps_refresh)",
+        "usage": "/pc_apps [keyword] | /pc_apps_refresh",
+        "example": "/pc_apps",
+        "menu_visible": True,
+        "priority": 49,
+    },
 ]
 
 
@@ -122,27 +132,46 @@ def is_pc_force_reply(reply_to_msg: Optional[Dict[str, Any]]) -> bool:
 
 _SIMPLE_APP_ALIASES: Dict[str, str] = {
     "ក្រូម": "chrome",
+    "ក្រោម": "chrome",
+    "គូហ្គលក្រូម": "chrome",
+    "ហ្គូហ្គលក្រូម": "chrome",
     "chrome": "chrome",
     "google chrome": "chrome",
     "វើដ": "word",
+    "វើត": "word",
+    "វ៉ើដ": "word",
     "word": "word",
     "ms word": "word",
     "អ៊ិចសែល": "excel",
     "អុិចសែល": "excel",
+    "អេចសែល": "excel",
+    "អិចសែល": "excel",
     "excel": "excel",
     "ផៅវើភ័ញ": "powerpoint",
     "ផៅវើផញ": "powerpoint",
+    "ផៅវើផ័ញ": "powerpoint",
     "powerpoint": "powerpoint",
     "តេលេក្រាម": "telegram",
     "តេឡេក្រាម": "telegram",
+    "ទាក់ទាំដ្រាម": "telegram",
+    "តេលេក្រាម៉": "telegram",
     "telegram": "telegram",
+    "ខេបខាត់": "capcut",
+    "ខាប់ខាត់": "capcut",
+    "capcut": "capcut",
     "notepad": "notepad",
     "ណូតផែដ": "notepad",
+    "ណូតផេត": "notepad",
+    "ណូតផាត": "notepad",
     "calculator": "calculator",
+    "ម៉ាស៊ីនគិតលេខ": "calculator",
     "calc": "calculator",
+    "settings": "settings",
+    "ការកំណត់": "settings",
     "edge": "edge",
     "explorer": "explorer",
     "vscode": "vscode",
+    "វីអេសកូដ": "vscode",
 }
 
 
@@ -257,26 +286,43 @@ def interpret_pc_voice_or_text(
     smart = _mc.get_smart_models()
     ordered_models = tuple(
         dict.fromkeys([
+            "gemini-3-flash-preview",
             *(m for m in smart if not _mc.is_lite_model(m)),
             *(m for m in smart if _mc.is_lite_model(m)),
         ])
     )
 
+    synced_apps: List[str] = []
+    try:
+        import pc_queue_adapter as _pq
+        snap = _pq.get_status_snapshot()
+        synced_apps = list(snap.get("installed_apps_summary") or [])[:120]
+    except Exception:
+        synced_apps = []
+    apps_line = (
+        "កម្មវិធីពិតលើកុំព្យូទ័រ៖ " + ", ".join(synced_apps)
+        if synced_apps
+        else "កម្មវិធីគោល៖ Chrome, Word, Excel, PowerPoint, Telegram, CapCut, VS Code, Notepad, Calculator, Settings"
+    )
+
     hint_line = f'\nតម្រុយអក្សរពីអ្នកប្រើ៖ "{text_hint}"' if text_hint else ""
     prompt = (
         "អ្នកគឺជាអ្នកស្ដាប់បញ្ជាកុំព្យូទ័រ Hybrid Desktop + Office + Chrome + Telegram Assistant (km-KH / en-US)។\n"
-        "សូមស្ដាប់សារសំឡេងភាសាខ្មែរ ឬអង់គ្លេសនេះឱ្យត្រឹមត្រូវសុក្រឹត្យ ១០០% រួចឆ្លើយជា JSON តែមួយប៉ុណ្ណោះ៖\n"
+        f"{apps_line}\n"
+        "សូមស្ដាប់សារសំឡេងភាសាខ្មែរ ឬអង់គ្លេសនេះឱ្យត្រឹមត្រូវសុក្រឹត្យ ១០០% (ហាមស្មានផ្ដេសផ្ដាស) រួចឆ្លើយជា JSON តែមួយប៉ុណ្ណោះ៖\n"
         "{\n"
-        '  "heard_text": "<ពាក្យដែលអ្នកប្រើនិយាយជាក់ស្ដែង>",\n'
+        '  "raw_transcript": "<ពាក្យពិតដែលឮជាក់ស្ដែង>",\n'
+        '  "heard_text": "<អត្ថបទដែលកែឈ្មោះកម្មវិធីត្រឹមត្រូវ>",\n'
+        '  "confidence": "high|medium|low",\n'
         '  "intent_type": "quick_action" ឬ "desktop_task",\n'
-        '  "normalized_goal": "<គោលដៅការងារលម្អិតច្បាស់លាស់សម្រាប់ Desktop Vision Agent>",\n'
-        '  "quick_action": "<screenshot|volume_set|volume_up|volume_down|volume_mute|media_play_pause|media_next|system_info|focus_or_launch_app|chrome_open ឬ ទទេ>",\n'
+        '  "normalized_goal": "<corrected_goal — គោលដៅការងារលម្អិតច្បាស់លាស់សម្រាប់ Desktop Vision Agent>",\n'
+        '  "quick_action": "<screenshot|volume_set|volume_up|volume_down|volume_mute|media_play_pause|media_next|system_info|focus_or_launch_app|close_app|chrome_open ឬ ទទេ>",\n'
         '  "quick_params": {}\n'
         "}\n"
         "ច្បាប់សំខាន់ៗពេលបម្លែងសំឡេង៖\n"
         "1) រក្សាឈ្មោះមនុស្សជាខ្មែរ/អង់គ្លេសឱ្យត្រូវ (ឧ. «អេង ចាន់ថា», «Eng Chantha»), អត្ថបទដែលត្រូវវាយ, ឈ្មោះ Column/Row តារាង, និងលេខទិន្នន័យឱ្យបានពេញលេញ។\n"
-        "2) បំប្លែងឈ្មោះកម្មវិធីឱ្យស្គាល់ច្បាស់៖ ក្រូម=Chrome, វើដ=Word, អ៊ិចសែល=Excel, ផៅវើភ័ញ=PowerPoint, តេលេក្រាម=Telegram។\n"
-        "3) បើគ្រាន់តែសុំថតអេក្រង់ បិទ/បើកសំឡេង មើល CPU/RAM ឬគ្រាន់តែបើកកម្មវិធី ១ (focus_or_launch_app app_key) -> ដាក់ `quick_action`។\n"
+        "2) កែឈ្មោះកម្មវិធីខ្មែរ/សំឡេងច្រឡំឱ្យត្រូវនឹងបញ្ជីកម្មវិធីពិត៖ ក្រូម/ក្រោម=Chrome, វើដ/វើត=Word, អ៊ិចសែល/អេចសែល=Excel, ផៅវើភ័ញ=PowerPoint, តេលេក្រាម/តេឡេក្រាម/ទាក់ទាំដ្រាម=Telegram, ខេបខាត់=CapCut។\n"
+        "3) បើគ្រាន់តែសុំថតអេក្រង់ បិទ/បើកសំឡេង មើល CPU/RAM ឬគ្រាន់តែបើក/បិទកម្មវិធី ១ (`focus_or_launch_app` / `close_app` with `app_key`) -> ដាក់ `quick_action`។\n"
         "4) បើសុំធ្វើការងារកម្រិតបំណងធំ (Autonomous Goal ឧ. «ធ្វើតារាង Excel ...», «សរសេររបាយការណ៍ Word ...», «ធ្វើស្លាយ PowerPoint ...», «រកព័ត៌មាន Chrome ហើយសង្ខេបដាក់ Word») ឬបន្តការងារមុន («បន្តធ្វើទៀត», «បន្ថែម ៣ ជួរទៀត», «ដូរចំណងជើងជា...») ឬឆាត Telegram -> ដាក់ `desktop_task` ហើយសរសេរ `normalized_goal` ឱ្យច្បាស់លាស់ពេញលេញ។\n"
         f"{hint_line}"
     )
@@ -291,7 +337,7 @@ def interpret_pc_voice_or_text(
     for model_name in ordered_models[:5]:
         is_lite = _mc.is_lite_model(model_name)
         gen_cfg: Dict[str, Any] = {
-            "temperature": 0.1,
+            "temperature": 0.0,
             "maxOutputTokens": 600,
             "responseMimeType": "application/json",
         }
@@ -338,14 +384,18 @@ def interpret_pc_voice_or_text(
                                 txt_parts.append(str(p["text"]))
                     joined = "\n".join(txt_parts).strip()
                     parsed = _extract_json_dict(joined)
-                    if parsed and (parsed.get("heard_text") or parsed.get("normalized_goal")):
-                        heard = str(parsed.get("heard_text") or text_hint or "").strip()
-                        goal = str(parsed.get("normalized_goal") or heard).strip()
+                    if parsed and (parsed.get("heard_text") or parsed.get("normalized_goal") or parsed.get("raw_transcript")):
+                        raw_tr = str(parsed.get("raw_transcript") or parsed.get("heard_text") or text_hint or "").strip()
+                        heard = str(parsed.get("heard_text") or raw_tr).strip()
+                        goal = str(parsed.get("normalized_goal") or parsed.get("corrected_goal") or heard).strip()
+                        conf = str(parsed.get("confidence") or "high").strip().lower()
                         itype = "quick_action" if str(parsed.get("intent_type") or "") == "quick_action" else "desktop_task"
                         qact = str(parsed.get("quick_action") or "").strip()
                         qparams = parsed.get("quick_params") if isinstance(parsed.get("quick_params"), dict) else {}
                         return True, {
+                            "raw_transcript": raw_tr,
                             "heard_text": heard,
+                            "confidence": conf,
                             "intent_type": itype if qact else "desktop_task",
                             "normalized_goal": goal,
                             "quick_action": qact,
@@ -735,6 +785,62 @@ def _handle_pc_autosend_cmd(bot: Any, chat_id: int, message_id: Optional[int], r
     )
 
 
+def _handle_pc_apps_cmd(bot: Any, chat_id: int, message_id: Optional[int], raw_text: str = "") -> None:
+    import pc_queue_adapter as _pq
+
+    snap = _pq.get_status_snapshot()
+    apps = list(snap.get("installed_apps_summary") or [])
+    arg = raw_text.split(None, 1)[1].strip().lower() if len((raw_text or "").split(None, 1)) > 1 else ""
+    if arg:
+        apps = [a for a in apps if arg in a.lower()]
+
+    if not apps:
+        bot.send_message(
+            chat_id,
+            "📱 <b>មិនទាន់មានបញ្ជីកម្មវិធីពីកុំព្យូទ័រទេ</b>\n"
+            "សូមប្រាកដថា PC Agent កំពុងរត់ ឬវាយ <code>/pc_apps_refresh</code> ដើម្បីឱ្យ PC Agent ស្កេនឡើងវិញ។",
+            reply_to_message_id=message_id,
+            parse_mode="HTML",
+        )
+        return
+
+    preview = apps[:60]
+    bullet_lines = ", ".join(f"<code>{_html.escape(a)}</code>" for a in preview)
+    more_note = f"\n<i>... និង {len(apps) - len(preview)} កម្មវិធីទៀត</i>" if len(apps) > len(preview) else ""
+    filter_note = f" (ស្វែងរក៖ <code>{_html.escape(arg)}</code>)" if arg else ""
+    bot.send_message(
+        chat_id,
+        f"💻 <b>កម្មវិធីដែល PC Agent ស្គាល់ ({len(apps)}{filter_note})៖</b>\n\n"
+        f"{bullet_lines}{more_note}\n\n"
+        "🔄 វាយ <code>/pc_apps_refresh</code> ដើម្បីស្កេនឡើងវិញ",
+        reply_to_message_id=message_id,
+        parse_mode="HTML",
+    )
+
+
+def _handle_pc_apps_refresh_cmd(bot: Any, chat_id: int, message_id: Optional[int], user_id: Any = None) -> None:
+    import pc_queue_adapter as _pq
+
+    enq = _pq.enqueue_pc_task(
+        goal="ស្កេនបញ្ជីកម្មវិធីដែលបានដំឡើងលើ Windows PC ឡើងវិញ",
+        chat_id=chat_id,
+        user_id=user_id,
+        heard_text="/pc_apps_refresh",
+        intent_type="quick_action",
+        quick_action="refresh_apps_catalog",
+        quick_params={},
+    )
+    if not enq.get("ok"):
+        bot.send_message(chat_id, f"⚠️ {_html.escape(str(enq.get('error') or 'Queue Busy'))}", reply_to_message_id=message_id, parse_mode="HTML")
+        return
+    bot.send_message(
+        chat_id,
+        f"🔄 កំពុងឱ្យ PC Agent ស្កេនកម្មវិធីទាំងអស់លើម៉ាស៊ីនឡើងវិញ... (Task: <code>{_html.escape(enq['task_id'])}</code>)",
+        reply_to_message_id=message_id,
+        parse_mode="HTML",
+    )
+
+
 def dispatch_pc_command(
     bot: Any,
     chat_id: int,
@@ -746,12 +852,19 @@ def dispatch_pc_command(
     user_id: Any = None,
     **kwargs: Any,
 ) -> bool:
-    """Routes `/pc`, `/pc_screen`, `/pc_status`, `/pc_stop`, `/pc_pause`, `/pc_resume`, `/pc_continue`, `/pc_autosend`."""
+    """Routes `/pc`, `/pc_screen`, `/pc_status`, `/pc_stop`, `/pc_pause`, `/pc_resume`, `/pc_continue`, `/pc_autosend`, `/pc_apps`, `/pc_apps_refresh`."""
     if not is_pc_owner(user_id=user_id, chat_id=chat_id):
         _reject_non_owner(bot, chat_id, message_id, user_id=user_id)
         return True
 
     first_tok = ((raw_text or "").strip().split()[0].lower().split("@", 1)[0]) if (raw_text or "").strip() else "/pc"
+
+    if first_tok == "/pc_apps":
+        _handle_pc_apps_cmd(bot, chat_id, message_id, raw_text=raw_text)
+        return True
+    if first_tok == "/pc_apps_refresh":
+        _handle_pc_apps_refresh_cmd(bot, chat_id, message_id, user_id=user_id)
+        return True
 
     if first_tok == "/pc_status":
         _handle_pc_status_cmd(bot, chat_id, message_id, user_id=user_id)
@@ -864,7 +977,7 @@ def dispatch_pc_voice_message(
     """
     cap = (caption or "").strip()
     cap_cmd = cap.split()[0].lower().split("@", 1)[0] if cap.startswith("/") else ""
-    is_pc_cap = cap_cmd in ("/pc", "/pc_screen", "/pc_status", "/pc_stop", "/pc_pause", "/pc_resume", "/pc_continue", "/pc_autosend", "/pc_off", "/exit_pc")
+    is_pc_cap = cap_cmd in ("/pc", "/pc_screen", "/pc_status", "/pc_stop", "/pc_pause", "/pc_resume", "/pc_continue", "/pc_autosend", "/pc_apps", "/pc_apps_refresh", "/pc_off", "/exit_pc")
     if not is_pc_cap and not is_pc_force_reply(reply_to_msg):
         return False
 

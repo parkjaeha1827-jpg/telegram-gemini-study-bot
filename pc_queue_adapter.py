@@ -439,6 +439,7 @@ def _default_pc_state() -> Dict[str, Any]:
         "dry_run": False,
         "last_checkpoint_id": "",
         "auto_send_telegram": None,
+        "installed_apps_summary": [],
     }
 
 
@@ -502,6 +503,8 @@ def get_status_snapshot() -> Dict[str, Any]:
         "screen_h": int(state.get("screen_h") or 0),
         "dry_run": bool(state.get("dry_run")),
         "auto_send_telegram": state.get("auto_send_telegram"),
+        "installed_apps_summary": list(state.get("installed_apps_summary") or []),
+        "installed_apps_count": len(state.get("installed_apps_summary") or []),
         "recommended_poll_sec": get_recommended_poll_interval(state),
         "backend": resolve_queue_backend(),
     }
@@ -645,6 +648,13 @@ def record_heartbeat(payload: Dict[str, Any]) -> Dict[str, Any]:
         state["max_steps"] = int(payload.get("max_steps") or 15)
     if payload.get("step_summary") is not None:
         state["step_summary"] = str(payload.get("step_summary") or "")[:240]
+    if isinstance(payload.get("installed_apps_summary"), list):
+        clean_apps = [
+            str(a).strip()[:64]
+            for a in payload["installed_apps_summary"]
+            if str(a or "").strip()
+        ][:150]
+        state["installed_apps_summary"] = clean_apps
 
     _kv_set_json(_KEY_STATE, state, ttl_sec=None)
     return {

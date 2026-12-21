@@ -25,11 +25,12 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 DEFAULT_SAMPLE_RATE = 16000
 DEFAULT_CHANNELS = 1
 DEFAULT_FRAME_MS = 100
-DEFAULT_SILENCE_STOP_SEC = 1.35
+DEFAULT_SILENCE_STOP_SEC = 1.8
 DEFAULT_MAX_RECORD_SEC = 25.0
 DEFAULT_HANDS_FREE_MAX_SEC = 12.0
 DEFAULT_HANDS_FREE_COOLDOWN_SEC = 4.0
 DEFAULT_RMS_THRESHOLD = 320.0
+LAST_VOICE_WAV_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "last_voice.wav")
 DEFAULT_WAKE_PHRASES: Tuple[str, ...] = (
     "សួស្ដីកុំព្យូទ័រ",
     "ហេ កុំព្យូទ័រ",
@@ -86,6 +87,85 @@ def encode_pcm16_wav(
         wf.setframerate(int(sample_rate))
         wf.writeframes(pcm_bytes or b"")
     return buf.getvalue()
+
+
+def preprocess_pcm16_audio(
+    pcm_bytes: bytes,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    pad_tail_sec: float = 0.25,
+) -> bytes:
+    """
+    Lightweight `numpy` audio cleanup for cleaner Khmer/English STT:
+      1) Removes DC offset
+      2) ~80Hz high-pass filter to reduce AC/fan rumble
+      3) Safe soft-peak normalization (capped boost, no clipping/NaN)
+      4) Appends trailing silence padding (`~0.25s`) so end syllables aren't clipped
+    """
+    raw = bytes(pcm_bytes or b"")
+    usable = len(raw) - (len(raw) % 2)
+    if usable < 2:
+        return b""
+    clean_raw = raw[:usable]
+
+    try:
+        import numpy as np  # type: ignore
+
+        arr = np.frombuffer(clean_raw, dtype="<i2").astype(np.float64)
+        arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+        if arr.size == 0:
+            return clean_raw
+
+        # 1) Remove DC offset
+        arr = arr - float(np.mean(arr))
+
+        # 2) Zero-phase high-pass (~80Hz) using fast C-level moving-average subtraction
+        win_len = max(15, int(round(float(sample_rate) / 80.0)))
+        if win_len % 2 == 0:
+            win_len += 1
+        if arr.size > win_len:
+            kernel = np.ones(win_len, dtype=np.float64) / float(win_len)
+            low_band = np.convolve(arr, kernel, mode="same")
+            arr = arr - low_band
+
+        # 3) Soft peak normalization only when non-trivial signal exists (never boost dead silence)
+        rms = float(np.sqrt(np.mean(arr * arr))) if arr.size > 0 else 0.0
+        peak = float(np.max(np.abs(arr))) if arr.size > 0 else 0.0
+        if rms > 20.0 and peak > 100.0:
+            gain = min(6.5, 23000.0 / peak)
+            if gain > 1.05 or gain < 0.95:
+                arr = arr * gain
+
+        # 4) Soft limiter / strict int16 range clamp
+        arr = np.clip(np.round(arr), -32767.0, 32767.0).astype("<i2")
+        processed = arr.tobytes()
+    except Exception:
+        processed = clean_raw
+
+    pad_samples = max(0, int(round(max(0.0, float(pad_tail_sec)) * float(sample_rate))))
+    if pad_samples > 0:
+        processed += b"\x00\x00" * pad_samples
+    return processed
+
+
+def save_debug_voice_wav(
+    wav_bytes: bytes,
+    path: Optional[str] = None,
+    enabled: Optional[bool] = None,
+) -> str:
+    """Overwrites single debug file (`pc_agent/last_voice.wav`) when `PC_DEBUG_SAVE_AUDIO=true`."""
+    is_on = _parse_bool_env("PC_DEBUG_SAVE_AUDIO", default=True) if enabled is None else bool(enabled)
+    if not is_on or not wav_bytes:
+        return ""
+    target = os.path.abspath(path or LAST_VOICE_WAV_PATH)
+    try:
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        tmp = f"{target}.tmp_{os.getpid()}"
+        with open(tmp, "wb") as fh:
+            fh.write(wav_bytes)
+        os.replace(tmp, target)
+        return target
+    except Exception:
+        return ""
 
 
 def parse_wake_phrases(raw: Optional[str] = None) -> List[str]:
@@ -272,9 +352,11 @@ class SilenceDetector:
             "reason": reason,
         }
 
-    def get_audio_bytes(self) -> bytes:
+    def get_audio_bytes(self, include_partial: bool = False) -> bytes:
         if self._captured:
             return b"".join(self._captured)
+        if include_partial and self._pre_roll:
+            return b"".join(self._pre_roll)
         return b""
 
     def get_wav_bytes(self) -> bytes:
@@ -420,6 +502,89 @@ def speak_khmer_tts(
     return True
 
 
+def _is_bluetooth_hfp_device(name: str, default_sr: float = 16000.0) -> bool:
+    low = str(name or "").lower()
+    if any(tok in low for tok in ("hands-free", "hands free", "ag audio", " hfp", " hsp", "bluetooth")):
+        if "hands" in low or "ag audio" in low or "hfp" in low or "hsp" in low or float(default_sr or 16000) <= 12000:
+            return True
+    return float(default_sr or 16000) > 0 and float(default_sr) <= 12000
+
+
+def list_input_microphones(sounddevice_mod: Any = None) -> List[Dict[str, Any]]:
+    """Returns structured list of available input microphones safely."""
+    out: List[Dict[str, Any]] = []
+    try:
+        sd = sounddevice_mod
+        if sd is None:
+            import sounddevice as sd  # type: ignore
+        devices = sd.query_devices()
+        default_in_idx: Optional[int] = None
+        try:
+            def_dev = sd.default.device
+            if isinstance(def_dev, (list, tuple)) and len(def_dev) >= 1 and def_dev[0] is not None:
+                default_in_idx = int(def_dev[0])
+        except Exception:
+            default_in_idx = None
+
+        if isinstance(devices, dict):
+            devices = [devices]
+        for idx, dev in enumerate(devices):
+            if not isinstance(dev, dict):
+                continue
+            ch = int(dev.get("max_input_channels") or 0)
+            if ch <= 0:
+                continue
+            name = str(dev.get("name") or f"Mic {idx}").strip()
+            sr = float(dev.get("default_samplerate") or 0.0)
+            dev_idx = int(dev.get("index", idx))
+            out.append({
+                "index": dev_idx,
+                "name": name,
+                "channels": ch,
+                "sample_rate": int(sr),
+                "is_default": (default_in_idx == dev_idx),
+                "is_bluetooth_hfp": _is_bluetooth_hfp_device(name, sr),
+            })
+    except Exception:
+        pass
+    return out
+
+
+def resolve_mic_device(
+    spec: Optional[str] = None,
+    sounddevice_mod: Any = None,
+) -> Tuple[Optional[int], str, bool]:
+    """
+    Resolves `PC_MIC_DEVICE` (empty=default, integer index, or name substring like `Realtek`).
+    Returns `(device_index_or_None, device_name, is_bluetooth_hfp)`.
+    """
+    raw = str(spec if spec is not None else (os.environ.get("PC_MIC_DEVICE") or "")).strip()
+    mics = list_input_microphones(sounddevice_mod=sounddevice_mod)
+    if not raw:
+        for m in mics:
+            if m.get("is_default"):
+                return int(m["index"]), str(m["name"]), bool(m["is_bluetooth_hfp"])
+        if mics:
+            return int(mics[0]["index"]), str(mics[0]["name"]), bool(mics[0]["is_bluetooth_hfp"])
+        return None, "Default Input", False
+
+    if raw.lstrip("-").isdigit():
+        idx_req = int(raw)
+        for m in mics:
+            if int(m["index"]) == idx_req:
+                return int(m["index"]), str(m["name"]), bool(m["is_bluetooth_hfp"])
+
+    low_req = raw.lower()
+    for m in mics:
+        if low_req in str(m["name"]).lower():
+            return int(m["index"]), str(m["name"]), bool(m["is_bluetooth_hfp"])
+
+    for m in mics:
+        if m.get("is_default"):
+            return int(m["index"]), str(m["name"]), bool(m["is_bluetooth_hfp"])
+    return None, raw, False
+
+
 def check_microphone_available(sounddevice_mod: Any = None) -> Tuple[bool, str]:
     """
     Checks safely whether an input microphone is accessible without crashing.
@@ -506,7 +671,7 @@ class LocalMicrophoneRecorder:
             rms_threshold=self.rms_threshold,
             silence_sec=default_sil if silence_sec_override is None else float(silence_sec_override),
             max_duration_sec=self.max_duration_sec if max_duration_override is None else float(max_duration_override),
-            pre_roll_frames=pre_roll_frames,
+            pre_roll_frames=max(4, int(pre_roll_frames)),
             ambient_calibration_ms=ambient_calibration_ms,
         )
         idle_limit_ms = (
@@ -515,14 +680,25 @@ class LocalMicrophoneRecorder:
             else None
         )
 
+        dev_idx, dev_name, is_bt_hfp = resolve_mic_device(sounddevice_mod=self._sd_override)
+        if is_bt_hfp:
+            print(
+                f"[PC Voice Warning] មីក្រូហ្វូន '{dev_name}' គឺជា Bluetooth Hands-Free (8kHz/ទាប) "
+                "— អាចធ្វើឱ្យ AI ស្ដាប់ខ្មែរខុស។ សូមប្ដូរទៅ Mic កុំព្យូទ័រ ឬ USB ក្នុង PC_MIC_DEVICE!",
+                flush=True,
+            )
+
         stop_reason = ""
         try:
-            with sd.RawInputStream(
-                samplerate=self.sample_rate,
-                blocksize=block_frames,
-                channels=DEFAULT_CHANNELS,
-                dtype="int16",
-            ) as stream:
+            stream_kw: Dict[str, Any] = {
+                "samplerate": self.sample_rate,
+                "blocksize": block_frames,
+                "channels": DEFAULT_CHANNELS,
+                "dtype": "int16",
+            }
+            if dev_idx is not None:
+                stream_kw["device"] = dev_idx
+            with sd.RawInputStream(**stream_kw) as stream:
                 while True:
                     if cancel_event is not None and cancel_event.is_set():
                         return False, b"", "cancelled", ""
@@ -549,10 +725,17 @@ class LocalMicrophoneRecorder:
         except Exception as exc:
             return False, b"", "mic_error", f"មិនអាចថតសំឡេងពីមីក្រូហ្វូន ({type(exc).__name__}: {str(exc)[:100]})"
 
+        raw_pcm = detector.get_audio_bytes(include_partial=(stop_reason == "manual_stop"))
         if not detector.heard_speech:
-            return True, b"", stop_reason or "no_speech", ""
+            if stop_reason == "manual_stop" and raw_pcm and compute_pcm16_rms(raw_pcm) >= 100.0:
+                pass
+            else:
+                return True, b"", stop_reason or "no_speech", ""
 
-        return True, detector.get_wav_bytes(), stop_reason or "silence", ""
+        clean_pcm = preprocess_pcm16_audio(raw_pcm, sample_rate=self.sample_rate, pad_tail_sec=0.25)
+        wav_out = encode_pcm16_wav(clean_pcm, sample_rate=self.sample_rate, channels=DEFAULT_CHANNELS)
+        save_debug_voice_wav(wav_out)
+        return True, wav_out, stop_reason or "silence", ""
 
 
 class GlobalHotkeyManager:
