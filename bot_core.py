@@ -54,6 +54,7 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "has_fenced_code_block": ("code_formatter", "has_fenced_code_block"),
     "format_code_message_chunks": ("code_formatter", "format_code_message_chunks"),
     "should_keep_tg_webapp_sdk": ("code_formatter", "should_keep_tg_webapp_sdk"),
+    "should_render_as_code_message": ("code_formatter", "should_render_as_code_message"),
     "extract_and_bundle_code": ("code_sandbox_plugin", "extract_and_bundle_code"),
     "build_sandbox_url": ("code_sandbox_plugin", "build_sandbox_url"),
     "build_sandbox_button": ("code_sandbox_plugin", "build_sandbox_button"),
@@ -128,9 +129,10 @@ _FAST_ESSAY_HINT_RE = re.compile(
     re.IGNORECASE,
 )
 _FAST_CODE_HINT_RE = re.compile(
-    r'(?:គេហទំព័រ|វេបសាយ|កម្មវិធី|ហ្គេម|សរសេរកូដ|កែកូដ|ជួសជុលកូដ|ពិនិត្យកូដ|កូដ|ប្រព័ន្ធគ្រប់គ្រង|ម៉ាស៊ីនគិតលេខ|'
+    r'(?:គេហទំព័រ|វេបសាយ|កម្មវិធី|ហ្គេម|សរសេរកូដ|កែកូដ|ជួសជុលកូដ|ពិនិត្យកូដ|ពន្យល់កូដ|កូដ|ប្រព័ន្ធគ្រប់គ្រង|ម៉ាស៊ីនគិតលេខ|'
     r'ទំព័រ\s*web|ទំព័រដើម|mini\s*app|web\s*app|website|preview|```|<html|<!doctype|<script|<style|'
-    r'\b(?:build|create|make|generate|develop|design|write|fix|debug|refactor|edit|update|improve|single[- ]file|html|css|python|javascript|js|ts)\b|'
+    r'\b(?:build|create|make|generate|develop|design|write|fix|debug|refactor|edit|update|improve|single[- ]file|'
+    r'html|css|python|javascript|js|ts|typescript|java|c\+\+|cpp|c#|csharp|sql|php|bash)\b|'
     r'^\s*(?:def\s+\w+\(|class\s+\w+|function\s+\w+|const\s+\w+\s*=|import\s+\w+))',
     re.IGNORECASE | re.MULTILINE,
 )
@@ -1061,7 +1063,7 @@ class TelegramBot:
                 effective_parse_mode = parse_mode
 
         if chunks is None:
-            chunks = self._chunk_message(text, max_chars=3800)
+            chunks = self._chunk_message(text, max_chars=4050 if effective_parse_mode == "HTML" else 3800)
         total_chunks = len(chunks)
 
         for idx, chunk in enumerate(chunks):
@@ -1431,7 +1433,13 @@ class TelegramBot:
         return chunks
 
     def _is_academic_math_or_exercise(self, text: str) -> bool:
-        """Detects if text contains LaTeX math equations or structured exercise stages (excludes essays/WHO health reports)."""
+        """Detects if text contains LaTeX math equations or structured exercise stages (excludes essays/WHO health reports and programming code replies)."""
+        if "```" in text:
+            try:
+                if _lazy("should_render_as_code_message")("", text):
+                    return False
+            except Exception:
+                pass
         if "$$" in text or r"\frac" in text or r"\int" in text or r"\sqrt" in text:
             return True
         if re.search(r'\$[^\$\n]{2,}\$', text):
@@ -1460,7 +1468,7 @@ class TelegramBot:
         """
         try:
             keep_sdk = _lazy("should_keep_tg_webapp_sdk")(user_prompt)
-            chunks = _lazy("format_code_message_chunks")(answer, max_chars=3820, keep_tg_sdk=keep_sdk)
+            chunks = _lazy("format_code_message_chunks")(answer, max_chars=3750, keep_tg_sdk=keep_sdk)
             bundle = _lazy("extract_and_bundle_code")(answer, keep_tg_sdk=keep_sdk)
             rows: List[List[Dict[str, Any]]] = list(extra_buttons or [])
             if bundle:
@@ -1502,19 +1510,35 @@ class TelegramBot:
         answer: str,
         message_id: Optional[int] = None,
         force_photo: bool = False,
-        force_text: bool = False
+        force_text: bool = False,
+        user_prompt: str = "",
     ) -> None:
         """
-        Sends conversational chat messages directly as natural text.
-        For academic exercises or LaTeX math, renders into high-DPI KaTeX images (1 card per exercise)
-        and sends via sendPhoto. Falls back to formatted Telegram text if rendering fails.
+        Priority Router:
+        1. Code responses (`should_render_as_code_message(user_prompt, answer)`) ALWAYS bypass KaTeX PNG
+           rendering and go to `code_formatter.py` + `code_sandbox_plugin.py` (Telegram HTML + Mini App).
+        2. Natural conversational text goes to `send_message`.
+        3. Pure academic exercises / LaTeX math go to KaTeX HD PNG Renderer (`sendPhoto`).
         """
+        if not force_photo:
+            try:
+                if _lazy("should_render_as_code_message")(user_prompt, answer):
+                    self._send_formatted_code_reply(
+                        chat_id,
+                        answer,
+                        reply_to_message_id=message_id,
+                        user_prompt=user_prompt,
+                    )
+                    return
+            except Exception as exc:
+                print(f"[CodePriority Router Fallback] {exc}")
+
         # If it's natural conversation (or structured essay/health report), reply cleanly as ~3800-char UTF-8 text chunks
         if force_text or (not force_photo and not self._is_academic_math_or_exercise(answer)):
             if "```" in answer:
                 try:
                     if _lazy("has_fenced_code_block")(answer):
-                        self._send_formatted_code_reply(chat_id, answer, reply_to_message_id=message_id)
+                        self._send_formatted_code_reply(chat_id, answer, reply_to_message_id=message_id, user_prompt=user_prompt)
                         return
                 except Exception as exc:
                     print(f"[CodeFormatter Text Fallback] {exc}")
@@ -4540,13 +4564,13 @@ class TelegramBot:
 
             if is_requests_mocked() and not getattr(self, "_force_parallel_send_save", False):
                 if not streamed_id:
-                    self._send_rendered_solution_or_text(chat_id, answer, message_id)
+                    self._send_rendered_solution_or_text(chat_id, answer, message_id, user_prompt=text)
                 _save_to_redis()
             else:
                 fut_save = SHARED_IO_POOL.submit(_save_to_redis)
                 if not streamed_id:
                     fut_send = SHARED_IO_POOL.submit(
-                        self._send_rendered_solution_or_text, chat_id, answer, message_id
+                        self._send_rendered_solution_or_text, chat_id, answer, message_id, False, False, text
                     )
                     fut_send.result()
                 fut_save.result()

@@ -1376,6 +1376,122 @@ class TestZeroRegressionAll(unittest.TestCase):
         for heavy in ("opencv-python", "torch", "playwright", "chromium", "pyodide"):
             self.assertNotIn(heavy, reqs)
 
+    def test_14_code_router_priority_over_katex(self):
+        import bot_core
+        import code_formatter
+        import preview_service
+
+        # Input detection catches Khmer+English language requests (Python/Java/SQL) without breaking math
+        self.assertTrue(preview_service.is_code_or_app_request("សរសេរ Python គណនាលេខបូកពី 1 ដល់ n"))
+        self.assertTrue(preview_service.is_code_or_app_request("សរសេរ Java គណនាប្រាក់ខែ"))
+        self.assertFalse(preview_service.is_code_or_app_request("ដោះស្រាយសមីការ 2x + 3 = 7"))
+
+        # Case 1: "សរសេរ Python គណនាលេខបូកពី 1 ដល់ n" + LaTeX in prose MUST bypass KaTeX PNG & keep Mini App button
+        py_ai_reply = (
+            "ដើម្បីគណនាផលបូកពី `1` ដល់ $n$ ($n + 1$) តាមរូបមន្ត $S = n \\times (n + 1) / 2$ ឬ $\\text{sum}(1..n)$៖\n\n"
+            "```python\n"
+            "def sum_to_n(n):\n"
+            "    return n * (n + 1) // 2\n\n"
+            "print(sum_to_n(10))\n"
+            "```"
+        )
+        self.assertTrue(code_formatter.should_render_as_code_message("សរសេរ Python គណនាលេខបូកពី 1 ដល់ n", py_ai_reply))
+
+        bot1 = bot_core.TelegramBot(token="tok_case1")
+        sent1 = []
+        katex_png_calls1 = []
+        bot1.send_chat_action = lambda *a, **k: True
+        bot1.send_document = lambda *a, **k: "fid_py_1"
+        bot1.send_message = lambda *a, **kw: sent1.append((a[0] if a else kw.get("chat_id"), a[1] if len(a) > 1 else kw.get("text", ""), kw)) or True
+        bot1.send_photo = lambda *a, **k: katex_png_calls1.append("photo") or True
+        bot1.solver.solve = lambda **kw: (True, py_ai_reply)
+
+        with patch("bot_core.render_solution_to_png", side_effect=lambda *a, **k: katex_png_calls1.append("render") or b"PNG"):
+            bot1.handle_update({
+                "update_id": 99101,
+                "message": {"chat": {"id": 95101}, "message_id": 10, "text": "សរសេរ Python គណនាលេខបូកពី 1 ដល់ n"},
+            })
+
+        self.assertEqual(katex_png_calls1, [], "Python code reply leaked to KaTeX image renderer!")
+        self.assertTrue(any('<pre><code class="language-python">' in body for _c, body, _k in sent1))
+        self.assertTrue(any("▶️ តេស្ដកូដក្នុង Mini App" in str(kw.get("reply_markup", "")) for _c, _b, kw in sent1))
+        full_out1 = "\n".join(body for _c, body, _k in sent1)
+        outside_pre1 = re.sub(r"<pre>[\s\S]*?</pre>", "", full_out1)
+        self.assertNotIn("$n$", outside_pre1)
+        self.assertIn("×", outside_pre1)
+        self.assertIn("<code>n + 1</code>", outside_pre1)
+
+        # Case 1b: Long multi-chunk Python (> 4500 chars) keeps <pre><code class="language-python"> per chunk + Mini App button on last chunk
+        long_py_body = "\n".join(f"total_{i} = sum(range(1, {i + 2}))  # step {i}" for i in range(130))
+        long_py_reply = f"ផលបូក $n$៖\n```python\n{long_py_body}\n```"
+        sent_long = []
+        katex_long = []
+        bot_long = bot_core.TelegramBot(token="tok_long_py")
+        bot_long.send_chat_action = lambda *a, **k: True
+        bot_long.send_message = lambda *a, **kw: sent_long.append((a[0] if a else kw.get("chat_id"), a[1] if len(a) > 1 else kw.get("text", ""), kw)) or True
+        with patch("bot_core.render_solution_to_png", side_effect=lambda *a, **k: katex_long.append("render") or b"PNG"):
+            bot_long._send_rendered_solution_or_text(95102, long_py_reply, 11, user_prompt="សរសេរ Python គណនាលេខបូកពី 1 ដល់ n")
+        self.assertEqual(katex_long, [])
+        self.assertGreaterEqual(len(sent_long), 2)
+        for _c, chunk_body, _k in sent_long:
+            self.assertEqual(chunk_body.count('<pre><code class="language-python">'), chunk_body.count("</code></pre>"))
+            self.assertIn('<pre><code class="language-python">', chunk_body)
+        self.assertIn("▶️ តេស្ដកូដក្នុង Mini App", str(sent_long[-1][2].get("reply_markup", "")))
+
+        # Case 2: Java salary calculation + $x$ -> language-java + viewer button, never KaTeX PNG
+        java_reply = "រូបមន្តប្រាក់ខែ $x$៖\n```java\npublic class Salary {\n  public static void main(String[] a) { System.out.println(500); }\n}\n```"
+        sent2 = []
+        katex2 = []
+        bot2 = bot_core.TelegramBot(token="tok_case2")
+        bot2.send_chat_action = lambda *a, **k: True
+        bot2.send_document = lambda *a, **k: "fid_java_1"
+        bot2.send_message = lambda *a, **kw: sent2.append((a[0] if a else kw.get("chat_id"), a[1] if len(a) > 1 else kw.get("text", ""), kw)) or True
+        bot2.solver.solve = lambda **kw: (True, java_reply)
+        with patch("bot_core.render_solution_to_png", side_effect=lambda *a, **k: katex2.append("render") or b"PNG"):
+            bot2.handle_update({
+                "update_id": 99102,
+                "message": {"chat": {"id": 95103}, "message_id": 12, "text": "សរសេរ Java គណនាប្រាក់ខែ"},
+            })
+        self.assertEqual(katex2, [])
+        self.assertTrue(any('<pre><code class="language-java">' in body for _c, body, _k in sent2))
+        self.assertTrue(any("👁️ មើលកូដច្បាស់" in str(kw.get("reply_markup", "")) for _c, _b, kw in sent2))
+
+        # Case 3: True math equation prompt with $$x = 2$$ (no programming code block) STILL uses KaTeX image renderer
+        math_reply = "**លំហាត់ ១**\n$$2x + 3 = 7$$\n$$x = 2$$"
+        self.assertFalse(code_formatter.should_render_as_code_message("ដោះស្រាយសមីការ 2x + 3 = 7", math_reply))
+        katex3 = []
+        bot3 = bot_core.TelegramBot(token="tok_case3")
+        bot3.send_chat_action = lambda *a, **k: True
+        bot3.send_photo = lambda *a, **kw: katex3.append(kw.get("caption", "")) or True
+        bot3.send_message = lambda *a, **kw: True
+        with patch("bot_core.split_solution_into_cards", return_value=[math_reply]), \
+             patch("bot_core.render_solution_to_png", return_value=b"PNG_MATH"):
+            bot3._send_rendered_solution_or_text(95104, math_reply, 13, user_prompt="ដោះស្រាយសមីការ 2x + 3 = 7")
+        self.assertEqual(len(katex3), 1)
+        self.assertIn("ដំណោះស្រាយលំហាត់", katex3[0])
+
+        # Case 4: Plain homework photo STILL routes to KaTeX Photo Solver
+        bot4, _s4, _e4, _a4, kx_photo = _make_mock_bot()
+        bot4.handle_update({
+            "update_id": 99104,
+            "message": {"chat": {"id": 95105}, "message_id": 14, "photo": [{"file_id": "hw_eq_1"}]},
+        })
+        self.assertEqual(len(kx_photo), 1)
+
+        # Case 5: `$` inside bash / javascript / php code blocks MUST stay 100% preserved
+        mixed_shell_md = (
+            "ការប្រើ $HOME នៅក្រៅ ($x$)\n\n"
+            "```bash\necho \"$HOME\"\n```\n\n"
+            "```javascript\nconst msg = `Total: ${total}`;\n```\n\n"
+            "```php\n<?php $count = 5; echo $count; ?>\n```"
+        )
+        fmt5 = "\n".join(code_formatter.format_code_message_chunks(mixed_shell_md))
+        self.assertIn("$HOME", fmt5)
+        self.assertIn("${total}", fmt5)
+        self.assertIn("$count", fmt5)
+        outside_pre5 = re.sub(r"<pre>[\s\S]*?</pre>", "", fmt5)
+        self.assertNotIn("$x$", outside_pre5)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -128,6 +128,147 @@ _MINIAPP_INTENT_RE = re.compile(
     re.IGNORECASE,
 )
 
+PROGRAMMING_LANG_SET = frozenset({
+    "python", "html", "css", "javascript", "typescript", "jsx", "tsx",
+    "java", "c", "cpp", "csharp", "sql", "php", "bash", "powershell",
+    "batch", "json", "xml", "yaml", "go", "rust", "ruby", "kotlin",
+    "swift", "dart", "r", "lua", "dockerfile", "toml", "ini",
+})
+
+_NON_CODE_FENCE_LANGS = frozenset({
+    "latex", "tex", "math", "katex", "markdown", "md", "text", "plaintext", "plain",
+})
+
+_USER_CODE_INTENT_RE = re.compile(
+    r"(?:សរសេរកូដ|កែកូដ|ជួសជុលកូដ|ជួយកែកូដ|ពិនិត្យកូដ|ពន្យល់កូដ|តេស្ដកូដ|"
+    r"(?:សរសេរ|បង្កើត|កែ|ជួសជុល|ពន្យល់|រត់)\s*(?:កម្មវិធី|វេបសាយ|គេហទំព័រ|ហ្គេម|"
+    r"(?:កូដ|ភាសា|script|program|code)?\s*(?:python|html|css|javascript|js|ts|typescript|"
+    r"java|c\+\+|cpp|c#|csharp|sql|php|bash|shell|golang|go|rust|kotlin|swift|dart))\b|"
+    r"\b(?:write|fix|debug|refactor|explain|run|create|build)\s+(?:[\w\-]+\s+){0,3}"
+    r"(?:code|script|program|function|app|website|python|html|css|javascript|js|java|sql|c\+\+|cpp|php|bash)\b|"
+    r"```(?:python|py|html|css|javascript|js|typescript|ts|java|c|cpp|csharp|cs|sql|php|bash|sh|json))",
+    re.IGNORECASE,
+)
+
+
+def should_render_as_code_message(user_prompt: str = "", ai_text: str = "") -> bool:
+    """
+    Output & Input Routing Priority Guard:
+    Returns True if `ai_text` contains any fenced programming language block
+    (excluding `latex`/`math`/`text`) OR `user_prompt` explicitly asks to
+    write/fix/explain/run code. Such answers MUST bypass KaTeX Image Renderer
+    and route directly to `code_formatter.py` + `code_sandbox_plugin.py`.
+    """
+    if ai_text and "```" in ai_text:
+        for seg in split_markdown_segments(ai_text):
+            if seg.get("type") == "code":
+                lang = (seg.get("lang") or "").strip().lower()
+                if lang in PROGRAMMING_LANG_SET and lang not in _NON_CODE_FENCE_LANGS:
+                    return True
+    if user_prompt and _USER_CODE_INTENT_RE.search(user_prompt):
+        return True
+    return False
+
+
+def _simplify_latex_tokens(expr: str) -> str:
+    """Converts common inline LaTeX tokens into crisp readable Unicode text."""
+    s = (expr or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"\\(?:text|mathrm|mathbf|textbf|operatorname)\{([^{}]*)\}", r"\1", s)
+    for _ in range(3):
+        new_s = re.sub(
+            r"\\frac\{([^{}]+)\}\{([^{}]+)\}",
+            lambda m: f"{m.group(1).strip()}/{m.group(2).strip()}"
+            if re.fullmatch(r"[A-Za-z0-9_()\+\-]+", m.group(1).strip())
+            and re.fullmatch(r"[A-Za-z0-9_()\+\-]+", m.group(2).strip())
+            else f"({m.group(1).strip()})/({m.group(2).strip()})",
+            s,
+        )
+        if new_s == s:
+            break
+        s = new_s
+    s = re.sub(r"\\sqrt\{([^{}]+)\}", lambda m: f"√({m.group(1).strip()})" if len(m.group(1).strip()) > 1 else f"√{m.group(1).strip()}", s)
+    repls = (
+        (r"\times", "×"),
+        (r"\cdot", "·"),
+        (r"\div", "÷"),
+        (r"\leq", "≤"),
+        (r"\le", "≤"),
+        (r"\geq", "≥"),
+        (r"\ge", "≥"),
+        (r"\neq", "≠"),
+        (r"\ne", "≠"),
+        (r"\approx", "≈"),
+        (r"\pm", "±"),
+        (r"\infty", "∞"),
+        (r"\pi", "π"),
+        (r"\sum", "∑"),
+        (r"\rightarrow", "→"),
+        (r"\to", "→"),
+        (r"\{", "{"),
+        (r"\}", "}"),
+    )
+    for src, dst in repls:
+        s = s.replace(src, dst)
+    s = re.sub(r"\^\{?2\}?", "²", s)
+    s = re.sub(r"\^\{?3\}?", "³", s)
+    s = re.sub(r"\\[a-zA-Z]+", "", s)
+    s = re.sub(r"[ \t]{2,}", " ", s).strip()
+    return s
+
+
+def clean_prose_inline_latex(line: str) -> str:
+    """
+    Sanitizes small inline/display LaTeX snippets in prose OUTSIDE code fences
+    (e.g. `\\$n$`, `$n + 1$`, `$S = n \\times (n + 1) / 2$`) into crisp inline
+    `<code>...</code>` or Unicode text so raw `$` never clutters code explanations.
+    NEVER runs on `<pre><code>` blocks (preserves `$HOME`, `${total}`, `$count`).
+    """
+    if not line or ("$" not in line and "\\" not in line):
+        return line or ""
+
+    # Protect existing backtick inline code spans first
+    stashed: List[str] = []
+
+    def _stash(m: re.Match) -> str:
+        idx = len(stashed)
+        stashed.append(m.group(0))
+        return f"\x01BT{idx}\x01"
+
+    work = _INLINE_CODE_RE.sub(_stash, line)
+    # Normalize `\$n$` or `\$n\$` written by LLM when mixing markdown escapes
+    work = re.sub(r"\\\$([^$\n]{1,120}?)\\?\$", r"$\1$", work)
+
+    def _replace_math(m: re.Match) -> str:
+        inner = _simplify_latex_tokens(m.group(1))
+        if not inner:
+            return ""
+        # Wrap clean variable/formula expressions in backticks so they render as <code>...</code>
+        if "`" not in inner and len(inner) <= 64:
+            return f"`{inner}`"
+        return inner
+
+    work = re.sub(r"\$\$([^$\n]{1,160}?)\$\$", _replace_math, work)
+    work = re.sub(
+        r"(?<![\d\\])\$(?!\s)(?!\d+(?:[.,]\d+)?(?:\$|\s+ដល់|\s+ទៅ|\s+USD|\s*$))([^\$\n]{1,140}?)(?<!\s)\$",
+        _replace_math,
+        work,
+    )
+
+    if "\\" in work:
+        for cmd, sym in (
+            (r"\times", "×"),
+            (r"\div", "÷"),
+            (r"\leq", "≤"),
+            (r"\geq", "≥"),
+            (r"\neq", "≠"),
+            (r"\cdot", "·"),
+        ):
+            work = work.replace(cmd, sym)
+
+    return re.sub(r"\x01BT(\d+)\x01", lambda m: stashed[int(m.group(1))], work)
+
 
 def should_keep_tg_webapp_sdk(user_prompt: str = "") -> bool:
     """Returns True only when the user explicitly requested a Telegram Mini App / WebApp SDK."""
@@ -264,8 +405,9 @@ def split_markdown_segments(text: str, keep_tg_sdk: bool = False) -> List[Dict[s
     return segments
 
 
-def _format_prose_line_html(line: str) -> str:
+def _format_prose_line_html(line: str, sanitize_latex: bool = False) -> str:
     """Safely converts one Markdown prose line into Telegram-valid HTML."""
+    src_line = clean_prose_inline_latex(line) if sanitize_latex else line
     tokens: List[str] = []
 
     def _stash_code(m: re.Match) -> str:
@@ -273,7 +415,7 @@ def _format_prose_line_html(line: str) -> str:
         tokens.append(f"<code>{html.escape(m.group(1), quote=False)}</code>")
         return f"\x00CODE{idx}\x00"
 
-    masked = _INLINE_CODE_RE.sub(_stash_code, line)
+    masked = _INLINE_CODE_RE.sub(_stash_code, src_line)
     escaped = html.escape(masked, quote=False)
 
     # Convert Markdown heading prefixes (`# Title`) -> bold line
@@ -341,6 +483,10 @@ def format_code_message_chunks(
     if not segments:
         return [html.escape(clean_input, quote=False)[:chunk_limit]]
 
+    has_prog_code = any(
+        s.get("type") == "code" and (s.get("lang") or "") in PROGRAMMING_LANG_SET
+        for s in segments
+    )
     chunks: List[str] = []
     cur_parts: List[str] = []
     cur_len = 0
@@ -359,12 +505,12 @@ def format_code_message_chunks(
             prose_lines = seg["text"].split("\n")
             # Separate adjacent prose cleanly from code block
             for line_idx, raw_ln in enumerate(prose_lines):
-                formatted_ln = _format_prose_line_html(raw_ln)
+                formatted_ln = _format_prose_line_html(raw_ln, sanitize_latex=has_prog_code)
                 prefix = "\n" if cur_parts else ""
                 if len(formatted_ln) > chunk_limit - 32:
                     # Oversized prose line -> flush and split cleanly by raw chars
                     for piece in _split_raw_line_for_escaped_budget(raw_ln, chunk_limit - 40):
-                        piece_html = _format_prose_line_html(piece)
+                        piece_html = _format_prose_line_html(piece, sanitize_latex=has_prog_code)
                         p_pref = "\n" if cur_parts else ""
                         if cur_len + len(p_pref) + len(piece_html) > chunk_limit and cur_parts:
                             _flush_chunk()
