@@ -35,4 +35,7 @@ excel_states.json
 # Windows PC Control Agent local secrets, logs & debug artifacts
 pc_agent/.env
 pc_agent/audit.log
+pc_agent/pc_agent.log*
+pc_agent/session_state.json
+pc_agent/.pc_agent.lock
 pc_agent/debug_screens/

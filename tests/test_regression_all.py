@@ -1944,18 +1944,18 @@ class TestZeroRegressionAll(unittest.TestCase):
             self.assertEqual(gathered, ["AQ.TestKeyAlpha123456789", "AQ.TestKeyBeta123456789"])
             self.assertEqual(da.describe_loaded_gemini_keys(gathered), "2 key(s): AQ-VertexExpress")
 
-        self.assertEqual(pa.DEFAULT_MAX_STEPS, 20)
+        self.assertEqual(pa.DEFAULT_MAX_STEPS, 25)
 
-        # 4) Verify pc_agent/requirements_pc_agent.txt includes Office & Window packages while Vercel requirements.txt omits desktop GUI packages
+        # 4) Verify pc_agent/requirements_pc_agent.txt includes Tray, Office & Window packages while Vercel requirements.txt omits them
         with open(os.path.join(pc_agent_dir, "requirements_pc_agent.txt"), "r", encoding="utf-8") as pf:
             pc_reqs = pf.read().lower()
-        for pkg in ("python-docx", "openpyxl", "python-pptx", "pygetwindow", "pyautogui", "mss"):
+        for pkg in ("pystray", "pillow", "python-docx", "openpyxl", "python-pptx", "pygetwindow", "pyautogui", "mss"):
             self.assertIn(pkg, pc_reqs)
 
         with open(os.path.join(ROOT_DIR, "requirements.txt"), "r", encoding="utf-8") as rf:
             v_reqs = rf.read().lower()
-        for gui_pkg in ("pygetwindow", "pyautogui", "mss", "pyperclip", "pycaw", "pywin32"):
-            self.assertNotIn(gui_pkg, v_reqs)
+        for desktop_pkg in ("pystray", "pygetwindow", "pyautogui", "mss", "pyperclip", "pycaw", "pywin32", "psutil"):
+            self.assertNotIn(desktop_pkg, v_reqs)
 
         # Voice NLU fast path recognizes simple Khmer open-app & preserves Telegram multi-step tasks
         fast_chrome = pcp._classify_text_intent_fast("បើក ក្រូម")
@@ -1963,6 +1963,276 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertEqual(fast_chrome["quick_params"].get("app_key"), "chrome")
         tg_task = pcp._classify_text_intent_fast("ផ្ញើសារ សួស្ដីបង ទៅ អេង ចាន់ថា ក្នុង តេលេក្រាម")
         self.assertEqual(tg_task["intent_type"], "desktop_task")
+
+    def test_18_pc_silent_tray_session_memory_and_checkpoint_continuation(self):
+        import io
+        import logging
+        import tempfile
+        import docx
+        import openpyxl
+        import pptx
+        from PIL import Image
+        import pc_queue_adapter as pqa
+
+        pc_agent_dir = os.path.join(ROOT_DIR, "pc_agent")
+        if pc_agent_dir not in sys.path:
+            sys.path.insert(0, pc_agent_dir)
+        import desktop_agent as da
+        import office_tools as ot
+        import pc_agent as pa
+        import tray_manager as tm
+
+        # 1) Silent VBS + Auto-Start Batch Files + Tray Fallback Controller presence
+        for fname in (
+            "start_pc_agent_silent.vbs",
+            "install_autostart.bat",
+            "uninstall_autostart.bat",
+            "tray_manager.py",
+        ):
+            self.assertTrue(os.path.isfile(os.path.join(pc_agent_dir, fname)), f"Missing {fname}")
+
+        with open(os.path.join(pc_agent_dir, "start_pc_agent_silent.vbs"), "r", encoding="utf-8") as vf:
+            vbs_txt = vf.read()
+        self.assertIn("pythonw.exe", vbs_txt)
+        self.assertIn(", 0, False", vbs_txt)
+
+        # 2) Logging + Single-Instance Lock does NOT crash when sys.stdout/stderr is None (pythonw.exe mode)
+        with tempfile.TemporaryDirectory() as td:
+            log_file = os.path.join(td, "pc_agent.log")
+            orig_out, orig_err = sys.stdout, sys.stderr
+            try:
+                sys.stdout = None  # type: ignore[assignment]
+                sys.stderr = None  # type: ignore[assignment]
+                logger = pa.setup_pc_agent_logging(log_file)
+                print("Silent pythonw print line OK", flush=True)
+                pa.agent_log("Logger rotating entry OK")
+                for h in list(logger.handlers):
+                    h.flush()
+                    if hasattr(h, "close"):
+                        h.close()
+                    logger.removeHandler(h)
+            finally:
+                sys.stdout, sys.stderr = orig_out, orig_err
+
+            with open(log_file, "r", encoding="utf-8") as lf:
+                log_body = lf.read()
+            self.assertIn("Silent pythonw print line OK", log_body)
+            self.assertIn("Logger rotating entry OK", log_body)
+
+            # Single-instance mutex + PID lock blocks duplicate lock attempts & cleanly releases
+            lock_path = os.path.join(td, ".pc_agent.lock")
+            mutex_name = f"Local\\DARA_PC_Test_{os.getpid()}"
+            ok1, _r1, linfo = pa.acquire_single_instance_lock(lock_path=lock_path, mutex_name=mutex_name)
+            self.assertTrue(ok1)
+            ok2, _r2, linfo2 = pa.acquire_single_instance_lock(lock_path=lock_path, mutex_name=mutex_name)
+            self.assertFalse(ok2)
+            self.assertIsNone(linfo2)
+            pa.release_single_instance_lock(linfo)
+            ok3, _r3, linfo3 = pa.acquire_single_instance_lock(lock_path=lock_path, mutex_name=mutex_name)
+            self.assertTrue(ok3)
+            pa.release_single_instance_lock(linfo3)
+
+            # Headless Tray Controller stays safe even when disabled
+            tray = tm.SystemTrayController(log_file, lambda: True, lambda: None, enabled=False)
+            self.assertFalse(tray.start())
+            tray.set_status("working")
+            self.assertEqual(tray.get_status_label(), "Status: Working")
+
+            # 3) Working Session State save/load + 30-min expiration + continuation context injection into plan_next_step
+            sess_path = os.path.join(td, "session_state.json")
+            doc_path = os.path.join(td, "demo_report.docx")
+            xls_path = os.path.join(td, "demo_sheet.xlsx")
+            ppt_path = os.path.join(td, "demo_slides.pptx")
+
+            ot.create_word_doc(
+                filename=doc_path,
+                title="ចំណងជើងចាស់",
+                sections=[{"heading": "ផ្នែកទី ១", "bullets": ["ចំណុច ក"]}],
+                open_after=False,
+                allowed_dirs=[td],
+            )
+            res_aw = ot.append_word_doc(
+                filepath=doc_path,
+                sections=[{"heading": "ផ្នែកទី ២", "bullets": ["ចំណុច ខ"]}],
+                tables=[{"headers": ["ល.រ", "ធាតុ"], "rows": [["1", "បន្ថែមថ្មី"]]}],
+                replace_title="ចំណងជើងថ្មី",
+                open_after=False,
+                allowed_dirs=[td],
+            )
+            self.assertTrue(res_aw["ok"])
+            d_obj = docx.Document(res_aw["filepath"])
+            d_text = "\n".join([p.text for p in d_obj.paragraphs] + [c.text for t in d_obj.tables for r in t.rows for c in r.cells])
+            self.assertIn("ចំណងជើងថ្មី", d_text)
+            self.assertIn("ចំណុច ខ", d_text)
+            self.assertIn("បន្ថែមថ្មី", d_text)
+
+            ot.create_excel_workbook(
+                filename=xls_path,
+                sheet_name="ចំណាយ",
+                headers=["ល.រ", "មុខ", "ចំនួន"],
+                rows=[[1, "ប៊ិច", 1000], [2, "សៀវភៅ", 4000]],
+                formulas={"C4": "=SUM(C2:C3)"},
+                open_after=False,
+                allowed_dirs=[td],
+            )
+            res_ux = ot.update_excel_workbook(
+                filepath=xls_path,
+                sheet_name="ចំណាយ",
+                append_rows=[[3, "ខ្មៅដៃ", 500]],
+                cell_updates={"B1": "មុខទំនិញ"},
+                formulas={"C5": "=SUM(C2:C4)"},
+                open_after=False,
+                allowed_dirs=[td],
+            )
+            self.assertTrue(res_ux["ok"])
+            wb = openpyxl.load_workbook(res_ux["filepath"], data_only=False)
+            ws = wb["ចំណាយ"]
+            self.assertEqual(ws["B1"].value, "មុខទំនិញ")
+            self.assertEqual(ws["B4"].value, "ខ្មៅដៃ")
+            self.assertEqual(ws["C5"].value, "=SUM(C2:C4)")
+
+            ot.create_powerpoint_deck(
+                filename=ppt_path,
+                slides=[{"title": "Slide 1 Old", "subtitle": "Sub Old"}],
+                open_after=False,
+                allowed_dirs=[td],
+            )
+            res_ap = ot.append_powerpoint_slides(
+                filepath=ppt_path,
+                slides=[{"title": "Slide 2 New", "bullets": ["Point A", "Point B"]}],
+                update_title_slide={"title": "Slide 1 Updated"},
+                open_after=False,
+                allowed_dirs=[td],
+            )
+            self.assertTrue(res_ap["ok"])
+            prs = pptx.Presentation(res_ap["filepath"])
+            self.assertEqual(len(prs.slides), 2)
+            p_txt = "\n".join(sh.text for s in prs.slides for sh in s.shapes if sh.has_text_frame)
+            self.assertIn("Slide 1 Updated", p_txt)
+            self.assertIn("Slide 2 New", p_txt)
+
+            # Verify execute_desktop_action for create_word_doc returns filepath & defers done for visual verification
+            mock_exec_w = da.execute_desktop_action(
+                "create_word_doc",
+                {"filename": "visual_check.docx", "title": "តេស្ត", "open_after": False},
+                screen_w=1920,
+                screen_h=1080,
+                dry_run=False,
+                allowed_dirs=[td],
+            )
+            self.assertTrue(mock_exec_w["ok"])
+            self.assertTrue(os.path.isfile(mock_exec_w.get("filepath", "")))
+            self.assertEqual(mock_exec_w["terminal_state"], "")
+
+            now_s = time.time()
+            da.save_session_state(
+                {
+                    "last_task_id": "pc_prev_1",
+                    "last_goal": "បង្កើតតារាងចំណាយ",
+                    "last_steps_summary": ["ជំហាន 1: បង្កើត Excel"],
+                    "last_created_files": [xls_path],
+                    "last_active_app": "Excel",
+                    "last_status": "done",
+                },
+                state_path=sess_path,
+                now_ts=now_s,
+            )
+            loaded_fresh = da.load_session_state(state_path=sess_path, now_ts=now_s + 300)
+            self.assertEqual(loaded_fresh["last_goal"], "បង្កើតតារាងចំណាយ")
+            self.assertEqual(loaded_fresh["last_created_files"], [xls_path])
+            loaded_stale = da.load_session_state(state_path=sess_path, now_ts=now_s + 2000)
+            self.assertEqual(loaded_stale, {})
+
+            # Verify plan_next_step injects Working Session State into user prompt
+            captured_payloads = []
+            buf = io.BytesIO()
+            Image.new("RGB", (64, 64), (20, 40, 80)).save(buf, format="JPEG")
+
+            class _FakePlanResp:
+                status_code = 200
+                text = ""
+                def json(self):
+                    return {
+                        "candidates": [{
+                            "content": {
+                                "parts": [{"text": json.dumps({"thought": "ok", "action": "done", "params": {"message_khmer": "រួចរាល់"}, "risky": False, "summary_khmer": "ចប់"})}]
+                            }
+                        }]
+                    }
+
+            def _cap_post(url, json=None, **kw):
+                captured_payloads.append(json or {})
+                return _FakePlanResp()
+
+            with patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaFakeTestKey1234567890"}, clear=False):
+                with patch("requests.post", side_effect=_cap_post):
+                    ok_p, plan_p, err_p = da.plan_next_step(
+                        goal="បន្ថែម ២ ជួរទៀត",
+                        screenshot_jpeg=buf.getvalue(),
+                        screen_w=1920,
+                        screen_h=1080,
+                        step_num=1,
+                        max_steps=15,
+                        history=[],
+                        session_state=loaded_fresh,
+                    )
+            self.assertTrue(ok_p, err_p)
+            self.assertEqual(plan_p["action"], "done")
+            prompt_sent = captured_payloads[0]["contents"][0]["parts"][1]["text"]
+            self.assertIn("Working Session State", prompt_sent)
+            self.assertIn("demo_sheet.xlsx", prompt_sent)
+
+        # 4) Cloud Auto-Checkpoint -> Inline Continue Button (pc_act:continue) & /pc_continue Command
+        pqa.reset_memory_store()
+        with patch.dict(
+            os.environ,
+            {
+                "PC_QUEUE_BACKEND": "memory",
+                "PC_OWNER_TELEGRAM_ID": "777888999",
+                "PC_AGENT_SECRET": "unit_test_pc_secret_32chars_minimum_xyz",
+            },
+            clear=False,
+        ):
+            ckpt_res = pqa.record_task_result({
+                "task_id": "pc_long_1",
+                "status": "checkpoint",
+                "checkpoint": True,
+                "goal": "បង្កើតរបាយការណ៍ប្រចាំខែពេញលេញ",
+                "chat_id": 777888999,
+                "user_id": 777888999,
+                "steps_done": 25,
+                "history_summary": ["ជំហាន 1: រកព័ត៌មានក្នុង Chrome"],
+                "created_files": ["C:\\Users\\PC\\Desktop\\report.docx"],
+                "active_window": "Chrome",
+            })
+            ckpt_id = ckpt_res["checkpoint_id"]
+            self.assertTrue(ckpt_id.startswith("ckpt_"))
+
+            bot, sent, edited, answers, _kx = _make_mock_bot()
+            bot.handle_update({
+                "update_id": 99601,
+                "callback_query": {
+                    "id": "cq_cont_1",
+                    "from": {"id": 777888999},
+                    "data": f"pc_act:continue:{ckpt_id}",
+                    "message": {"chat": {"id": 777888999}, "message_id": 10},
+                },
+            })
+            polled = pqa.poll_next_task()
+            self.assertIsNotNone(polled.get("task"))
+            t_cont = polled["task"]
+            self.assertEqual(t_cont["max_steps_override"], 15)
+            self.assertEqual(t_cont["continuation_context"]["checkpoint_id"], ckpt_id)
+            self.assertEqual(t_cont["continuation_context"]["created_files"], ["C:\\Users\\PC\\Desktop\\report.docx"])
+
+            # /pc_continue fallback command also enqueues cleanly
+            bot.handle_update({
+                "update_id": 99602,
+                "message": {"chat": {"id": 777888999}, "from": {"id": 777888999}, "message_id": 11, "text": "/pc_continue"},
+            })
+            polled2 = pqa.poll_next_task()
+            self.assertIsNotNone(polled2.get("task"))
+            self.assertEqual(polled2["task"]["max_steps_override"], 15)
 
 
 if __name__ == "__main__":

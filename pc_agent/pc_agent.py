@@ -13,12 +13,17 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import hmac
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import os
+import signal
 import socket
 import sys
+import threading
 import time
 import urllib.parse
 import uuid
@@ -30,6 +35,7 @@ if AGENT_DIR not in sys.path:
     sys.path.insert(0, AGENT_DIR)
 
 import desktop_agent as _da  # noqa: E402
+import tray_manager as _tm  # noqa: E402
 
 
 IDLE_POLL_INTERVAL_SEC: float = 5.0
@@ -37,7 +43,190 @@ ACTIVE_POLL_INTERVAL_SEC: float = 1.5
 ACTIVE_WINDOW_AFTER_TASK_SEC: float = 90.0
 HEARTBEAT_INTERVAL_SEC: float = 60.0
 CONFIRM_WAIT_TIMEOUT_SEC: float = 60.0
-DEFAULT_MAX_STEPS: int = 20
+DEFAULT_MAX_STEPS: int = 25
+CONTINUATION_EXTRA_STEPS: int = 15
+
+LOG_FILE_PATH: str = os.path.join(AGENT_DIR, "pc_agent.log")
+LOCK_FILE_PATH: str = os.path.join(AGENT_DIR, ".pc_agent.lock")
+_MUTEX_NAME: str = "Global\\DARA_PC_Agent_SingleInstance"
+
+_LOGGER = logging.getLogger("dara.pc_agent")
+
+
+class _NullSafeStreamWriter:
+    """Replaces `None` stdout/stderr under `pythonw.exe` so `print()` writes safely to `pc_agent.log`."""
+
+    encoding = "utf-8"
+
+    def __init__(self, logger: logging.Logger, level: int = logging.INFO) -> None:
+        self._logger = logger
+        self._level = level
+        self._buf = ""
+
+    def isatty(self) -> bool:
+        return False
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data: str) -> int:
+        txt = str(data or "")
+        self._buf += txt
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            clean = line.rstrip("\r")
+            if clean:
+                self._logger.log(self._level, clean)
+        return len(txt)
+
+    def flush(self) -> None:
+        if self._buf.strip():
+            self._logger.log(self._level, self._buf.strip())
+            self._buf = ""
+
+
+def setup_pc_agent_logging(log_path: Optional[str] = None) -> logging.Logger:
+    """Configures RotatingFileHandler (`2MB`, `backupCount=3`, UTF-8) and guards `pythonw.exe` None stdio."""
+    target = os.path.abspath(log_path or LOG_FILE_PATH)
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+
+    logger = _LOGGER
+    logger.setLevel(logging.INFO)
+    for h in list(logger.handlers):
+        logger.removeHandler(h)
+        try:
+            h.close()
+        except Exception:
+            pass
+
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    rfh = RotatingFileHandler(target, maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8")
+    rfh.setFormatter(fmt)
+    logger.addHandler(rfh)
+
+    if sys.stdout is not None:
+        sh = logging.StreamHandler(sys.stdout)
+        sh.setFormatter(fmt)
+        logger.addHandler(sh)
+    else:
+        sys.stdout = _NullSafeStreamWriter(logger, logging.INFO)  # type: ignore[assignment]
+
+    if sys.stderr is None:
+        sys.stderr = _NullSafeStreamWriter(logger, logging.ERROR)  # type: ignore[assignment]
+
+    logger.propagate = False
+    return logger
+
+
+def agent_log(msg: str, level: str = "info") -> None:
+    lvl = getattr(logging, (level or "info").upper(), logging.INFO)
+    if _LOGGER.handlers:
+        _LOGGER.log(lvl, str(msg))
+    else:
+        print(str(msg), flush=True)
+
+
+def _is_pid_running(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    try:
+        import psutil
+        return bool(psutil.pid_exists(pid))
+    except Exception:
+        try:
+            os.kill(pid, 0)
+            return True
+        except Exception:
+            return False
+
+
+def acquire_single_instance_lock(
+    lock_path: Optional[str] = None,
+    mutex_name: Optional[str] = None,
+) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+    """Acquires Windows Named Mutex + PID lockfile to prevent duplicate background instances."""
+    target_lock = os.path.abspath(lock_path or LOCK_FILE_PATH)
+    m_name = mutex_name or _MUTEX_NAME
+    mutex_handle = None
+
+    if sys.platform == "win32":
+        try:
+            k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            mutex_handle = k32.CreateMutexW(None, False, m_name)
+            last_err = k32.GetLastError()
+            if last_err == 183:  # ERROR_ALREADY_EXISTS
+                if mutex_handle:
+                    k32.CloseHandle(mutex_handle)
+                return False, f"PC Agent កំពុងរត់រួចហើយ (Mutex: {m_name})", None
+        except Exception:
+            mutex_handle = None
+
+    if os.path.isfile(target_lock):
+        try:
+            with open(target_lock, "r", encoding="utf-8") as fh:
+                existing = json.load(fh)
+            old_pid = int(existing.get("pid") or 0)
+            if old_pid > 0 and old_pid != os.getpid() and _is_pid_running(old_pid):
+                if mutex_handle and sys.platform == "win32":
+                    try:
+                        ctypes.windll.kernel32.CloseHandle(mutex_handle)  # type: ignore[attr-defined]
+                    except Exception:
+                        pass
+                return False, f"PC Agent កំពុងរត់រួចហើយ (PID: {old_pid})", None
+        except Exception:
+            pass
+
+    os.makedirs(os.path.dirname(target_lock), exist_ok=True)
+    with open(target_lock, "w", encoding="utf-8") as fh:
+        json.dump({"pid": os.getpid(), "started_ts": time.time()}, fh)
+
+    return True, "", {"mutex": mutex_handle, "lock_path": target_lock, "pid": os.getpid()}
+
+
+def release_single_instance_lock(lock_info: Optional[Dict[str, Any]]) -> None:
+    if not isinstance(lock_info, dict):
+        return
+    m_handle = lock_info.get("mutex")
+    if m_handle and sys.platform == "win32":
+        try:
+            ctypes.windll.kernel32.CloseHandle(m_handle)  # type: ignore[attr-defined]
+        except Exception:
+            pass
+    lpath = str(lock_info.get("lock_path") or "")
+    if lpath and os.path.isfile(lpath):
+        try:
+            with open(lpath, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if int(data.get("pid") or 0) == os.getpid():
+                os.remove(lpath)
+        except Exception:
+            try:
+                os.remove(lpath)
+            except Exception:
+                pass
+
+
+def _parse_bool_env(name: str, default: bool = True) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+
+def apply_keep_awake(enabled: bool) -> bool:
+    """Sets `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)` while running on Windows."""
+    if sys.platform != "win32":
+        return False
+    es_continuous = 0x80000000
+    es_system_required = 0x00000001
+    flags = (es_continuous | es_system_required) if enabled else es_continuous
+    try:
+        res = ctypes.windll.kernel32.SetThreadExecutionState(flags)  # type: ignore[attr-defined]
+        return bool(res)
+    except Exception:
+        return False
 
 
 def load_local_env(env_path: Optional[str] = None) -> None:
@@ -237,33 +426,37 @@ def _send_heartbeat(
     current_step: int = 0,
     max_steps: int = DEFAULT_MAX_STEPS,
     step_summary: str = "",
+    set_paused: Optional[bool] = None,
 ) -> Dict[str, Any]:
     sw, sh = _da.get_screen_size()
     try:
+        hb_payload: Dict[str, Any] = {
+            "host": socket.gethostname(),
+            "screen_w": sw,
+            "screen_h": sh,
+            "dry_run": dry_run,
+            "active_task_id": active_task_id,
+            "current_step": current_step,
+            "max_steps": max_steps,
+            "step_summary": step_summary,
+        }
+        if set_paused is not None:
+            hb_payload["set_paused"] = bool(set_paused)
         code, data = _api_request(
             base_url,
             "POST",
             "/api/pc/heartbeat",
-            payload={
-                "host": socket.gethostname(),
-                "screen_w": sw,
-                "screen_h": sh,
-                "dry_run": dry_run,
-                "active_task_id": active_task_id,
-                "current_step": current_step,
-                "max_steps": max_steps,
-                "step_summary": step_summary,
-            },
+            payload=hb_payload,
             timeout=6.0,
         )
         if code == 200 and isinstance(data, dict) and data.get("ok"):
-            print("[PC Agent] Heartbeat OK (200)", flush=True)
+            agent_log("[PC Agent] Heartbeat OK (200)")
         else:
             body_preview = json.dumps(data, ensure_ascii=False)[:240]
-            print(f"[PC Agent] Heartbeat FAILED status={code} body={body_preview}", flush=True)
+            agent_log(f"[PC Agent] Heartbeat FAILED status={code} body={body_preview}", "warning")
         return data if isinstance(data, dict) else {}
     except Exception as exc:
-        print(f"[PC Agent] Heartbeat FAILED status=ERR body={type(exc).__name__}: {str(exc)[:180]}", flush=True)
+        agent_log(f"[PC Agent] Heartbeat FAILED status=ERR body={type(exc).__name__}: {str(exc)[:180]}", "warning")
         return {}
 
 
@@ -324,21 +517,55 @@ def run_single_task(
         send_telegram_text(bot_token, target_chat, f"✅ {res.get('result', 'រួចរាល់')}")
         return ("done" if res.get("ok") else "failed"), str(res.get("result") or "")
 
-    # Multi-Step Autonomous Vision-Action Loop
+    # Multi-Step Autonomous Vision-Action Loop + Working Session Continuation + Auto-Checkpoint
+    effective_max_steps = max(1, min(30, int(task.get("max_steps_override") or max_steps)))
+    cont_ctx = task.get("continuation_context") if isinstance(task.get("continuation_context"), dict) else {}
+    local_sess = _da.load_session_state()
+
+    merged_session: Dict[str, Any] = dict(local_sess) if isinstance(local_sess, dict) else {}
+    if cont_ctx:
+        merged_session = {
+            "last_goal": goal or merged_session.get("last_goal", ""),
+            "last_steps_summary": list(cont_ctx.get("history_summary") or merged_session.get("last_steps_summary") or []),
+            "last_created_files": list(cont_ctx.get("created_files") or merged_session.get("last_created_files") or []),
+            "last_active_app": str(cont_ctx.get("active_window") or merged_session.get("last_active_app") or ""),
+            "last_status": "checkpoint",
+            "updated_ts": time.time(),
+        }
+
+    created_files: List[str] = [
+        str(f) for f in (merged_session.get("last_created_files") or []) if f
+    ] if (cont_ctx or any(kw in goal.lower() for kw in ("បន្ត", "បន្ថែម", "ដូរ", "កែ", "continue", "resume", "update", "edit"))) else []
+    steps_summary: List[str] = []
+
     tracker = _da.RepeatActionTracker(max_repeats=3)
     history: List[Dict[str, Any]] = []
-    send_telegram_text(bot_token, target_chat, f"🤖 ចាប់ផ្ដើមការងារ៖ <b>{goal}</b> ({'🧪 DRY-RUN' if dry_run else '🖥️ LIVE'})")
+    send_telegram_text(
+        bot_token,
+        target_chat,
+        f"🤖 ចាប់ផ្ដើមការងារ៖ <b>{goal}</b> ({'🧪 DRY-RUN' if dry_run else '🖥️ LIVE'} • {effective_max_steps} ជំហាន)",
+    )
 
     last_jpeg = b""
-    for step_idx in range(1, max_steps + 1):
+    last_win_title = ""
+    for step_idx in range(1, effective_max_steps + 1):
         if _check_abort(base_url, task_id):
             _da.append_audit_log({"task_id": task_id, "step": step_idx, "action": "abort", "status": "aborted"})
+            _da.save_session_state({
+                "last_task_id": task_id,
+                "last_goal": goal,
+                "last_steps_summary": steps_summary,
+                "last_created_files": created_files,
+                "last_active_app": last_win_title,
+                "last_status": "aborted",
+            })
             send_telegram_text(bot_token, target_chat, "🛑 បានបញ្ឈប់ការងារភ្លាមៗតាម `/pc_stop`!")
             return "aborted", "បានបញ្ឈប់ដោយ /pc_stop"
 
         jpeg, sw, sh = _da.capture_screen_jpeg()
         last_jpeg = jpeg
         win_title = _da.get_active_window_title()
+        last_win_title = win_title
 
         ok_plan, plan, err_plan = _da.plan_next_step(
             goal=goal,
@@ -346,9 +573,10 @@ def run_single_task(
             screen_w=sw,
             screen_h=sh,
             step_num=step_idx,
-            max_steps=max_steps,
+            max_steps=effective_max_steps,
             history=history,
             active_window_title=win_title,
+            session_state=merged_session,
         )
         if not ok_plan:
             _da.append_audit_log({"task_id": task_id, "step": step_idx, "action": "plan_error", "error": err_plan})
@@ -359,13 +587,21 @@ def run_single_task(
         params = plan.get("params") if isinstance(plan.get("params"), dict) else {}
         summary_kh = str(plan.get("summary_khmer") or action).strip()
 
-        _send_heartbeat(base_url, dry_run=dry_run, active_task_id=task_id, current_step=step_idx, max_steps=max_steps, step_summary=summary_kh)
-        if step_idx in (1, 4, 8, 12, 16) or action in ("create_word_doc", "create_excel_workbook", "create_powerpoint_deck", "telegram_prepare_message"):
-            send_telegram_text(bot_token, target_chat, f"⏳ <b>ជំហាន {step_idx}/{max_steps}៖</b> {summary_kh[:180]}")
+        _send_heartbeat(base_url, dry_run=dry_run, active_task_id=task_id, current_step=step_idx, max_steps=effective_max_steps, step_summary=summary_kh)
+        if step_idx in (1, 4, 8, 12, 16, 20, 24) or action in ("create_word_doc", "append_word_doc", "create_excel_workbook", "update_excel_workbook", "create_powerpoint_deck", "append_powerpoint_slides", "telegram_prepare_message"):
+            send_telegram_text(bot_token, target_chat, f"⏳ <b>ជំហាន {step_idx}/{effective_max_steps}៖</b> {summary_kh[:180]}")
 
         if tracker.record(action, params):
             msg = f"🛑 ផ្អាកដោយស្វ័យប្រវត្តិ (Anti-Stuck)៖ សកម្មភាព `{action}` កើតឡើងដដែលៗ ៣ ដងជាប់គ្នា!"
             _da.append_audit_log({"task_id": task_id, "step": step_idx, "action": action, "status": "anti_stuck_abort"})
+            _da.save_session_state({
+                "last_task_id": task_id,
+                "last_goal": goal,
+                "last_steps_summary": steps_summary,
+                "last_created_files": created_files,
+                "last_active_app": win_title,
+                "last_status": "failed",
+            })
             send_telegram_photo(bot_token, target_chat, jpeg, caption=msg)
             return "failed", msg
 
@@ -424,31 +660,110 @@ def run_single_task(
         )
         _da.append_audit_log({"task_id": task_id, "step": step_idx, "action": action, "params": params, "result": exec_res.get("result")})
         history.append({"step": step_idx, "action": action, "params": params, "result": exec_res.get("result", "")})
+        steps_summary.append(f"ជំហាន {step_idx}: {summary_kh}")
+        if exec_res.get("filepath"):
+            fp_new = str(exec_res["filepath"])
+            if fp_new not in created_files:
+                created_files.append(fp_new)
 
         term = exec_res.get("terminal_state")
         if term == "done":
+            _da.save_session_state({
+                "last_task_id": task_id,
+                "last_goal": goal,
+                "last_steps_summary": steps_summary,
+                "last_created_files": created_files,
+                "last_active_app": win_title,
+                "last_status": "done",
+            })
             final_jpeg, _, _ = _da.capture_screen_jpeg()
-            send_telegram_photo(bot_token, target_chat, final_jpeg, caption=f"✅ <b>រួចរាល់!</b>\n{exec_res.get('result', '')}")
+            files_note = ("\n📁 <b>ឯកសារ៖</b>\n" + "\n".join(f"• <code>{os.path.basename(f)}</code>" for f in created_files[-3:])) if created_files else ""
+            send_telegram_photo(bot_token, target_chat, final_jpeg, caption=f"✅ <b>រួចរាល់!</b>\n{exec_res.get('result', '')}{files_note}")
             return "done", str(exec_res.get("result") or "")
         if term == "need_help":
+            _da.save_session_state({
+                "last_task_id": task_id,
+                "last_goal": goal,
+                "last_steps_summary": steps_summary,
+                "last_created_files": created_files,
+                "last_active_app": win_title,
+                "last_status": "need_help",
+            })
             final_jpeg, _, _ = _da.capture_screen_jpeg()
             send_telegram_photo(bot_token, target_chat, final_jpeg, caption=f"🆘 <b>ត្រូវការជំនួយ៖</b>\n{exec_res.get('result', '')}")
             return "need_help", str(exec_res.get("result") or "")
         time.sleep(0.45)
 
+    # Auto-Checkpoint at MAX_STEPS (preserve session + ask owner to Continue +15 or Stop)
     final_jpeg = _da.capture_screen_jpeg()[0] if not dry_run else last_jpeg
-    msg_limit = f"⏱️ បានឈប់បន្ទាប់ពីអស់កូតា {max_steps} ជំហាន"
-    send_telegram_photo(bot_token, target_chat, final_jpeg, caption=msg_limit)
-    return "done", msg_limit
+    _da.save_session_state({
+        "last_task_id": task_id,
+        "last_goal": goal,
+        "last_steps_summary": steps_summary,
+        "last_created_files": created_files,
+        "last_active_app": last_win_title,
+        "last_status": "checkpoint",
+    })
+    ckpt_id = "latest"
+    try:
+        res_code, res_data = _api_request(
+            base_url,
+            "POST",
+            "/api/pc/result",
+            payload={
+                "task_id": task_id,
+                "status": "checkpoint",
+                "checkpoint": True,
+                "goal": goal,
+                "chat_id": target_chat,
+                "user_id": int(task.get("user_id") or owner_chat_id),
+                "steps_done": effective_max_steps,
+                "history_summary": steps_summary[-10:],
+                "created_files": created_files,
+                "active_window": last_win_title,
+                "summary": f"Checkpoint at step {effective_max_steps}",
+            },
+        )
+        if res_code == 200 and isinstance(res_data, dict) and res_data.get("checkpoint_id"):
+            ckpt_id = str(res_data["checkpoint_id"])
+    except Exception as exc:
+        agent_log(f"[PC Agent Checkpoint Warning] {exc}", "warning")
+
+    ckpt_markup = {
+        "inline_keyboard": [
+            [
+                {"text": f"▶️ បន្តធ្វើទៀត (+{CONTINUATION_EXTRA_STEPS} ជំហាន)", "callback_data": f"pc_act:continue:{ckpt_id}"},
+                {"text": "⏹ បញ្ឈប់ត្រឹមនេះ", "callback_data": f"pc_act:stop_ckpt:{ckpt_id}"},
+            ]
+        ]
+    }
+    msg_limit = (
+        f"⏸️ <b>បានឈប់សម្រាកបណ្ដោះអាសន្ន (Auto-Checkpoint ជំហាន {effective_max_steps}/{effective_max_steps})</b>\n"
+        "ការងារត្រូវបានរក្សាទុកស្ថានភាពរួចរាល់ — ចុចប៊ូតុងខាងក្រោមដើម្បីបន្ត ឬវាយ <code>/pc_continue</code>។"
+    )
+    send_telegram_photo(bot_token, target_chat, final_jpeg, caption=msg_limit, reply_markup=ckpt_markup)
+    return "checkpoint", msg_limit
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Windows Desktop Vision Agent (/pc)")
     parser.add_argument("--dry-run", action="store_true", help="Plan and draw red target preview only (no clicks/keys)")
     parser.add_argument("--once", action="store_true", help="Poll once and exit (debug)")
+    parser.add_argument("--no-tray", action="store_true", help="Run silently without System Tray icon")
     args = parser.parse_args(argv)
 
+    setup_pc_agent_logging()
     load_local_env()
+
+    ok_lock, lock_reason, lock_info = acquire_single_instance_lock()
+    if not ok_lock:
+        agent_log(f"[PC Agent] {lock_reason} — exiting duplicate instance.", "warning")
+        return 0
+
+    keep_awake = _parse_bool_env("PC_KEEP_AWAKE", default=True)
+    if keep_awake:
+        apply_keep_awake(True)
+
     _da.init_dpi_awareness()
     try:
         import pyautogui
@@ -463,55 +778,106 @@ def main(argv: Optional[List[str]] = None) -> int:
     max_steps = max(1, min(30, int(os.environ.get("MAX_STEPS") or DEFAULT_MAX_STEPS)))
 
     if not base_url or not secret:
-        print("[ERROR] Missing BOT_BASE_URL or PC_AGENT_SECRET in pc_agent/.env")
+        agent_log("[ERROR] Missing BOT_BASE_URL or PC_AGENT_SECRET in pc_agent/.env", "error")
+        apply_keep_awake(False)
+        release_single_instance_lock(lock_info)
         return 1
     owner_chat_id = int(owner_id_str) if owner_id_str.lstrip("-").isdigit() else 0
 
-    print(f"[PC Agent] Started host={socket.gethostname()} dry_run={args.dry_run} poll_idle={IDLE_POLL_INTERVAL_SEC}s poll_active={ACTIVE_POLL_INTERVAL_SEC}s heartbeat={HEARTBEAT_INTERVAL_SEC}s", flush=True)
-    print(f"[PC Agent] Gemini { _da.describe_loaded_gemini_keys() }", flush=True)
+    stop_event = threading.Event()
+    local_state: Dict[str, Any] = {"paused": False}
+
+    def _on_tray_toggle_pause() -> bool:
+        local_state["paused"] = not bool(local_state["paused"])
+        _send_heartbeat(base_url, dry_run=bool(args.dry_run), max_steps=max_steps, set_paused=local_state["paused"])
+        agent_log(f"[PC Agent Tray] Pause toggled -> {local_state['paused']}")
+        return bool(local_state["paused"])
+
+    def _on_tray_exit() -> None:
+        agent_log("[PC Agent Tray] Exit requested by user.")
+        stop_event.set()
+
+    tray = _tm.SystemTrayController(
+        log_path=LOG_FILE_PATH,
+        on_toggle_pause=_on_tray_toggle_pause,
+        on_exit=_on_tray_exit,
+        initial_paused=False,
+        enabled=(not args.once and not args.no_tray),
+    )
+    tray_started = tray.start()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(sig, lambda _s, _f: stop_event.set())
+        except Exception:
+            pass
+
+    agent_log(
+        f"[PC Agent] Started host={socket.gethostname()} dry_run={args.dry_run} tray={tray_started} "
+        f"keep_awake={keep_awake} max_steps={max_steps} poll_idle={IDLE_POLL_INTERVAL_SEC}s poll_active={ACTIVE_POLL_INTERVAL_SEC}s"
+    )
+    agent_log(f"[PC Agent] Gemini { _da.describe_loaded_gemini_keys() }")
 
     last_hb_ts = 0.0
     last_task_activity_ts = 0.0
 
-    while True:
-        now = time.monotonic()
-        if (now - last_hb_ts) >= HEARTBEAT_INTERVAL_SEC:
-            _send_heartbeat(base_url, dry_run=bool(args.dry_run), max_steps=max_steps)
-            last_hb_ts = now
+    try:
+        while not stop_event.is_set():
+            now = time.monotonic()
+            if (now - last_hb_ts) >= HEARTBEAT_INTERVAL_SEC:
+                hb_res = _send_heartbeat(base_url, dry_run=bool(args.dry_run), max_steps=max_steps)
+                if isinstance(hb_res, dict) and "paused" in hb_res:
+                    local_state["paused"] = bool(hb_res["paused"])
+                tray.set_status("paused" if local_state["paused"] else "online", paused=local_state["paused"])
+                last_hb_ts = now
 
-        has_task = False
-        try:
-            code, poll_res = _api_request(base_url, "GET", "/api/pc/poll", timeout=8.0)
-            if code != 200:
-                print(f"[PC Agent] Poll FAILED status={code} body={json.dumps(poll_res, ensure_ascii=False)[:200]}", flush=True)
-            if code == 200 and isinstance(poll_res, dict) and poll_res.get("task"):
-                has_task = True
-                last_task_activity_ts = time.time()
-                task_obj = poll_res["task"]
-                tid = str(task_obj.get("task_id") or "")
-                try:
-                    status, summary = run_single_task(
-                        task=task_obj,
-                        base_url=base_url,
-                        bot_token=bot_token,
-                        owner_chat_id=owner_chat_id,
-                        dry_run=bool(args.dry_run),
-                        max_steps=max_steps,
-                    )
-                except Exception as task_exc:
-                    status, summary = "failed", f"{type(task_exc).__name__}: {str(task_exc)[:180]}"
-                    if owner_chat_id:
-                        send_telegram_text(bot_token, owner_chat_id, f"❌ <b>PC Agent Error:</b> {summary}")
-                _api_request(base_url, "POST", "/api/pc/result", payload={"task_id": tid, "status": status, "summary": summary})
-                last_task_activity_ts = time.time()
-                last_hb_ts = 0.0  # Immediate idle state sync after completion
-        except Exception as loop_exc:
-            print(f"[PC Agent Poll Warning] {loop_exc}")
+            has_task = False
+            try:
+                if not local_state["paused"]:
+                    code, poll_res = _api_request(base_url, "GET", "/api/pc/poll", timeout=8.0)
+                    if code != 200:
+                        agent_log(f"[PC Agent] Poll FAILED status={code} body={json.dumps(poll_res, ensure_ascii=False)[:200]}", "warning")
+                    if code == 200 and isinstance(poll_res, dict):
+                        if poll_res.get("paused"):
+                            local_state["paused"] = True
+                            tray.set_status("paused", paused=True)
+                        elif poll_res.get("task"):
+                            has_task = True
+                            last_task_activity_ts = time.time()
+                            task_obj = poll_res["task"]
+                            tid = str(task_obj.get("task_id") or "")
+                            tray.set_status("working", paused=False)
+                            try:
+                                status, summary = run_single_task(
+                                    task=task_obj,
+                                    base_url=base_url,
+                                    bot_token=bot_token,
+                                    owner_chat_id=owner_chat_id,
+                                    dry_run=bool(args.dry_run),
+                                    max_steps=max_steps,
+                                )
+                            except Exception as task_exc:
+                                status, summary = "failed", f"{type(task_exc).__name__}: {str(task_exc)[:180]}"
+                                agent_log(f"[PC Agent Task Error] {summary}", "error")
+                                if owner_chat_id:
+                                    send_telegram_text(bot_token, owner_chat_id, f"❌ <b>PC Agent Error:</b> {summary}")
+                            if status != "checkpoint":
+                                _api_request(base_url, "POST", "/api/pc/result", payload={"task_id": tid, "status": status, "summary": summary})
+                            last_task_activity_ts = time.time()
+                            last_hb_ts = 0.0  # Immediate idle state sync after completion
+                            tray.set_status("paused" if local_state["paused"] else "online", paused=local_state["paused"])
+            except Exception as loop_exc:
+                agent_log(f"[PC Agent Poll Warning] {loop_exc}", "warning")
 
-        if args.once:
-            break
-        sleep_sec = compute_next_poll_interval(has_task, last_task_activity_ts)
-        time.sleep(sleep_sec)
+            if args.once:
+                break
+            sleep_sec = compute_next_poll_interval(has_task, last_task_activity_ts)
+            stop_event.wait(timeout=sleep_sec)
+    finally:
+        tray.stop()
+        if keep_awake:
+            apply_keep_awake(False)
+        release_single_instance_lock(lock_info)
 
     return 0
 

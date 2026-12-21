@@ -44,6 +44,9 @@ _KEY_STATE = "pc:state"
 _KEY_PREFIX_TASK = "pc:task:"
 _KEY_PREFIX_CONFIRM = "pc:confirm:"
 _KEY_PREFIX_NONCE = "pc:nonce:"
+_KEY_PREFIX_CKPT = "pc:ckpt:"
+
+CONTINUATION_EXTRA_STEPS: int = 15
 
 _MEM_LOCK = threading.RLock()
 _MEM_STORE: Dict[str, Tuple[Any, Optional[float]]] = {}
@@ -433,6 +436,7 @@ def _default_pc_state() -> Dict[str, Any]:
         "screen_w": 0,
         "screen_h": 0,
         "dry_run": False,
+        "last_checkpoint_id": "",
     }
 
 
@@ -508,6 +512,8 @@ def enqueue_pc_task(
     intent_type: str = "desktop_task",
     quick_action: str = "",
     quick_params: Optional[Dict[str, Any]] = None,
+    max_steps_override: Optional[int] = None,
+    continuation_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Enqueues a task for the Windows PC Agent and wakes Active Polling telemetry."""
     bundle = _kv_mget_json([_KEY_PENDING, _KEY_STATE])
@@ -530,6 +536,10 @@ def enqueue_pc_task(
         "abort_requested": False,
         "created_ts": now,
     }
+    if max_steps_override is not None:
+        task_obj["max_steps_override"] = max(1, min(30, int(max_steps_override)))
+    if isinstance(continuation_context, dict) and continuation_context:
+        task_obj["continuation_context"] = dict(continuation_context)
 
     pending_items: List[Dict[str, Any]] = list(((bundle.get(_KEY_PENDING) or {}).get("items") or []))
     pending_items.append(task_obj)
@@ -619,6 +629,8 @@ def record_heartbeat(payload: Dict[str, Any]) -> Dict[str, Any]:
         state["screen_h"] = int(payload.get("screen_h") or 0)
     if "dry_run" in payload:
         state["dry_run"] = bool(payload.get("dry_run"))
+    if "set_paused" in payload and payload.get("set_paused") is not None:
+        state["paused"] = bool(payload.get("set_paused"))
     if payload.get("active_task_id") is not None:
         state["active_task_id"] = str(payload.get("active_task_id") or "")
         if state["active_task_id"]:
@@ -646,10 +658,11 @@ def record_heartbeat(payload: Dict[str, Any]) -> Dict[str, Any]:
 def record_task_result(payload: Dict[str, Any]) -> Dict[str, Any]:
     task_id = str(payload.get("task_id") or "").strip()
     status = str(payload.get("status") or "done").strip().lower()
-    if status not in ("done", "failed", "aborted", "need_help"):
+    if status not in ("done", "failed", "aborted", "need_help", "checkpoint"):
         status = "done"
 
     now = _now()
+    task_obj: Dict[str, Any] = {}
     if task_id:
         task_obj = _kv_get_json(f"{_KEY_PREFIX_TASK}{task_id}") or {"task_id": task_id}
         task_obj["status"] = status
@@ -664,14 +677,105 @@ def record_task_result(payload: Dict[str, Any]) -> Dict[str, Any]:
         state["step_summary"] = ""
     if state.get("abort_task_id") == task_id:
         state["abort_task_id"] = ""
+
+    checkpoint_id = ""
+    if status == "checkpoint" or bool(payload.get("checkpoint")):
+        checkpoint_id = f"ckpt_{uuid.uuid4().hex[:10]}"
+        ckpt_rec = {
+            "checkpoint_id": checkpoint_id,
+            "task_id": task_id,
+            "goal": str(payload.get("goal") or task_obj.get("goal") or "").strip()[:1200],
+            "chat_id": int(payload.get("chat_id") or task_obj.get("chat_id") or 0),
+            "user_id": int(payload.get("user_id") or task_obj.get("user_id") or 0),
+            "steps_done": int(payload.get("steps_done") or 0),
+            "history_summary": list(payload.get("history_summary") or [])[-12:],
+            "created_files": list(payload.get("created_files") or [])[-10:],
+            "active_window": str(payload.get("active_window") or "")[:180],
+            "status": "pending",
+            "created_ts": now,
+        }
+        _kv_set_json(f"{_KEY_PREFIX_CKPT}{checkpoint_id}", ckpt_rec, ttl_sec=TASK_TTL_SEC)
+        state["last_checkpoint_id"] = checkpoint_id
+
     state["last_task_activity_ts"] = now
     _kv_set_json(_KEY_STATE, state, ttl_sec=None)
     return {
         "ok": True,
         "task_id": task_id,
         "status": status,
+        "checkpoint_id": checkpoint_id,
         "recommended_poll_sec": ACTIVE_POLL_INTERVAL_SEC,
     }
+
+
+def enqueue_checkpoint_continuation(
+    ckpt_id: str = "",
+    extra_steps: int = CONTINUATION_EXTRA_STEPS,
+    requester_chat_id: Optional[int] = None,
+    requester_user_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Enqueues a continuation task from a saved Auto-Checkpoint (`+15 steps`)."""
+    state = _normalize_state(_kv_get_json(_KEY_STATE))
+    cid = str(ckpt_id or "").strip()
+    if not cid or cid == "latest":
+        cid = str(state.get("last_checkpoint_id") or "").strip()
+    if not cid:
+        return {"ok": False, "error": "គ្មាន Checkpoint ថ្មីៗសម្រាប់បន្តទេ"}
+
+    ckpt = _kv_get_json(f"{_KEY_PREFIX_CKPT}{cid}")
+    if not ckpt:
+        return {"ok": False, "error": "Checkpoint នេះផុតកំណត់ហើយ"}
+    if ckpt.get("status") == "stopped":
+        return {"ok": False, "error": "ការងារនេះត្រូវបានបញ្ឈប់រួចហើយ"}
+
+    goal = str(ckpt.get("goal") or "បន្តធ្វើការងារមុន").strip()
+    chat_id = int(requester_chat_id or ckpt.get("chat_id") or 0)
+    user_id = int(requester_user_id or ckpt.get("user_id") or chat_id)
+    enq = enqueue_pc_task(
+        goal=goal,
+        chat_id=chat_id,
+        user_id=user_id,
+        heard_text=f"បន្តការងារ ({cid})",
+        intent_type="desktop_task",
+        max_steps_override=max(1, min(30, int(extra_steps or CONTINUATION_EXTRA_STEPS))),
+        continuation_context={
+            "checkpoint_id": cid,
+            "prior_steps": int(ckpt.get("steps_done") or 0),
+            "history_summary": list(ckpt.get("history_summary") or []),
+            "created_files": list(ckpt.get("created_files") or []),
+            "active_window": str(ckpt.get("active_window") or ""),
+        },
+    )
+    if not enq.get("ok"):
+        return enq
+
+    ckpt["status"] = "resumed"
+    ckpt["resumed_ts"] = _now()
+    _kv_set_json(f"{_KEY_PREFIX_CKPT}{cid}", ckpt, ttl_sec=TASK_TTL_SEC)
+    return {
+        "ok": True,
+        "checkpoint_id": cid,
+        "task_id": enq["task_id"],
+        "goal": goal,
+        "extra_steps": int(extra_steps or CONTINUATION_EXTRA_STEPS),
+        "online": enq.get("online", False),
+    }
+
+
+def stop_checkpoint(ckpt_id: str = "") -> Dict[str, Any]:
+    """Marks a saved checkpoint as stopped when the user clicks `⏹ បញ្ឈប់ត្រឹមនេះ`."""
+    state = _normalize_state(_kv_get_json(_KEY_STATE))
+    cid = str(ckpt_id or state.get("last_checkpoint_id") or "").strip()
+    if cid:
+        ckpt = _kv_get_json(f"{_KEY_PREFIX_CKPT}{cid}")
+        if isinstance(ckpt, dict):
+            ckpt["status"] = "stopped"
+            ckpt["stopped_ts"] = _now()
+            _kv_set_json(f"{_KEY_PREFIX_CKPT}{cid}", ckpt, ttl_sec=600)
+        if state.get("last_checkpoint_id") == cid:
+            state["last_checkpoint_id"] = ""
+            _kv_set_json(_KEY_STATE, state, ttl_sec=None)
+    return {"ok": True, "checkpoint_id": cid}
 
 
 def trigger_emergency_abort() -> Dict[str, Any]:

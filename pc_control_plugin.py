@@ -56,10 +56,10 @@ BOT_CAPABILITIES = [
     {
         "category": "system",
         "command": "/pc_stop",
-        "aliases": [],
-        "short_desc": "Emergency Abort — បញ្ឈប់ការងារ PC Agent ភ្លាមៗ",
-        "usage": "/pc_stop",
-        "example": "/pc_stop",
+        "aliases": ["/pc_continue"],
+        "short_desc": "Emergency Abort (/pc_stop) ឬបន្តការងារដែលផ្អាក (/pc_continue)",
+        "usage": "/pc_stop ឬ /pc_continue",
+        "example": "/pc_continue",
         "menu_visible": True,
         "priority": 48,
     },
@@ -275,9 +275,9 @@ def interpret_pc_voice_or_text(
         "}\n"
         "ច្បាប់សំខាន់ៗពេលបម្លែងសំឡេង៖\n"
         "1) រក្សាឈ្មោះមនុស្សជាខ្មែរ/អង់គ្លេសឱ្យត្រូវ (ឧ. «អេង ចាន់ថា», «Eng Chantha»), អត្ថបទដែលត្រូវវាយ, ឈ្មោះ Column/Row តារាង, និងលេខទិន្នន័យឱ្យបានពេញលេញ។\n"
-        "2) បំប្លែងឈ្មោះកម្មវិធីឱ្យស្គាល់ច្បាស់៖ ក្រូម=Chrome, វើដ=Word, អ៊ិចសែល=Excel, ផៅវើភ័ញ=PowerPoint, តេលេក្រាម=Telegram。\n"
+        "2) បំប្លែងឈ្មោះកម្មវិធីឱ្យស្គាល់ច្បាស់៖ ក្រូម=Chrome, វើដ=Word, អ៊ិចសែល=Excel, ផៅវើភ័ញ=PowerPoint, តេលេក្រាម=Telegram។\n"
         "3) បើគ្រាន់តែសុំថតអេក្រង់ បិទ/បើកសំឡេង មើល CPU/RAM ឬគ្រាន់តែបើកកម្មវិធី ១ (focus_or_launch_app app_key) -> ដាក់ `quick_action`។\n"
-        "4) បើសុំបង្កើតឯកសារ Word/តារាង Excel/ស្លាយ PowerPoint, បើក Chrome ស្វែងរក, ចូលឆាត Telegram របស់ X ឬផ្ញើសារទៅ X, ឬការងារច្រើនជំហាន -> ដាក់ `desktop_task` ហើយសរសេរ `normalized_goal` ឱ្យគ្រប់ព័ត៌មាន។\n"
+        "4) បើសុំធ្វើការងារកម្រិតបំណងធំ (Autonomous Goal ឧ. «ធ្វើតារាង Excel ...», «សរសេររបាយការណ៍ Word ...», «ធ្វើស្លាយ PowerPoint ...», «រកព័ត៌មាន Chrome ហើយសង្ខេបដាក់ Word») ឬបន្តការងារមុន («បន្តធ្វើទៀត», «បន្ថែម ៣ ជួរទៀត», «ដូរចំណងជើងជា...») ឬឆាត Telegram -> ដាក់ `desktop_task` ហើយសរសេរ `normalized_goal` ឱ្យច្បាស់លាស់ពេញលេញ។\n"
         f"{hint_line}"
     )
 
@@ -516,6 +516,56 @@ def _execute_pc_command_payload(
     )
 
 
+def _handle_pc_continue_cmd(bot: Any, chat_id: int, message_id: Optional[int], user_id: Any = None, raw_arg: str = "") -> None:
+    import pc_queue_adapter as _pq
+
+    extra_steps = _pq.CONTINUATION_EXTRA_STEPS
+    arg_clean = (raw_arg or "").strip()
+    if arg_clean.startswith("/pc_continue"):
+        arg_clean = arg_clean.split(None, 1)[1].strip() if len(arg_clean.split(None, 1)) > 1 else ""
+
+    if not arg_clean:
+        res = _pq.enqueue_checkpoint_continuation(
+            ckpt_id="",
+            extra_steps=extra_steps,
+            requester_chat_id=chat_id,
+            requester_user_id=int(user_id if user_id is not None else chat_id),
+        )
+        if res.get("ok"):
+            online_note = "" if res.get("online") else "\n⚠️ <i>PC Agent កំពុង Offline — ការងារបន្តត្រូវបានរក្សាទុកក្នុង Queue។</i>"
+            bot.send_message(
+                chat_id,
+                f"▶️ <b>កំពុងបន្តការងារពី Checkpoint (+{res['extra_steps']} ជំហាន)!</b>\n"
+                f"• គោលដៅ៖ {_html.escape(res['goal'][:220])}\n"
+                f"• Task ID៖ <code>{_html.escape(res['task_id'])}</code>{online_note}",
+                reply_to_message_id=message_id,
+                parse_mode="HTML",
+            )
+            return
+
+    # Fall back to session continuation goal using Working Session State stored on the PC
+    goal_txt = arg_clean or "បន្តធ្វើការងារចុងក្រោយដែលកំពុងធ្វើ (Working Session State) រហូតដល់ចប់រួចរាល់"
+    enq = _pq.enqueue_pc_task(
+        goal=goal_txt,
+        chat_id=chat_id,
+        user_id=user_id,
+        heard_text="/pc_continue " + arg_clean if arg_clean else "/pc_continue",
+        intent_type="desktop_task",
+        max_steps_override=extra_steps,
+    )
+    if not enq.get("ok"):
+        bot.send_message(chat_id, f"⏸️ {_html.escape(str(enq.get('error') or 'ផ្អាក'))}", reply_to_message_id=message_id, parse_mode="HTML")
+        return
+    online_note = "" if enq.get("online") else "\n⚠️ <i>PC Agent កំពុង Offline — ការងារបន្តត្រូវបានរក្សាទុកក្នុង Queue។</i>"
+    bot.send_message(
+        chat_id,
+        f"▶️ <b>បានបញ្ជូនបញ្ជាបន្តការងារ (+{extra_steps} ជំហាន)!</b>\n"
+        f"• Task ID៖ <code>{_html.escape(enq['task_id'])}</code>{online_note}",
+        reply_to_message_id=message_id,
+        parse_mode="HTML",
+    )
+
+
 def dispatch_pc_command(
     bot: Any,
     chat_id: int,
@@ -527,7 +577,7 @@ def dispatch_pc_command(
     user_id: Any = None,
     **kwargs: Any,
 ) -> bool:
-    """Routes `/pc`, `/pc_screen`, `/pc_status`, `/pc_stop`, `/pc_pause`, `/pc_resume`."""
+    """Routes `/pc`, `/pc_screen`, `/pc_status`, `/pc_stop`, `/pc_pause`, `/pc_resume`, `/pc_continue`."""
     if not is_pc_owner(user_id=user_id, chat_id=chat_id):
         _reject_non_owner(bot, chat_id, message_id, user_id=user_id)
         return True
@@ -542,6 +592,9 @@ def dispatch_pc_command(
         return True
     if first_tok == "/pc_stop":
         _handle_pc_stop_cmd(bot, chat_id, message_id)
+        return True
+    if first_tok == "/pc_continue":
+        _handle_pc_continue_cmd(bot, chat_id, message_id, user_id=user_id, raw_arg=raw_text)
         return True
     if first_tok == "/pc_pause":
         import pc_queue_adapter as _pq
@@ -583,7 +636,7 @@ def dispatch_pc_voice_message(
     """
     cap = (caption or "").strip()
     cap_cmd = cap.split()[0].lower().split("@", 1)[0] if cap.startswith("/") else ""
-    is_pc_cap = cap_cmd in ("/pc", "/pc_screen", "/pc_status", "/pc_stop", "/pc_pause", "/pc_resume")
+    is_pc_cap = cap_cmd in ("/pc", "/pc_screen", "/pc_status", "/pc_stop", "/pc_pause", "/pc_resume", "/pc_continue")
     if not is_pc_cap and not is_pc_force_reply(reply_to_msg):
         return False
 
@@ -623,10 +676,55 @@ def handle_pc_callback(
         return True
 
     action_kw = parts[1].strip().lower()
-    confirm_id = parts[2].strip()
-    allow = action_kw in ("allow", "yes", "approve")
+    target_id = parts[2].strip()
 
     import pc_queue_adapter as _pq
+    if action_kw == "continue":
+        cont_res = _pq.enqueue_checkpoint_continuation(
+            ckpt_id=target_id,
+            extra_steps=_pq.CONTINUATION_EXTRA_STEPS,
+            requester_chat_id=chat_id,
+            requester_user_id=int(user_id if user_id is not None else chat_id),
+        )
+        if not cont_res.get("ok"):
+            err_txt = str(cont_res.get("error") or "មិនអាចបន្តការងារបានទេ")
+            if hasattr(bot, "answer_callback_query"):
+                bot.answer_callback_query(cq_id, text=f"⚠️ {err_txt[:150]}")
+            return True
+        if hasattr(bot, "answer_callback_query"):
+            bot.answer_callback_query(cq_id, text=f"▶️ កំពុងបន្តការងារ (+{cont_res['extra_steps']} ជំហាន)!")
+        if message_id:
+            done_txt = (
+                f"▶️ <b>បានបន្តការងារ (+{cont_res['extra_steps']} ជំហាន) រួចរាល់!</b>\n"
+                f"• Task ID៖ <code>{_html.escape(cont_res['task_id'])}</code>"
+            )
+            try:
+                if hasattr(bot, "edit_message_caption"):
+                    bot.edit_message_caption(chat_id=chat_id, message_id=message_id, caption=done_txt, parse_mode="HTML")
+                elif hasattr(bot, "edit_message_text"):
+                    bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=done_txt, parse_mode="HTML")
+            except Exception:
+                pass
+        return True
+
+    if action_kw == "stop_ckpt":
+        _pq.stop_checkpoint(target_id)
+        if hasattr(bot, "answer_callback_query"):
+            bot.answer_callback_query(cq_id, text="⏹ បានបញ្ឈប់ការងារត្រឹមនេះ!")
+        if message_id:
+            stop_txt = "⏹ <b>បានបញ្ឈប់ការងារត្រឹមនេះតាមសំណើរបស់ម្ចាស់ម៉ាស៊ីន។</b>"
+            try:
+                if hasattr(bot, "edit_message_caption"):
+                    bot.edit_message_caption(chat_id=chat_id, message_id=message_id, caption=stop_txt, parse_mode="HTML")
+                elif hasattr(bot, "edit_message_text"):
+                    bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=stop_txt, parse_mode="HTML")
+            except Exception:
+                pass
+        return True
+
+    confirm_id = target_id
+    allow = action_kw in ("allow", "yes", "approve")
+
     res = _pq.resolve_confirmation(confirm_id, allow=allow)
     if not res.get("ok"):
         err_txt = str(res.get("error") or "ផុតកំណត់ហើយ (Default: Deny)")

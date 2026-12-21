@@ -46,12 +46,14 @@ copy .env.example .env
 - **`/pc_status`** ៖ មើលស្ថានភាព Online/Offline និងជំហានការងារ
 - **`/pc_stop`** ៖ Emergency Abort បញ្ឈប់ភ្នាក់ងារភ្លាមៗ
 - **`/pc_pause` / `/pc_resume`** ៖ បិទ/បើកការទទួលបញ្ជាពីចម្ងាយ
+- **`/pc_continue`** ៖ បន្តការងារពី Auto-Checkpoint ឬ Session ចុងក្រោយ (`+15 ជំហាន`)
 - **Hardware Kill Switch** ៖ អូស Mouse ទៅជ្រុងកំពូលខាងឆ្វេង `(0, 0)` ដើម្បីបញ្ឈប់ `pyautogui` ភ្លាមៗ (`FAILSAFE = True`)។
 - **Mandatory Confirmation** ៖ ជំហានហានិភ័យ (`Delete`, `run_command`, `Bank/Password/Administrator`, ផ្ញើសារ/Submit) នឹងផ្អាកសុំប៊ូតុង **`✅ អនុញ្ញាតជំហាននេះ`** / **`❌ បោះបង់ការងារ`** ក្នុង Telegram (ផុតកំណត់ 60s = Deny)។
 
 ---
 
-## ៥. បើកស្វ័យប្រវត្តិពេលបើកកុំព្យូទ័រ (Windows Startup — ជម្រើស)
+## ៥. រត់ស្ងាត់គ្មានផ្ទាំងខ្មៅ CMD + System Tray + បើកស្វ័យប្រវត្តិ (Silent Auto-Start)
 
-១. ចុច `Win + R` វាយ `shell:startup` រួច Enter។
-២. បង្កើត Shortcut នៃ `C:\Users\PC\DARA\pc_agent\start_pc_agent.bat` ដាក់ក្នុង Folder Startup នោះ។
+- ចុច ២ ដងលើ **`install_autostart.bat`** ដើម្បីបង្កើត Shortcut ទៅ **`start_pc_agent_silent.vbs`** ក្នុង Windows Startup (`shell:startup`) ហើយចាប់ផ្ដើមរត់ស្ងាត់ជាមួយ Icon តូចនៅជ្រុងក្រោមស្ដាំ Windows (System Tray: `Status`, `Open Log`, `Pause / Resume`, `Exit PC Agent`)។
+- ដើម្បីដក Auto-Start និងបិទភ្នាក់ងារវិញ សូមចុច ២ ដងលើ **`uninstall_autostart.bat`**។
+- ព័ត៌មាន Log ទាំងអស់ត្រូវបានកត់ត្រាក្នុង **`pc_agent\pc_agent.log`** (បង្វិលឯកសារស្វ័យប្រវត្តិអតិបរមា 2MB)។
