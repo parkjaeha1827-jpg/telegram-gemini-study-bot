@@ -1826,6 +1826,138 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertFalse(tracker.record("click", {"x": 502, "y": 499}))
         self.assertTrue(tracker.record("click", {"x": 500, "y": 501}))
 
+    def test_17_pc_hybrid_office_launcher_and_telegram_chat(self):
+        import tempfile
+        import docx
+        import openpyxl
+        import pptx
+        import pc_control_plugin as pcp
+
+        pc_agent_dir = os.path.join(ROOT_DIR, "pc_agent")
+        if pc_agent_dir not in sys.path:
+            sys.path.insert(0, pc_agent_dir)
+        import app_launcher as al
+        import desktop_agent as da
+        import office_tools as ot
+        import pc_agent as pa
+
+        # 1) app_launcher Khmer/English alias resolution & pygetwindow focus priority
+        self.assertEqual(al.resolve_app_key("វើដ"), "word")
+        self.assertEqual(al.resolve_app_key("អ៊ិចសែល"), "excel")
+        self.assertEqual(al.resolve_app_key("ផៅវើភ័ញ"), "powerpoint")
+        self.assertEqual(al.resolve_app_key("ក្រូម"), "chrome")
+        self.assertEqual(al.resolve_app_key("តេលេក្រាម"), "telegram")
+
+        focus_log = []
+
+        class _FakeWin:
+            def __init__(self, title):
+                self.title = title
+                self.isMinimized = True
+            def restore(self):
+                focus_log.append(("restore", self.title))
+            def activate(self):
+                focus_log.append(("activate", self.title))
+
+        class _FakePyGetWindow:
+            @staticmethod
+            def getAllWindows():
+                return [_FakeWin("Telegram Desktop - Eng Chantha")]
+
+        with patch("pc_agent.app_launcher.subprocess.Popen" if "pc_agent.app_launcher" in sys.modules else "app_launcher.subprocess.Popen") as mock_popen:
+            res_focus = al.focus_or_launch_app("តេលេក្រាម", wait_sec=0, pygetwindow_mod=_FakePyGetWindow)
+            self.assertTrue(res_focus["ok"])
+            self.assertEqual(res_focus["mode"], "focused")
+            mock_popen.assert_not_called()
+            self.assertIn(("restore", "Telegram Desktop - Eng Chantha"), focus_log)
+            self.assertIn(("activate", "Telegram Desktop - Eng Chantha"), focus_log)
+
+        # 2) office_tools creates real Khmer .docx, .xlsx (w/ =SUM formula), & 16:9 .pptx inside allowed dir
+        with tempfile.TemporaryDirectory() as td:
+            res_doc = ot.create_word_doc(
+                filename="របាយការណ៍ខ្មែរ.docx",
+                title="របាយការណ៍សង្ខេប",
+                sections=[{"heading": "សេចក្ដីផ្ដើម", "bullets": ["ចំណុចទី ១", "ចំណុចទី ២"]}],
+                tables=[{"headers": ["ល.រ", "ឈ្មោះ"], "rows": [["1", "សុខា"]]}],
+                open_after=False,
+                allowed_dirs=[td],
+            )
+            self.assertTrue(res_doc["ok"])
+            self.assertTrue(os.path.isfile(res_doc["filepath"]))
+            doc_obj = docx.Document(res_doc["filepath"])
+            doc_all_text = "\n".join([p.text for p in doc_obj.paragraphs] + [c.text for t in doc_obj.tables for r in t.rows for c in r.cells])
+            self.assertIn("របាយការណ៍សង្ខេប", doc_all_text)
+            self.assertIn("សុខា", doc_all_text)
+
+            res_xls = ot.create_excel_workbook(
+                filename="តារាងលក់.xlsx",
+                sheet_name="សរុបលក់",
+                headers=["ល.រ", "មុខទំនិញ", "តម្លៃ"],
+                rows=[[1, "កាហ្វេ", 2500], [2, "តែបៃតង", 3000]],
+                formulas={"C4": "=SUM(C2:C3)"},
+                open_after=False,
+                allowed_dirs=[td],
+            )
+            self.assertTrue(res_xls["ok"])
+            wb = openpyxl.load_workbook(res_xls["filepath"], data_only=False)
+            ws = wb["សរុបលក់"]
+            self.assertEqual(ws["A1"].value, "ល.រ")
+            self.assertEqual(ws["B2"].value, "កាហ្វេ")
+            self.assertEqual(ws["C4"].value, "=SUM(C2:C3)")
+            self.assertEqual(ws["A1"].font.name, ot.KHMER_BODY_FONT)
+
+            res_ppt = ot.create_powerpoint_deck(
+                filename="បទបង្ហាញ.pptx",
+                slides=[
+                    {"title": "ប្រទេសកម្ពុជា", "subtitle": "ទិដ្ឋភាពទូទៅ"},
+                    {"title": "សេដ្ឋកិច្ច", "bullets": ["កសិកម្ម", "ទេសចរណ៍"], "table": {"headers": ["វិស័យ", "ឆ្នាំ"], "rows": [["ទេសចរណ៍", "2026"]]}},
+                ],
+                open_after=False,
+                allowed_dirs=[td],
+            )
+            self.assertTrue(res_ppt["ok"])
+            prs_obj = pptx.Presentation(res_ppt["filepath"])
+            self.assertEqual(len(prs_obj.slides), 2)
+            ppt_txt = "\n".join(sh.text for s in prs_obj.slides for sh in s.shapes if sh.has_text_frame)
+            self.assertIn("ប្រទេសកម្ពុជា", ppt_txt)
+
+            # Out-of-jail office output path MUST fail safely
+            with self.assertRaises(ValueError):
+                ot.resolve_safe_office_path(os.path.join(ROOT_DIR, "outside_jail.docx"), "doc", ".docx", allowed_dirs=[td])
+
+        # 3) Telegram Desktop Send-Message Mandatory Confirmation Gate + Chrome HTTPS Gate + AQ./AIza Key URL Support
+        self.assertEqual(da.evaluate_action_safety("telegram_send_message", {"recipient": "អេង ចាន់ថា", "message_preview": "សួស្ដី"})[0], "confirm")
+        self.assertEqual(da.evaluate_action_safety("press_key", {"key": "enter"}, active_window_title="Telegram Desktop")[0], "confirm")
+        self.assertEqual(da.evaluate_action_safety("type_text", {"text": "សួស្ដី", "press_enter": True}, active_window_title="Telegram")[0], "confirm")
+        self.assertEqual(da.evaluate_action_safety("telegram_prepare_message", {"message_text": "សួស្ដី"}, active_window_title="Telegram Desktop")[0], "allow")
+        self.assertEqual(da.evaluate_action_safety("chrome_open", {"url_or_search": "http://bad.example.com"})[0], "block")
+        self.assertEqual(da.evaluate_action_safety("chrome_open", {"url_or_search": "តម្លៃមាសថ្ងៃនេះ កម្ពុជា"})[0], "allow")
+        self.assertEqual(da.evaluate_action_safety("chrome_open", {"url_or_search": "https://www.google.com"})[0], "allow")
+
+        self.assertTrue(any("aiplatform.googleapis.com" in u for u in da._gemini_generate_urls("gemini-2.5-flash", "AQ.FakeVertexKey")))
+        self.assertTrue(any("aiplatform.googleapis.com" in u for u in pcp._gemini_generate_urls("gemini-2.5-flash", "AQ.FakeVertexKey")))
+        self.assertTrue(any("generativelanguage.googleapis.com" in u for u in pcp._gemini_generate_urls("gemini-2.5-flash", "AIzaFakeStudioKey")))
+
+        self.assertEqual(pa.DEFAULT_MAX_STEPS, 20)
+
+        # 4) Verify pc_agent/requirements_pc_agent.txt includes Office & Window packages while Vercel requirements.txt omits desktop GUI packages
+        with open(os.path.join(pc_agent_dir, "requirements_pc_agent.txt"), "r", encoding="utf-8") as pf:
+            pc_reqs = pf.read().lower()
+        for pkg in ("python-docx", "openpyxl", "python-pptx", "pygetwindow", "pyautogui", "mss"):
+            self.assertIn(pkg, pc_reqs)
+
+        with open(os.path.join(ROOT_DIR, "requirements.txt"), "r", encoding="utf-8") as rf:
+            v_reqs = rf.read().lower()
+        for gui_pkg in ("pygetwindow", "pyautogui", "mss", "pyperclip", "pycaw", "pywin32"):
+            self.assertNotIn(gui_pkg, v_reqs)
+
+        # Voice NLU fast path recognizes simple Khmer open-app & preserves Telegram multi-step tasks
+        fast_chrome = pcp._classify_text_intent_fast("បើក ក្រូម")
+        self.assertEqual(fast_chrome["quick_action"], "focus_or_launch_app")
+        self.assertEqual(fast_chrome["quick_params"].get("app_key"), "chrome")
+        tg_task = pcp._classify_text_intent_fast("ផ្ញើសារ សួស្ដីបង ទៅ អេង ចាន់ថា ក្នុង តេលេក្រាម")
+        self.assertEqual(tg_task["intent_type"], "desktop_task")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -120,6 +120,32 @@ def is_pc_force_reply(reply_to_msg: Optional[Dict[str, Any]]) -> bool:
 # Voice & Text Intent Understanding (Gemini Flash + Key Rotation)
 # ---------------------------------------------------------------------------
 
+_SIMPLE_APP_ALIASES: Dict[str, str] = {
+    "ក្រូម": "chrome",
+    "chrome": "chrome",
+    "google chrome": "chrome",
+    "វើដ": "word",
+    "word": "word",
+    "ms word": "word",
+    "អ៊ិចសែល": "excel",
+    "អុិចសែល": "excel",
+    "excel": "excel",
+    "ផៅវើភ័ញ": "powerpoint",
+    "ផៅវើផញ": "powerpoint",
+    "powerpoint": "powerpoint",
+    "តេលេក្រាម": "telegram",
+    "តេឡេក្រាម": "telegram",
+    "telegram": "telegram",
+    "notepad": "notepad",
+    "ណូតផែដ": "notepad",
+    "calculator": "calculator",
+    "calc": "calculator",
+    "edge": "edge",
+    "explorer": "explorer",
+    "vscode": "vscode",
+}
+
+
 def _classify_text_intent_fast(text: str) -> Dict[str, Any]:
     """Fast local classifier for obvious quick commands without spending an LLM roundtrip."""
     clean = (text or "").strip()
@@ -159,6 +185,19 @@ def _classify_text_intent_fast(text: str) -> Dict[str, Any]:
             "quick_action": "volume_set",
             "quick_params": {"level": lvl},
         }
+    has_multi_step_hint = any(
+        w in low for w in ("ហើយ", "រួច", "និង", "ស្វែងរក", "បង្កើត", "តារាង", "ស្លាយ", "វាយ", "ផ្ញើ", "ឆាត", "search", "create", "chat", "send")
+    )
+    if not has_multi_step_hint and any(w in low for w in ("បើក", "open", "focus", "launch")):
+        for alias, app_key in _SIMPLE_APP_ALIASES.items():
+            if alias in low:
+                return {
+                    "heard_text": clean,
+                    "intent_type": "quick_action",
+                    "normalized_goal": clean,
+                    "quick_action": "focus_or_launch_app",
+                    "quick_params": {"app_key": app_key},
+                }
     return {
         "heard_text": clean,
         "intent_type": "desktop_task",
@@ -180,6 +219,17 @@ def _extract_json_dict(raw_text: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+def _gemini_generate_urls(model_name: str, api_key: str) -> List[str]:
+    clean_model = model_name[len("models/"):] if model_name.startswith("models/") else model_name
+    clean_key = (api_key or "").strip()
+    if clean_key.startswith("AQ."):
+        return [
+            f"https://aiplatform.googleapis.com/v1beta1/publishers/google/models/{clean_model}:generateContent?key={clean_key}",
+            f"https://generativelanguage.googleapis.com/v1beta/models/{clean_model}:generateContent?key={clean_key}",
+        ]
+    return [f"https://generativelanguage.googleapis.com/v1beta/models/{clean_model}:generateContent?key={clean_key}"]
+
+
 def interpret_pc_voice_or_text(
     audio_bytes: Optional[bytes] = None,
     mime_type: str = "audio/ogg",
@@ -187,7 +237,7 @@ def interpret_pc_voice_or_text(
 ) -> Tuple[bool, Dict[str, Any], str]:
     """
     Transcribes Cambodian Khmer / English voice note using `gemini_key_manager` & `model_config`
-    and classifies as `quick_action` or `desktop_task`.
+    (supporting both `AQ.` Vertex Express and `AIza` keys) and classifies as `quick_action` or `desktop_task`.
     Strictly avoids sending `thinkingConfig` to `*-lite` models.
     """
     if not audio_bytes:
@@ -213,17 +263,20 @@ def interpret_pc_voice_or_text(
 
     hint_line = f'\nតម្រុយអក្សរពីអ្នកប្រើ៖ "{text_hint}"' if text_hint else ""
     prompt = (
-        "អ្នកគឺជាអ្នកស្ដាប់បញ្ជាកុំព្យូទ័រ (Windows PC Voice NLU)។\n"
-        "សូមស្ដាប់សារសំឡេងភាសាខ្មែរ ឬអង់គ្លេសនេះឱ្យត្រឹមត្រូវ ១០០% រួចឆ្លើយជា JSON តែមួយប៉ុណ្ណោះ៖\n"
+        "អ្នកគឺជាអ្នកស្ដាប់បញ្ជាកុំព្យូទ័រ Hybrid Desktop + Office + Chrome + Telegram Assistant (km-KH / en-US)។\n"
+        "សូមស្ដាប់សារសំឡេងភាសាខ្មែរ ឬអង់គ្លេសនេះឱ្យត្រឹមត្រូវសុក្រឹត្យ ១០០% រួចឆ្លើយជា JSON តែមួយប៉ុណ្ណោះ៖\n"
         "{\n"
         '  "heard_text": "<ពាក្យដែលអ្នកប្រើនិយាយជាក់ស្ដែង>",\n'
         '  "intent_type": "quick_action" ឬ "desktop_task",\n'
-        '  "normalized_goal": "<គោលដៅការងារច្បាស់លាស់សម្រាប់ Desktop Vision Agent>",\n'
-        '  "quick_action": "<screenshot|volume_set|volume_up|volume_down|volume_mute|media_play_pause|media_next|system_info|open_app|open_url ឬ ទទេ>",\n'
+        '  "normalized_goal": "<គោលដៅការងារលម្អិតច្បាស់លាស់សម្រាប់ Desktop Vision Agent>",\n'
+        '  "quick_action": "<screenshot|volume_set|volume_up|volume_down|volume_mute|media_play_pause|media_next|system_info|focus_or_launch_app|chrome_open ឬ ទទេ>",\n'
         '  "quick_params": {}\n'
         "}\n"
-        "- បើអ្នកប្រើសុំគ្រាន់តែថតអេក្រង់/បិទបើកសំឡេង/បើកកម្មវិធីតែមួយ ឬមើល CPU/RAM -> ដាក់ `quick_action`។\n"
-        "- បើអ្នកប្រើសុំការងារច្រើនជំហានលើអេក្រង់ (ដូចជា បើក Chrome ស្វែងរក..., សរសេរអត្ថបទចូល Word/Notepad, ចុចលើអ្វីមួយ) -> ដាក់ `desktop_task`។\n"
+        "ច្បាប់សំខាន់ៗពេលបម្លែងសំឡេង៖\n"
+        "1) រក្សាឈ្មោះមនុស្សជាខ្មែរ/អង់គ្លេសឱ្យត្រូវ (ឧ. «អេង ចាន់ថា», «Eng Chantha»), អត្ថបទដែលត្រូវវាយ, ឈ្មោះ Column/Row តារាង, និងលេខទិន្នន័យឱ្យបានពេញលេញ។\n"
+        "2) បំប្លែងឈ្មោះកម្មវិធីឱ្យស្គាល់ច្បាស់៖ ក្រូម=Chrome, វើដ=Word, អ៊ិចសែល=Excel, ផៅវើភ័ញ=PowerPoint, តេលេក្រាម=Telegram。\n"
+        "3) បើគ្រាន់តែសុំថតអេក្រង់ បិទ/បើកសំឡេង មើល CPU/RAM ឬគ្រាន់តែបើកកម្មវិធី ១ (focus_or_launch_app app_key) -> ដាក់ `quick_action`។\n"
+        "4) បើសុំបង្កើតឯកសារ Word/តារាង Excel/ស្លាយ PowerPoint, បើក Chrome ស្វែងរក, ចូលឆាត Telegram របស់ X ឬផ្ញើសារទៅ X, ឬការងារច្រើនជំហាន -> ដាក់ `desktop_task` ហើយសរសេរ `normalized_goal` ឱ្យគ្រប់ព័ត៌មាន។\n"
         f"{hint_line}"
     )
 
@@ -238,7 +291,7 @@ def interpret_pc_voice_or_text(
         is_lite = _mc.is_lite_model(model_name)
         gen_cfg: Dict[str, Any] = {
             "temperature": 0.1,
-            "maxOutputTokens": 450,
+            "maxOutputTokens": 600,
             "responseMimeType": "application/json",
         }
         if not is_lite:
@@ -248,55 +301,59 @@ def interpret_pc_voice_or_text(
             "contents": [{"role": "user", "parts": parts}],
             "generationConfig": gen_cfg,
         }
-        for api_key in healthy_keys[:2]:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
-            try:
-                resp = requests.post(
-                    url,
-                    headers={"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": api_key},
-                    json=payload,
-                    timeout=(3.5, 10.0),
-                )
-                if resp.status_code == 400 and "thinkingConfig" in payload.get("generationConfig", {}):
-                    payload["generationConfig"].pop("thinkingConfig", None)
+        for api_key in healthy_keys[:3]:
+            for url in _gemini_generate_urls(model_name, api_key):
+                try:
+                    cur_payload = json.loads(json.dumps(payload))
                     resp = requests.post(
                         url,
                         headers={"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": api_key},
-                        json=payload,
-                        timeout=(3.5, 9.0),
+                        json=cur_payload,
+                        timeout=(3.5, 10.0),
                     )
-                if resp.status_code != 200:
-                    last_err = f"{model_name}:HTTP{resp.status_code}"
-                    _gkm.report_key_error(api_key, status_code=resp.status_code, error_text=(resp.text or "")[:120])
-                    if resp.status_code not in (429, 400, 403):
-                        break
-                    continue
+                    if resp.status_code == 400 and "thinkingConfig" in cur_payload.get("generationConfig", {}):
+                        cur_payload["generationConfig"].pop("thinkingConfig", None)
+                        resp = requests.post(
+                            url,
+                            headers={"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": api_key},
+                            json=cur_payload,
+                            timeout=(3.5, 9.0),
+                        )
+                    if resp.status_code == 404 and api_key.startswith("AQ."):
+                        last_err = f"{model_name}:Vertex404"
+                        continue
+                    if resp.status_code != 200:
+                        last_err = f"{model_name}:HTTP{resp.status_code}"
+                        _gkm.report_key_error(api_key, status_code=resp.status_code, error_text=(resp.text or "")[:120])
+                        if resp.status_code not in (429, 400, 403):
+                            break
+                        continue
 
-                data = resp.json() or {}
-                txt_parts: List[str] = []
-                for cand in data.get("candidates") or []:
-                    for p in ((cand.get("content") or {}).get("parts") or []):
-                        if isinstance(p, dict) and p.get("text") and not p.get("thought"):
-                            txt_parts.append(str(p["text"]))
-                joined = "\n".join(txt_parts).strip()
-                parsed = _extract_json_dict(joined)
-                if parsed and (parsed.get("heard_text") or parsed.get("normalized_goal")):
-                    heard = str(parsed.get("heard_text") or text_hint or "").strip()
-                    goal = str(parsed.get("normalized_goal") or heard).strip()
-                    itype = "quick_action" if str(parsed.get("intent_type") or "") == "quick_action" else "desktop_task"
-                    qact = str(parsed.get("quick_action") or "").strip()
-                    qparams = parsed.get("quick_params") if isinstance(parsed.get("quick_params"), dict) else {}
-                    return True, {
-                        "heard_text": heard,
-                        "intent_type": itype if qact else "desktop_task",
-                        "normalized_goal": goal,
-                        "quick_action": qact,
-                        "quick_params": qparams,
-                        "model_used": model_name,
-                    }, ""
-                last_err = f"{model_name}:InvalidJSON"
-            except Exception as exc:
-                last_err = f"{model_name}:{type(exc).__name__}"
+                    data = resp.json() or {}
+                    txt_parts: List[str] = []
+                    for cand in data.get("candidates") or []:
+                        for p in ((cand.get("content") or {}).get("parts") or []):
+                            if isinstance(p, dict) and p.get("text") and not p.get("thought"):
+                                txt_parts.append(str(p["text"]))
+                    joined = "\n".join(txt_parts).strip()
+                    parsed = _extract_json_dict(joined)
+                    if parsed and (parsed.get("heard_text") or parsed.get("normalized_goal")):
+                        heard = str(parsed.get("heard_text") or text_hint or "").strip()
+                        goal = str(parsed.get("normalized_goal") or heard).strip()
+                        itype = "quick_action" if str(parsed.get("intent_type") or "") == "quick_action" else "desktop_task"
+                        qact = str(parsed.get("quick_action") or "").strip()
+                        qparams = parsed.get("quick_params") if isinstance(parsed.get("quick_params"), dict) else {}
+                        return True, {
+                            "heard_text": heard,
+                            "intent_type": itype if qact else "desktop_task",
+                            "normalized_goal": goal,
+                            "quick_action": qact,
+                            "quick_params": qparams,
+                            "model_used": model_name,
+                        }, ""
+                    last_err = f"{model_name}:InvalidJSON"
+                except Exception as exc:
+                    last_err = f"{model_name}:{type(exc).__name__}"
 
     return False, {}, last_err or "មិនអាចវិភាគសារសំឡេងបានទេ"
 

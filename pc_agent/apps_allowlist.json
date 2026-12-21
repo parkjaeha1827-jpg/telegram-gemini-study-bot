@@ -1,52 +1,93 @@
 {
   "chrome": {
     "label": "Google Chrome",
+    "window_keywords": ["google chrome", "chrome"],
     "commands": [
-      "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-      "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+      "%ProgramFiles%\\Google\\Chrome\\Application\\chrome.exe",
+      "%ProgramFiles(x86)%\\Google\\Chrome\\Application\\chrome.exe",
+      "%LocalAppData%\\Google\\Chrome\\Application\\chrome.exe",
       "chrome.exe"
     ]
   },
   "edge": {
     "label": "Microsoft Edge",
+    "window_keywords": ["microsoft edge", "edge"],
     "commands": [
-      "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-      "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+      "%ProgramFiles(x86)%\\Microsoft\\Edge\\Application\\msedge.exe",
+      "%ProgramFiles%\\Microsoft\\Edge\\Application\\msedge.exe",
       "msedge.exe"
     ]
   },
   "word": {
     "label": "Microsoft Word",
-    "commands": ["winword.exe"]
+    "window_keywords": ["word", ".docx", ".doc"],
+    "commands": [
+      "%ProgramFiles%\\Microsoft Office\\root\\Office16\\WINWORD.EXE",
+      "%ProgramFiles(x86)%\\Microsoft Office\\root\\Office16\\WINWORD.EXE",
+      "%ProgramFiles%\\Microsoft Office\\Office16\\WINWORD.EXE",
+      "%ProgramFiles(x86)%\\Microsoft Office\\Office16\\WINWORD.EXE",
+      "WINWORD.EXE",
+      "winword.exe"
+    ]
   },
   "excel": {
     "label": "Microsoft Excel",
-    "commands": ["excel.exe"]
+    "window_keywords": ["excel", ".xlsx", ".xls"],
+    "commands": [
+      "%ProgramFiles%\\Microsoft Office\\root\\Office16\\EXCEL.EXE",
+      "%ProgramFiles(x86)%\\Microsoft Office\\root\\Office16\\EXCEL.EXE",
+      "%ProgramFiles%\\Microsoft Office\\Office16\\EXCEL.EXE",
+      "%ProgramFiles(x86)%\\Microsoft Office\\Office16\\EXCEL.EXE",
+      "EXCEL.EXE",
+      "excel.exe"
+    ]
   },
   "powerpoint": {
     "label": "Microsoft PowerPoint",
-    "commands": ["powerpnt.exe"]
+    "window_keywords": ["powerpoint", ".pptx", ".ppt"],
+    "commands": [
+      "%ProgramFiles%\\Microsoft Office\\root\\Office16\\POWERPNT.EXE",
+      "%ProgramFiles(x86)%\\Microsoft Office\\root\\Office16\\POWERPNT.EXE",
+      "%ProgramFiles%\\Microsoft Office\\Office16\\POWERPNT.EXE",
+      "%ProgramFiles(x86)%\\Microsoft Office\\Office16\\POWERPNT.EXE",
+      "POWERPNT.EXE",
+      "powerpnt.exe"
+    ]
   },
   "vscode": {
     "label": "Visual Studio Code",
-    "commands": ["code.cmd", "code"]
+    "window_keywords": ["visual studio code", "vscode"],
+    "commands": [
+      "%LocalAppData%\\Programs\\Microsoft VS Code\\Code.exe",
+      "%ProgramFiles%\\Microsoft VS Code\\Code.exe",
+      "code.cmd",
+      "Code.exe",
+      "code"
+    ]
   },
   "notepad": {
     "label": "Notepad",
+    "window_keywords": ["notepad"],
     "commands": ["notepad.exe"]
   },
   "calculator": {
     "label": "Windows Calculator",
+    "window_keywords": ["calculator"],
     "commands": ["calc.exe"]
   },
   "explorer": {
     "label": "File Explorer",
+    "window_keywords": ["file explorer", "explorer"],
     "commands": ["explorer.exe"]
   },
   "telegram": {
     "label": "Telegram Desktop",
+    "window_keywords": ["telegram"],
+    "uri_fallback": "tg://",
     "commands": [
-      "%APPDATA%\\Telegram Desktop\\Telegram.exe",
+      "%AppData%\\Telegram Desktop\\Telegram.exe",
+      "%LocalAppData%\\Telegram Desktop\\Telegram.exe",
+      "%ProgramFiles%\\Telegram Desktop\\Telegram.exe",
       "Telegram.exe"
     ]
   }

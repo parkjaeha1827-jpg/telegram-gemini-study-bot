@@ -37,7 +37,7 @@ ACTIVE_POLL_INTERVAL_SEC: float = 1.5
 ACTIVE_WINDOW_AFTER_TASK_SEC: float = 90.0
 HEARTBEAT_INTERVAL_SEC: float = 60.0
 CONFIRM_WAIT_TIMEOUT_SEC: float = 60.0
-DEFAULT_MAX_STEPS: int = 15
+DEFAULT_MAX_STEPS: int = 20
 
 
 def load_local_env(env_path: Optional[str] = None) -> None:
@@ -190,11 +190,14 @@ def _request_and_wait_confirmation(
         return False
 
     confirm_id = str(cfm_res["confirm_id"])
+    is_tg_send = (action == "telegram_send_message") or ("telegram" in (reason or "").lower())
+    allow_lbl = "✅ អនុញ្ញាតផ្ញើសារ" if is_tg_send else "✅ អនុញ្ញាតជំហាននេះ"
+    deny_lbl = "❌ បោះបង់" if is_tg_send else "❌ បោះបង់ការងារ"
     markup = {
         "inline_keyboard": [
             [
-                {"text": "✅ អនុញ្ញាតជំហាននេះ", "callback_data": f"pc_act:allow:{confirm_id}"},
-                {"text": "❌ បោះបង់ការងារ", "callback_data": f"pc_act:deny:{confirm_id}"},
+                {"text": allow_lbl, "callback_data": f"pc_act:allow:{confirm_id}"},
+                {"text": deny_lbl, "callback_data": f"pc_act:deny:{confirm_id}"},
             ]
         ]
     }
@@ -357,6 +360,8 @@ def run_single_task(
         summary_kh = str(plan.get("summary_khmer") or action).strip()
 
         _send_heartbeat(base_url, dry_run=dry_run, active_task_id=task_id, current_step=step_idx, max_steps=max_steps, step_summary=summary_kh)
+        if step_idx in (1, 4, 8, 12, 16) or action in ("create_word_doc", "create_excel_workbook", "create_powerpoint_deck", "telegram_prepare_message"):
+            send_telegram_text(bot_token, target_chat, f"⏳ <b>ជំហាន {step_idx}/{max_steps}៖</b> {summary_kh[:180]}")
 
         if tracker.record(action, params):
             msg = f"🛑 ផ្អាកដោយស្វ័យប្រវត្តិ (Anti-Stuck)៖ សកម្មភាព `{action}` កើតឡើងដដែលៗ ៣ ដងជាប់គ្នា!"
