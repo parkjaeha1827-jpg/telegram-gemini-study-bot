@@ -206,6 +206,7 @@ CALLBACK_ROUTES: Tuple[Tuple[str, Optional[str], str, str, str], ...] = (
     ("ppt_tpl:", "ppt_slide_engine", "handle_ppt_template_callback", "⚠️ មុខងារបង្កើតស្លាយ PowerPoint មានបញ្ហាបណ្ដោះអាសន្ន", "ppt_cb"),
     ("essay_doc:", "khmer_essay_engine", "handle_essay_callback", "⚠️ មុខងារតែងសេចក្ដីមានបញ្ហាបណ្ដោះអាសន្ន", "essay_cb"),
     ("cs_act:", "code_sandbox_plugin", "handle_sandbox_callback", "⚠️ មុខងារ Code Sandbox មានបញ្ហាបណ្ដោះអាសន្ន", "std"),
+    ("pc_act:", "pc_control_plugin", "handle_pc_callback", "⚠️ មុខងារបញ្ជាកុំព្យូទ័រមានបញ្ហាបណ្ដោះអាសន្ន", "pc_cb"),
     ("vc:", "voice_clone", "handle_voice_clone_callback", "⚠️ មុខងារសំឡេងកំពុងរវល់", "vc_cb"),
 )
 
@@ -289,10 +290,11 @@ def dispatch_callback(
     msg: Dict[str, Any],
     chat_id: int,
     message_id: Optional[int],
+    user_id: Optional[int] = None,
 ) -> bool:
     """
     Dispatches plugin callback queries (`khmer:`, `science:`, `social:`, `math:`,
-    `meeting:`, `lesson_hub:`, `help_cat:`, `restore:`, `ppt_tpl:`, `essay_doc:`, `vc:`)
+    `meeting:`, `lesson_hub:`, `help_cat:`, `restore:`, `ppt_tpl:`, `essay_doc:`, `pc_act:`, `vc:`)
     with isolated per-feature error boundaries. Returns True if handled.
     """
     raw_data = (data or "").strip()
@@ -308,6 +310,9 @@ def dispatch_callback(
 
             if style == "ppt_cb":
                 if fn(bot, cq_id=cq_id, chat_id=chat_id, message_id=message_id, data=raw_data, callback_query={"message": msg}):
+                    return True
+            elif style == "pc_cb":
+                if fn(bot, cq_id=cq_id, chat_id=chat_id, message_id=message_id, data=raw_data, user_id=user_id):
                     return True
             elif style in ("essay_cb", "vc_cb"):
                 if fn(bot, cq_id=cq_id, chat_id=chat_id, message_id=message_id, data=raw_data):
@@ -336,6 +341,7 @@ def dispatch_slash_command(
     document: Any = None,
     reply_to_msg: Optional[Dict[str, Any]] = None,
     update_id: Optional[int] = None,
+    user_id: Optional[int] = None,
 ) -> bool:
     """
     Dispatches plugin slash commands cleanly inside independent error boundaries.
@@ -525,6 +531,61 @@ def dispatch_slash_command(
             _safe_send_err(bot, chat_id, message_id, "⚠️ មុខងារ Code Sandbox កំពុងរវល់បណ្ដោះអាសន្ន សូមសាកល្បងម្ដងទៀត។")
         return True
 
+    # 13. Voice-Controlled Windows Desktop Agent (`/pc`, `/pc_screen`, `/pc_status`, `/pc_stop`, `/pc_pause`, `/pc_resume`)
+    if cmd in ("/pc", "/pc_screen", "/pc_status", "/pc_stop", "/pc_pause", "/pc_resume"):
+        try:
+            pc_mod = importlib.import_module("pc_control_plugin")
+            pc_mod.dispatch_pc_command(
+                bot,
+                chat_id=chat_id,
+                message_id=message_id,
+                raw_text=text,
+                reply_to_msg=reply_to_msg,
+                user_id=user_id,
+            )
+        except Exception as e:
+            print(f"[PCControl Command Error] {e}")
+            _safe_send_err(bot, chat_id, message_id, "⚠️ មុខងារបញ្ជាកុំព្យូទ័រ (/pc) កំពុងរវល់បណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត។")
+        return True
+
+    return False
+
+
+def dispatch_voice_or_audio_command(
+    bot: Any,
+    chat_id: int,
+    message_id: Optional[int],
+    caption: str = "",
+    voice: Any = None,
+    audio: Any = None,
+    reply_to_msg: Optional[Dict[str, Any]] = None,
+    user_id: Optional[int] = None,
+) -> bool:
+    """Routes `/pc` captioned voice notes or replies to `/pc` ForceReply within an isolated boundary."""
+    try:
+        cap_low = (caption or "").strip().lower()
+        is_pc_force = False
+        if reply_to_msg:
+            pc_mod = importlib.import_module("pc_control_plugin")
+            is_pc_force = pc_mod.is_pc_force_reply(reply_to_msg)
+        if cap_low.startswith("/pc") or is_pc_force:
+            pc_mod = importlib.import_module("pc_control_plugin")
+            return bool(
+                pc_mod.dispatch_pc_voice_message(
+                    bot,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    caption=caption,
+                    voice=voice,
+                    audio=audio,
+                    reply_to_msg=reply_to_msg,
+                    user_id=user_id,
+                )
+            )
+    except Exception as e:
+        print(f"[PCControl Voice Route Error] {e}")
+        _safe_send_err(bot, chat_id, message_id, "⚠️ មុខងារបញ្ជាកុំព្យូទ័រ (/pc) មានបញ្ហាបណ្ដោះអាសន្ន។")
+        return True
     return False
 
 
@@ -648,12 +709,30 @@ def dispatch_force_reply_text(
     text: str,
     reply_to_msg: Optional[Dict[str, Any]] = None,
     update_id: Optional[int] = None,
+    user_id: Optional[int] = None,
 ) -> bool:
     """
     Checks stateless ForceReply text prompts and active session text topics across
-    lesson/meeting/essay/ppt engines. Each engine check & invocation is isolated, and errors
+    lesson/meeting/essay/ppt engines and `/pc` control. Each engine check & invocation is isolated, and errors
     return True cleanly after notifying the user so text never leaks into unrelated chat.
     """
+    if reply_to_msg:
+        try:
+            pc_mod = importlib.import_module("pc_control_plugin")
+            if pc_mod.is_pc_force_reply(reply_to_msg):
+                pc_mod.dispatch_pc_command(
+                    bot,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    raw_text=text,
+                    reply_to_msg=reply_to_msg,
+                    user_id=user_id,
+                )
+                return True
+        except Exception as e:
+            print(f"[PCControl ForceReply Error] {e}")
+            _safe_send_err(bot, chat_id, message_id, "⚠️ មុខងារបញ្ជាកុំព្យូទ័រ (/pc) មានបញ្ហាបណ្ដោះអាសន្ន។")
+            return True
     # Mode A: Stateless ForceReply check on `reply_to_msg`
     if reply_to_msg:
         for mod_name, fr_fn, _sess_fn, disp_fn, _cp, tag_prefix, label_kh in INTERACTIVE_SESSION_ENGINES:

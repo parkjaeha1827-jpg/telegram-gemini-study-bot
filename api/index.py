@@ -48,6 +48,8 @@ _LAZY_EXPORTS = {
     "ocr_lab_sheet_with_gemini": "health_service",
     "get_code_sandbox_html": "code_sandbox_plugin",
     "serve_code_sandbox_raw": "code_sandbox_plugin",
+    "handle_pc_api_get": "pc_control_plugin",
+    "handle_pc_api_post": "pc_control_plugin",
 }
 
 
@@ -350,6 +352,42 @@ class handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
 
+    def _serve_pc_get(self, route_name: str, parsed, query_params):
+        try:
+            status_code, payload = _lazy("handle_pc_api_get")(
+                route_name=route_name,
+                headers=self.headers,
+                path=parsed.path,
+                query_params=query_params,
+            )
+        except Exception as exc:
+            status_code = 500
+            payload = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:120]}"}
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.end_headers()
+        self.wfile.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+    def _serve_pc_post(self, route_name: str, parsed):
+        try:
+            content_length = int(self.headers.get("Content-Length", 0) or 0)
+            raw_body = self.rfile.read(content_length) if (0 < content_length <= 2097152) else b""
+            status_code, payload = _lazy("handle_pc_api_post")(
+                route_name=route_name,
+                headers=self.headers,
+                path=parsed.path,
+                raw_body=raw_body,
+            )
+        except Exception as exc:
+            status_code = 500
+            payload = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:120]}"}
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.end_headers()
+        self.wfile.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
     def _serve_live_tts(self):
         """Fast lightweight Khmer TTS endpoint (/api/live-tts) for 2-step async playback."""
         try:
@@ -370,6 +408,42 @@ class handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
         self.end_headers()
         self.wfile.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+
+    def _serve_pc_get(self, route_name: str, parsed, query_params):
+        try:
+            status_code, payload = _lazy("handle_pc_api_get")(
+                route_name=route_name,
+                headers=self.headers,
+                path=parsed.path,
+                query_params=query_params,
+            )
+        except Exception as exc:
+            status_code = 500
+            payload = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:120]}"}
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.end_headers()
+        self.wfile.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+    def _serve_pc_post(self, route_name: str, parsed):
+        try:
+            content_length = int(self.headers.get("Content-Length", 0) or 0)
+            raw_body = self.rfile.read(content_length) if (0 < content_length <= 2097152) else b""
+            status_code, payload = _lazy("handle_pc_api_post")(
+                route_name=route_name,
+                headers=self.headers,
+                path=parsed.path,
+                raw_body=raw_body,
+            )
+        except Exception as exc:
+            status_code = 500
+            payload = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:120]}"}
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.end_headers()
+        self.wfile.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
 
     def do_GET(self):
         """Health check endpoint, Gemini Live Mini App (/live), /api/live-token, Live Preview, and KaTeX renderer."""
@@ -392,6 +466,14 @@ class handler(BaseHTTPRequestHandler):
 
         if self._is_route("live-tts", ("/api/live-tts", "/live-tts")):
             self._serve_live_tts()
+            return
+
+        if self._is_route("pc-poll", ("/api/pc/poll", "/pc/poll")):
+            self._serve_pc_get("pc-poll", parsed, query_params)
+            return
+
+        if self._is_route("pc-task-state", ("/api/pc/task_state", "/pc/task_state")):
+            self._serve_pc_get("pc-task-state", parsed, query_params)
             return
 
         # 3. Handle /health-check (PPG Camera Heart Rate & WHO Biometrics Mini App UI)
@@ -545,6 +627,14 @@ class handler(BaseHTTPRequestHandler):
             self._serve_live_tts()
             return
 
+        if self._is_route("pc-poll", ("/api/pc/poll", "/pc/poll")):
+            self._serve_pc_get("pc-poll", parsed, query_params)
+            return
+
+        if self._is_route("pc-task-state", ("/api/pc/task_state", "/pc/task_state")):
+            self._serve_pc_get("pc-task-state", parsed, query_params)
+            return
+
         if self._is_route("chat-stream", ("/api/chat-stream", "/chat-stream")):
             self._serve_chat_stream()
             return
@@ -555,6 +645,18 @@ class handler(BaseHTTPRequestHandler):
 
         if self._is_route("health-ocr", ("/api/health-ocr", "/health-ocr")):
             self._serve_health_ocr()
+            return
+
+        if self._is_route("pc-result", ("/api/pc/result", "/pc/result")):
+            self._serve_pc_post("pc-result", parsed)
+            return
+
+        if self._is_route("pc-heartbeat", ("/api/pc/heartbeat", "/pc/heartbeat")):
+            self._serve_pc_post("pc-heartbeat", parsed)
+            return
+
+        if self._is_route("pc-request-confirm", ("/api/pc/request_confirm", "/pc/request_confirm")):
+            self._serve_pc_post("pc-request-confirm", parsed)
             return
 
         # Check optional webhook secret header for security

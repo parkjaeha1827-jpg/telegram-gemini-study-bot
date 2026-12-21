@@ -1591,6 +1591,227 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertIn("ឆ្លើយ ៣–៥ ប្រយោគច្បាស់លាស់។", html_l)
         self.assertIn("អាន និងសរសេរចំនួនធំៗជាពាក្យខ្មែរ។", html_l)
 
+    def test_16_pc_control_agent_security_mapping_and_adaptive_poll(self):
+        import feature_router
+        import help_registry
+        import pc_control_plugin as pcp
+        import pc_queue_adapter as pqa
+        import api.index as _api_index_mod
+
+        pc_agent_dir = os.path.join(ROOT_DIR, "pc_agent")
+        if pc_agent_dir not in sys.path:
+            sys.path.insert(0, pc_agent_dir)
+        import desktop_agent as da
+        import pc_agent as pa
+
+        pqa.reset_memory_store()
+        _api_index_mod.__dict__.pop("handle_pc_api_get", None)
+        _api_index_mod.__dict__.pop("handle_pc_api_post", None)
+
+        # 1) Route audit + Help Registry + Isolated Requirements & .gitignore checks
+        audit = feature_router.audit_route_integrity()
+        self.assertEqual(audit["duplicate_callbacks"], [])
+        self.assertEqual(audit["shadow_conflicts"], [])
+
+        caps = help_registry.build_capability_registry()
+        cap_cmds = {c.get("command") for c in caps}
+        for cmd in ("/pc", "/pc_screen", "/pc_status", "/pc_stop"):
+            self.assertIn(cmd, cap_cmds)
+
+        with open(os.path.join(ROOT_DIR, "requirements.txt"), "r", encoding="utf-8") as rf:
+            vercel_reqs = rf.read().lower()
+        for desktop_pkg in ("pyautogui", "mss", "pyperclip", "pycaw", "pywin32", "psutil"):
+            self.assertNotIn(desktop_pkg, vercel_reqs)
+
+        with open(os.path.join(ROOT_DIR, ".gitignore"), "r", encoding="utf-8") as gf:
+            gi = gf.read()
+        for ignored in ("pc_agent/.env", "pc_agent/audit.log", "pc_agent/debug_screens/"):
+            self.assertIn(ignored, gi)
+
+        # 2) Owner Telegram ID Lock (Fail-closed & Stranger Denial on Commands + pc_act: Callbacks)
+        secret = "unit_test_pc_secret_32chars_minimum_xyz"
+        with patch.dict(
+            os.environ,
+            {
+                "PC_QUEUE_BACKEND": "memory",
+                "PC_OWNER_TELEGRAM_ID": "777888999",
+                "PC_AGENT_SECRET": secret,
+                "GEMINI_API_KEY": "fake_pc_k1",
+            },
+            clear=False,
+        ):
+            bot, sent, edited, answers, _kx = _make_mock_bot()
+            # Stranger command blocked
+            bot.handle_update({
+                "update_id": 99501,
+                "message": {"chat": {"id": 123456}, "from": {"id": 123456}, "message_id": 1, "text": "/pc បើក Chrome"},
+            })
+            self.assertTrue(any("បដិសេធសិទ្ធិ" in body for _c, body, _k in sent))
+            self.assertEqual(pqa.get_status_snapshot()["pending_count"], 0)
+
+            # Stranger callback blocked
+            cfm = pqa.create_confirmation_request("pc_fake_1", "run_command", "test")
+            bot.handle_update({
+                "update_id": 99502,
+                "callback_query": {
+                    "id": "cq_stranger",
+                    "from": {"id": 123456},
+                    "data": f"pc_act:allow:{cfm['confirm_id']}",
+                    "message": {"chat": {"id": 777888999}, "message_id": 2},
+                },
+            })
+            self.assertEqual(pqa.get_task_and_confirm_state("pc_fake_1", cfm["confirm_id"])["confirm_status"], "pending")
+
+            # Owner ForceReply & Voice Note with /pc caption enqueues task
+            sent.clear()
+            bot.get_file_bytes = lambda fid: b"OggS_fake_khmer_voice_payload"
+            fake_nlu_calls = []
+
+            class _FakeNluResp:
+                status_code = 200
+                text = ""
+                def json(self):
+                    return {
+                        "candidates": [{
+                            "content": {
+                                "parts": [{
+                                    "text": json.dumps({
+                                        "heard_text": "បើក Chrome ហើយស្វែងរកកម្ពុជា",
+                                        "intent_type": "desktop_task",
+                                        "normalized_goal": "បើក Chrome រួចស្វែងរកកម្ពុជា",
+                                        "quick_action": "",
+                                        "quick_params": {},
+                                    }, ensure_ascii=False)
+                                }]
+                            }
+                        }]
+                    }
+
+            def _fake_nlu_post(url, json=None, **kw):
+                fake_nlu_calls.append((url, json or {}))
+                return _FakeNluResp()
+
+            with patch("requests.post", side_effect=_fake_nlu_post):
+                bot.handle_update({
+                    "update_id": 99503,
+                    "message": {
+                        "chat": {"id": 777888999},
+                        "from": {"id": 777888999},
+                        "message_id": 3,
+                        "caption": "/pc",
+                        "voice": {"file_id": "voice_pc_1", "mime_type": "audio/ogg"},
+                    },
+                })
+            self.assertTrue(any("ខ្ញុំបានស្ដាប់ឮ" in body and "បើក Chrome" in body for _c, body, _k in sent))
+            self.assertEqual(pqa.get_status_snapshot()["pending_count"], 1)
+
+            # 3) HMAC Authentication (valid poll -> 200, bad sig -> 401, >30s ts -> 401, replay nonce -> 401)
+            bad_sig_hdrs = pa.build_signed_headers("GET", "/api/pc/poll", secret="wrong_secret")
+            st_bad, _hb, _bb = _run_api_request("GET", "/api/pc/poll", headers=bad_sig_hdrs)
+            self.assertEqual(st_bad, 401)
+
+            expired_hdrs = pa.build_signed_headers("GET", "/api/pc/poll", secret=secret, timestamp=int(time.time()) - 45)
+            st_exp, _he, _be = _run_api_request("GET", "/api/pc/poll", headers=expired_hdrs)
+            self.assertEqual(st_exp, 401)
+
+            valid_hdrs = pa.build_signed_headers("GET", "/api/pc/poll", secret=secret)
+            st_ok, _ho, body_ok = _run_api_request("GET", "/api/pc/poll", headers=valid_hdrs)
+            self.assertEqual(st_ok, 200)
+            poll_json = json.loads(body_ok.decode("utf-8"))
+            self.assertIsNotNone(poll_json.get("task"))
+            self.assertEqual(poll_json.get("recommended_poll_sec"), 1.5)
+            task_id_1 = poll_json["task"]["task_id"]
+
+            # Replay exact same nonce/signature MUST fail 401
+            st_rep, _hr, _br = _run_api_request("GET", "/api/pc/poll", headers=valid_hdrs)
+            self.assertEqual(st_rep, 401)
+
+            # 4) Emergency /pc_stop sets abort flag visible to PC Agent
+            bot.handle_update({
+                "update_id": 99504,
+                "message": {"chat": {"id": 777888999}, "from": {"id": 777888999}, "message_id": 4, "text": "/pc_stop"},
+            })
+            st_hdrs = pa.build_signed_headers("GET", "/api/pc/task_state", secret=secret)
+            st_ts, _hts, body_ts = _run_api_request("GET", f"/api/pc/task_state?task_id={task_id_1}", headers=st_hdrs)
+            self.assertEqual(st_ts, 200)
+            self.assertTrue(json.loads(body_ts.decode("utf-8")).get("abort"))
+
+            # Owner Approve Confirmation Callback & Heartbeat Online / Offline TTL
+            bot.handle_update({
+                "update_id": 99505,
+                "callback_query": {
+                    "id": "cq_owner_allow",
+                    "from": {"id": 777888999},
+                    "data": f"pc_act:allow:{cfm['confirm_id']}",
+                    "message": {"chat": {"id": 777888999}, "message_id": 5},
+                },
+            })
+            self.assertEqual(pqa.get_task_and_confirm_state("pc_fake_1", cfm["confirm_id"])["confirm_status"], "approved")
+
+            # Heartbeat -> /pc_status Online
+            hb_body = json.dumps({"host": "MY-WIN-PC", "screen_w": 1920, "screen_h": 1080, "dry_run": True}).encode("utf-8")
+            hb_hdrs = pa.build_signed_headers("POST", "/api/pc/heartbeat", body_bytes=hb_body, secret=secret)
+            st_hb, _hhb, _bhb = _run_api_request("POST", "/api/pc/heartbeat", body=hb_body, headers=hb_hdrs)
+            self.assertEqual(st_hb, 200)
+            self.assertTrue(pqa.get_status_snapshot()["online"])
+
+            # Smart Adaptive Polling intervals (5.0s Idle / 1.5s Active & 90s post-task / 60s Heartbeat)
+            self.assertEqual(pa.IDLE_POLL_INTERVAL_SEC, 5.0)
+            self.assertEqual(pa.ACTIVE_POLL_INTERVAL_SEC, 1.5)
+            self.assertEqual(pa.HEARTBEAT_INTERVAL_SEC, 60.0)
+            now_t = 10000.0
+            self.assertEqual(pa.compute_next_poll_interval(False, 0.0, now_t), 5.0)
+            self.assertEqual(pa.compute_next_poll_interval(True, 0.0, now_t), 1.5)
+            self.assertEqual(pa.compute_next_poll_interval(False, now_t - 45.0, now_t), 1.5)
+            self.assertEqual(pa.compute_next_poll_interval(False, now_t - 95.0, now_t), 5.0)
+
+        # 5) Normalized Coordinate Mapping (0..1000 -> 1920x1080 & 1366x768, strict clamping)
+        self.assertEqual(da.map_normalized_coords(500, 500, 1920, 1080), (960, 540))
+        self.assertEqual(da.map_normalized_coords(500, 500, 1366, 768), (683, 384))
+        self.assertEqual(da.map_normalized_coords(-50, 1250, 1920, 1080), (0, 1079))
+
+        # 6) Khmer Unicode Clipboard Typing Helper (preserves & restores previous clipboard via Ctrl+V)
+        clip_box = {"val": "OLD_CLIP_DATA"}
+        gui_events = []
+
+        class _FakeClip:
+            @staticmethod
+            def paste():
+                return clip_box["val"]
+            @staticmethod
+            def copy(v):
+                clip_box["val"] = v
+                gui_events.append(("copy", v))
+
+        class _FakeGui:
+            @staticmethod
+            def hotkey(*args):
+                gui_events.append(("hotkey", args, clip_box["val"]))
+            @staticmethod
+            def press(k):
+                gui_events.append(("press", k))
+
+        self.assertTrue(da.type_unicode_text("សួស្ដី កម្ពុជា", press_enter=True, pyperclip_mod=_FakeClip, pyautogui_mod=_FakeGui))
+        self.assertEqual(clip_box["val"], "OLD_CLIP_DATA")
+        self.assertIn(("hotkey", ("ctrl", "v"), "សួស្ដី កម្ពុជា"), gui_events)
+        self.assertIn(("press", "enter"), gui_events)
+
+        # 7) 4-Layer Risky Action, Sensitive Window, Destructive Shell & Anti-Stuck Guards
+        self.assertEqual(da.evaluate_action_safety("press_key", {"key": "delete"})[0], "confirm")
+        self.assertEqual(da.evaluate_action_safety("run_command", {"command": "echo ok"})[0], "confirm")
+        self.assertEqual(da.evaluate_action_safety("shutdown", {})[0], "confirm")
+        self.assertEqual(da.evaluate_action_safety("click", {"x": 500, "y": 500}, active_window_title="ABA Bank Login")[0], "confirm")
+        self.assertEqual(da.evaluate_action_safety("run_command", {"command": "rm -rf /"})[0], "block")
+        self.assertEqual(da.evaluate_action_safety("run_command", {"command": "del /s /q C:\\Windows"})[0], "block")
+        self.assertEqual(da.evaluate_action_safety("run_command", {"command": "reg delete HKLM\\Software"})[0], "block")
+        self.assertEqual(da.evaluate_action_safety("open_url", {"url": "http://insecure.example.com"})[0], "block")
+        self.assertEqual(da.evaluate_action_safety("open_url", {"url": "https://example.com"})[0], "allow")
+
+        tracker = da.RepeatActionTracker(max_repeats=3)
+        self.assertFalse(tracker.record("click", {"x": 500, "y": 500}))
+        self.assertFalse(tracker.record("click", {"x": 502, "y": 499}))
+        self.assertTrue(tracker.record("click", {"x": 500, "y": 501}))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

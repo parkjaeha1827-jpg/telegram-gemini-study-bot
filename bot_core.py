@@ -3534,7 +3534,7 @@ class TelegramBot:
                     )
 
         try:
-            self._dispatch_callback_query(cq_id, data, msg, chat_id, message_id)
+            self._dispatch_callback_query(cq_id, data, msg, chat_id, message_id, user_id=from_user.get("id"))
         finally:
             if reg_future is not None:
                 try:
@@ -3549,6 +3549,7 @@ class TelegramBot:
         msg: Dict[str, Any],
         chat_id: int,
         message_id: Any,
+        user_id: Optional[int] = None,
     ) -> None:
         try:
             import feature_router as _feature_router
@@ -3559,6 +3560,7 @@ class TelegramBot:
                 msg=msg,
                 chat_id=chat_id,
                 message_id=message_id,
+                user_id=user_id,
             ):
                 return
         except Exception as e:
@@ -3903,6 +3905,7 @@ class TelegramBot:
                     document=document,
                     reply_to_msg=reply_to_msg,
                     update_id=update_id,
+                    user_id=(message.get("from") or {}).get("id"),
                 ):
                     return
             except Exception as e:
@@ -4094,8 +4097,23 @@ class TelegramBot:
                 self._handle_code_response(chat_id, message_id, answer, user_prompt=user_req)
                 return
 
-        # Handle Voice / Audio (Gemini Live Voice-to-Voice + Opposite-Gender Edge TTS)
+        # Handle Voice / Audio (PC Control Voice Hook first, then Gemini Live Voice-to-Voice)
         if voice or audio:
+            try:
+                import feature_router as _feature_router
+                if _feature_router.dispatch_voice_or_audio_command(
+                    self,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    caption=caption,
+                    voice=voice,
+                    audio=audio,
+                    reply_to_msg=reply_to_msg,
+                    user_id=(message.get("from") or {}).get("id"),
+                ):
+                    return
+            except Exception as e:
+                print(f"[FeatureRouter Voice Route Error] {e}")
             self.send_chat_action(chat_id, "record_voice")
 
             media_obj = voice or audio
@@ -4421,6 +4439,7 @@ class TelegramBot:
                     text=text,
                     reply_to_msg=reply_to_msg,
                     update_id=update_id,
+                    user_id=(message.get("from") or {}).get("id"),
                 ):
                     return
             except Exception as e:

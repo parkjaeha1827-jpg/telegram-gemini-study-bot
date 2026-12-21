@@ -1,0 +1,53 @@
+{
+  "chrome": {
+    "label": "Google Chrome",
+    "commands": [
+      "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+      "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+      "chrome.exe"
+    ]
+  },
+  "edge": {
+    "label": "Microsoft Edge",
+    "commands": [
+      "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+      "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+      "msedge.exe"
+    ]
+  },
+  "word": {
+    "label": "Microsoft Word",
+    "commands": ["winword.exe"]
+  },
+  "excel": {
+    "label": "Microsoft Excel",
+    "commands": ["excel.exe"]
+  },
+  "powerpoint": {
+    "label": "Microsoft PowerPoint",
+    "commands": ["powerpnt.exe"]
+  },
+  "vscode": {
+    "label": "Visual Studio Code",
+    "commands": ["code.cmd", "code"]
+  },
+  "notepad": {
+    "label": "Notepad",
+    "commands": ["notepad.exe"]
+  },
+  "calculator": {
+    "label": "Windows Calculator",
+    "commands": ["calc.exe"]
+  },
+  "explorer": {
+    "label": "File Explorer",
+    "commands": ["explorer.exe"]
+  },
+  "telegram": {
+    "label": "Telegram Desktop",
+    "commands": [
+      "%APPDATA%\\Telegram Desktop\\Telegram.exe",
+      "Telegram.exe"
+    ]
+  }
+}

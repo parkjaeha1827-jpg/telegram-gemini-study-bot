@@ -31,3 +31,8 @@ excel_states.json
 *.png
 *.mp3
 *.ogg
+
+# Windows PC Control Agent local secrets, logs & debug artifacts
+pc_agent/.env
+pc_agent/audit.log
+pc_agent/debug_screens/

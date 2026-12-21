@@ -77,6 +77,26 @@
       "destination": "/api/index?route=code-sandbox-raw"
     },
     {
+      "source": "/api/pc/poll",
+      "destination": "/api/index?route=pc-poll"
+    },
+    {
+      "source": "/api/pc/result",
+      "destination": "/api/index?route=pc-result"
+    },
+    {
+      "source": "/api/pc/heartbeat",
+      "destination": "/api/index?route=pc-heartbeat"
+    },
+    {
+      "source": "/api/pc/task_state",
+      "destination": "/api/index?route=pc-task-state"
+    },
+    {
+      "source": "/api/pc/request_confirm",
+      "destination": "/api/index?route=pc-request-confirm"
+    },
+    {
       "source": "/(.*)",
       "destination": "/api/index"
     }
