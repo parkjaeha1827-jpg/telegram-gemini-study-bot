@@ -8,10 +8,14 @@ and 16:9 PowerPoint decks using `Khmer OS Battambang` / `Khmer OS Moul Light` in
 
 from __future__ import annotations
 
+import concurrent.futures
+import io
 import os
 import re
+import threading
 import time
-from typing import Any, Dict, List, Optional, Sequence
+import urllib.parse
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 
 KHMER_BODY_FONT = "Khmer OS Battambang"
@@ -136,6 +140,18 @@ def _save_with_lock_fallback(save_fn: Any, target_path: str) -> str:
         return alt_path
 
 
+def _open_office_file_safe(saved_path: str, open_after: bool = True, wait_sec: float = 1.2) -> None:
+    """Opens saved Office document if requested, ignoring shell-launch errors on headless/sandbox sessions."""
+    if not open_after or not hasattr(os, "startfile"):
+        return
+    try:
+        os.startfile(saved_path)  # type: ignore[attr-defined]
+        if wait_sec > 0:
+            time.sleep(wait_sec)
+    except Exception:
+        pass
+
+
 def _set_docx_run_font(run: Any, font_name: str, size_pt: Optional[int] = None, bold: Optional[bool] = None) -> None:
     from docx.oxml.ns import qn
     from docx.shared import Pt
@@ -250,9 +266,7 @@ def create_word_doc(
     _append_word_sections_and_tables(doc, sections=sections, tables=tables)
 
     saved_path = _save_with_lock_fallback(doc.save, filepath)
-    if open_after and hasattr(os, "startfile"):
-        os.startfile(saved_path)  # type: ignore[attr-defined]
-        time.sleep(1.5)
+    _open_office_file_safe(saved_path, open_after=open_after, wait_sec=1.5)
     return {"ok": True, "filepath": saved_path, "result": f"បានបង្កើតឯកសារ Word៖ {saved_path}"}
 
 
@@ -286,9 +300,7 @@ def append_word_doc(
     _append_word_sections_and_tables(doc, sections=sections, tables=tables)
 
     saved_path = _save_with_lock_fallback(doc.save, resolved)
-    if open_after and hasattr(os, "startfile"):
-        os.startfile(saved_path)  # type: ignore[attr-defined]
-        time.sleep(1.5)
+    _open_office_file_safe(saved_path, open_after=open_after, wait_sec=1.5)
     return {"ok": True, "filepath": saved_path, "result": f"បានកែបន្ថែមឯកសារ Word៖ {saved_path}"}
 
 
@@ -377,9 +389,7 @@ def create_excel_workbook(
     _apply_excel_formulas_and_fit(ws, formulas, cell_border)
 
     saved_path = _save_with_lock_fallback(wb.save, filepath)
-    if open_after and hasattr(os, "startfile"):
-        os.startfile(saved_path)  # type: ignore[attr-defined]
-        time.sleep(1.5)
+    _open_office_file_safe(saved_path, open_after=open_after, wait_sec=1.5)
     return {"ok": True, "filepath": saved_path, "result": f"បានបង្កើតតារាង Excel៖ {saved_path}"}
 
 
@@ -439,9 +449,7 @@ def update_excel_workbook(
     _apply_excel_formulas_and_fit(ws, formulas, cell_border)
 
     saved_path = _save_with_lock_fallback(wb.save, resolved)
-    if open_after and hasattr(os, "startfile"):
-        os.startfile(saved_path)  # type: ignore[attr-defined]
-        time.sleep(1.5)
+    _open_office_file_safe(saved_path, open_after=open_after, wait_sec=1.5)
     return {"ok": True, "filepath": saved_path, "result": f"បានកែបន្ថែមតារាង Excel៖ {saved_path}"}
 
 
@@ -549,9 +557,7 @@ def create_powerpoint_deck(
         _add_ppt_slide_from_spec(prs, spec, idx)
 
     saved_path = _save_with_lock_fallback(prs.save, filepath)
-    if open_after and hasattr(os, "startfile"):
-        os.startfile(saved_path)  # type: ignore[attr-defined]
-        time.sleep(1.5)
+    _open_office_file_safe(saved_path, open_after=open_after, wait_sec=1.5)
     return {"ok": True, "filepath": saved_path, "result": f"បានបង្កើតស្លាយ PowerPoint៖ {saved_path}"}
 
 
@@ -593,7 +599,632 @@ def append_powerpoint_slides(
         _add_ppt_slide_from_spec(prs, spec, base_idx + offset)
 
     saved_path = _save_with_lock_fallback(prs.save, resolved)
-    if open_after and hasattr(os, "startfile"):
-        os.startfile(saved_path)  # type: ignore[attr-defined]
-        time.sleep(1.5)
+    _open_office_file_safe(saved_path, open_after=open_after, wait_sec=1.5)
     return {"ok": True, "filepath": saved_path, "result": f"បានកែបន្ថែមស្លាយ PowerPoint៖ {saved_path}"}
+
+
+# ---------------------------------------------------------------------------
+# Rich Word Article Generator (Structured Theme -> Styled .docx)
+# ---------------------------------------------------------------------------
+
+_KH_TO_ASCII_DIGITS = str.maketrans("០១២៣៤៥៦៧៨៩", "0123456789")
+
+
+def parse_requested_slide_count(text: str, default: int = 6, min_slides: int = 3, max_slides: int = 20) -> int:
+    """Extracts requested slide count (Khmer or ASCII digits) from user prompt."""
+    clean = str(text or "").translate(_KH_TO_ASCII_DIGITS)
+    m = re.search(r"(\d{1,2})\s*(?:ស្លាយ|ទំព័រ|slides?|pages?|ផ្ទាំង)", clean, re.IGNORECASE)
+    if not m:
+        m = re.search(r"(?:ស្លាយ|slides?|ppt|pptx)\s*(?:ចំនួន)?\s*(\d{1,2})", clean, re.IGNORECASE)
+    if m:
+        val = int(m.group(1))
+        return max(min_slides, min(max_slides, val))
+    return default
+
+
+def render_rich_word_article(
+    article_data: Dict[str, Any],
+    filename: str = "",
+    open_after: bool = True,
+    allowed_dirs: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """
+    Renders a rich styled Word article `.docx` with margins, deep-navy Khmer Moul title,
+    colored section headings, structured introduction, body sections, optional summary tables,
+    and conclusion.
+    """
+    from docx import Document
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.shared import Inches, Pt, RGBColor
+
+    data = article_data if isinstance(article_data, dict) else {}
+    target_name = str(filename or data.get("filename") or "").strip()
+    filepath = resolve_safe_office_path(target_name, "article", ".docx", allowed_dirs=allowed_dirs)
+
+    doc = Document()
+    for sec in doc.sections:
+        sec.top_margin = Inches(0.85)
+        sec.bottom_margin = Inches(0.85)
+        sec.left_margin = Inches(0.85)
+        sec.right_margin = Inches(0.85)
+
+    doc.styles["Normal"].font.name = KHMER_BODY_FONT
+
+    title = str(data.get("title") or "អត្ថបទស្រាវជ្រាវ").strip()
+    subtitle = str(data.get("subtitle") or "").strip()
+
+    p_title = doc.add_paragraph()
+    p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p_title.paragraph_format.space_after = Pt(4)
+    r_title = p_title.add_run(title)
+    _set_docx_run_font(r_title, KHMER_TITLE_FONT, size_pt=18, bold=True)
+    r_title.font.color.rgb = RGBColor(0x1E, 0x3A, 0x8A)
+
+    if subtitle:
+        p_sub = doc.add_paragraph()
+        p_sub.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        p_sub.paragraph_format.space_after = Pt(12)
+        r_sub = p_sub.add_run(subtitle)
+        _set_docx_run_font(r_sub, KHMER_BODY_FONT, size_pt=11)
+        r_sub.font.color.rgb = RGBColor(0x47, 0x55, 0x69)
+
+    def _add_styled_heading(text: str) -> None:
+        p_h = doc.add_paragraph()
+        p_h.paragraph_format.space_before = Pt(10)
+        p_h.paragraph_format.space_after = Pt(4)
+        r_h = p_h.add_run(text.strip())
+        _set_docx_run_font(r_h, KHMER_BODY_FONT, size_pt=13, bold=True)
+        r_h.font.color.rgb = RGBColor(0x1D, 0x4E, 0xD8)
+
+    intro = str(data.get("introduction") or "").strip()
+    if intro:
+        _add_styled_heading("១. សេចក្ដីផ្ដើម")
+        p_intro = doc.add_paragraph()
+        p_intro.paragraph_format.space_after = Pt(6)
+        _set_docx_run_font(p_intro.add_run(intro), KHMER_BODY_FONT, size_pt=11)
+
+    for s_idx, sec in enumerate(list(data.get("sections") or []), start=1):
+        if isinstance(sec, str):
+            p = doc.add_paragraph()
+            _set_docx_run_font(p.add_run(sec.strip()), KHMER_BODY_FONT, size_pt=11)
+            continue
+        if not isinstance(sec, dict):
+            continue
+        heading = str(sec.get("heading") or sec.get("title") or "").strip()
+        if heading:
+            _add_styled_heading(heading)
+        body_txt = str(sec.get("text") or sec.get("content") or "").strip()
+        if body_txt:
+            p_b = doc.add_paragraph()
+            p_b.paragraph_format.space_after = Pt(5)
+            _set_docx_run_font(p_b.add_run(body_txt), KHMER_BODY_FONT, size_pt=11)
+        for para in list(sec.get("paragraphs") or []):
+            if str(para or "").strip():
+                p_item = doc.add_paragraph()
+                p_item.paragraph_format.space_after = Pt(4)
+                _set_docx_run_font(p_item.add_run(str(para).strip()), KHMER_BODY_FONT, size_pt=11)
+        for bul in list(sec.get("bullets") or []):
+            clean_b = str(bul or "").strip()
+            if not clean_b:
+                continue
+            try:
+                p_bul = doc.add_paragraph(style="List Bullet")
+            except Exception:
+                p_bul = doc.add_paragraph()
+                clean_b = f"• {clean_b}"
+            p_bul.paragraph_format.space_after = Pt(3)
+            _set_docx_run_font(p_bul.add_run(clean_b), KHMER_BODY_FONT, size_pt=11)
+
+    tables = list(data.get("tables") or [])
+    if tables:
+        _append_word_sections_and_tables(doc, sections=None, tables=tables)
+
+    conclusion = str(data.get("conclusion") or "").strip()
+    if conclusion:
+        _add_styled_heading("សេចក្ដីសន្និដ្ឋាន")
+        p_c = doc.add_paragraph()
+        _set_docx_run_font(p_c.add_run(conclusion), KHMER_BODY_FONT, size_pt=11)
+
+    saved_path = _save_with_lock_fallback(doc.save, filepath)
+    _open_office_file_safe(saved_path, open_after=open_after, wait_sec=1.0)
+    return {"ok": True, "filepath": saved_path, "title": title, "result": f"បានបង្កើតអត្ថបទ Word៖ {saved_path}"}
+
+
+def create_rich_word_article(
+    topic: str,
+    filename: str = "",
+    article_data: Optional[Dict[str, Any]] = None,
+    open_after: bool = True,
+    allowed_dirs: Optional[Sequence[str]] = None,
+    api_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Generates a structured full Word article from `topic` (via 1 Gemini Text call) and builds `.docx`."""
+    spec = article_data
+    if spec is None:
+        import desktop_agent as _da
+        ok, gen_spec, err = _da.generate_structured_article_json(topic=topic, api_key=api_key)
+        if not ok:
+            return {"ok": False, "filepath": "", "result": err or "មិនអាចបង្កើតខ្លឹមសារអត្ថបទបានទេ"}
+        spec = gen_spec
+    return render_rich_word_article(spec, filename=filename, open_after=open_after, allowed_dirs=allowed_dirs)
+
+
+# ---------------------------------------------------------------------------
+# Parallel Internet Slide Image Fetcher (Wikimedia + Wikipedia + DuckDuckGo)
+# ---------------------------------------------------------------------------
+
+_PHOTO_HTTP_HEADERS: Dict[str, str] = {
+    "User-Agent": "DaraPCAgent/1.0 (https://github.com/parkjaeha1827-jpg/telegram-gemini-study-bot; contact@example.com) python-requests",
+    "Accept": "application/json,image/*;q=0.8",
+}
+
+
+def _validate_and_encode_slide_image(raw_bytes: bytes, max_px: int = 1280) -> Optional[bytes]:
+    if not raw_bytes or len(raw_bytes) < 512:
+        return None
+    try:
+        from PIL import Image
+        img = Image.open(io.BytesIO(raw_bytes))
+        img.load()
+        if img.width < 120 or img.height < 90:
+            return None
+        if img.mode not in ("RGB", "RGBA"):
+            img = img.convert("RGB")
+        if max(img.width, img.height) > max_px:
+            img.thumbnail((max_px, max_px), Image.Resampling.BILINEAR)
+        out = io.BytesIO()
+        if img.mode == "RGBA":
+            bg = Image.new("RGB", img.size, (255, 255, 255))
+            bg.paste(img, mask=img.split()[3])
+            img = bg
+        img.save(out, format="JPEG", quality=84, optimize=True)
+        return out.getvalue()
+    except Exception:
+        return None
+
+
+def _search_wikimedia_urls(query: str, timeout_sec: float = 5.0) -> List[str]:
+    import requests
+
+    urls: List[str] = []
+    try:
+        r = requests.get(
+            "https://commons.wikimedia.org/w/api.php",
+            params={
+                "action": "query",
+                "generator": "search",
+                "gsrsearch": f"{query} filetype:bitmap",
+                "gsrnamespace": "6",
+                "gsrlimit": "5",
+                "prop": "imageinfo",
+                "iiprop": "url|mime|size",
+                "iiurlwidth": "1200",
+                "format": "json",
+            },
+            headers=_PHOTO_HTTP_HEADERS,
+            timeout=timeout_sec,
+        )
+        if r.status_code == 200:
+            pages = ((r.json() or {}).get("query") or {}).get("pages") or {}
+            for p in pages.values():
+                for ii in p.get("imageinfo") or []:
+                    mime = str(ii.get("mime") or "").lower()
+                    if mime not in ("image/jpeg", "image/png", "image/webp"):
+                        continue
+                    w = int(ii.get("width") or 0)
+                    if w and w < 300:
+                        continue
+                    u = str(ii.get("thumburl") or ii.get("url") or "").strip()
+                    if u:
+                        urls.append(u)
+    except Exception:
+        pass
+    return urls
+
+
+def _search_wikipedia_urls(query: str, timeout_sec: float = 5.0) -> List[str]:
+    import requests
+
+    urls: List[str] = []
+    try:
+        r = requests.get(
+            "https://en.wikipedia.org/w/api.php",
+            params={
+                "action": "query",
+                "generator": "search",
+                "gsrsearch": query,
+                "gsrlimit": "4",
+                "prop": "pageimages",
+                "pithumbsize": "1200",
+                "format": "json",
+            },
+            headers=_PHOTO_HTTP_HEADERS,
+            timeout=timeout_sec,
+        )
+        if r.status_code == 200:
+            pages = ((r.json() or {}).get("query") or {}).get("pages") or {}
+            for p in pages.values():
+                src = str(((p.get("thumbnail") or {}).get("source")) or "").strip()
+                if src and not src.lower().endswith((".svg", ".gif")):
+                    urls.append(src)
+    except Exception:
+        pass
+    return urls
+
+
+def _search_duckduckgo_image_urls(query: str, timeout_sec: float = 5.0) -> List[str]:
+    import requests
+
+    urls: List[str] = []
+    try:
+        r0 = requests.get(
+            "https://duckduckgo.com/",
+            params={"q": query, "iax": "images", "ia": "images"},
+            headers={"User-Agent": _PHOTO_HTTP_HEADERS["User-Agent"]},
+            timeout=timeout_sec,
+        )
+        m = re.search(r'vqd=["\']([^"\']+)["\']', r0.text or "")
+        if not m:
+            m = re.search(r"vqd=([0-9-]+)", r0.text or "")
+        if not m:
+            return []
+        vqd = m.group(1)
+        r1 = requests.get(
+            "https://duckduckgo.com/i.js",
+            params={"l": "us-en", "o": "json", "q": query, "vqd": vqd, "f": ",,,", "p": "1"},
+            headers={
+                "User-Agent": _PHOTO_HTTP_HEADERS["User-Agent"],
+                "Referer": "https://duckduckgo.com/",
+            },
+            timeout=timeout_sec,
+        )
+        if r1.status_code == 200:
+            for item in (r1.json() or {}).get("results") or []:
+                img_u = str(item.get("image") or item.get("thumbnail") or "").strip()
+                if img_u.startswith("https://") and not img_u.lower().endswith((".svg", ".gif")):
+                    urls.append(img_u)
+                    if len(urls) >= 5:
+                        break
+    except Exception:
+        pass
+    return urls
+
+
+def fetch_slide_image_bytes(
+    query: str,
+    timeout_sec: float = 5.0,
+    used_urls: Optional[set] = None,
+    url_lock: Optional[threading.Lock] = None,
+) -> Optional[bytes]:
+    """Fetches a real clean image via Wikimedia Commons / Wikipedia / DuckDuckGo (`<= 5s`)."""
+    import requests
+
+    clean_q = re.sub(r"[^\w\s-]+", " ", str(query or "")).strip()
+    if not clean_q:
+        return None
+
+    for search_fn in (_search_wikimedia_urls, _search_wikipedia_urls, _search_duckduckgo_image_urls):
+        for candidate_url in search_fn(clean_q, timeout_sec=timeout_sec)[:5]:
+            if used_urls is not None:
+                with (url_lock or threading.Lock()):
+                    if candidate_url in used_urls:
+                        continue
+            try:
+                resp = requests.get(candidate_url, headers=_PHOTO_HTTP_HEADERS, timeout=timeout_sec)
+                if resp.status_code != 200:
+                    continue
+                ctype = str(resp.headers.get("Content-Type") or "").lower()
+                if "svg" in ctype or "html" in ctype or "gif" in ctype:
+                    continue
+                valid_bytes = _validate_and_encode_slide_image(resp.content)
+                if valid_bytes:
+                    if used_urls is not None:
+                        with (url_lock or threading.Lock()):
+                            used_urls.add(candidate_url)
+                    return valid_bytes
+            except Exception:
+                continue
+    return None
+
+
+def fetch_slide_images_parallel(
+    queries: Sequence[str],
+    timeout_sec: float = 5.0,
+    image_fetcher: Optional[Callable[[str], Optional[bytes]]] = None,
+) -> List[Optional[bytes]]:
+    """Fetches images for all slides concurrently via `ThreadPoolExecutor` (`2-3s` total)."""
+    q_list = [str(q or "").strip() for q in queries]
+    results: List[Optional[bytes]] = [None] * len(q_list)
+    if not any(q_list):
+        return results
+
+    used_urls: set = set()
+    url_lock = threading.Lock()
+
+    def _one(idx: int, q: str) -> Tuple[int, Optional[bytes]]:
+        if not q:
+            return idx, None
+        if image_fetcher is not None:
+            return idx, image_fetcher(q)
+        return idx, fetch_slide_image_bytes(q, timeout_sec=timeout_sec, used_urls=used_urls, url_lock=url_lock)
+
+    max_workers = max(1, min(6, len(q_list)))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = [pool.submit(_one, i, q) for i, q in enumerate(q_list) if q]
+        for fut in concurrent.futures.as_completed(futs, timeout=max(6.0, timeout_sec + 3.0)):
+            try:
+                idx, img_b = fut.result()
+                results[idx] = img_b
+            except Exception:
+                pass
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Modern Illustrated 16:9 PowerPoint Builder
+# ---------------------------------------------------------------------------
+
+def _add_fitted_picture_card(slide: Any, img_bytes: bytes, box_left: float, box_top: float, box_w: float, box_h: float) -> bool:
+    """Places image centered with preserved aspect ratio inside a clean framed card."""
+    from PIL import Image
+    from pptx.dml.color import RGBColor
+    from pptx.enum.shapes import MSO_SHAPE
+    from pptx.util import Inches, Pt
+
+    try:
+        pil_img = Image.open(io.BytesIO(img_bytes))
+        iw, ih = max(1, pil_img.width), max(1, pil_img.height)
+    except Exception:
+        return False
+
+    card = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(box_left), Inches(box_top), Inches(box_w), Inches(box_h))
+    card.fill.solid()
+    card.fill.fore_color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
+    card.line.color.rgb = RGBColor(0xCB, 0xD5, 0xE1)
+    card.line.width = Pt(1.25)
+
+    pad = 0.12
+    avail_w = max(0.5, box_w - (2 * pad))
+    avail_h = max(0.5, box_h - (2 * pad))
+    img_aspect = iw / float(ih)
+    box_aspect = avail_w / float(avail_h)
+
+    if img_aspect >= box_aspect:
+        pic_w = avail_w
+        pic_h = avail_w / img_aspect
+    else:
+        pic_h = avail_h
+        pic_w = avail_h * img_aspect
+
+    pic_left = box_left + pad + (avail_w - pic_w) / 2.0
+    pic_top = box_top + pad + (avail_h - pic_h) / 2.0
+    slide.shapes.add_picture(io.BytesIO(img_bytes), Inches(pic_left), Inches(pic_top), width=Inches(pic_w), height=Inches(pic_h))
+    return True
+
+
+def _write_ppt_bullets_box(slide: Any, left: float, top: float, width: float, height: float, bullets: Sequence[str], font_size: int = 17, text_rgb: Tuple[int, int, int] = (30, 41, 59)) -> None:
+    from pptx.dml.color import RGBColor
+    from pptx.util import Inches, Pt
+
+    tb = slide.shapes.add_textbox(Inches(left), Inches(top), Inches(width), Inches(height))
+    tf = tb.text_frame
+    tf.word_wrap = True
+    tf.clear()
+    clean_bullets = [str(b).strip() for b in bullets if str(b).strip()][:6]
+    for b_idx, bul in enumerate(clean_bullets):
+        p = tf.paragraphs[0] if b_idx == 0 else tf.add_paragraph()
+        p.space_after = Pt(10)
+        r = p.add_run()
+        r.text = f"• {bul}" if not bul.startswith(("•", "-", "▪")) else bul
+        r.font.name = KHMER_BODY_FONT
+        r.font.size = Pt(font_size)
+        r.font.color.rgb = RGBColor(*text_rgb)
+
+
+def render_rich_powerpoint_with_images(
+    deck_spec: Dict[str, Any],
+    filename: str = "",
+    open_after: bool = True,
+    allowed_dirs: Optional[Sequence[str]] = None,
+    image_fetcher: Optional[Callable[[str], Optional[bytes]]] = None,
+    timeout_sec: float = 5.0,
+) -> Dict[str, Any]:
+    """
+    Renders a modern 16:9 illustrated PowerPoint presentation with parallel photo download,
+    `cover` / `image_right` / `image_left` / `two_column` / `summary` layouts, clean framing,
+    Khmer Fonts (`Khmer OS Moul Light` + `Khmer OS Battambang`), slide numbers, and fallback
+    to balanced text layouts if an image fails to fetch.
+    """
+    from pptx import Presentation
+    from pptx.dml.color import RGBColor
+    from pptx.enum.shapes import MSO_SHAPE
+    from pptx.enum.text import PP_ALIGN
+    from pptx.util import Inches, Pt
+
+    spec = deck_spec if isinstance(deck_spec, dict) else {}
+    target_name = str(filename or spec.get("filename") or "").strip()
+    filepath = resolve_safe_office_path(target_name, "presentation_illustrated", ".pptx", allowed_dirs=allowed_dirs)
+
+    raw_slides = [s for s in list(spec.get("slides") or []) if isinstance(s, dict)]
+    if not raw_slides:
+        raw_slides = [{"title": str(spec.get("deck_title") or "បទបង្ហាញថ្មី"), "subtitle": "បង្កើតដោយ PC AI Agent", "layout": "cover"}]
+
+    queries = [
+        str(s.get("image_query") or "").strip() if str(s.get("layout") or "").lower() in ("cover", "image_right", "image_left", "") or s.get("image_query") else ""
+        for s in raw_slides
+    ]
+    fetched_images = fetch_slide_images_parallel(queries, timeout_sec=timeout_sec, image_fetcher=image_fetcher)
+
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    blank_layout = prs.slide_layouts[6]
+    total_slides = len(raw_slides)
+
+    for idx, s_spec in enumerate(raw_slides):
+        slide = prs.slides.add_slide(blank_layout)
+        layout = str(s_spec.get("layout") or ("cover" if idx == 0 else ("image_right" if idx % 2 == 1 else "image_left"))).strip().lower()
+        title_txt = str(s_spec.get("title") or f"ស្លាយទី {idx + 1}").strip()
+        subtitle_txt = str(s_spec.get("subtitle") or "").strip()
+        bullets = [str(b).strip() for b in (s_spec.get("bullets") or []) if str(b).strip()]
+        img_bytes = fetched_images[idx] if idx < len(fetched_images) else None
+
+        # Slide Background
+        bg = slide.background
+        fill = bg.fill
+        fill.solid()
+
+        if idx == 0 or layout == "cover":
+            fill.fore_color.rgb = RGBColor(0x0F, 0x17, 0x2A)
+            # Left Accent Strip
+            strip = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), Inches(0.28), Inches(7.5))
+            strip.fill.solid()
+            strip.fill.fore_color.rgb = RGBColor(0x38, 0xBD, 0xF8)
+            strip.line.fill.background()
+
+            text_w = 7.4 if img_bytes else 11.4
+            tb_t = slide.shapes.add_textbox(Inches(0.85), Inches(1.8), Inches(text_w), Inches(2.2))
+            tf_t = tb_t.text_frame
+            tf_t.word_wrap = True
+            p_t = tf_t.paragraphs[0]
+            r_t = p_t.add_run()
+            r_t.text = title_txt
+            r_t.font.name = KHMER_TITLE_FONT
+            r_t.font.size = Pt(34)
+            r_t.font.bold = True
+            r_t.font.color.rgb = RGBColor(0xF8, 0xFA, 0xFC)
+
+            if subtitle_txt or bullets:
+                sub_line = subtitle_txt or (" • ".join(bullets[:3]))
+                tb_s = slide.shapes.add_textbox(Inches(0.85), Inches(4.15), Inches(text_w), Inches(1.5))
+                tf_s = tb_s.text_frame
+                tf_s.word_wrap = True
+                p_s = tf_s.paragraphs[0]
+                r_s = p_s.add_run()
+                r_s.text = sub_line
+                r_s.font.name = KHMER_BODY_FONT
+                r_s.font.size = Pt(18)
+                r_s.font.color.rgb = RGBColor(0xCB, 0xD5, 0xE1)
+
+            if img_bytes:
+                _add_fitted_picture_card(slide, img_bytes, box_left=8.55, box_top=1.35, box_w=4.15, box_h=4.8)
+            continue
+
+        # Standard Light Modern Content Slide
+        fill.fore_color.rgb = RGBColor(0xF8, 0xFA, 0xFC)
+
+        # Header Accent Bar
+        top_bar = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), Inches(13.333), Inches(0.16))
+        top_bar.fill.solid()
+        top_bar.fill.fore_color.rgb = RGBColor(0x1D, 0x4E, 0xD8)
+        top_bar.line.fill.background()
+
+        # Header Title
+        tb_hdr = slide.shapes.add_textbox(Inches(0.65), Inches(0.38), Inches(12.0), Inches(0.95))
+        tf_hdr = tb_hdr.text_frame
+        tf_hdr.word_wrap = True
+        r_hdr = tf_hdr.paragraphs[0].add_run()
+        r_hdr.text = title_txt
+        r_hdr.font.name = KHMER_TITLE_FONT
+        r_hdr.font.size = Pt(25)
+        r_hdr.font.bold = True
+        r_hdr.font.color.rgb = RGBColor(0x0F, 0x17, 0x2A)
+
+        # Subtle Divider Line under title
+        div = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0.65), Inches(1.32), Inches(12.0), Inches(0.03))
+        div.fill.solid()
+        div.fill.fore_color.rgb = RGBColor(0x93, 0xC5, 0xFD)
+        div.line.fill.background()
+
+        # Choose layout (downgrade image_right/image_left cleanly if image_bytes missing)
+        effective_layout = layout
+        if effective_layout in ("image_right", "image_left") and not img_bytes:
+            effective_layout = "summary"
+
+        if effective_layout == "image_right" and img_bytes:
+            _write_ppt_bullets_box(slide, left=0.65, top=1.65, width=6.6, height=5.1, bullets=bullets, font_size=17)
+            _add_fitted_picture_card(slide, img_bytes, box_left=7.55, box_top=1.65, box_w=5.1, box_h=4.95)
+        elif effective_layout == "image_left" and img_bytes:
+            _add_fitted_picture_card(slide, img_bytes, box_left=0.65, box_top=1.65, box_w=5.1, box_h=4.95)
+            _write_ppt_bullets_box(slide, left=6.05, top=1.65, width=6.6, height=5.1, bullets=bullets, font_size=17)
+        elif effective_layout == "two_column":
+            left_col = s_spec.get("left_column") if isinstance(s_spec.get("left_column"), dict) else {}
+            right_col = s_spec.get("right_column") if isinstance(s_spec.get("right_column"), dict) else {}
+            mid = max(1, len(bullets) // 2)
+            l_bullets = list(left_col.get("bullets") or bullets[:mid])
+            r_bullets = list(right_col.get("bullets") or bullets[mid:])
+            for col_x, col_spec, col_bullets in ((0.65, left_col, l_bullets), (6.85, right_col, r_bullets)):
+                card = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(col_x), Inches(1.65), Inches(5.8), Inches(4.95))
+                card.fill.solid()
+                card.fill.fore_color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
+                card.line.color.rgb = RGBColor(0xCB, 0xD5, 0xE1)
+                col_hdr = str(col_spec.get("heading") or "").strip()
+                if col_hdr:
+                    tb_ch = slide.shapes.add_textbox(Inches(col_x + 0.25), Inches(1.8), Inches(5.3), Inches(0.5))
+                    r_ch = tb_ch.text_frame.paragraphs[0].add_run()
+                    r_ch.text = col_hdr
+                    r_ch.font.name = KHMER_BODY_FONT
+                    r_ch.font.size = Pt(18)
+                    r_ch.font.bold = True
+                    r_ch.font.color.rgb = RGBColor(0x1D, 0x4E, 0xD8)
+                _write_ppt_bullets_box(slide, left=col_x + 0.25, top=2.35 if col_hdr else 1.85, width=5.3, height=4.1, bullets=col_bullets, font_size=16)
+        else:
+            # Summary or balanced full-width content slide (clean card + optional banner image)
+            card = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(0.65), Inches(1.65), Inches(12.0), Inches(4.95))
+            card.fill.solid()
+            card.fill.fore_color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
+            card.line.color.rgb = RGBColor(0xCB, 0xD5, 0xE1)
+            if img_bytes:
+                _write_ppt_bullets_box(slide, left=0.95, top=1.9, width=7.2, height=4.5, bullets=bullets, font_size=17)
+                _add_fitted_picture_card(slide, img_bytes, box_left=8.35, box_top=1.85, box_w=4.05, box_h=4.55)
+            else:
+                _write_ppt_bullets_box(slide, left=0.95, top=1.95, width=11.4, height=4.5, bullets=bullets, font_size=18)
+
+        # Slide Page Footer Badge
+        tb_pg = slide.shapes.add_textbox(Inches(11.4), Inches(6.95), Inches(1.3), Inches(0.35))
+        p_pg = tb_pg.text_frame.paragraphs[0]
+        p_pg.alignment = PP_ALIGN.RIGHT
+        r_pg = p_pg.add_run()
+        r_pg.text = f"{idx + 1} / {total_slides}"
+        r_pg.font.name = KHMER_BODY_FONT
+        r_pg.font.size = Pt(11)
+        r_pg.font.color.rgb = RGBColor(0x64, 0x74, 0x8B)
+
+    saved_path = _save_with_lock_fallback(prs.save, filepath)
+    _open_office_file_safe(saved_path, open_after=open_after, wait_sec=1.2)
+    img_count = sum(1 for b in fetched_images if b)
+    return {
+        "ok": True,
+        "filepath": saved_path,
+        "slide_count": total_slides,
+        "images_count": img_count,
+        "result": f"បានបង្កើតស្លាយ PowerPoint ({total_slides} ស្លាយ, រូបភាព {img_count})៖ {saved_path}",
+    }
+
+
+def create_rich_powerpoint_with_images(
+    topic: str,
+    num_slides: Optional[int] = None,
+    filename: str = "",
+    deck_spec: Optional[Dict[str, Any]] = None,
+    open_after: bool = True,
+    allowed_dirs: Optional[Sequence[str]] = None,
+    api_key: Optional[str] = None,
+    image_fetcher: Optional[Callable[[str], Optional[bytes]]] = None,
+) -> Dict[str, Any]:
+    """Generates slide JSON via 1 Gemini Text call, fetches photos in parallel, and builds modern `.pptx`."""
+    target_slides = int(num_slides) if num_slides else parse_requested_slide_count(topic, default=6)
+    spec = deck_spec
+    if spec is None:
+        import desktop_agent as _da
+        ok, gen_spec, err = _da.generate_structured_slides_json(topic=topic, num_slides=target_slides, api_key=api_key)
+        if not ok:
+            return {"ok": False, "filepath": "", "result": err or "មិនអាចបង្កើតខ្លឹមសារស្លាយបានទេ"}
+        spec = gen_spec
+    return render_rich_powerpoint_with_images(
+        spec,
+        filename=filename,
+        open_after=open_after,
+        allowed_dirs=allowed_dirs,
+        image_fetcher=image_fetcher,
+    )

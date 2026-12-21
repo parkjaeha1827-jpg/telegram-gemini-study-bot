@@ -1719,7 +1719,7 @@ class TestZeroRegressionAll(unittest.TestCase):
             self.assertEqual(st_ok, 200)
             poll_json = json.loads(body_ok.decode("utf-8"))
             self.assertIsNotNone(poll_json.get("task"))
-            self.assertEqual(poll_json.get("recommended_poll_sec"), 1.5)
+            self.assertEqual(poll_json.get("recommended_poll_sec"), 0.5)
             task_id_1 = poll_json["task"]["task_id"]
 
             # Replay exact same nonce/signature MUST fail 401
@@ -1769,15 +1769,16 @@ class TestZeroRegressionAll(unittest.TestCase):
                     pa.load_local_env(tmp_env)
                     self.assertEqual(os.environ.get("PC_ENV_OVERRIDE_TEST"), "from_pc_agent_env")
 
-            # Smart Adaptive Polling intervals (5.0s Idle / 1.5s Active & 90s post-task / 60s Heartbeat)
-            self.assertEqual(pa.IDLE_POLL_INTERVAL_SEC, 5.0)
-            self.assertEqual(pa.ACTIVE_POLL_INTERVAL_SEC, 1.5)
+            # Fast Adaptive Polling intervals (1.5s Idle / 0.5s Active & 90s post-task / 60s Heartbeat)
+            self.assertEqual(pa.IDLE_POLL_INTERVAL_SEC, 1.5)
+            self.assertEqual(pa.ACTIVE_POLL_INTERVAL_SEC, 0.5)
             self.assertEqual(pa.HEARTBEAT_INTERVAL_SEC, 60.0)
             now_t = 10000.0
-            self.assertEqual(pa.compute_next_poll_interval(False, 0.0, now_t), 5.0)
-            self.assertEqual(pa.compute_next_poll_interval(True, 0.0, now_t), 1.5)
-            self.assertEqual(pa.compute_next_poll_interval(False, now_t - 45.0, now_t), 1.5)
-            self.assertEqual(pa.compute_next_poll_interval(False, now_t - 95.0, now_t), 5.0)
+            with patch.dict(os.environ, {"PC_POLL_IDLE_SEC": "", "PC_POLL_ACTIVE_SEC": ""}, clear=False):
+                self.assertEqual(pa.compute_next_poll_interval(False, 0.0, now_t), 1.5)
+                self.assertEqual(pa.compute_next_poll_interval(True, 0.0, now_t), 0.5)
+                self.assertEqual(pa.compute_next_poll_interval(False, now_t - 45.0, now_t), 0.5)
+                self.assertEqual(pa.compute_next_poll_interval(False, now_t - 95.0, now_t), 1.5)
 
         # 5) Normalized Coordinate Mapping (0..1000 -> 1920x1080 & 1366x768, strict clamping)
         self.assertEqual(da.map_normalized_coords(500, 500, 1920, 1080), (960, 540))
@@ -2233,6 +2234,148 @@ class TestZeroRegressionAll(unittest.TestCase):
             polled2 = pqa.poll_next_task()
             self.assertIsNotNone(polled2.get("task"))
             self.assertEqual(polled2["task"]["max_steps_override"], 15)
+
+    def test_19_pc_fast_path_auto_send_rich_article_and_illustrated_slides(self):
+        import io
+        import tempfile
+        import docx
+        import pptx
+        from PIL import Image
+        import pc_queue_adapter as pqa
+
+        pc_agent_dir = os.path.join(ROOT_DIR, "pc_agent")
+        if pc_agent_dir not in sys.path:
+            sys.path.insert(0, pc_agent_dir)
+        import desktop_agent as da
+        import office_tools as ot
+        import pc_agent as pa
+
+        # 1) Screenshot JPEG downscaling (1920x1080 -> width <= 1280, quality=70) while 1920x1080 mapping stays exact
+        big_img = Image.new("RGB", (1920, 1080), (30, 80, 150))
+        scaled_jpeg = da.downscale_image_to_jpeg(big_img, max_width=1280, quality=70)
+        opened = Image.open(io.BytesIO(scaled_jpeg))
+        self.assertEqual(opened.format, "JPEG")
+        self.assertLessEqual(opened.width, 1280)
+        self.assertEqual(opened.height, 720)
+        self.assertEqual(da.map_normalized_coords(500, 500, 1920, 1080), (960, 540))
+
+        # 2) PC_AUTO_SEND_TELEGRAM & /pc_autosend on|off (only Telegram send skips confirm; delete/run_command still guarded)
+        with patch.dict(os.environ, {"PC_AUTO_SEND_TELEGRAM": "true"}, clear=False):
+            self.assertEqual(da.evaluate_action_safety("telegram_send_message", {"recipient": "តារា", "message_preview": "Hi"})[0], "allow")
+            self.assertEqual(da.evaluate_action_safety("press_key", {"key": "enter"}, active_window_title="Telegram Desktop")[0], "allow")
+            self.assertEqual(da.evaluate_action_safety("delete_file", {"path": "x.txt"})[0], "confirm")
+            self.assertEqual(da.evaluate_action_safety("run_command", {"command": "rm -rf /"})[0], "block")
+            # Explicit off override still asks confirm
+            self.assertEqual(da.evaluate_action_safety("telegram_send_message", {"recipient": "តារា"}, auto_send_telegram=False)[0], "confirm")
+
+        pqa.reset_memory_store()
+        with patch.dict(os.environ, {"PC_QUEUE_BACKEND": "memory", "PC_OWNER_TELEGRAM_ID": "777888999"}, clear=False):
+            bot, sent, _ed, _an, _kx = _make_mock_bot()
+            bot.handle_update({
+                "update_id": 99701,
+                "message": {"chat": {"id": 777888999}, "from": {"id": 777888999}, "message_id": 1, "text": "/pc_autosend on"},
+            })
+            self.assertTrue(pqa.get_status_snapshot()["auto_send_telegram"])
+            bot.handle_update({
+                "update_id": 99702,
+                "message": {"chat": {"id": 777888999}, "from": {"id": 777888999}, "message_id": 2, "text": "/pc_autosend off"},
+            })
+            self.assertFalse(pqa.get_status_snapshot()["auto_send_telegram"])
+
+        # 3) Rich Word Article Generator + Rich Illustrated PowerPoint (mock Gemini JSON + mock image bytes + graceful None fallback)
+        fake_img_buf = io.BytesIO()
+        Image.new("RGB", (640, 480), (220, 120, 40)).save(fake_img_buf, format="JPEG")
+        fake_img_bytes = fake_img_buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as td:
+            article_json = {
+                "filename": "ai_education.docx",
+                "title": "អត្ថប្រយោជន៍នៃ AI ក្នុងការអប់រំ",
+                "subtitle": "ការវិភាគទំនើប",
+                "introduction": "បច្ចេកវិទ្យា AI កំពុងផ្លាស់ប្ដូរវិស័យអប់រំយ៉ាងឆាប់រហ័ស។",
+                "sections": [
+                    {"heading": "២. ការរៀនតាមតម្រូវការសិស្ស", "paragraphs": ["ជួយសម្របមេរៀនតាមកម្រិតសមត្ថភាព។"], "bullets": ["ឆាប់យល់", "ចំណេញពេល"]},
+                    {"heading": "៣. ជំនួយដល់គ្រូបង្រៀន", "bullets": ["រៀបចំកិច្ចតែងការ", "វាយតម្លៃលំហាត់"]},
+                ],
+                "tables": [{"headers": ["វិស័យ", "ផលប្រយោជន៍"], "rows": [["ការសិក្សា", "បង្កើនប្រសិទ្ធភាព"]]}],
+                "conclusion": "AI គឺជាដៃគូដ៏មានសារៈសំខាន់សម្រាប់ការអប់រំសតវត្សទី២១។",
+            }
+
+            class _FakeArtResp:
+                status_code = 200
+                text = ""
+                def json(self):
+                    return {"candidates": [{"content": {"parts": [{"text": json.dumps(article_json, ensure_ascii=False)}]}}]}
+
+            with patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaFakeKeyUnitTesting123456"}, clear=False):
+                with patch("requests.post", return_value=_FakeArtResp()):
+                    art_res = ot.create_rich_word_article("អត្ថប្រយោជន៍នៃ AI", open_after=False, allowed_dirs=[td])
+            self.assertTrue(art_res["ok"])
+            self.assertTrue(os.path.isfile(art_res["filepath"]))
+            art_doc = docx.Document(art_res["filepath"])
+            art_txt = "\n".join(p.text for p in art_doc.paragraphs)
+            self.assertIn("អត្ថប្រយោជន៍នៃ AI ក្នុងការអប់រំ", art_txt)
+            self.assertIn("សេចក្ដីសន្និដ្ឋាន", art_txt)
+
+            # Fast-Path Direct Execution skips Vision loop completely (`plan_next_step` MUST NOT be called)
+            self.assertEqual(da.detect_fast_office_intent("សរសេរអត្ថបទក្នុង Word អំពី AI ក្នុងការអប់រំ"), "word")
+            self.assertEqual(da.detect_fast_office_intent("បង្កើតស្លាយ ៦ ទំព័រ អំពីប្រព័ន្ធព្រះអាទិត្យ"), "powerpoint")
+            self.assertEqual(da.detect_fast_office_intent("បន្តបន្ថែម ២ ជួរទៀតក្នុង Word មិញ"), "")
+            self.assertEqual(da.detect_fast_office_intent("បើក Chrome រកព័ត៌មានរួចសង្ខេបដាក់ Word"), "")
+            self.assertEqual(ot.parse_requested_slide_count("បង្កើតស្លាយ ៦ ទំព័រ អំពីប្រព័ន្ធព្រះអាទិត្យ"), 6)
+
+            with patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaFakeKeyUnitTesting123456"}, clear=False):
+                with patch("requests.post", return_value=_FakeArtResp()):
+                    with patch.object(da, "plan_next_step", side_effect=AssertionError("Vision loop must be skipped on Fast-Path!")):
+                        with patch.object(da, "capture_screen_jpeg", return_value=(scaled_jpeg, 1920, 1080)):
+                            with patch.object(ot, "_open_office_file_safe"):
+                                with patch.object(pa, "send_telegram_text"):
+                                    with patch.object(pa, "send_telegram_photo") as mock_photo:
+                                        with patch("desktop_agent.get_allowed_dirs", return_value=[td]):
+                                            with patch("desktop_agent.save_session_state"):
+                                                fp_status, _fp_msg = pa.run_single_task(
+                                                    task={"task_id": "pc_fast_1", "goal": "សរសេរអត្ថបទក្នុង Word អំពី AI", "intent_type": "desktop_task", "chat_id": 777888999},
+                                                    base_url="https://example.invalid",
+                                                    bot_token="",
+                                                    owner_chat_id=777888999,
+                                                    dry_run=False,
+                                                    max_steps=25,
+                                                )
+            self.assertEqual(fp_status, "done")
+            self.assertEqual(mock_photo.call_count, 1)
+
+            # Illustrated PowerPoint (6 slides, mixed mock image bytes + None fallback)
+            deck_json = {
+                "filename": "solar_system.pptx",
+                "deck_title": "ប្រព័ន្ធព្រះអាទិត្យ",
+                "slides": [
+                    {"title": "ប្រព័ន្ធព្រះអាទិត្យ", "subtitle": "ទិដ្ឋភាពទូទៅ", "layout": "cover", "image_query": "solar system space"},
+                    {"title": "ព្រះអាទិត្យ", "layout": "image_right", "bullets": ["ផ្កាយកណ្ដាល", "ប្រភពថាមពល"], "image_query": "sun star"},
+                    {"title": "ភពផែនដី", "layout": "image_left", "bullets": ["មានទឹក និងជីវិត", "បរិយាកាសអំណោយផល"], "image_query": "planet earth"},
+                    {"title": "ការប្រៀបធៀបភព", "layout": "two_column", "bullets": ["ភពថ្ម", "ភពឧស្ម័ន"]},
+                    {"title": "ភពព្រហស្បតិ៍", "layout": "image_right", "bullets": ["ភពធំជាងគេ"], "image_query": "missing_image_case"},
+                    {"title": "សេចក្ដីសង្ខេប", "layout": "summary", "bullets": ["ប្រព័ន្ធមាន ៨ ភព", "ផែនដីជាផ្ទះតែមួយគត់"], "image_query": "milky way galaxy"},
+                ],
+            }
+
+            def _mock_fetcher(q: str):
+                if "missing" in q:
+                    return None
+                return fake_img_bytes
+
+            ppt_res = ot.render_rich_powerpoint_with_images(
+                deck_spec=deck_json,
+                open_after=False,
+                allowed_dirs=[td],
+                image_fetcher=_mock_fetcher,
+            )
+            self.assertTrue(ppt_res["ok"])
+            self.assertEqual(ppt_res["slide_count"], 6)
+            self.assertEqual(ppt_res["images_count"], 4)
+            prs = pptx.Presentation(ppt_res["filepath"])
+            self.assertEqual(len(prs.slides), 6)
+            pic_count = sum(1 for s in prs.slides for sh in s.shapes if sh.shape_type == pptx.enum.shapes.MSO_SHAPE_TYPE.PICTURE)
+            self.assertEqual(pic_count, 4)
 
 
 if __name__ == "__main__":

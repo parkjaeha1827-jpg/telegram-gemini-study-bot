@@ -531,8 +531,8 @@ def dispatch_slash_command(
             _safe_send_err(bot, chat_id, message_id, "⚠️ មុខងារ Code Sandbox កំពុងរវល់បណ្ដោះអាសន្ន សូមសាកល្បងម្ដងទៀត។")
         return True
 
-    # 13. Voice-Controlled Windows Desktop Agent (`/pc`, `/pc_screen`, `/pc_status`, `/pc_stop`, `/pc_pause`, `/pc_resume`, `/pc_continue`)
-    if cmd in ("/pc", "/pc_screen", "/pc_status", "/pc_stop", "/pc_pause", "/pc_resume", "/pc_continue"):
+    # 13. Voice-Controlled Windows Desktop Agent (`/pc`, `/pc_screen`, `/pc_status`, `/pc_stop`, `/pc_pause`, `/pc_resume`, `/pc_continue`, `/pc_autosend`)
+    if cmd in ("/pc", "/pc_screen", "/pc_status", "/pc_stop", "/pc_pause", "/pc_resume", "/pc_continue", "/pc_autosend"):
         try:
             pc_mod = importlib.import_module("pc_control_plugin")
             pc_mod.dispatch_pc_command(

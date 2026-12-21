@@ -38,8 +38,8 @@ import desktop_agent as _da  # noqa: E402
 import tray_manager as _tm  # noqa: E402
 
 
-IDLE_POLL_INTERVAL_SEC: float = 5.0
-ACTIVE_POLL_INTERVAL_SEC: float = 1.5
+IDLE_POLL_INTERVAL_SEC: float = 1.5
+ACTIVE_POLL_INTERVAL_SEC: float = 0.5
 ACTIVE_WINDOW_AFTER_TASK_SEC: float = 90.0
 HEARTBEAT_INTERVAL_SEC: float = 60.0
 CONFIRM_WAIT_TIMEOUT_SEC: float = 60.0
@@ -255,18 +255,30 @@ def load_local_env(env_path: Optional[str] = None) -> None:
         pass
 
 
+def _read_float_env(name: str, default: float, min_v: float = 0.2, max_v: float = 30.0) -> float:
+    raw = os.environ.get(name)
+    if not raw or not str(raw).strip():
+        return default
+    try:
+        return max(min_v, min(max_v, float(raw)))
+    except Exception:
+        return default
+
+
 def compute_next_poll_interval(
     has_active_or_new_task: bool,
     last_task_activity_ts: float,
     now_ts: Optional[float] = None,
 ) -> float:
-    """Smart Adaptive Polling: 1.5s when active or within 90s post-task, 5.0s when idle."""
+    """Fast Adaptive Polling: `0.5s` (or `PC_POLL_ACTIVE_SEC`) when active/90s post-task, `1.5s` (or `PC_POLL_IDLE_SEC`) when idle."""
     now = time.time() if now_ts is None else float(now_ts)
+    active_sec = _read_float_env("PC_POLL_ACTIVE_SEC", ACTIVE_POLL_INTERVAL_SEC)
+    idle_sec = _read_float_env("PC_POLL_IDLE_SEC", IDLE_POLL_INTERVAL_SEC)
     if has_active_or_new_task:
-        return ACTIVE_POLL_INTERVAL_SEC
+        return active_sec
     if last_task_activity_ts > 0.0 and (now - float(last_task_activity_ts)) <= ACTIVE_WINDOW_AFTER_TASK_SEC:
-        return ACTIVE_POLL_INTERVAL_SEC
-    return IDLE_POLL_INTERVAL_SEC
+        return active_sec
+    return idle_sec
 
 
 def build_signed_headers(
@@ -472,8 +484,9 @@ def run_single_task(
     owner_chat_id: int,
     dry_run: bool = False,
     max_steps: int = DEFAULT_MAX_STEPS,
+    auto_send_telegram: Optional[bool] = None,
 ) -> Tuple[str, str]:
-    """Executes one quick action or multi-step desktop vision task cleanly."""
+    """Executes quick action, Fast-Path direct Office generator, or multi-step desktop vision task."""
     task_id = str(task.get("task_id") or "")
     goal = str(task.get("goal") or task.get("heard_text") or "").strip()
     intent_type = str(task.get("intent_type") or "desktop_task")
@@ -498,6 +511,7 @@ def run_single_task(
             step_plan={"risky": False},
             active_window_title=_da.get_active_window_title(),
             allowed_dirs=allowed_dirs,
+            auto_send_telegram=auto_send_telegram,
         )
         if safety == "block":
             send_telegram_text(bot_token, target_chat, f"⛔ បានរារាំងសកម្មភាព៖ {reason}")
@@ -517,9 +531,53 @@ def run_single_task(
         send_telegram_text(bot_token, target_chat, f"✅ {res.get('result', 'រួចរាល់')}")
         return ("done" if res.get("ok") else "failed"), str(res.get("result") or "")
 
+    cont_ctx = task.get("continuation_context") if isinstance(task.get("continuation_context"), dict) else {}
+
+    # Fast-Path Direct Execution for Word / Excel / Illustrated PowerPoint (skips initial Vision loop -> 3x-5x faster)
+    fast_kind = "" if (dry_run or cont_ctx) else _da.detect_fast_office_intent(goal)
+    if fast_kind:
+        send_telegram_text(
+            bot_token,
+            target_chat,
+            f"⚡ <b>កំពុងបង្កើត ({fast_kind.upper()}) ដោយផ្ទាល់...</b>\n• គោលដៅ៖ {goal[:220]}",
+        )
+        fast_res = _da.execute_fast_office_task(
+            goal=goal,
+            kind=fast_kind,
+            open_after=True,
+            allowed_dirs=allowed_dirs,
+        )
+        _da.append_audit_log({
+            "task_id": task_id,
+            "step": 1,
+            "action": f"fast_{fast_kind}",
+            "filepath": fast_res.get("filepath", ""),
+            "ok": bool(fast_res.get("ok")),
+        })
+        if fast_res.get("ok"):
+            fpath = str(fast_res.get("filepath") or "")
+            win_now = _da.get_active_window_title()
+            _da.save_session_state({
+                "last_task_id": task_id,
+                "last_goal": goal,
+                "last_steps_summary": [f"Fast-Path ({fast_kind}): {os.path.basename(fpath) or fast_kind}"],
+                "last_created_files": [fpath] if fpath else [],
+                "last_active_app": win_now,
+                "last_status": "done",
+            })
+            final_jpeg, _, _ = _da.capture_screen_jpeg()
+            fname_badge = f"\n📁 <b>ឯកសារ៖</b> <code>{os.path.basename(fpath)}</code>" if fpath else ""
+            send_telegram_photo(
+                bot_token,
+                target_chat,
+                final_jpeg,
+                caption=f"✅ <b>រួចរាល់!</b>\n{fast_res.get('result', '')}{fname_badge}",
+            )
+            return "done", str(fast_res.get("result") or "")
+        agent_log(f"[PC Agent Fast-Path Fallback] kind={fast_kind} err={fast_res.get('result')}", "warning")
+
     # Multi-Step Autonomous Vision-Action Loop + Working Session Continuation + Auto-Checkpoint
     effective_max_steps = max(1, min(30, int(task.get("max_steps_override") or max_steps)))
-    cont_ctx = task.get("continuation_context") if isinstance(task.get("continuation_context"), dict) else {}
     local_sess = _da.load_session_state()
 
     merged_session: Dict[str, Any] = dict(local_sess) if isinstance(local_sess, dict) else {}
@@ -611,6 +669,7 @@ def run_single_task(
             step_plan=plan,
             active_window_title=win_title,
             allowed_dirs=allowed_dirs,
+            auto_send_telegram=auto_send_telegram,
         )
         if safety == "block":
             _da.append_audit_log({"task_id": task_id, "step": step_idx, "action": action, "status": "blocked", "reason": reason})
@@ -785,7 +844,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     owner_chat_id = int(owner_id_str) if owner_id_str.lstrip("-").isdigit() else 0
 
     stop_event = threading.Event()
-    local_state: Dict[str, Any] = {"paused": False}
+    local_state: Dict[str, Any] = {"paused": False, "auto_send_telegram": None}
 
     def _on_tray_toggle_pause() -> bool:
         local_state["paused"] = not bool(local_state["paused"])
@@ -828,6 +887,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 hb_res = _send_heartbeat(base_url, dry_run=bool(args.dry_run), max_steps=max_steps)
                 if isinstance(hb_res, dict) and "paused" in hb_res:
                     local_state["paused"] = bool(hb_res["paused"])
+                if isinstance(hb_res, dict) and "auto_send_telegram" in hb_res:
+                    local_state["auto_send_telegram"] = hb_res["auto_send_telegram"]
                 tray.set_status("paused" if local_state["paused"] else "online", paused=local_state["paused"])
                 last_hb_ts = now
 
@@ -838,6 +899,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     if code != 200:
                         agent_log(f"[PC Agent] Poll FAILED status={code} body={json.dumps(poll_res, ensure_ascii=False)[:200]}", "warning")
                     if code == 200 and isinstance(poll_res, dict):
+                        if "auto_send_telegram" in poll_res and poll_res["auto_send_telegram"] is not None:
+                            local_state["auto_send_telegram"] = bool(poll_res["auto_send_telegram"])
                         if poll_res.get("paused"):
                             local_state["paused"] = True
                             tray.set_status("paused", paused=True)
@@ -855,6 +918,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                                     owner_chat_id=owner_chat_id,
                                     dry_run=bool(args.dry_run),
                                     max_steps=max_steps,
+                                    auto_send_telegram=local_state["auto_send_telegram"],
                                 )
                             except Exception as task_exc:
                                 status, summary = "failed", f"{type(task_exc).__name__}: {str(task_exc)[:180]}"

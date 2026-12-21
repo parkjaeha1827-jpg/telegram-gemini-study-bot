@@ -56,9 +56,9 @@ BOT_CAPABILITIES = [
     {
         "category": "system",
         "command": "/pc_stop",
-        "aliases": ["/pc_continue"],
-        "short_desc": "Emergency Abort (/pc_stop) ឬបន្តការងារដែលផ្អាក (/pc_continue)",
-        "usage": "/pc_stop ឬ /pc_continue",
+        "aliases": ["/pc_continue", "/pc_autosend"],
+        "short_desc": "Emergency Abort (/pc_stop), បន្ត (/pc_continue), ឬ /pc_autosend on|off",
+        "usage": "/pc_stop | /pc_continue | /pc_autosend on|off",
         "example": "/pc_continue",
         "menu_visible": True,
         "priority": 48,
@@ -375,14 +375,17 @@ def _handle_pc_status_cmd(bot: Any, chat_id: int, message_id: Optional[int]) -> 
         if snap["active_task_id"]
         else "គ្មាន"
     )
-    poll_mode_txt = f"{snap['recommended_poll_sec']:.1f}s ({'Active' if snap['recommended_poll_sec'] < 3 else 'Idle Smart-Save'})"
+    poll_mode_txt = f"{snap['recommended_poll_sec']:.1f}s ({'Active' if snap['recommended_poll_sec'] < 1.0 else 'Idle Fast-Save'})"
     res_txt = f"{snap['screen_w']}x{snap['screen_h']}" if snap["screen_w"] and snap["screen_h"] else "N/A"
+    auto_send_val = snap.get("auto_send_telegram")
+    auto_send_lbl = "⚙️ តាម `.env` (Default: ON)" if auto_send_val is None else ("⚡ ON (ផ្ញើភ្លាម)" if auto_send_val else "🔒 OFF (សុំបញ្ជាក់)")
 
     msg = (
         "💻 <b>ស្ថានភាព PC Agent (/pc_status)</b>\n\n"
         f"• ការតភ្ជាប់៖ {online_lbl}{age_txt}\n"
         f"• ម៉ាស៊ីន៖ <code>{_html.escape(snap['host'] or 'Unknown')}</code> ({res_txt} • {dry_lbl})\n"
         f"• ការទទួលបញ្ជា៖ {paused_lbl}\n"
+        f"• Auto-Send Telegram៖ {auto_send_lbl}\n"
         f"• ការងារកំពុងធ្វើ៖ {active_txt}\n"
         f"• ការងាររង់ចាំក្នុង Queue៖ <b>{snap['pending_count']}</b>\n"
         f"• Adaptive Poll៖ <code>{poll_mode_txt}</code> | Backend: <code>{_html.escape(snap['backend'])}</code>"
@@ -566,6 +569,46 @@ def _handle_pc_continue_cmd(bot: Any, chat_id: int, message_id: Optional[int], u
     )
 
 
+def _handle_pc_autosend_cmd(bot: Any, chat_id: int, message_id: Optional[int], raw_text: str = "") -> None:
+    import pc_queue_adapter as _pq
+
+    arg = raw_text.split(None, 1)[1].strip().lower() if len((raw_text or "").split(None, 1)) > 1 else ""
+    if arg in ("on", "true", "1", "yes", "enable"):
+        _pq.set_pc_auto_send(True)
+        bot.send_message(
+            chat_id,
+            "⚡ <b>បានបើក Auto-Send Telegram (`ON`)!</b>\n"
+            "ពេលបញ្ជាផ្ញើសារ Telegram លើកុំព្យូទ័រ AI នឹងវាយសាររួចចុច Enter ផ្ញើភ្លាមៗដោយមិនបាច់ចុចបញ្ជាក់ទេ។\n"
+            "<i>(សកម្មភាពគ្រោះថ្នាក់ផ្សេងទៀតដូច Delete / Run Command / Shutdown នៅតែសុំបញ្ជាក់ដដែល)</i>",
+            reply_to_message_id=message_id,
+            parse_mode="HTML",
+        )
+        return
+    if arg in ("off", "false", "0", "no", "disable"):
+        _pq.set_pc_auto_send(False)
+        bot.send_message(
+            chat_id,
+            "🔒 <b>បានបិទ Auto-Send Telegram (`OFF`)!</b>\n"
+            "AI នឹងផ្ញើរូបថតអេក្រង់សុំការអនុញ្ញាតពីអ្នកមុនពេលចុច Enter ផ្ញើសារ Telegram រាល់ដង។",
+            reply_to_message_id=message_id,
+            parse_mode="HTML",
+        )
+        return
+
+    snap = _pq.get_status_snapshot()
+    cur = snap.get("auto_send_telegram")
+    cur_txt = "តាម `.env` (Default)" if cur is None else ("⚡ ON" if cur else "🔒 OFF")
+    bot.send_message(
+        chat_id,
+        f"⚙️ <b>ស្ថានភាព Auto-Send Telegram៖</b> {cur_txt}\n\n"
+        "របៀបប្រើ៖\n"
+        "• <code>/pc_autosend on</code> — បើកផ្ញើសារ Telegram ស្វ័យប្រវត្តិ\n"
+        "• <code>/pc_autosend off</code> — សុំបញ្ជាក់មុនផ្ញើសារ Telegram",
+        reply_to_message_id=message_id,
+        parse_mode="HTML",
+    )
+
+
 def dispatch_pc_command(
     bot: Any,
     chat_id: int,
@@ -577,7 +620,7 @@ def dispatch_pc_command(
     user_id: Any = None,
     **kwargs: Any,
 ) -> bool:
-    """Routes `/pc`, `/pc_screen`, `/pc_status`, `/pc_stop`, `/pc_pause`, `/pc_resume`, `/pc_continue`."""
+    """Routes `/pc`, `/pc_screen`, `/pc_status`, `/pc_stop`, `/pc_pause`, `/pc_resume`, `/pc_continue`, `/pc_autosend`."""
     if not is_pc_owner(user_id=user_id, chat_id=chat_id):
         _reject_non_owner(bot, chat_id, message_id, user_id=user_id)
         return True
@@ -595,6 +638,9 @@ def dispatch_pc_command(
         return True
     if first_tok == "/pc_continue":
         _handle_pc_continue_cmd(bot, chat_id, message_id, user_id=user_id, raw_arg=raw_text)
+        return True
+    if first_tok == "/pc_autosend":
+        _handle_pc_autosend_cmd(bot, chat_id, message_id, raw_text=raw_text)
         return True
     if first_tok == "/pc_pause":
         import pc_queue_adapter as _pq
@@ -636,7 +682,7 @@ def dispatch_pc_voice_message(
     """
     cap = (caption or "").strip()
     cap_cmd = cap.split()[0].lower().split("@", 1)[0] if cap.startswith("/") else ""
-    is_pc_cap = cap_cmd in ("/pc", "/pc_screen", "/pc_status", "/pc_stop", "/pc_pause", "/pc_resume", "/pc_continue")
+    is_pc_cap = cap_cmd in ("/pc", "/pc_screen", "/pc_status", "/pc_stop", "/pc_pause", "/pc_resume", "/pc_continue", "/pc_autosend")
     if not is_pc_cap and not is_pc_force_reply(reply_to_msg):
         return False
 

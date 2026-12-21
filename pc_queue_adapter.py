@@ -27,8 +27,8 @@ from typing import Any, Dict, List, Optional, Tuple
 # Smart Adaptive Polling & Heartbeat Constants (Upstash Free-Tier Optimized)
 # ---------------------------------------------------------------------------
 
-IDLE_POLL_INTERVAL_SEC: float = 5.0
-ACTIVE_POLL_INTERVAL_SEC: float = 1.5
+IDLE_POLL_INTERVAL_SEC: float = 1.5
+ACTIVE_POLL_INTERVAL_SEC: float = 0.5
 ACTIVE_WINDOW_AFTER_TASK_SEC: float = 90.0
 HEARTBEAT_INTERVAL_SEC: float = 60.0
 ONLINE_HEARTBEAT_TTL_SEC: float = 150.0
@@ -437,6 +437,7 @@ def _default_pc_state() -> Dict[str, Any]:
         "screen_h": 0,
         "dry_run": False,
         "last_checkpoint_id": "",
+        "auto_send_telegram": None,
     }
 
 
@@ -499,6 +500,7 @@ def get_status_snapshot() -> Dict[str, Any]:
         "screen_w": int(state.get("screen_w") or 0),
         "screen_h": int(state.get("screen_h") or 0),
         "dry_run": bool(state.get("dry_run")),
+        "auto_send_telegram": state.get("auto_send_telegram"),
         "recommended_poll_sec": get_recommended_poll_interval(state),
         "backend": resolve_queue_backend(),
     }
@@ -613,6 +615,7 @@ def poll_next_task() -> Dict[str, Any]:
         "paused": False,
         "abort": bool(state.get("abort_task_id") and state.get("abort_task_id") == state.get("active_task_id")),
         "active_task_id": str(state.get("active_task_id") or ""),
+        "auto_send_telegram": state.get("auto_send_telegram"),
         "recommended_poll_sec": get_recommended_poll_interval(state),
     }
 
@@ -651,6 +654,7 @@ def record_heartbeat(payload: Dict[str, Any]) -> Dict[str, Any]:
             and (state.get("active_task_id") or state.get("abort_task_id") == "*")
         ),
         "active_task_id": str(state.get("active_task_id") or ""),
+        "auto_send_telegram": state.get("auto_send_telegram"),
         "recommended_poll_sec": get_recommended_poll_interval(state),
     }
 
@@ -812,6 +816,14 @@ def set_pc_paused(paused: bool) -> Dict[str, Any]:
     return {"ok": True, "paused": bool(paused)}
 
 
+def set_pc_auto_send(enabled: bool) -> Dict[str, Any]:
+    """Toggles Telegram Desktop auto-send without confirmation (`PC_AUTO_SEND_TELEGRAM`)."""
+    state = _normalize_state(_kv_get_json(_KEY_STATE))
+    state["auto_send_telegram"] = bool(enabled)
+    _kv_set_json(_KEY_STATE, state, ttl_sec=None)
+    return {"ok": True, "auto_send_telegram": bool(enabled)}
+
+
 def create_confirmation_request(
     task_id: str,
     action: str,
@@ -889,6 +901,7 @@ def get_task_and_confirm_state(task_id: str = "", confirm_id: str = "") -> Dict[
     return {
         "ok": True,
         "paused": bool(state.get("paused")),
+        "auto_send_telegram": state.get("auto_send_telegram"),
         "abort": aborted,
         "task_status": str((task_obj or {}).get("status") or ("aborted" if aborted else "unknown")),
         "confirm_status": confirm_status,

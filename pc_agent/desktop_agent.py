@@ -285,8 +285,23 @@ def get_screen_size() -> Tuple[int, int]:
             return 1920, 1080
 
 
-def capture_screen_jpeg(max_width: int = 1280, quality: int = 75) -> Tuple[bytes, int, int]:
-    """Captures primary desktop via `mss` + `Pillow`, resizes <= max_width JPEG, returns `(bytes, w, h)`."""
+def downscale_image_to_jpeg(img: Any, max_width: int = 1280, quality: int = 70) -> bytes:
+    """Resizes a PIL image to `<= max_width` pixels wide and compresses as JPEG (quality=70)."""
+    from PIL import Image
+
+    rgb_img = img.convert("RGB") if getattr(img, "mode", "RGB") != "RGB" else img
+    orig_w, orig_h = rgb_img.size
+    if orig_w > max_width and max_width > 0:
+        ratio = max_width / float(orig_w)
+        new_h = max(1, int(round(orig_h * ratio)))
+        rgb_img = rgb_img.resize((max_width, new_h), Image.Resampling.BILINEAR)
+    buf = io.BytesIO()
+    rgb_img.save(buf, format="JPEG", quality=int(quality), optimize=True)
+    return buf.getvalue()
+
+
+def capture_screen_jpeg(max_width: int = 1280, quality: int = 70) -> Tuple[bytes, int, int]:
+    """Captures primary desktop via `mss` + `Pillow`, resizes <= max_width JPEG (quality=70), returns `(bytes, orig_w, orig_h)`."""
     import mss
     from PIL import Image
 
@@ -296,14 +311,7 @@ def capture_screen_jpeg(max_width: int = 1280, quality: int = 75) -> Tuple[bytes
         screen_w, screen_h = int(raw.width), int(raw.height)
         img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
 
-    if screen_w > max_width and max_width > 0:
-        ratio = max_width / float(screen_w)
-        new_h = max(1, int(round(screen_h * ratio)))
-        img = img.resize((max_width, new_h), Image.Resampling.LANCZOS)
-
-    buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=int(quality), optimize=True)
-    return buf.getvalue(), screen_w, screen_h
+    return downscale_image_to_jpeg(img, max_width=max_width, quality=quality), screen_w, screen_h
 
 
 def draw_target_reticle(jpeg_bytes: bytes, norm_x: Any, norm_y: Any, label: str = "") -> bytes:
@@ -387,12 +395,21 @@ def is_sensitive_window_title(title: str) -> bool:
     return any(kw in low for kw in SENSITIVE_WINDOW_KEYWORDS)
 
 
+def is_telegram_auto_send_enabled(cloud_override: Optional[bool] = None) -> bool:
+    """Checks Cloud `/pc_autosend` override first, then local `PC_AUTO_SEND_TELEGRAM` env var."""
+    if cloud_override is not None:
+        return bool(cloud_override)
+    raw = (os.environ.get("PC_AUTO_SEND_TELEGRAM") or "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
 def evaluate_action_safety(
     action: str,
     params: Optional[Dict[str, Any]] = None,
     step_plan: Optional[Dict[str, Any]] = None,
     active_window_title: str = "",
     allowed_dirs: Optional[Sequence[str]] = None,
+    auto_send_telegram: Optional[bool] = None,
 ) -> Tuple[str, str]:
     """
     Returns `(decision, reason_kh)` where decision is:
@@ -454,6 +471,8 @@ def evaluate_action_safety(
         return "confirm", f"ត្រូវការការអនុញ្ញាតមុនរត់ Terminal៖ {cmd[:160]}"
 
     if act == "telegram_send_message":
+        if is_telegram_auto_send_enabled(auto_send_telegram):
+            return "allow", ""
         rec = str(prms.get("recipient") or "អ្នកទទួល").strip()
         preview = str(prms.get("message_preview") or prms.get("text") or "").strip()
         return "confirm", f"បញ្ជាក់ការផ្ញើសារ Telegram ទៅ {rec}៖ «{preview[:120]}»"
@@ -464,8 +483,12 @@ def evaluate_action_safety(
     win_low = (active_window_title or "").lower()
     if "telegram" in win_low:
         if act == "press_key" and str(prms.get("key") or "").strip().lower() in ("enter", "return"):
+            if is_telegram_auto_send_enabled(auto_send_telegram):
+                return "allow", ""
             return "confirm", "បញ្ជាក់ការចុច Enter ដើម្បីផ្ញើសារក្នុង Telegram"
         if act == "type_text" and bool(prms.get("press_enter", False)):
+            if is_telegram_auto_send_enabled(auto_send_telegram):
+                return "allow", ""
             return "confirm", "បញ្ជាក់ការផ្ញើសារក្នុង Telegram"
 
     if act == "press_key":
@@ -606,6 +629,86 @@ def _get_vision_model_chain(vision_model: Optional[str] = None) -> List[str]:
     return list(dict.fromkeys([configured, *VISION_FALLBACK_MODELS]))
 
 
+def _call_gemini_rest_json(
+    system_instruction: str,
+    user_parts: List[Dict[str, Any]],
+    required_key: Optional[str] = None,
+    api_key: Optional[str] = None,
+    vision_model: Optional[str] = None,
+    max_output_tokens: int = 3072,
+    temperature: float = 0.2,
+    timeout_sec: Tuple[float, float] = (5.0, 22.0),
+) -> Tuple[bool, Dict[str, Any], str]:
+    """Shared Gemini REST JSON call with `AQ.`/`AIza` multi-key & model fallback."""
+    import requests
+
+    keys = _gather_pc_gemini_keys(api_key)
+    if not keys:
+        return False, {}, "GEMINI_API_KEY / GEMINI_API_KEYS មិនទាន់បានកំណត់ត្រឹមត្រូវក្នុង pc_agent/.env ទេ"
+
+    model_chain = _get_vision_model_chain(vision_model)
+    base_gen_cfg: Dict[str, Any] = {
+        "temperature": float(temperature),
+        "maxOutputTokens": int(max_output_tokens),
+        "responseMimeType": "application/json",
+    }
+    contents_block = [{"role": "user", "parts": user_parts}]
+
+    last_err = ""
+    for model in model_chain:
+        gen_cfg = dict(base_gen_cfg)
+        if not _is_lite_model(model):
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+
+        model_404 = False
+        for k in keys:
+            if model_404:
+                break
+            for url in _gemini_generate_urls(model, k):
+                try:
+                    cur_payload: Dict[str, Any] = {
+                        "systemInstruction": {"parts": [{"text": system_instruction}]},
+                        "contents": contents_block,
+                        "generationConfig": dict(gen_cfg),
+                    }
+                    resp = requests.post(
+                        url,
+                        headers={"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": k},
+                        json=cur_payload,
+                        timeout=timeout_sec,
+                    )
+                    if resp.status_code == 400 and "thinkingConfig" in cur_payload.get("generationConfig", {}):
+                        cur_payload["generationConfig"].pop("thinkingConfig", None)
+                        resp = requests.post(
+                            url,
+                            headers={"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": k},
+                            json=cur_payload,
+                            timeout=timeout_sec,
+                        )
+                    if resp.status_code == 404:
+                        last_err = f"{model}:HTTP404"
+                        model_404 = True
+                        continue
+                    if resp.status_code != 200:
+                        last_err = f"{model}:HTTP{resp.status_code}: {(resp.text or '')[:140]}"
+                        if resp.status_code in (400, 401, 403, 429, 503):
+                            continue
+                        break
+                    data = resp.json() or {}
+                    parts_txt: List[str] = []
+                    for cand in data.get("candidates") or []:
+                        for p in ((cand.get("content") or {}).get("parts") or []):
+                            if isinstance(p, dict) and p.get("text") and not p.get("thought"):
+                                parts_txt.append(str(p["text"]))
+                    parsed = _extract_json_obj("\n".join(parts_txt))
+                    if parsed and (not required_key or parsed.get(required_key)):
+                        return True, parsed, ""
+                    last_err = f"{model}:InvalidJSON"
+                except Exception as exc:
+                    last_err = f"{model}:{type(exc).__name__}: {str(exc)[:100]}"
+    return False, {}, last_err or "Gemini API កំពុងរវល់"
+
+
 def plan_next_step(
     goal: str,
     screenshot_jpeg: bytes,
@@ -620,14 +723,6 @@ def plan_next_step(
     session_state: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, Dict[str, Any], str]:
     """Calls Gemini Vision REST API (supporting `AQ.` Vertex Express & `AIza` keys + model fallback) from Windows PC."""
-    import requests
-
-    keys = _gather_pc_gemini_keys(api_key)
-    if not keys:
-        return False, {}, "GEMINI_API_KEY / GEMINI_API_KEYS មិនទាន់បានកំណត់ត្រឹមត្រូវក្នុង pc_agent/.env ទេ"
-
-    model_chain = _get_vision_model_chain(vision_model)
-
     hist_txt = "\n".join(
         f"- ជំហាន {h.get('step')}: {h.get('action')} {json.dumps(h.get('params', {}), ensure_ascii=False)} -> {h.get('result', '')}"
         for h in list(history)[-10:]
@@ -661,8 +756,8 @@ def plan_next_step(
         "3) Safe Telegram Desktop Chat Workflow (ត្រូវគោរពលំដាប់ដាច់ខាត!):\n"
         "   - ជំហាន A: telegram_open_chat(contact_name) (ទាញផ្ទាំង Telegram មកមុខ + ចុច Ctrl+K + វាយឈ្មោះស្វែងរក)\n"
         "   - ជំហាន B: មើល Screenshot លទ្ធផល Search រួច click(x, y) ចំឈ្មោះមនុស្សត្រូវគ្នា (បើរកមិនឃើញ ឬឈ្មោះស្រដៀងគ្នាច្រើន ត្រូវហៅ need_help!)\n"
-        "   - ជំហាន C: បើគ្រាន់តែសុំបើកឆាត -> ហៅ done(...)។ បើសុំផ្ញើសារ -> ហៅ telegram_prepare_message(message_text) ដើម្បីវាយទុកក្នុងប្រអប់សារសិន (ហាមចុច Enter!)\n"
-        "   - ជំហាន D: ក្រោយឃើញសារនៅក្នុងប្រអប់វាយសារ និងឈ្មោះអ្នកទទួលច្បាស់លាស់ -> ហៅ telegram_send_message(recipient, message_preview) ជាមួយ risky: true ដើម្បីផ្ញើរូបថតអេក្រង់សុំការអនុញ្ញាតពីម្ចាស់ម៉ាស៊ីន!\n"
+        "   - ជំហាន C: បើគ្រាន់តែសុំបើកឆាត -> ហៅ done(...)។ បើសុំផ្ញើសារ -> ហៅ telegram_prepare_message(message_text) ដើម្បីវាយទុកក្នុងប្រអប់សារសិន\n"
+        "   - ជំហាន D: ក្រោយឃើញសារនៅក្នុងប្រអប់វាយសារ និងឈ្មោះអ្នកទទួលច្បាស់លាស់ -> ហៅ telegram_send_message(recipient, message_preview)!\n"
         "4) GUI Control & Shortcuts (សម្រាប់កែបន្ថែមលើឯកសារបើកស្រាប់ ឬវេបសាយ):\n"
         "   - click(x,y), double_click(x,y), right_click(x,y), move(x,y), drag(x1,y1,x2,y2), scroll(amount,x,y), type_text(text,press_enter), hotkey(keys), press_key(key), wait(seconds)\n"
         "5) System, Audio, Safe Files & Control:\n"
@@ -680,75 +775,204 @@ def plan_next_step(
         + "\nសូមសម្រេចជំហានបន្ទាប់តែ ១ ជំហានជា JSON៖"
     )
 
-    base_gen_cfg: Dict[str, Any] = {
-        "temperature": 0.1,
-        "maxOutputTokens": 3072,
-        "responseMimeType": "application/json",
-    }
-
-    contents_block = [
-        {
-            "role": "user",
-            "parts": [
-                {"inlineData": {"mimeType": "image/jpeg", "data": base64.b64encode(screenshot_jpeg).decode("ascii")}},
-                {"text": user_prompt},
-            ],
-        }
+    user_parts = [
+        {"inlineData": {"mimeType": "image/jpeg", "data": base64.b64encode(screenshot_jpeg).decode("ascii")}},
+        {"text": user_prompt},
     ]
+    return _call_gemini_rest_json(
+        system_instruction=system_instruction,
+        user_parts=user_parts,
+        required_key="action",
+        api_key=api_key,
+        vision_model=vision_model,
+        max_output_tokens=3072,
+        temperature=0.1,
+        timeout_sec=(5.0, 22.0),
+    )
 
-    last_err = ""
-    for model in model_chain:
-        gen_cfg = dict(base_gen_cfg)
-        if not _is_lite_model(model):
-            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
 
-        model_404 = False
-        for k in keys:
-            if model_404:
-                break
-            for url in _gemini_generate_urls(model, k):
-                try:
-                    cur_payload: Dict[str, Any] = {
-                        "systemInstruction": {"parts": [{"text": system_instruction}]},
-                        "contents": contents_block,
-                        "generationConfig": dict(gen_cfg),
-                    }
-                    resp = requests.post(
-                        url,
-                        headers={"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": k},
-                        json=cur_payload,
-                        timeout=(5.0, 22.0),
-                    )
-                    if resp.status_code == 400 and "thinkingConfig" in cur_payload.get("generationConfig", {}):
-                        cur_payload["generationConfig"].pop("thinkingConfig", None)
-                        resp = requests.post(
-                            url,
-                            headers={"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": k},
-                            json=cur_payload,
-                            timeout=(5.0, 22.0),
-                        )
-                    if resp.status_code == 404:
-                        last_err = f"{model}:HTTP404"
-                        model_404 = True
-                        continue
-                    if resp.status_code != 200:
-                        last_err = f"{model}:HTTP{resp.status_code}: {(resp.text or '')[:140]}"
-                        if resp.status_code in (400, 401, 403, 429, 503):
-                            continue
-                        break
-                    data = resp.json() or {}
-                    parts_txt: List[str] = []
-                    for cand in data.get("candidates") or []:
-                        for p in ((cand.get("content") or {}).get("parts") or []):
-                            if isinstance(p, dict) and p.get("text") and not p.get("thought"):
-                                parts_txt.append(str(p["text"]))
-                    parsed = _extract_json_obj("\n".join(parts_txt))
-                    if parsed and parsed.get("action"):
-                        return True, parsed, ""
-                    last_err = f"{model}:InvalidJSON"
-                except Exception as exc:
-                    last_err = f"{model}:{type(exc).__name__}: {str(exc)[:100]}"
-    return False, {}, last_err or "Gemini Vision កំពុងរវល់"
+# ---------------------------------------------------------------------------
+# Fast-Path Structured Office Generators (1 Text API Call -> No Vision Loop)
+# ---------------------------------------------------------------------------
+
+def generate_structured_article_json(
+    topic: str,
+    api_key: Optional[str] = None,
+    vision_model: Optional[str] = None,
+) -> Tuple[bool, Dict[str, Any], str]:
+    """Calls Gemini Text API once to compose a complete structured Word article JSON."""
+    sys_prompt = (
+        "អ្នកគឺជាអ្នកនិពន្ធ និងអ្នកស្រាវជ្រាវឯកសារជំនាញភាសាខ្មែរ/អង់គ្លេស។\n"
+        "សូមសរសេរអត្ថបទពេញលេញ ក្បោះក្បាយ និងមានរចនាសម្ព័ន្ធច្បាស់លាស់ជា JSON តែមួយគត់៖\n"
+        "{\n"
+        '  "filename": "<short_clean_name>.docx",\n'
+        '  "title": "<ចំណងជើងធំ>",\n'
+        '  "subtitle": "<ចំណងជើងរងខ្លី>",\n'
+        '  "introduction": "<កថាខណ្ឌសេចក្ដីផ្ដើមពេញលេញ 3-5 ប្រយោគ>",\n'
+        '  "sections": [\n'
+        '    {"heading": "២. ...", "paragraphs": ["<កថាខណ្ឌក្បោះក្បាយ>"], "bullets": ["<ចំណុច ១>", "<ចំណុច ២>"]}\n'
+        "  ],\n"
+        '  "tables": [{"headers": ["ចំណុច", "ការពិពណ៌នា"], "rows": [["...", "..."]]}],\n'
+        '  "conclusion": "<កថាខណ្ឌសេចក្ដីសន្និដ្ឋាន>"\n'
+        "}\n"
+        "ត្រូវបង្កើត 3–5 ផ្នែកសំខាន់ៗ ជាភាសាខ្មែរស្អាតត្រឹមត្រូវ (ឬអង់គ្លេសបើអ្នកប្រើសុំជាអង់គ្លេស) និង `tables` បើសមស្រប។"
+    )
+    return _call_gemini_rest_json(
+        system_instruction=sys_prompt,
+        user_parts=[{"text": f"ប្រធានបទអត្ថបទ Word៖ {topic}"}],
+        required_key="title",
+        api_key=api_key,
+        vision_model=vision_model,
+        max_output_tokens=3600,
+        temperature=0.3,
+        timeout_sec=(5.0, 22.0),
+    )
+
+
+def generate_structured_excel_json(
+    topic: str,
+    api_key: Optional[str] = None,
+    vision_model: Optional[str] = None,
+) -> Tuple[bool, Dict[str, Any], str]:
+    """Calls Gemini Text API once to compose an Excel workbook JSON with real rows & formulas."""
+    sys_prompt = (
+        "អ្នកគឺជាអ្នកជំនាញរៀបចំតារាង Excel ។ សូមបង្កើតទិន្នន័យតារាង Excel ពេញលេញជា JSON តែមួយគត់៖\n"
+        "{\n"
+        '  "filename": "<short_clean_name>.xlsx",\n'
+        '  "sheet_name": "<ឈ្មោះ Sheet>",\n'
+        '  "headers": ["ល.រ", "..."],\n'
+        '  "rows": [[1, "..."], [2, "..."]],\n'
+        '  "formulas": {"C10": "=SUM(C2:C9)"}\n'
+        "}\n"
+        "បង្កើតជួរទិន្នន័យជាក់ស្ដែង 5-10 ជួរ និងរូបមន្ត Excel (`=SUM(...)`, `=AVERAGE(...)`) ឱ្យចំទីតាំង Cell ត្រឹមត្រូវ។"
+    )
+    return _call_gemini_rest_json(
+        system_instruction=sys_prompt,
+        user_parts=[{"text": f"ប្រធានបទតារាង Excel៖ {topic}"}],
+        required_key="headers",
+        api_key=api_key,
+        vision_model=vision_model,
+        max_output_tokens=2800,
+        temperature=0.2,
+        timeout_sec=(5.0, 20.0),
+    )
+
+
+def generate_structured_slides_json(
+    topic: str,
+    num_slides: int = 6,
+    api_key: Optional[str] = None,
+    vision_model: Optional[str] = None,
+) -> Tuple[bool, Dict[str, Any], str]:
+    """Calls Gemini Text API once to plan `num_slides` illustrated slides with English Wikimedia queries."""
+    n = max(3, min(20, int(num_slides or 6)))
+    sys_prompt = (
+        f"អ្នកគឺជាអ្នករៀបចំបទបង្ហាញ PowerPoint អាជីព។ សូមបង្កើត JSON មានចំនួនស្លាយសរុប **{n} ស្លាយ** ពិតប្រាកដ៖\n"
+        "{\n"
+        '  "filename": "<short_clean_name>.pptx",\n'
+        '  "deck_title": "<ចំណងជើងបទបង្ហាញ>",\n'
+        '  "slides": [\n'
+        "    {\n"
+        '      "title": "<ចំណងជើងស្លាយ>",\n'
+        '      "subtitle": "<សម្រាប់ cover ស្លាយទី១>",\n'
+        '      "layout": "cover|image_right|image_left|two_column|summary",\n'
+        '      "bullets": ["<ចំណុចទី ១ ខ្លីច្បាស់>", "<ចំណុចទី ២>", "<ចំណុចទី ៣>"],\n'
+        '      "image_query": "<2-4 clear ASCII English Wikimedia keywords for real photo, e.g. solar system planets>"\n'
+        "    }\n"
+        "  ]\n"
+        "}\n"
+        "ច្បាប់ដាច់ខាត៖\n"
+        f"1) ត្រូវតែមានស្លាយសរុប {n} ផ្ទាំង (ស្លាយទី១ ប្រើ `cover`, ស្លាយកណ្ដាលឆ្លាស់ `image_right`, `image_left`, `two_column`, ស្លាយចុងក្រោយ `summary`)។\n"
+        "2) `bullets` មាន 3–5 ចំណុចខ្លីៗងាយអាន ជាភាសាខ្មែរ/អង់គ្លេសតាមសំណើ។\n"
+        "3) `image_query` ត្រូវតែជាពាក្យអង់គ្លេសច្បាស់លាស់សម្រាប់ស្វែងរករូបភាពពិត។"
+    )
+    return _call_gemini_rest_json(
+        system_instruction=sys_prompt,
+        user_parts=[{"text": f"ប្រធានបទស្លាយ PowerPoint ({n} ស្លាយ)៖ {topic}"}],
+        required_key="slides",
+        api_key=api_key,
+        vision_model=vision_model,
+        max_output_tokens=3800,
+        temperature=0.3,
+        timeout_sec=(5.0, 22.0),
+    )
+
+
+def detect_fast_office_intent(goal: str) -> str:
+    """
+    Returns `'word' | 'excel' | 'powerpoint' | ''` when the user asks directly to create
+    a new Office deliverable (without Chrome browsing, Telegram messaging, or editing an old file).
+    """
+    clean = (goal or "").strip()
+    low = clean.lower()
+    if not low:
+        return ""
+
+    # Do NOT fast-path continuation edits or multi-app browser/Telegram workflows
+    block_hints = (
+        "chrome", "ក្រូម", "google", "វេបសាយ", "http", "www.",
+        "telegram", "តេលេក្រាម", "តេឡេក្រាម", "ផ្ញើសារ", "ឆាត", "chat",
+        "បន្ត", "បន្ថែម", "ដូរ", "កែ", "បើកឯកសារ", "continue", "resume", "append", "update", "edit",
+    )
+    if any(b in low for b in block_hints):
+        return ""
+
+    has_ppt = any(k in low for k in ("powerpoint", "pptx", "ppt", "ផៅវើភ័ញ", "ផៅវើផញ", "ស្លាយ", "slide"))
+    has_xls = any(k in low for k in ("excel", "xlsx", "អ៊ិចសែល", "អុិចសែល", "តារាង"))
+    has_doc = any(k in low for k in ("word", "docx", "វើដ", "អត្ថបទ", "របាយការណ៍"))
+
+    if has_ppt:
+        return "powerpoint"
+    if has_xls and not has_doc:
+        return "excel"
+    if has_doc:
+        return "word"
+    if has_xls:
+        return "excel"
+    return ""
+
+
+def execute_fast_office_task(
+    goal: str,
+    kind: Optional[str] = None,
+    open_after: bool = True,
+    allowed_dirs: Optional[Sequence[str]] = None,
+    api_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Direct Fast-Path generator for Word / Excel / Illustrated PowerPoint (zero Vision loop overhead)."""
+    import office_tools as _ot
+
+    target_kind = kind or detect_fast_office_intent(goal)
+    if target_kind == "word":
+        return _ot.create_rich_word_article(
+            topic=goal,
+            open_after=open_after,
+            allowed_dirs=allowed_dirs,
+            api_key=api_key,
+        )
+    if target_kind == "powerpoint":
+        n_slides = _ot.parse_requested_slide_count(goal, default=6)
+        return _ot.create_rich_powerpoint_with_images(
+            topic=goal,
+            num_slides=n_slides,
+            open_after=open_after,
+            allowed_dirs=allowed_dirs,
+            api_key=api_key,
+        )
+    if target_kind == "excel":
+        ok, spec, err = generate_structured_excel_json(topic=goal, api_key=api_key)
+        if not ok:
+            return {"ok": False, "filepath": "", "result": err or "មិនអាចបង្កើតទិន្នន័យ Excel បានទេ"}
+        return _ot.create_excel_workbook(
+            filename=str(spec.get("filename") or ""),
+            sheet_name=str(spec.get("sheet_name") or "ទិន្នន័យ"),
+            headers=spec.get("headers"),
+            rows=spec.get("rows"),
+            formulas=spec.get("formulas"),
+            open_after=open_after,
+            allowed_dirs=allowed_dirs,
+        )
+    return {"ok": False, "filepath": "", "result": f"Unsupported fast office kind: {target_kind}"}
 
 
 # ---------------------------------------------------------------------------

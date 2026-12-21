@@ -47,6 +47,7 @@ copy .env.example .env
 - **`/pc_stop`** ៖ Emergency Abort បញ្ឈប់ភ្នាក់ងារភ្លាមៗ
 - **`/pc_pause` / `/pc_resume`** ៖ បិទ/បើកការទទួលបញ្ជាពីចម្ងាយ
 - **`/pc_continue`** ៖ បន្តការងារពី Auto-Checkpoint ឬ Session ចុងក្រោយ (`+15 ជំហាន`)
+- **`/pc_autosend on|off`** ៖ បើក/បិទការចុច Enter ផ្ញើសារ Telegram ដោយស្វ័យប្រវត្តិ (កំណត់លំនាំដើមតាម `PC_AUTO_SEND_TELEGRAM` ក្នុង `pc_agent\.env`)
 - **Hardware Kill Switch** ៖ អូស Mouse ទៅជ្រុងកំពូលខាងឆ្វេង `(0, 0)` ដើម្បីបញ្ឈប់ `pyautogui` ភ្លាមៗ (`FAILSAFE = True`)។
 - **Mandatory Confirmation** ៖ ជំហានហានិភ័យ (`Delete`, `run_command`, `Bank/Password/Administrator`, ផ្ញើសារ/Submit) នឹងផ្អាកសុំប៊ូតុង **`✅ អនុញ្ញាតជំហាននេះ`** / **`❌ បោះបង់ការងារ`** ក្នុង Telegram (ផុតកំណត់ 60s = Deny)។
 
