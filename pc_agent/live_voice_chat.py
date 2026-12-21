@@ -244,6 +244,7 @@ def parse_live_chat_audio_turn(
         quick_params=quick_params,
         reply_speech_kh=reply_kh,
         confidence=conf,
+        direct_action_default=False,
     )
 
     return True, {
@@ -299,8 +300,8 @@ class LiveVoiceChatSession:
         self._glossary_path = glossary_path
         self._sounds_on = _parse_bool_env("PC_VOICE_SOUNDS", default=True) if sounds_enabled is None else bool(sounds_enabled)
 
-        self.live_enabled = _parse_bool_env("PC_LIVE_CHAT_MODE", default=True)
-        self.execution_mode = "human"
+        self.live_enabled = _parse_bool_env("PC_LIVE_CHAT_MODE", default=False)
+        self.execution_mode = _da.get_execution_mode() if hasattr(_da, "get_execution_mode") else "human"
         self.idle_timeout_sec = _parse_float_env("PC_LIVE_IDLE_TIMEOUT", DEFAULT_LIVE_IDLE_TIMEOUT_SEC, 3.0, 60.0)
         self.silence_timeout_sec = _parse_float_env("PC_SILENCE_TIMEOUT", DEFAULT_SILENCE_TIMEOUT_SEC, 0.7, 4.0)
         self.headphones_mode = _parse_bool_env("PC_HEADPHONES_MODE", default=False)
@@ -464,6 +465,7 @@ class LiveVoiceChatSession:
             quick_params=raw_qparams,
             reply_speech_kh=raw_reply_kh,
             confidence=str(parsed.get("confidence") or "high"),
+            direct_action_default=False,
         )
         intent = norm["intent"]
         reply_kh = norm["reply_speech_kh"]

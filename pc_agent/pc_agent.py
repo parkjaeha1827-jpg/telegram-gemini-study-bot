@@ -37,6 +37,8 @@ if AGENT_DIR not in sys.path:
 
 import app_catalog as _ac  # noqa: E402
 import desktop_agent as _da  # noqa: E402
+import human_actions as _ha  # noqa: E402
+import live_office as _lo  # noqa: E402
 import live_voice_chat as _lvc  # noqa: E402
 import tray_manager as _tm  # noqa: E402
 import voice_listener as _vl  # noqa: E402
@@ -565,6 +567,7 @@ def _run_single_task_locked(
             pass
     target_chat = int(task.get("chat_id") or owner_chat_id)
     is_local_voice = str(task.get("source") or "") == "local_voice"
+    exec_mode = _ha.get_execution_mode(explicit_mode=task.get("execution_mode"), goal_text=goal)
 
     def _emit_text(msg: str) -> None:
         if notify_text_fn is not None:
@@ -652,16 +655,57 @@ def _run_single_task_locked(
             dry_run=dry_run,
             allowed_dirs=allowed_dirs,
             apps_allowlist=apps_allow,
+            execution_mode=exec_mode,
+            abort_check_fn=_is_aborted,
         )
         _da.append_audit_log({"task_id": task_id, "step": 1, "action": quick_action, "dry_run": dry_run, "result": res.get("result")})
+        if res.get("aborted"):
+            return "aborted", str(res.get("result") or "បានបញ្ឈប់ការងារ")
         _emit_text(f"✅ {res.get('result', 'រួចរាល់')}")
         return ("done" if res.get("ok") else "failed"), str(res.get("result") or "")
 
     cont_ctx = task.get("continuation_context") if isinstance(task.get("continuation_context"), dict) else {}
 
-    # Fast-Path Direct Execution for Word / Excel / Illustrated PowerPoint (skips initial Vision loop -> 3x-5x faster)
+    # Office Execution: Live Human-Step GUI (`live_office.py` + `human_actions.py`) for Direct Voice Human Mode;
+    # Fast-Path (`office_tools.py`) when explicitly Fast Mode or remote `/pc` Telegram task.
     fast_kind = "" if (dry_run or cont_ctx) else _da.detect_fast_office_intent(goal)
     if fast_kind:
+        use_live_human_office = (is_local_voice or str(task.get("execution_mode") or "").lower() == "human") and exec_mode == "human"
+        if use_live_human_office:
+            _emit_progress(f"កំពុងបើក និងវាយ ({fast_kind.upper()}) តាមជំហានដូចមនុស្ស...")
+            live_res = _lo.execute_live_office_task(
+                goal=goal,
+                kind=fast_kind,
+                allowed_dirs=allowed_dirs,
+                abort_check_fn=_is_aborted,
+                progress_fn=_emit_progress,
+            )
+            _da.append_audit_log({
+                "task_id": task_id,
+                "step": 1,
+                "action": f"live_{fast_kind}",
+                "mode": "human",
+                "ok": bool(live_res.get("ok")),
+                "aborted": bool(live_res.get("aborted")),
+            })
+            if live_res.get("aborted"):
+                return "aborted", str(live_res.get("result") or "បានបញ្ឈប់ការងារ")
+            if live_res.get("ok"):
+                win_now = _da.get_active_window_title()
+                _da.save_session_state({
+                    "last_task_id": task_id,
+                    "last_goal": goal,
+                    "last_steps_summary": [f"Human Live Office ({fast_kind})"],
+                    "last_created_files": [],
+                    "last_active_app": win_now,
+                    "last_status": "done",
+                })
+                if not is_local_voice:
+                    final_jpeg, _, _ = _da.capture_screen_jpeg()
+                    _emit_photo(final_jpeg, f"✅ <b>រួចរាល់!</b>\n{live_res.get('result', '')}")
+                return "done", str(live_res.get("result") or "")
+            agent_log(f"[PC Agent LiveOffice Fallback] kind={fast_kind} err={live_res.get('result')}", "warning")
+
         _emit_progress(f"កំពុងបង្កើត ({fast_kind.upper()}) ដោយផ្ទាល់...")
         _emit_text(f"⚡ <b>កំពុងបង្កើត ({fast_kind.upper()}) ដោយផ្ទាល់...</b>\n• គោលដៅ៖ {goal[:220]}")
         fast_res = _da.execute_fast_office_task(
@@ -836,8 +880,12 @@ def _run_single_task_locked(
             dry_run=False,
             allowed_dirs=allowed_dirs,
             apps_allowlist=apps_allow,
+            execution_mode=exec_mode,
+            abort_check_fn=_is_aborted,
         )
         _da.append_audit_log({"task_id": task_id, "step": step_idx, "action": action, "params": params, "result": exec_res.get("result")})
+        if exec_res.get("aborted"):
+            return "aborted", str(exec_res.get("result") or "បានបញ្ឈប់ការងារ")
         history.append({"step": step_idx, "action": action, "params": params, "result": exec_res.get("result", "")})
         steps_summary.append(f"ជំហាន {step_idx}: {summary_kh}")
         if exec_res.get("filepath"):
@@ -871,7 +919,10 @@ def _run_single_task_locked(
             final_jpeg, _, _ = _da.capture_screen_jpeg()
             _emit_photo(final_jpeg, f"🆘 <b>ត្រូវការជំនួយ៖</b>\n{exec_res.get('result', '')}")
             return "need_help", str(exec_res.get("result") or "")
-        time.sleep(0.45)
+        try:
+            _ha.interruptible_sleep(_ha.get_step_delay() if exec_mode == "human" else 0.15, abort_check_fn=_is_aborted)
+        except InterruptedError:
+            return "aborted", "បានបញ្ឈប់ការងារ"
 
     # Auto-Checkpoint at MAX_STEPS (preserve session + ask owner to Continue +15 or Stop)
     final_jpeg = _da.capture_screen_jpeg()[0] if not dry_run else last_jpeg
@@ -969,8 +1020,9 @@ class LocalVoiceOrchestrator:
         self._hands_free_on = _parse_bool_env("PC_VOICE_HANDS_FREE", default=False)
         self._wake_phrases = _vl.parse_wake_phrases()
         self._sounds_on = _parse_bool_env("PC_VOICE_SOUNDS", default=True)
-        self._tts_on = _parse_bool_env("PC_VOICE_TTS", default=False)
-        self._live_chat_mode = _parse_bool_env("PC_LIVE_CHAT_MODE", default=True)
+        self._live_chat_mode = _parse_bool_env("PC_LIVE_CHAT_MODE", default=False)
+        self._execution_mode = _ha.get_execution_mode()
+        self._direct_action_default = _parse_bool_env("PC_DIRECT_ACTION_DEFAULT", default=True)
 
         self._state_lock = threading.Lock()
         self._listening = False
@@ -983,6 +1035,7 @@ class LocalVoiceOrchestrator:
         self._tray: Optional[_tm.SystemTrayController] = None
         self.recorder = recorder or _vl.LocalMicrophoneRecorder()
         self.speaker = _vs.VoiceSpeaker(on_error=self._on_tts_error)
+        self._tts_on = bool(self.speaker.enabled)
         self.widget = _vw.VoiceOverlayWidget(
             on_toggle_listen=self.toggle_listen,
             on_stop_task=self.stop_current,
@@ -994,8 +1047,8 @@ class LocalVoiceOrchestrator:
             on_toggle_mode=self.toggle_execution_mode,
             on_toggle_tts=self.toggle_tts,
             initial_live_active=False,
-            initial_exec_mode="human",
-            initial_tts_enabled=self.speaker.enabled,
+            initial_exec_mode=self._execution_mode,
+            initial_tts_enabled=self._tts_on,
         )
         self.live_chat = _lvc.LiveVoiceChatSession(
             recorder=self.recorder,
@@ -1090,17 +1143,28 @@ class LocalVoiceOrchestrator:
         if not self.live_chat.active and (self._listening or self._working):
             self.stop_current()
         res = self.live_chat.toggle()
+        self._live_chat_mode = bool(res)
+        if self._tray is not None:
+            self._tray.set_live_state(res)
         agent_log(f"[PC LiveChat] Active -> {res}")
         return res
 
     def toggle_execution_mode(self) -> str:
-        mode = self.live_chat.toggle_execution_mode()
+        mode = "fast" if self._execution_mode == "human" else "human"
+        self._execution_mode = mode
+        self.live_chat.execution_mode = mode
+        self.widget.set_execution_mode(mode)
+        lbl = "🚶 Human Live Mode" if mode == "human" else "⚡ Fast Mode"
+        self.widget.set_status("ready", lbl, auto_hide=True)
         agent_log(f"[PC Voice Mode] -> {mode}")
         return mode
 
     def toggle_tts(self) -> bool:
         on = self.speaker.toggle_enabled()
+        self._tts_on = bool(on)
         self.widget.set_tts_enabled(on)
+        if self._tray is not None:
+            self._tray.set_tts_state(on)
         self.widget.set_status("ready", "🔊 បើកសំឡេង AI" if on else "🔇 បិទសំឡេង AI", auto_hide=True)
         agent_log(f"[PC Voice TTS] -> {on}")
         return on
@@ -1148,7 +1212,7 @@ class LocalVoiceOrchestrator:
     def on_hotkey_pressed(self) -> None:
         if not self.widget.visible and self.widget.active:
             self.widget.show()
-        if self._live_chat_mode:
+        if self._live_chat_mode or self.live_chat.active:
             if not self.live_chat.active:
                 self.live_chat.start()
             else:
@@ -1293,11 +1357,13 @@ class LocalVoiceOrchestrator:
                 f"quick_action={quick_action!r} extracted_app={parsed.get('extracted_app', '')!r} "
                 f"resolved={parsed.get('resolved_app', '')!r}"
             )
+            agent_log(
+                f"[DirectVoice] transcript={heard_text!r} mode={self._execution_mode} "
+                f"action={(quick_action or intent_type)!r} resolved={parsed.get('resolved_app', '')!r}"
+            )
             if intent_type == "clarify":
-                clar_msg = f"ស្ដាប់មិនទាន់ច្បាស់ («{heard_text[:60]}») — សូមនិយាយម្ដងទៀតឱ្យច្បាស់"
-                self.widget.set_status("ready", clar_msg, auto_hide=True)
-                if self.speaker.enabled:
-                    self.speaker.speak("សំឡេងមិនទាន់ច្បាស់ សូមនិយាយម្ដងទៀត", interrupt=True, wait=False)
+                clar_msg = f"ស្ដាប់មិនទាន់ច្បាស់ («{heard_text[:60]}») — ចុច {self._hotkey_spec} និយាយម្ដងទៀត"
+                self.widget.set_chat_subtitle("ready", user_text=heard_text, ai_text=clar_msg, auto_hide=True)
                 return "clarify", clar_msg
 
             if from_hands_free:
@@ -1318,15 +1384,15 @@ class LocalVoiceOrchestrator:
             if intent_type == "stop":
                 self._task_abort_event.set()
                 _vl.play_sound_chime("stop", enabled=self._sounds_on)
-                self.widget.set_status("muted", f"🎤 {heard_text}\n⏹ បានបញ្ឈប់តាមសំឡេង", auto_hide=True)
+                self.widget.set_chat_subtitle("muted", user_text=heard_text, ai_text="⏹ បានបញ្ឈប់តាមសំឡេង", auto_hide=True)
                 return "aborted", "stopped"
 
-            agent_log(f"[PC Voice] Heard={heard_text!r} Intent={intent_type} Goal={goal!r}")
+            agent_log(f"[PC Voice] Heard={heard_text!r} Intent={intent_type} Goal={goal!r} Mode={self._execution_mode}")
             self._task_abort_event.clear()
             if EXECUTION_LOCK.locked():
-                self.widget.set_status("working", f"🎤 {heard_text}\n🟡 កំពុងរង់ចាំការងារមុនចប់...", auto_hide=False)
+                self.widget.set_chat_subtitle("working", user_text=heard_text, ai_text="កំពុងរង់ចាំការងារមុនចប់...", auto_hide=False)
             else:
-                self.widget.set_status("working", f"🎤 {heard_text}", auto_hide=False)
+                self.widget.set_chat_subtitle("working", user_text=heard_text, ai_text=f"កំពុងអនុវត្ត៖ {goal[:80]}", auto_hide=False)
 
             if self._tray is not None:
                 self._tray.set_status("working", paused=bool(self.local_state.get("paused")))
@@ -1339,6 +1405,7 @@ class LocalVoiceOrchestrator:
                 "intent_type": intent_type,
                 "quick_action": quick_action,
                 "quick_params": quick_params,
+                "execution_mode": self._execution_mode,
                 "chat_id": self.owner_chat_id,
             }
 
@@ -1351,9 +1418,9 @@ class LocalVoiceOrchestrator:
                 max_steps=self.max_steps,
                 auto_send_telegram=self.local_state.get("auto_send_telegram"),
                 confirm_fn=self._on_local_confirm,
-                notify_text_fn=lambda txt: self.widget.set_status("working", f"🎤 {heard_text}\n{txt}", auto_hide=False),
-                notify_photo_fn=lambda _jpg, cap: self.widget.set_status("working", f"🎤 {heard_text}\n{cap}", auto_hide=False),
-                progress_fn=lambda msg: self.widget.set_status("working", f"🎤 {heard_text}\n⚙️ {msg}", auto_hide=False),
+                notify_text_fn=lambda txt: self.widget.set_chat_subtitle("working", user_text=heard_text, ai_text=txt, auto_hide=False),
+                notify_photo_fn=lambda _jpg, cap: self.widget.set_chat_subtitle("working", user_text=heard_text, ai_text=cap, auto_hide=False),
+                progress_fn=lambda msg: self.widget.set_chat_subtitle("working", user_text=heard_text, ai_text=msg, auto_hide=False),
                 abort_check_fn=lambda: self._task_abort_event.is_set() or self.stop_event.is_set(),
                 acquire_exec_lock=True,
             )
@@ -1361,19 +1428,20 @@ class LocalVoiceOrchestrator:
             clean_sum = str(summary or "").replace("<b>", "").replace("</b>", "").replace("<code>", "").replace("</code>", "")
             if status == "done":
                 _vl.play_sound_chime("done", enabled=self._sounds_on)
-                self.widget.set_status("ready", f"🎤 {heard_text}\n✅ {clean_sum[:190]}", auto_hide=True)
-                _vl.speak_khmer_tts(
-                    clean_sum,
-                    enabled=self._tts_on,
-                    on_start=lambda: setattr(self, "_tts_speaking", True),
-                    on_end=lambda: (setattr(self, "_tts_speaking", False), self.hands_free.trigger_cooldown(2.0)),
-                )
+                self.widget.set_chat_subtitle("ready", user_text=heard_text, ai_text=f"✅ {clean_sum[:190] or 'រួចរាល់'}", auto_hide=True)
+                if self._tts_on:
+                    _vl.speak_khmer_tts(
+                        clean_sum,
+                        enabled=True,
+                        on_start=lambda: setattr(self, "_tts_speaking", True),
+                        on_end=lambda: (setattr(self, "_tts_speaking", False), self.hands_free.trigger_cooldown(2.0)),
+                    )
             elif status == "aborted":
                 _vl.play_sound_chime("stop", enabled=self._sounds_on)
-                self.widget.set_status("muted", f"⏹ {clean_sum[:180]}", auto_hide=True)
+                self.widget.set_chat_subtitle("ready", user_text=heard_text, ai_text=f"⏹ {clean_sum[:180]}", auto_hide=True)
             else:
                 _vl.play_sound_chime("error", enabled=self._sounds_on)
-                self.widget.set_status("muted", f"⚠️ {clean_sum[:180]}", auto_hide=True)
+                self.widget.set_chat_subtitle("ready", user_text=heard_text, ai_text=f"⚠️ {clean_sum[:180]}", auto_hide=True)
 
             return status, summary
         except Exception as exc:
@@ -1474,6 +1542,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         on_toggle_hands_free=voice_orch.toggle_hands_free,
         initial_hands_free=voice_orch._hands_free_on,
         on_rescan_apps=_on_rescan_apps,
+        on_toggle_live=voice_orch.toggle_live_chat,
+        initial_live_active=voice_orch._live_chat_mode,
+        on_toggle_tts=voice_orch.toggle_tts,
+        initial_tts_enabled=voice_orch._tts_on,
     )
     tray_started = tray.start()
     voice_orch.bind_tray(tray)

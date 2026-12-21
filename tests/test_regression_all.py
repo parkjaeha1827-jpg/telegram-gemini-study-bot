@@ -3565,6 +3565,224 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertEqual(called_exec_args[-1][0], "focus_or_launch_app")
         self.assertEqual(called_exec_args[-1][1].get("app_key"), "Microsoft PowerPoint")
 
+    def test_26_direct_push_to_talk_human_mode_defaults_and_live_office(self):
+        import threading
+        from unittest import mock
+
+        pc_dir = os.path.join(ROOT_DIR, "pc_agent")
+        if pc_dir not in sys.path:
+            sys.path.insert(0, pc_dir)
+        import app_launcher as al
+        import desktop_agent as da
+        import human_actions as ha
+        import live_office as lo
+        import live_voice_chat as lvc
+        import pc_agent as pa
+        import tray_manager as tm
+        import voice_listener as vl
+        import voice_speaker as vs
+        import voice_widget as vw
+
+        # 1) Default settings in code & .env.example MUST disable Live Chat/TTS and enable Human Direct Mode
+        clean_env = dict(os.environ)
+        for k in (
+            "PC_LIVE_CHAT_MODE",
+            "PC_TTS_ENABLED",
+            "PC_VOICE_TTS",
+            "PC_VOICE_HANDS_FREE",
+            "PC_EXECUTION_MODE",
+            "PC_DIRECT_ACTION_DEFAULT",
+        ):
+            clean_env.pop(k, None)
+
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            self.assertFalse(vs.VoiceSpeaker().enabled)
+            self.assertEqual(ha.get_execution_mode(), "human")
+            self.assertTrue(da.is_direct_action_default())
+            orch = pa.LocalVoiceOrchestrator(
+                base_url="https://example.invalid",
+                bot_token="",
+                owner_chat_id=777888999,
+                stop_event=threading.Event(),
+                local_state={"paused": False, "auto_send_telegram": None},
+                enable_widget=False,
+                enable_hotkey=False,
+            )
+            self.assertFalse(orch._live_chat_mode)
+            self.assertFalse(orch._tts_on)
+            self.assertFalse(orch.speaker.enabled)
+            self.assertFalse(orch._hands_free_on)
+            self.assertEqual(orch._execution_mode, "human")
+            self.assertTrue(orch._direct_action_default)
+            self.assertFalse(orch.live_chat.live_enabled)
+
+        with open(os.path.join(pc_dir, ".env.example"), "r", encoding="utf-8") as ef:
+            env_ex = ef.read()
+        for expected_line in (
+            "PC_LIVE_CHAT_MODE=false",
+            "PC_TTS_ENABLED=false",
+            "PC_VOICE_HANDS_FREE=false",
+            "PC_EXECUTION_MODE=human",
+            "PC_DIRECT_ACTION_DEFAULT=true",
+        ):
+            self.assertIn(expected_line, env_ex)
+
+        # 2) Push-to-Talk (`on_hotkey_pressed`) runs `toggle_listen` directly (NEVER starts LiveChat loop)
+        with mock.patch.object(orch.live_chat, "start", side_effect=AssertionError("Must not start Live Chat by default!")):
+            with mock.patch.object(orch, "toggle_listen") as mock_listen:
+                orch.on_hotkey_pressed()
+                mock_listen.assert_called_once()
+
+        # Process WAV command does NOT invoke TTS and executes direct action even if Gemini said `chat`
+        class _FakeChatResp:
+            status_code = 200
+            text = ""
+            def json(self):
+                return {
+                    "candidates": [{
+                        "content": {
+                            "parts": [{
+                                "text": '{"raw_transcript": "សូមស្វែងរកមេរៀន AI លើ Chrome", "heard_text": "សូមស្វែងរកមេរៀន AI លើ Chrome", "confidence": "high", "intent_type": "chat", "goal": "ស្វែងរកមេរៀន AI លើ Chrome"}'
+                            }]
+                        }
+                    }]
+                }
+
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaFakeDirectKey123456", "PC_DIRECT_ACTION_DEFAULT": "true"}, clear=False):
+            with mock.patch("requests.post", return_value=_FakeChatResp()):
+                ok_g, res_g, err_g = da.parse_audio_command_to_goal(b"RIFFdummywav")
+        self.assertTrue(ok_g, err_g)
+        self.assertEqual(res_g["intent_type"], "desktop_task", "Clear direct command must NOT become chat!")
+
+        with mock.patch.object(da, "parse_audio_command_to_goal", return_value=(True, res_g, "")):
+            with mock.patch.object(pa, "run_single_task", return_value=("done", "បានស្វែងរករួចរាល់")) as mock_run_task:
+                with mock.patch.object(vl, "speak_khmer_tts", side_effect=AssertionError("TTS must stay disabled by default!")):
+                    with mock.patch.object(orch.speaker, "speak", side_effect=AssertionError("VoiceSpeaker must stay muted!")):
+                        st_dir, _ = orch.process_wav_command(b"RIFFdummywav", from_hands_free=False)
+        self.assertEqual(st_dir, "done")
+        self.assertEqual(mock_run_task.call_args.kwargs["task"]["execution_mode"], "human")
+
+        # Window quick-action safety & routing
+        self.assertEqual(da.evaluate_action_safety("close_tab", {})[0], "allow")
+        self.assertEqual(da.evaluate_action_safety("minimize_app", {"app_name": "Chrome"})[0], "allow")
+        self.assertEqual(da.evaluate_action_safety("maximize_app", {"app_name": "Word"})[0], "allow")
+        self.assertEqual(da.evaluate_action_safety("close_active_window", {})[0], "confirm")
+
+        # 3) Human Live Mode dispatches local_voice Word/Excel/PPT to live_office + human_actions,
+        # while explicit 'ធ្វើឱ្យលឿន' dispatches to fast office_tools
+        with mock.patch.object(lo, "execute_live_office_task", return_value={"ok": True, "result": "typed word live"}) as mock_live_off:
+            with mock.patch.object(da, "save_session_state"):
+                st_h, msg_h = pa.run_single_task(
+                    task={"task_id": "v_h_word", "source": "local_voice", "goal": "សរសេរអត្ថបទក្នុង Word អំពី AI", "execution_mode": "human"},
+                    base_url="https://example.invalid",
+                    bot_token="",
+                    owner_chat_id=777888999,
+                    notify_text_fn=lambda _m: None,
+                    abort_check_fn=lambda: False,
+                )
+        self.assertEqual(st_h, "done")
+        self.assertEqual(mock_live_off.call_count, 1)
+        self.assertEqual(mock_live_off.call_args.kwargs["kind"], "word")
+
+        with mock.patch.object(lo, "execute_live_office_task", side_effect=AssertionError("Explicit fast phrase must skip live_office!")):
+            with mock.patch.object(da, "execute_fast_office_task", return_value={"ok": True, "filepath": "", "result": "fast word ok"}) as mock_fast_off:
+                with mock.patch.object(da, "capture_screen_jpeg", return_value=(b"jpg", 1280, 720)):
+                    with mock.patch.object(da, "save_session_state"):
+                        st_f, _ = pa.run_single_task(
+                            task={"task_id": "v_f_word", "source": "local_voice", "goal": "សរសេរអត្ថបទក្នុង Word ធ្វើឱ្យលឿន", "execution_mode": "human"},
+                            base_url="https://example.invalid",
+                            bot_token="",
+                            owner_chat_id=777888999,
+                            notify_text_fn=lambda _m: None,
+                            abort_check_fn=lambda: False,
+                        )
+        self.assertEqual(st_f, "done")
+        self.assertEqual(mock_fast_off.call_count, 1)
+
+        # human_actions move_and_click_human & type_human_unicode (including instant stop_event abort + clipboard restore)
+        gui_calls = []
+
+        class _FakeGUI:
+            @staticmethod
+            def position():
+                return (100, 100)
+            @staticmethod
+            def moveTo(x, y, **_kw):
+                gui_calls.append(("move", x, y))
+            @staticmethod
+            def click(x, y, **_kw):
+                gui_calls.append(("click", x, y))
+            @staticmethod
+            def hotkey(*keys):
+                gui_calls.append(("hotkey", keys))
+            @staticmethod
+            def press(key):
+                gui_calls.append(("press", key))
+
+        class _FakeClip:
+            val = "PRIOR_CLIPBOARD"
+            @classmethod
+            def paste(cls):
+                return cls.val
+            @classmethod
+            def copy(cls, v):
+                cls.val = v
+
+        self.assertTrue(ha.move_and_click_human(300, 260, pyautogui_mod=_FakeGUI, sleep_fn=lambda _s: None))
+        self.assertGreaterEqual(sum(1 for c in gui_calls if c[0] == "move"), 3)
+        self.assertEqual(gui_calls[-1], ("click", 300, 260))
+
+        self.assertTrue(ha.type_human_unicode("សួស្ដី កម្ពុជា ស្រស់ស្អាត ថ្ងៃនេះ\nជួរទី២", press_enter=True, pyperclip_mod=_FakeClip, pyautogui_mod=_FakeGUI, sleep_fn=lambda _s: None))
+        self.assertEqual(_FakeClip.val, "PRIOR_CLIPBOARD")
+        self.assertIn(("press", "enter"), gui_calls)
+
+        abort_ev = threading.Event()
+        abort_ev.set()
+        with self.assertRaises(InterruptedError):
+            ha.move_and_click_human(400, 400, stop_event=abort_ev, pyautogui_mod=_FakeGUI, sleep_fn=lambda _s: None)
+        with self.assertRaises(InterruptedError):
+            ha.type_human_unicode("សាកល្បង បញ្ឈប់", stop_event=abort_ev, pyperclip_mod=_FakeClip, pyautogui_mod=_FakeGUI, sleep_fn=lambda _s: None)
+
+        # live_office PowerPoint slide-by-slide & Excel cell-by-cell execution (mocked)
+        gui_calls.clear()
+        with mock.patch.object(al, "focus_or_launch_app", return_value={"ok": True, "result": "ok"}):
+            with mock.patch.object(da, "generate_structured_excel_json", return_value=(True, {"headers": ["A", "B"], "rows": [["១", "២"]]}, "")):
+                res_lx = lo.execute_live_office_task("តារាង Excel", kind="excel", pyautogui_mod=_FakeGUI, pyperclip_mod=_FakeClip, sleep_fn=lambda _s: None)
+            self.assertTrue(res_lx["ok"])
+            self.assertIn(("press", "tab"), gui_calls)
+
+            gui_calls.clear()
+            with mock.patch.object(da, "generate_structured_slides_json", return_value=(True, {"deck_title": "AI", "slides": [{"title": "S1", "bullets": ["B1"]}, {"title": "S2", "bullets": ["B2"]}]}, "")):
+                res_lp = lo.execute_live_office_task("ស្លាយ PowerPoint 2 ទំព័រ", kind="powerpoint", pyautogui_mod=_FakeGUI, pyperclip_mod=_FakeClip, sleep_fn=lambda _s: None)
+            self.assertTrue(res_lp["ok"])
+            self.assertIn(("hotkey", ("ctrl", "m")), gui_calls)
+
+        # 4) Simplified Widget front bar keeps Live/TTS off front bar; Tray holds optional toggles
+        with open(os.path.join(pc_dir, "voice_widget.py"), "r", encoding="utf-8") as wf:
+            w_src = wf.read()
+        self.assertIn("🎙️ និយាយ", w_src)
+        self.assertIn("🚶 Human", w_src)
+        self.assertIn("🟢 រួចរាល់", w_src)
+        tray = tm.SystemTrayController(
+            log_path="NUL",
+            on_toggle_pause=lambda: False,
+            on_exit=lambda: None,
+            enabled=False,
+            on_toggle_live=lambda: True,
+            initial_live_active=False,
+            on_toggle_tts=lambda: True,
+            initial_tts_enabled=False,
+        )
+        self.assertFalse(tray._live_active)
+        self.assertFalse(tray._tts_enabled)
+        self.assertEqual(vw.SUBTITLE_AUTO_HIDE_MS, 5000)
+
+        # 5) Root Vercel requirements.txt MUST stay free of desktop/audio/GUI packages
+        with open(os.path.join(ROOT_DIR, "requirements.txt"), "r", encoding="utf-8") as rf:
+            v_reqs = rf.read().lower()
+        for pkg in ("sounddevice", "numpy", "pynput", "rapidfuzz", "pyaudio", "pystray", "pygetwindow", "pyautogui", "mss", "pyperclip", "pycaw", "pywin32", "psutil"):
+            self.assertNotIn(pkg, v_reqs)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

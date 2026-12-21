@@ -647,10 +647,10 @@ class LocalMicrophoneRecorder:
         on_level: Optional[Callable[[float, bool], None]] = None,
         max_duration_override: Optional[float] = None,
         silence_sec_override: Optional[float] = None,
-        ambient_calibration_ms: int = 0,
+        ambient_calibration_ms: int = 350,
         idle_no_speech_timeout_sec: Optional[float] = None,
         suppress_while_fn: Optional[Callable[[], bool]] = None,
-        pre_roll_frames: int = 3,
+        pre_roll_frames: int = 4,
     ) -> Tuple[bool, bytes, str, str]:
         """
         Records audio until silence (`1.2s-1.5s`), `max_duration_sec` (`25s`), idle no-speech

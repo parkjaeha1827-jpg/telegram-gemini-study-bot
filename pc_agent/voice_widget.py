@@ -24,16 +24,16 @@ from typing import Any, Callable, Dict, Optional, Tuple
 
 
 DEFAULT_WIDGET_POS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "widget_pos.json")
-SUBTITLE_AUTO_HIDE_MS = 6000
+SUBTITLE_AUTO_HIDE_MS = 5000
 CONFIRM_TIMEOUT_DEFAULT_SEC = 60.0
 
 STATUS_META: Dict[str, Tuple[str, str]] = {
-    "ready": ("🟢 Standby", "#22C55E"),
+    "ready": ("🟢 រួចរាល់", "#22C55E"),
     "listening": ("🔴 កំពុងស្ដាប់...", "#EF4444"),
-    "thinking": ("🔵 កំពុងគិត...", "#3B82F6"),
+    "thinking": ("🔵 កំពុងវិភាគ...", "#3B82F6"),
     "speaking": ("🟣 កំពុងនិយាយ...", "#A855F7"),
     "working": ("🟡 កំពុងធ្វើតាមជំហាន...", "#F59E0B"),
-    "muted": ("⚪ បានបិទសំឡេង / កំហុស", "#94A3B8"),
+    "muted": ("⚪ បានបញ្ឈប់ / កំហុស", "#94A3B8"),
 }
 
 
@@ -102,7 +102,7 @@ class VoiceOverlayWidget:
         on_toggle_tts: Optional[Callable[[], bool]] = None,
         initial_live_active: bool = False,
         initial_exec_mode: str = "human",
-        initial_tts_enabled: bool = True,
+        initial_tts_enabled: bool = False,
     ) -> None:
         self._on_toggle_listen = on_toggle_listen
         self._on_stop_task = on_stop_task
@@ -338,31 +338,45 @@ class VoiceOverlayWidget:
                 drag_w.bind("<B1-Motion>", self._on_drag)
                 drag_w.bind("<ButtonRelease-1>", self._end_drag)
 
-            live_btn = tk.Button(
+            status_lbl = tk.Label(
                 outer,
-                text="💬 Live",
-                command=self._handle_live_click,
-                bg="#7C3AED" if self._live_active else "#2563EB",
-                fg="#FFFFFF",
-                activebackground="#6D28D9",
+                text="🟢 រួចរាល់",
+                fg="#86EFAC",
+                bg="#0F172A",
+                font=("Khmer OS Battambang", 8, "bold"),
+                padx=3,
+            )
+            status_lbl.pack(side="left", pady=4)
+            self._status_pill_lbl = status_lbl
+            status_lbl.bind("<ButtonPress-1>", self._start_drag)
+            status_lbl.bind("<B1-Motion>", self._on_drag)
+            status_lbl.bind("<ButtonRelease-1>", self._end_drag)
+
+            listen_btn = tk.Button(
+                outer,
+                text=f"🎙️ និយាយ ({self._hotkey_label})",
+                command=self._handle_listen_click,
+                bg="#1D4ED8",
+                fg="#F8FAFC",
+                activebackground="#2563EB",
                 activeforeground="#FFFFFF",
                 relief="flat",
                 bd=0,
                 padx=8,
                 pady=4,
-                font=("Segoe UI", 9, "bold"),
+                font=("Khmer OS Battambang", 8, "bold"),
                 cursor="hand2",
             )
-            live_btn.pack(side="left", padx=(4, 2), pady=5)
-            self._live_btn = live_btn
+            listen_btn.pack(side="left", padx=2, pady=5)
+            self._listen_btn = listen_btn
 
-            listen_btn = tk.Button(
+            mode_btn = tk.Button(
                 outer,
-                text=f"🎙️ ({self._hotkey_label})",
-                command=self._handle_listen_click,
-                bg="#1D4ED8",
-                fg="#F8FAFC",
-                activebackground="#2563EB",
+                text="⚡ Fast" if self._exec_mode == "fast" else "🚶 Human",
+                command=self._handle_mode_click,
+                bg="#1E293B",
+                fg="#FACC15" if self._exec_mode == "fast" else "#38BDF8",
+                activebackground="#334155",
                 activeforeground="#FFFFFF",
                 relief="flat",
                 bd=0,
@@ -371,44 +385,8 @@ class VoiceOverlayWidget:
                 font=("Segoe UI", 8, "bold"),
                 cursor="hand2",
             )
-            listen_btn.pack(side="left", padx=2, pady=5)
-            self._listen_btn = listen_btn
-
-            mode_btn = tk.Button(
-                outer,
-                text="⚡" if self._exec_mode == "fast" else "🚶",
-                command=self._handle_mode_click,
-                bg="#1E293B",
-                fg="#FACC15" if self._exec_mode == "fast" else "#38BDF8",
-                activebackground="#334155",
-                activeforeground="#FFFFFF",
-                relief="flat",
-                bd=0,
-                padx=6,
-                pady=4,
-                font=("Segoe UI", 9, "bold"),
-                cursor="hand2",
-            )
-            mode_btn.pack(side="left", padx=1, pady=5)
+            mode_btn.pack(side="left", padx=2, pady=5)
             self._mode_btn = mode_btn
-
-            tts_btn = tk.Button(
-                outer,
-                text="🔊" if self._tts_enabled else "🔇",
-                command=self._handle_tts_click,
-                bg="#1E293B",
-                fg="#A78BFA" if self._tts_enabled else "#64748B",
-                activebackground="#334155",
-                activeforeground="#FFFFFF",
-                relief="flat",
-                bd=0,
-                padx=6,
-                pady=4,
-                font=("Segoe UI", 9),
-                cursor="hand2",
-            )
-            tts_btn.pack(side="left", padx=1, pady=5)
-            self._tts_btn = tts_btn
 
             stop_btn = tk.Button(
                 outer,
@@ -427,24 +405,6 @@ class VoiceOverlayWidget:
             )
             stop_btn.pack(side="left", padx=2, pady=5)
             self._stop_btn = stop_btn
-
-            auto_btn = tk.Button(
-                outer,
-                text="🔁",
-                command=self._handle_auto_click,
-                bg="#059669" if self._hands_free else "#1E293B",
-                fg="#FFFFFF" if self._hands_free else "#94A3B8",
-                activebackground="#10B981",
-                activeforeground="#FFFFFF",
-                relief="flat",
-                bd=0,
-                padx=6,
-                pady=4,
-                font=("Segoe UI", 9),
-                cursor="hand2",
-            )
-            auto_btn.pack(side="left", padx=1, pady=5)
-            self._auto_btn = auto_btn
 
             hide_btn = tk.Button(
                 outer,
@@ -638,16 +598,27 @@ class VoiceOverlayWidget:
         lbl_txt, color = STATUS_META.get(status, STATUS_META["ready"])
         try:
             self._dot_label.configure(fg=color)
+            if getattr(self, "_status_pill_lbl", None) is not None:
+                pill_map = {
+                    "ready": ("🟢 រួចរាល់", "#86EFAC"),
+                    "listening": ("🔴 ស្ដាប់...", "#FCA5A5"),
+                    "thinking": ("🔵 វិភាគ...", "#93C5FD"),
+                    "speaking": ("🟣 និយាយ...", "#D8B4FE"),
+                    "working": ("🟡 ធ្វើការ...", "#FCD34D"),
+                    "muted": ("⚪ បញ្ឈប់", "#CBD5E1"),
+                }
+                ptxt, pcol = pill_map.get(status, ("🟢 រួចរាល់", "#86EFAC"))
+                self._status_pill_lbl.configure(text=ptxt, fg=pcol)
             if status == "listening":
-                self._listen_btn.configure(text="🔴 ...", bg="#DC2626")
+                self._listen_btn.configure(text="🔴 បញ្ជូន (F9)", bg="#DC2626")
             elif status == "thinking":
-                self._listen_btn.configure(text="🔵 ...", bg="#2563EB")
+                self._listen_btn.configure(text="🔵 វិភាគ...", bg="#2563EB")
             elif status == "speaking":
-                self._listen_btn.configure(text="🟣 ...", bg="#7C3AED")
+                self._listen_btn.configure(text="🟣 និយាយ...", bg="#7C3AED")
             elif status == "working":
-                self._listen_btn.configure(text="⏳ ...", bg="#B45309")
+                self._listen_btn.configure(text="⏳ កំពុងធ្វើ...", bg="#B45309")
             else:
-                self._listen_btn.configure(text=f"🎙️ ({self._hotkey_label})", bg="#1D4ED8")
+                self._listen_btn.configure(text=f"🎙️ និយាយ ({self._hotkey_label})", bg="#1D4ED8")
 
             self._cancel_auto_hide()
             has_user = bool(user_text and str(user_text).strip())
@@ -660,8 +631,8 @@ class VoiceOverlayWidget:
                 else:
                     self._sub_user_lbl.pack_forget()
                 if has_ai:
-                    prefix = "AI៖ " if has_user else ""
-                    self._sub_body_lbl.configure(text=f"{prefix}{str(subtitle).strip()[:260]}")
+                    prefix = "ធ្វើ៖ " if has_user else ""
+                    self._sub_body_lbl.configure(text=f"{prefix}{str(subtitle).strip()[:240]}")
                     self._sub_body_lbl.pack(fill="x", pady=(2, 0))
                 else:
                     self._sub_body_lbl.pack_forget()
@@ -823,7 +794,7 @@ class VoiceOverlayWidget:
                     self._exec_mode = md
                     if self._mode_btn is not None:
                         self._mode_btn.configure(
-                            text="⚡" if md == "fast" else "🚶",
+                            text="⚡ Fast" if md == "fast" else "🚶 Human",
                             fg="#FACC15" if md == "fast" else "#38BDF8",
                         )
                 elif kind == "tts_enabled":

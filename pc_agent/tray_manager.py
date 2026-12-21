@@ -77,6 +77,10 @@ class SystemTrayController:
         on_toggle_hands_free: Optional[Callable[[], bool]] = None,
         initial_hands_free: bool = False,
         on_rescan_apps: Optional[Callable[[], None]] = None,
+        on_toggle_live: Optional[Callable[[], bool]] = None,
+        initial_live_active: bool = False,
+        on_toggle_tts: Optional[Callable[[], bool]] = None,
+        initial_tts_enabled: bool = False,
     ) -> None:
         self.log_path = log_path
         self._on_toggle_pause = on_toggle_pause
@@ -84,7 +88,11 @@ class SystemTrayController:
         self._on_toggle_widget = on_toggle_widget
         self._on_toggle_hands_free = on_toggle_hands_free
         self._on_rescan_apps = on_rescan_apps
+        self._on_toggle_live = on_toggle_live
+        self._on_toggle_tts = on_toggle_tts
         self._hands_free = bool(initial_hands_free)
+        self._live_active = bool(initial_live_active)
+        self._tts_enabled = bool(initial_tts_enabled)
         self._paused = bool(initial_paused)
         self._status = "paused" if self._paused else "online"
         self._enabled = bool(enabled)
@@ -105,12 +113,38 @@ class SystemTrayController:
     def _hands_free_menu_label(self, _item: Any = None) -> str:
         return f"Hands-Free Voice: {'ON' if self._hands_free else 'OFF'}"
 
+    def _live_menu_label(self, _item: Any = None) -> str:
+        return f"Two-Way Live Chat (Opt-in): {'ON' if self._live_active else 'OFF'}"
+
+    def _tts_menu_label(self, _item: Any = None) -> str:
+        return f"AI Voice TTS: {'ON' if self._tts_enabled else 'OFF'}"
+
     def _status_menu_label(self, _item: Any = None) -> str:
         return self.get_status_label()
 
     def set_hands_free_state(self, enabled: bool) -> None:
         with self._lock:
             self._hands_free = bool(enabled)
+            icon = self._icon
+        if icon is not None:
+            try:
+                icon.update_menu()
+            except Exception:
+                pass
+
+    def set_live_state(self, active: bool) -> None:
+        with self._lock:
+            self._live_active = bool(active)
+            icon = self._icon
+        if icon is not None:
+            try:
+                icon.update_menu()
+            except Exception:
+                pass
+
+    def set_tts_state(self, enabled: bool) -> None:
+        with self._lock:
+            self._tts_enabled = bool(enabled)
             icon = self._icon
         if icon is not None:
             try:
@@ -136,6 +170,10 @@ class SystemTrayController:
                 items.append(pystray.MenuItem("Show/Hide Voice Bar", self._handle_toggle_widget))
             if self._on_toggle_hands_free is not None:
                 items.append(pystray.MenuItem(self._hands_free_menu_label, self._handle_toggle_hands_free))
+            if self._on_toggle_live is not None:
+                items.append(pystray.MenuItem(self._live_menu_label, self._handle_toggle_live))
+            if self._on_toggle_tts is not None:
+                items.append(pystray.MenuItem(self._tts_menu_label, self._handle_toggle_tts))
             if self._on_rescan_apps is not None:
                 items.append(pystray.MenuItem("Rescan Installed Apps", self._handle_rescan_apps))
             if self._on_toggle_widget is not None or self._on_toggle_hands_free is not None or self._on_rescan_apps is not None:
@@ -206,6 +244,22 @@ class SystemTrayController:
     def _handle_rescan_apps(self, _icon: Any = None, _item: Any = None) -> None:
         if self._on_rescan_apps is not None:
             threading.Thread(target=self._on_rescan_apps, name="dara_tray_rescan", daemon=True).start()
+
+    def _handle_toggle_live(self, _icon: Any = None, _item: Any = None) -> None:
+        if self._on_toggle_live is not None:
+            try:
+                new_lv = bool(self._on_toggle_live())
+                self.set_live_state(new_lv)
+            except Exception:
+                pass
+
+    def _handle_toggle_tts(self, _icon: Any = None, _item: Any = None) -> None:
+        if self._on_toggle_tts is not None:
+            try:
+                new_tts = bool(self._on_toggle_tts())
+                self.set_tts_state(new_tts)
+            except Exception:
+                pass
 
     def _handle_toggle_pause(self, _icon: Any = None, _item: Any = None) -> None:
         try:

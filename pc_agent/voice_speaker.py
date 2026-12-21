@@ -94,9 +94,9 @@ class VoiceSpeaker:
     ) -> None:
         if enabled is None:
             if os.environ.get("PC_TTS_ENABLED") is not None:
-                self._enabled = _parse_bool_env("PC_TTS_ENABLED", default=True)
+                self._enabled = _parse_bool_env("PC_TTS_ENABLED", default=False)
             else:
-                self._enabled = _parse_bool_env("PC_VOICE_TTS", default=True)
+                self._enabled = _parse_bool_env("PC_VOICE_TTS", default=False)
         else:
             self._enabled = bool(enabled)
 

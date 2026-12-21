@@ -466,3 +466,89 @@ def close_app_window(
     if closed_titles:
         return {"ok": True, "closed": closed_titles, "result": f"បានបិទផ្ទាំង៖ {', '.join(closed_titles[:3])}"}
     return {"ok": False, "result": f"មិនឃើញបង្អួចកម្មវិធី «{raw_req}» កំពុងបើកលើអេក្រង់ទេ"}
+
+
+def _window_op(
+    op_name: str,
+    app_name_or_key: str = "",
+    pygetwindow_mod: Any = None,
+    allowlist: Optional[Dict[str, Any]] = None,
+    catalog: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Shared safe window helper for `minimize_app`, `maximize_app`, and `close_active_window`."""
+    gw = pygetwindow_mod
+    if gw is None:
+        try:
+            import pygetwindow as gw  # type: ignore
+        except Exception:
+            return {"ok": False, "result": "មិនអាចផ្ទុក pygetwindow ដើម្បីគ្រប់គ្រងបង្អួចបានទេ"}
+
+    raw_req = str(app_name_or_key or "").strip()
+    targets = []
+    try:
+        if raw_req:
+            canon = resolve_app_key(raw_req)
+            if op_name == "close" and _ac is not None and _ac.is_protected_system_process(canon):
+                return {"ok": False, "result": f"⛔ មិនអនុញ្ញាតឱ្យបិទដំណើរការប្រព័ន្ធ ({raw_req}) ឡើយ!"}
+            allow = allowlist if allowlist is not None else load_apps_allowlist()
+            entry = allow.get(canon) if isinstance(allow, dict) else None
+            kws: List[str] = []
+            if isinstance(entry, dict) and entry.get("window_keywords"):
+                kws.extend(str(k) for k in entry["window_keywords"] if k)
+            kws.extend(_DEFAULT_WINDOW_KEYWORDS.get(canon, []))
+            kws.extend([canon, raw_req])
+            clean_kws = list(dict.fromkeys(k.strip().lower() for k in kws if k and k.strip()))
+            for win in gw.getAllWindows():
+                title = str(getattr(win, "title", "") or "").strip()
+                if title and any(kw in title.lower() for kw in clean_kws):
+                    targets.append(win)
+        else:
+            aw = gw.getActiveWindow() if hasattr(gw, "getActiveWindow") else None
+            if aw is not None:
+                targets.append(aw)
+    except Exception as exc:
+        return {"ok": False, "result": f"បរាជ័យក្នុងការស្វែងរកបង្អួច៖ {type(exc).__name__}"}
+
+    if not targets:
+        return {"ok": False, "result": f"មិនឃើញបង្អួច{' «' + raw_req + '»' if raw_req else ''} កំពុងសកម្មទេ"}
+
+    done_titles: List[str] = []
+    for win in targets[:3]:
+        title = str(getattr(win, "title", "") or "").strip()
+        try:
+            if op_name == "minimize" and hasattr(win, "minimize"):
+                win.minimize()
+            elif op_name == "maximize" and hasattr(win, "maximize"):
+                win.maximize()
+            elif op_name == "close" and hasattr(win, "close"):
+                if _ac is not None and _ac.is_protected_system_process(title):
+                    continue
+                win.close()
+            done_titles.append(title[:50] or (raw_req or "Window"))
+        except Exception:
+            continue
+
+    if not done_titles:
+        return {"ok": False, "result": f"មិនអាច{op_name}បង្អួចបានទេ"}
+    verb_kh = {"minimize": "បង្រួម", "maximize": "ពង្រីក", "close": "បិទ"}.get(op_name, op_name)
+    return {"ok": True, "result": f"បាន{verb_kh}បង្អួច៖ {', '.join(done_titles)}"}
+
+
+def minimize_app_window(app_name_or_key: str = "", **kw: Any) -> Dict[str, Any]:
+    return _window_op("minimize", app_name_or_key, **kw)
+
+
+def maximize_app_window(app_name_or_key: str = "", **kw: Any) -> Dict[str, Any]:
+    return _window_op("maximize", app_name_or_key, **kw)
+
+
+def close_active_window(**kw: Any) -> Dict[str, Any]:
+    return _window_op("close", "", **kw)
+
+
+def close_tab_shortcut(pyautogui_mod: Any = None) -> Dict[str, Any]:
+    gui = pyautogui_mod
+    if gui is None:
+        import pyautogui as gui  # type: ignore
+    gui.hotkey("ctrl", "w")
+    return {"ok": True, "result": "បានបិទ Tab បច្ចុប្បន្ន (Ctrl+W)"}

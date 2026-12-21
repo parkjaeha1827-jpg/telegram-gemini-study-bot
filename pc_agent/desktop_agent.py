@@ -411,6 +411,23 @@ def is_telegram_auto_send_enabled(cloud_override: Optional[bool] = None) -> bool
     return raw in ("1", "true", "yes", "on")
 
 
+def is_direct_action_default() -> bool:
+    """Returns `PC_DIRECT_ACTION_DEFAULT` (default True: direct commands execute immediately, not as chat)."""
+    raw = os.environ.get("PC_DIRECT_ACTION_DEFAULT")
+    if raw is None or not str(raw).strip():
+        return True
+    return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+
+def get_execution_mode(explicit_mode: Optional[str] = None, goal_text: str = "") -> str:
+    try:
+        import human_actions as _ha
+        return _ha.get_execution_mode(explicit_mode=explicit_mode, goal_text=goal_text)
+    except Exception:
+        cand = str(explicit_mode or os.environ.get("PC_EXECUTION_MODE") or "human").strip().lower()
+        return "fast" if cand == "fast" else "human"
+
+
 def evaluate_action_safety(
     action: str,
     params: Optional[Dict[str, Any]] = None,
@@ -484,6 +501,12 @@ def evaluate_action_safety(
         rec = str(prms.get("recipient") or "អ្នកទទួល").strip()
         preview = str(prms.get("message_preview") or prms.get("text") or "").strip()
         return "confirm", f"បញ្ជាក់ការផ្ញើសារ Telegram ទៅ {rec}៖ «{preview[:120]}»"
+
+    if act in ("close_tab", "minimize_app", "maximize_app"):
+        return "allow", ""
+
+    if act == "close_active_window":
+        return "confirm", f"សកម្មភាពហានិភ័យ៖ {act} ({active_window_title[:60]})"
 
     if act in _RISKY_ACTIONS or act in ("shutdown_pc", "poweroff", "power_off", "restart_pc", "reboot_pc") or (act.startswith("close_") and act != "close_tab"):
         return "confirm", f"សកម្មភាពហានិភ័យ៖ {act}"
@@ -852,14 +875,17 @@ def normalize_voice_app_intent(
     reply_speech_kh: str = "",
     confidence: str = "high",
     catalog: Optional[Sequence[Dict[str, Any]]] = None,
+    direct_action_default: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
     Deterministic rescue & normalization for voice/text open/close app commands:
-      1) Normalizes `open_app`, `launch_app`, `open_<app>`, `close_<app>`, `shutdown_pc`
+      1) Normalizes `open_app`, `launch_app`, `minimize_app`, `maximize_app`, `close_tab`,
+         `close_active_window`, `open_<app>`, `close_<app>`, `shutdown_pc`
       2) Unifies parameter keys (`app_key`, `app_name`, `app`, `name`, `target`, `program`)
       3) Rescues empty `quick_params` OR misclassified `clarify`/`chat` when `transcript`
          explicitly names a command like `'សូមបើក PowerPoint'`
-      4) Resolves via `app_catalog.resolve_installed_app` (allowing clear unindexed names to
+      4) When `PC_DIRECT_ACTION_DEFAULT=true`, never drops clear spoken goals into `chat`
+      5) Resolves via `app_catalog.resolve_installed_app` (allowing clear unindexed names to
          continue cleanly to `open_via_windows_search` fallback)
     """
     import app_catalog as _ac
@@ -872,6 +898,7 @@ def normalize_voice_app_intent(
     cur_intent = str(intent or "").strip().lower()
     reply_kh = str(reply_speech_kh or "").strip()
     conf = str(confidence or "high").strip().lower()
+    direct_mode = is_direct_action_default() if direct_action_default is None else bool(direct_action_default)
 
     # 1) Normalize safety & dynamic quick_action names (`open_excel`, `open_app`, `launch_app`, `shutdown_pc`)
     if qlow in ("shutdown_pc", "poweroff", "power_off"):
@@ -880,6 +907,8 @@ def normalize_voice_app_intent(
     elif qlow in ("restart_pc", "reboot_pc"):
         qact = "restart"
         qlow = "restart"
+    elif qlow in ("close_tab", "minimize_app", "maximize_app", "close_active_window"):
+        qact = qlow
     elif qlow in ("open_app", "launch_app", "start_app", "open", "launch", "focus_app"):
         qact = "focus_or_launch_app"
         qlow = "focus_or_launch_app"
@@ -902,7 +931,7 @@ def normalize_voice_app_intent(
     extracted_app = ""
 
     # 2) Fill missing app name deterministically when action is open/close app
-    if qlow in ("focus_or_launch_app", "close_app") and not app_req:
+    if qlow in ("focus_or_launch_app", "close_app", "minimize_app", "maximize_app") and not app_req:
         _v, det_app = _ac.extract_app_from_command(tr or gl, allow_multistep=True)
         if not det_app and gl and gl != tr:
             _v2, det_app = _ac.extract_app_from_command(gl, allow_multistep=True)
@@ -914,6 +943,8 @@ def normalize_voice_app_intent(
     if cur_intent in ("clarify", "chat", ""):
         if qlow in ("focus_or_launch_app", "close_app") and app_req:
             cur_intent = "action"
+        elif qlow in ("close_tab", "close_active_window", "minimize_app", "maximize_app", "screenshot", "volume_up", "volume_down", "volume_mute", "volume_set", "media_play_pause", "media_next", "system_info", "open_url"):
+            cur_intent = "action"
         else:
             det_verb, det_app = _ac.extract_app_from_command(tr or gl, allow_multistep=False)
             if not det_app and gl and gl != tr:
@@ -924,6 +955,8 @@ def normalize_voice_app_intent(
                 qlow = qact
                 app_req = det_app
                 extracted_app = det_app
+            elif direct_mode and cur_intent == "chat" and (tr or gl):
+                cur_intent = "action"
 
     resolved_name = ""
     if qlow in ("focus_or_launch_app", "close_app") and app_req:
@@ -978,25 +1011,27 @@ def parse_audio_command_to_goal(
     session_ctx = format_session_context_for_prompt(session_state)
     grounding_ctx = _build_stt_grounding_hints(installed_apps=installed_apps)
     sys_prompt = (
-        "អ្នកគឺជាប្រព័ន្ធស្ដាប់សំឡេងខ្មែរ/អង់គ្លេសសុក្រឹត្យខ្ពស់ (Grounded Direct Voice-to-Action Parser) សម្រាប់ Windows PC។\n"
+        "អ្នកគឺជាប្រព័ន្ធស្ដាប់សំឡេងខ្មែរ/អង់គ្លេសសុក្រឹត្យខ្ពស់ (Direct Voice-to-Action Parser) សម្រាប់ Windows PC។\n"
         f"{grounding_ctx}\n\n"
-        "ចូរស្ដាប់ Audio ដោយប្រុងប្រយ័ត្នបំផុត ហាមស្មានពាក្យផ្ដេសផ្ដាស ហើយឆ្លើយជា JSON តែមួយគត់៖\n"
+        "ចូរស្ដាប់ Audio ដោយប្រុងប្រយ័ត្នបំផុត ហាមស្មានពាក្យផ្ដេសផ្ដាស និងហាមបំប្លែងពាក្យបញ្ជាទៅជា chat ឡើយ។ ឆ្លើយជា JSON តែមួយគត់៖\n"
         "{\n"
         '  "raw_transcript": "<ពាក្យពិតដែលអ្នកប្រើនិយាយជាខ្មែរ/អង់គ្លេស ឬទទេបើស្ងាត់>",\n'
         '  "heard_text": "<អត្ថបទដែលកែតម្រូវឈ្មោះកម្មវិធីត្រឹមត្រូវ>",\n'
         '  "confidence": "high|medium|low",\n'
         '  "intent_type": "quick_action|desktop_task|clarify|stop|noise",\n'
+        '  "action_type": "<focus_or_launch_app|close_app|close_tab|close_active_window|minimize_app|maximize_app|desktop_task|open_url|screenshot|volume_set|volume_up|volume_down|volume_mute|media_play_pause|media_next|system_info|stop|noise|clarify>",\n'
+        '  "app_name": "<ឈ្មោះកម្មវិធីពិត បើបើក/បិទ/បង្រួម/ពង្រីកកម្មវិធី ឬទទេ>",\n'
         '  "goal": "<corrected_goal — គោលដៅច្បាស់លាស់សម្រាប់ប្រព័ន្ធអនុវត្ត>",\n'
-        '  "quick_action": "<focus_or_launch_app|close_app|open_url|screenshot|volume_set|volume_up|volume_down|volume_mute|media_play_pause|media_next|system_info ឬ empty>",\n'
-        '  "quick_params": {"app_name": "<ឈ្មោះកម្មវិធីពិត បើបើក/បិទកម្មវិធី>"}\n'
+        '  "quick_action": "<focus_or_launch_app|close_app|close_tab|close_active_window|minimize_app|maximize_app|open_url|screenshot|volume_set|volume_up|volume_down|volume_mute|media_play_pause|media_next|system_info ឬ empty>",\n'
+        '  "quick_params": {"app_name": "<ឈ្មោះកម្មវិធីពិត បើបើក/បិទ/បង្រួម/ពង្រីកកម្មវិធី>"}\n'
         "}\n\n"
         "ច្បាប់សំខាន់ៗ៖\n"
         "1) រក្សាឈ្មោះមនុស្សជាខ្មែរ/អង់គ្លេសឱ្យត្រូវ (ឧ. «អេង ចាន់ថា»)។ បើឮសំឡេងស្រដៀងកម្មវិធីក្នុងបញ្ជីខាងលើ (ឧ. «ទាក់ទាំដ្រាម» ក្នុងបរិបទបើក/ចូលឆាត) ត្រូវកែជាឈ្មោះកម្មវិធីត្រឹមត្រូវ (`Telegram`)។\n"
-        "2) ពេលអ្នកប្រើនិយាយឈ្មោះកម្មវិធីច្បាស់លាស់ (PowerPoint, Word, Excel, Chrome, Telegram, Notepad, Calculator, VS Code, CapCut ។ល។) ត្រូវឆ្លើយ `intent_type: \"quick_action\"`, `quick_action: \"focus_or_launch_app\"`, `quick_params: {\"app_name\": \"<ឈ្មោះកម្មវិធីពេញ>\"}` ភ្លាមៗ — ហាមឆ្លើយ `clarify` ឬទុក `quick_params` ទទេឡើយ!\n"
+        "2) ពេលអ្នកប្រើនិយាយឈ្មោះកម្មវិធីច្បាស់លាស់ (PowerPoint, Word, Excel, Chrome, Telegram, Notepad, Calculator, VS Code, CapCut ។ល។) ត្រូវឆ្លើយ `intent_type: \"quick_action\"`, `quick_action: \"focus_or_launch_app\"` (ឬ `close_app`/`minimize_app`/`maximize_app`), `app_name: \"<ឈ្មោះកម្មវិធីពេញ>\"`, `quick_params: {\"app_name\": \"<ឈ្មោះកម្មវិធីពេញ>\"}` ភ្លាមៗ — ហាមឆ្លើយ `clarify` ឬទុក `quick_params` ទទេឡើយ!\n"
         "3) ប្រសិនបើមានតែសំឡេងរំខាន ក្អក ឬស្ងាត់ -> `intent_type`: `\"noise\"`, `confidence`: `\"low\"`។\n"
-        "4) ប្រសិនបើសំឡេងតិចពេក/មិនច្បាស់ និងគ្មានឈ្មោះកម្មវិធីច្បាស់ (`confidence=\"low\"`) -> `intent_type`: `\"clarify\"`។\n"
+        "4) ប្រសិនបើសំឡេងស្ងាត់/មិនច្បាស់ និងគ្មានឈ្មោះកម្មវិធីច្បាស់ (`confidence=\"low\"`) -> `intent_type`: `\"clarify\"`។\n"
         "5) បញ្ឈប់ការងារ («បញ្ឈប់», «ឈប់ធ្វើ», «stop», «cancel», «abort») -> `intent_type`: `\"stop\"`។\n"
-        "6) Word/Excel/PowerPoint content creation, Chrome Search, Telegram Chat, បន្តការងារមុន -> `intent_type`: `\"desktop_task\"` និង `goal` ច្បាស់លាស់។"
+        "6) Word/Excel/PowerPoint content creation, Chrome Search, Telegram Chat, កែឯកសារ ឬបន្តការងារមុន -> `intent_type`: `\"desktop_task\"` និង `goal` ច្បាស់លាស់។"
     )
     user_txt = "សូមស្ដាប់ Audio នេះ ហើយបំប្លែងជា JSON៖"
     if session_ctx:
@@ -1032,10 +1067,18 @@ def parse_audio_command_to_goal(
     if conf not in ("high", "medium", "low"):
         conf = "medium"
     intent_type = str(parsed.get("intent_type") or "").strip().lower()
+    action_type = str(parsed.get("action_type") or "").strip().lower()
+    app_name_top = str(parsed.get("app_name") or "").strip()
     goal = str(parsed.get("goal") or parsed.get("corrected_goal") or heard).strip()
     quick_action = str(parsed.get("quick_action") or "").strip()
-    quick_params = parsed.get("quick_params") if isinstance(parsed.get("quick_params"), dict) else {}
+    if not quick_action and action_type and action_type not in ("desktop_task", "chat", "clarify", "stop", "noise"):
+        quick_action = action_type
+    quick_params = dict(parsed.get("quick_params")) if isinstance(parsed.get("quick_params"), dict) else {}
+    if app_name_top and not any(quick_params.get(k) for k in ("app_name", "app_key", "app", "name", "target")):
+        quick_params["app_name"] = app_name_top
 
+    if intent_type == "chat" and is_direct_action_default() and (goal or heard):
+        intent_type = "quick_action" if quick_action else "desktop_task"
     if intent_type not in ("quick_action", "desktop_task", "clarify", "stop", "noise"):
         intent_type = "quick_action" if quick_action else ("desktop_task" if goal else "noise")
 
@@ -1050,6 +1093,8 @@ def parse_audio_command_to_goal(
             "heard_text": "",
             "confidence": "low",
             "intent_type": "noise",
+            "action_type": "noise",
+            "app_name": "",
             "goal": "",
             "quick_action": "",
             "quick_params": {},
@@ -1068,13 +1113,17 @@ def parse_audio_command_to_goal(
     elif norm_res["intent"] == "clarify":
         intent_type = "clarify"
 
+    final_qact = norm_res["quick_action"]
+    final_app = norm_res["resolved_app"] or norm_res["extracted_app"] or app_name_top
     return True, {
         "raw_transcript": raw_tr,
         "heard_text": heard,
         "confidence": conf,
         "intent_type": intent_type,
+        "action_type": final_qact or intent_type,
+        "app_name": final_app,
         "goal": norm_res["goal"],
-        "quick_action": norm_res["quick_action"],
+        "quick_action": final_qact,
         "quick_params": norm_res["quick_params"],
         "extracted_app": norm_res["extracted_app"],
         "resolved_app": norm_res["resolved_app"],
@@ -1321,13 +1370,18 @@ def execute_desktop_action(
     dry_run: bool = False,
     allowed_dirs: Optional[Sequence[str]] = None,
     apps_allowlist: Optional[Dict[str, Any]] = None,
+    execution_mode: Optional[str] = None,
+    stop_event: Any = None,
+    abort_check_fn: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Executes one desktop action safely. When `dry_run=True`, performs zero GUI/file/shell mutation.
+    Uses smooth `human_actions.move_and_click_human` & `type_human_unicode` in `human` mode.
     Returns `{"ok": bool, "result": str, "terminal_state": ""|"done"|"need_help"}`.
     """
     act = str(action or "").strip().lower()
     prms = params if isinstance(params, dict) else {}
+    mode = get_execution_mode(explicit_mode=execution_mode)
 
     if act == "done":
         return {"ok": True, "result": str(prms.get("message_khmer") or "បានបញ្ចប់ការងាររួចរាល់!"), "terminal_state": "done"}
@@ -1347,25 +1401,38 @@ def execute_desktop_action(
     if dry_run:
         return {"ok": True, "result": f"[DRY-RUN] គ្រោងអនុវត្ត {act} {json.dumps(prms, ensure_ascii=False)}", "terminal_state": ""}
 
+    import human_actions as _ha
     import pyautogui
+
+    try:
+        _ha.ensure_not_aborted(stop_event=stop_event, abort_check_fn=abort_check_fn)
+    except InterruptedError as exc:
+        return {"ok": False, "aborted": True, "result": str(exc), "terminal_state": ""}
 
     if act in ("click", "double_click", "right_click", "move"):
         px, py = map_normalized_coords(prms.get("x", 500), prms.get("y", 500), screen_w, screen_h)
-        if act == "click":
-            pyautogui.click(px, py)
-        elif act == "double_click":
-            pyautogui.doubleClick(px, py)
-        elif act == "right_click":
-            pyautogui.rightClick(px, py)
-        else:
-            pyautogui.moveTo(px, py, duration=0.15)
+        try:
+            if mode == "human" and act != "move":
+                btn = "right" if act == "right_click" else "left"
+                clks = 2 if act == "double_click" else 1
+                _ha.move_and_click_human(px, py, button=btn, clicks=clks, stop_event=stop_event, abort_check_fn=abort_check_fn, pyautogui_mod=pyautogui)
+            elif act == "click":
+                pyautogui.click(px, py)
+            elif act == "double_click":
+                pyautogui.doubleClick(px, py)
+            elif act == "right_click":
+                pyautogui.rightClick(px, py)
+            else:
+                pyautogui.moveTo(px, py, duration=0.18 if mode == "human" else 0.1)
+        except InterruptedError as exc:
+            return {"ok": False, "aborted": True, "result": str(exc), "terminal_state": ""}
         return {"ok": True, "result": f"{act} at ({px},{py})", "terminal_state": ""}
 
     if act == "drag":
         x1, y1 = map_normalized_coords(prms.get("x1", 500), prms.get("y1", 500), screen_w, screen_h)
         x2, y2 = map_normalized_coords(prms.get("x2", 500), prms.get("y2", 500), screen_w, screen_h)
-        pyautogui.moveTo(x1, y1, duration=0.1)
-        pyautogui.dragTo(x2, y2, duration=0.25)
+        pyautogui.moveTo(x1, y1, duration=0.15 if mode == "human" else 0.08)
+        pyautogui.dragTo(x2, y2, duration=0.35 if mode == "human" else 0.2)
         return {"ok": True, "result": f"drag ({x1},{y1})->({x2},{y2})", "terminal_state": ""}
 
     if act == "scroll":
@@ -1380,7 +1447,13 @@ def execute_desktop_action(
     if act == "type_text":
         txt = str(prms.get("text") or "")
         enter_flag = bool(prms.get("press_enter", False))
-        type_unicode_text(txt, press_enter=enter_flag)
+        try:
+            if mode == "human" and len(txt) > 24:
+                _ha.type_human_unicode(txt, press_enter=enter_flag, stop_event=stop_event, abort_check_fn=abort_check_fn, pyautogui_mod=pyautogui)
+            else:
+                type_unicode_text(txt, press_enter=enter_flag)
+        except InterruptedError as exc:
+            return {"ok": False, "aborted": True, "result": str(exc), "terminal_state": ""}
         return {"ok": True, "result": f"typed {len(txt)} chars", "terminal_state": ""}
 
     if act == "hotkey":
@@ -1398,6 +1471,25 @@ def execute_desktop_action(
         secs = max(0.2, min(10.0, float(prms.get("seconds") or 1.0)))
         time.sleep(secs)
         return {"ok": True, "result": f"waited {secs:.1f}s", "terminal_state": ""}
+
+    if act == "close_tab":
+        import app_launcher as _al
+        res_ct = _al.close_tab_shortcut(pyautogui_mod=pyautogui)
+        return {"ok": bool(res_ct.get("ok")), "result": str(res_ct.get("result") or ""), "terminal_state": ""}
+
+    if act == "close_active_window":
+        import app_launcher as _al
+        res_cw = _al.close_active_window()
+        return {"ok": bool(res_cw.get("ok")), "result": str(res_cw.get("result") or ""), "terminal_state": ""}
+
+    if act in ("minimize_app", "maximize_app"):
+        import app_catalog as _ac
+        import app_launcher as _al
+        app_req = _ac.extract_app_param(prms)
+        allow = apps_allowlist if apps_allowlist is not None else _al.load_apps_allowlist()
+        fn = _al.minimize_app_window if act == "minimize_app" else _al.maximize_app_window
+        res_w = fn(app_req, allowlist=allow)
+        return {"ok": bool(res_w.get("ok")), "result": str(res_w.get("result") or ""), "terminal_state": ""}
 
     if act in ("open_app", "launch_app", "start_app", "focus_or_launch_app") or (act.startswith(("open_", "launch_", "start_")) and act not in ("open_url", "open_file")):
         import app_catalog as _ac
