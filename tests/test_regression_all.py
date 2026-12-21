@@ -695,19 +695,21 @@ class TestZeroRegressionAll(unittest.TestCase):
         # Ensure real Khmer word containing 'ខា' substring (e.g. ខាង / សាខា) is NOT corrupted
         self.assertEqual(live_service.enforce_pure_khmer("ខាងលិច និង សាខាទី១"), "ខាងលិច និង សាខាទី១")
 
-        # 2) GET /live serves v12.1 SingleVoice: activeSessionId mutex, cleanupAllAudioAndSockets, monotonic clock, default Noise Gate OFF, concise instruction, ActiveWS/ActiveSrc diagnostics, and no-store
+        # 2) GET /live serves v13.0 PureKhmer-Num: Khmer TTS normalizer, Hands-Free Fast-KH default, Live WS Think0 lock, diagnostic format, and no-store
         st_live, hdr_live, body_live = _run_api_request("GET", "/live")
         self.assertEqual(st_live, 200)
         self.assertIn("no-store", hdr_live.get("cache-control", ""))
         html_txt = body_live.decode("utf-8")
-        self.assertIn("v12.1 SingleVoice", html_txt)
+        self.assertIn("v13.0 PureKhmer-Num", html_txt)
         self.assertIn("activeSessionId", html_txt)
         self.assertIn("cleanupAllAudioAndSockets", html_txt)
         self.assertIn("speechSynthesis.cancel()", html_txt)
         self.assertIn("AbortController", html_txt)
         self.assertIn('id="btn-engine-hd" class="engine-pill active"', html_txt)
+        self.assertIn("🎯 ខ្មែរច្បាស់ (ណែនាំ)", html_txt)
         self.assertIn('id="btn-engine-ws" class="engine-pill"', html_txt)
-        self.assertIn("LIVE_TAB_STORAGE_KEY = 'live_tab_v121'", html_txt)
+        self.assertIn("⚡ Live WS (Beta)", html_txt)
+        self.assertIn("LIVE_TAB_STORAGE_KEY = 'live_tab_v13'", html_txt)
         self.assertIn("let bootEngineMode = 'hd'", html_txt)
         self.assertIn("switchEngineMode(bootEngineMode, true)", html_txt)
         self.assertIn("webSpeechBroken = true", html_txt)
@@ -720,10 +722,14 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertIn("WS_ROTATE_MAX_TURNS = 6", html_txt)
         self.assertIn("src.disconnect()", html_txt)
         self.assertIn("watchdogMs", html_txt)
-        self.assertIn("(nowP - hdLastSpeechTs) >= 1100 && (nowP - hdRecordStartTs) >= 400", html_txt)
+        self.assertIn("(nowP - hdLastSpeechTs) >= 1000 && (nowP - hdRecordStartTs) >= 350", html_txt)
+        self.assertIn("recDurMs < 350 || (!hadSpeech && maxRms < 0.008)", html_txt)
+        self.assertIn("📤 ផ្ញើភ្លាម", html_txt)
+        self.assertIn("live-ws-khmer-notice", html_txt)
+        self.assertIn('id="chk-web-search"', html_txt)
         self.assertIn("sharedAudioCtx.resume()", html_txt)
         with open(os.path.join(ROOT_DIR, "bot_core.py"), "r", encoding="utf-8") as _bf:
-            self.assertIn("/live?v=live121", _bf.read())
+            self.assertIn("/live?v=live130", _bf.read())
         self.assertIn("SpeechRecognition", html_txt)
         self.assertIn("webkitSpeechRecognition", html_txt)
         self.assertIn("rec.lang = 'km-KH'", html_txt)
@@ -797,17 +803,14 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertIn('min="0.8" max="3.0"', html_txt)
         self.assertIn("gate-open", html_txt)
         self.assertIn("gate-zero", html_txt)
-        self.assertIn("ActiveWS:", html_txt)
-        self.assertIn("ActiveSrc:", html_txt)
-        self.assertIn("TTS:", html_txt)
-        self.assertIn("SinkGain:", html_txt)
-        self.assertIn("RawRMS:", html_txt)
-        self.assertIn("Gate:", html_txt)
+        self.assertIn("Mode:", html_txt)
+        self.assertIn("Input:", html_txt)
+        self.assertIn("Model:", html_txt)
         self.assertIn("Think0:", html_txt)
-        self.assertIn("Last1007:", html_txt)
-        self.assertIn("Wait:", html_txt)
-        self.assertIn("Srv:", html_txt)
-        self.assertIn("Turn:", html_txt)
+        self.assertIn("STT/Up:", html_txt)
+        self.assertIn("LLM1:", html_txt)
+        self.assertIn("TTS1:", html_txt)
+        self.assertIn("Total:", html_txt)
         self.assertIn("downsampleBufferTo16kPcm16", html_txt)
         self.assertIn("arrayBufferToBase64", html_txt)
         self.assertIn("DataView", html_txt)
@@ -1495,6 +1498,98 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertIn("$count", fmt5)
         outside_pre5 = re.sub(r"<pre>[\s\S]*?</pre>", "", fmt5)
         self.assertNotIn("$x$", outside_pre5)
+
+    def test_15_live_v130_khmer_tts_normalizer_and_deep_lock(self):
+        import khmer_tts_normalizer as ktn
+        import live_service
+        import api.index as _api_index_mod
+
+        # 1) Unit tests for khmer_tts_normalizer (Cambodian numbers, decimals, negatives, phone, units, abbreviations)
+        expected_cases = [
+            ("0", "សូន្យ"),
+            ("០", "សូន្យ"),
+            ("15", "ដប់ប្រាំ"),
+            ("១៥", "ដប់ប្រាំ"),
+            ("25", "ម្ភៃប្រាំ"),
+            ("២៥", "ម្ភៃប្រាំ"),
+            ("100", "មួយរយ"),
+            ("១០០", "មួយរយ"),
+            ("1,005", "មួយពាន់ប្រាំ"),
+            ("១,០០៥", "មួយពាន់ប្រាំ"),
+            ("2026", "ពីរពាន់ម្ភៃប្រាំមួយ"),
+            ("២០២៦", "ពីរពាន់ម្ភៃប្រាំមួយ"),
+            ("181,035", "មួយសែនប្រាំបីម៉ឺនមួយពាន់សាមសិបប្រាំ"),
+            ("១៨១,០៣៥", "មួយសែនប្រាំបីម៉ឺនមួយពាន់សាមសិបប្រាំ"),
+            ("1,250,000", "មួយលានពីរសែនប្រាំម៉ឺន"),
+            ("-5", "ដកប្រាំ"),
+            ("3.14", "បីក្បៀសដប់បួន"),
+            ("៣.១៤", "បីក្បៀសដប់បួន"),
+            ("3.1415", "បីក្បៀសមួយបួនមួយប្រាំ"),
+            ("50%", "ហាសិប ភាគរយ"),
+            ("$100", "មួយរយ ដុល្លារ"),
+            ("012 345 678", "សូន្យ មួយ ពីរ បី បួន ប្រាំ ប្រាំមួយ ប្រាំពីរ ប្រាំបី"),
+            ("១៨១,០៣៥ គីឡូម៉ែត្រក្រឡា", "មួយសែនប្រាំបីម៉ឺនមួយពាន់សាមសិបប្រាំ គីឡូម៉ែត្រក្រឡា"),
+            ("គ.ស. 2026 ឧ. 25km² 30°C 4000៛ ។ល។", "គ្រិស្តសករាជ ពីរពាន់ម្ភៃប្រាំមួយ ឧទាហរណ៍ ម្ភៃប្រាំ គីឡូម៉ែត្រក្រឡា សាមសិប អង្សាសេ បួនពាន់ រៀល ជាដើម"),
+        ]
+        for raw_txt, exp_txt in expected_cases:
+            self.assertEqual(ktn.normalize_khmer_for_tts(raw_txt), exp_txt, f"Failed for {raw_txt!r}")
+
+        # 2) POST /api/live-tts normalizes Cambodian numbers before synthesis while keeping audio/mpeg contract
+        _api_index_mod.__dict__.pop("process_live_tts", None)
+        sample_area = "ប្រទេសកម្ពុជាមានផ្ទៃដីសរុបប្រមាណ ១៨១,០៣៥ គីឡូម៉ែត្រក្រឡា។"
+        with patch("live_service._synthesize_hd_tts_safe", return_value=("MP3NUM", "audio/mpeg", "edge-tts:km-KH-SreymomNeural", "")) as mock_tts:
+            st_tts, hdr_tts, body_tts = _run_api_request(
+                "POST",
+                "/api/live-tts",
+                body=json.dumps({"text": sample_area, "voice": "Aoede"}).encode("utf-8"),
+            )
+            self.assertEqual(st_tts, 200)
+            self.assertIn("no-store", hdr_tts.get("cache-control", ""))
+            res_tts = json.loads(body_tts.decode("utf-8"))
+            self.assertTrue(res_tts.get("ok"))
+            self.assertEqual(res_tts.get("audio_base64"), "MP3NUM")
+            spoken_arg = mock_tts.call_args[0][0]
+            self.assertIn("មួយសែនប្រាំបីម៉ឺនមួយពាន់សាមសិបប្រាំ", spoken_arg)
+            self.assertIn("គីឡូម៉ែត្រក្រឡា", spoken_arg)
+            self.assertNotIn("១៨១,០៣៥", spoken_arg)
+
+        # 3) Fast-KH /api/live-khmer-turn with depth='deep' keeps thinkingBudget=0 & NO google_search by default
+        _api_index_mod.__dict__.pop("process_live_khmer_turn", None)
+        deep_payloads = []
+
+        class _FakeDeepResp:
+            status_code = 200
+            text = ""
+            def json(self):
+                return {"candidates": [{"content": {"parts": [{"text": "កម្ពុជាមានផ្ទៃដី ១៨១,០៣៥ គីឡូម៉ែត្រក្រឡា។"}]}}]}
+
+        def _fake_deep_post(url, json=None, **kw):
+            deep_payloads.append(json or {})
+            return _FakeDeepResp()
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake_deep_v13_k1"}, clear=False):
+            with patch("live_service.requests.post", side_effect=_fake_deep_post):
+                st_d, _hd, body_d = _run_api_request(
+                    "POST",
+                    "/api/live-khmer-turn",
+                    body=json.dumps({"text": "ប្រទេសកម្ពុជាមានផ្ទៃដីប៉ុន្មាន?", "depth": "deep", "skip_tts": True}).encode("utf-8"),
+                )
+                self.assertEqual(st_d, 200)
+                parsed_d = json.loads(body_d.decode("utf-8"))
+                self.assertIn("១៨១,០៣៥", parsed_d.get("reply_khmer", ""))  # Subtitles keep original Khmer digits!
+
+        self.assertTrue(deep_payloads)
+        self.assertNotIn("tools", deep_payloads[0])
+        self.assertEqual((deep_payloads[0].get("generationConfig") or {}).get("thinkingConfig", {}).get("thinkingBudget"), 0)
+
+        # 4) GET /live Live WS config uses no-store, locks thinkingBudget: 0, never uses setupObj.tools, and extracts numbers cleanly
+        st_l, hdr_l, b_l = _run_api_request("GET", "/live")
+        self.assertEqual(st_l, 200)
+        self.assertIn("no-store", hdr_l.get("cache-control", ""))
+        html_l = b_l.decode("utf-8")
+        self.assertNotIn("setupObj.tools", html_l)
+        self.assertIn("ឆ្លើយ ៣–៥ ប្រយោគច្បាស់លាស់។", html_l)
+        self.assertIn("អាន និងសរសេរចំនួនធំៗជាពាក្យខ្មែរ។", html_l)
 
 
 if __name__ == "__main__":

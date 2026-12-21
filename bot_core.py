@@ -2792,7 +2792,7 @@ class TelegramBot:
         Handles /live command: sends Telegram Mini App button opening https://<VERCEL_DOMAIN>/live
         for real-time Google Gemini Live voice & 1fps camera interaction.
         """
-        live_url = f"{_lazy('get_public_base_url')()}/live?v=live121"
+        live_url = f"{_lazy('get_public_base_url')()}/live?v=live130"
         reply_markup = {
             "inline_keyboard": [
                 [{"text": "🎙️ ចាប់ផ្ដើម Gemini Live", "web_app": {"url": live_url}}]
