@@ -51,6 +51,12 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "inject_telegram_webapp_script": ("preview_service", "inject_telegram_webapp_script"),
     "extract_html_title": ("preview_service", "extract_html_title"),
     "package_code_export": ("preview_service", "package_code_export"),
+    "has_fenced_code_block": ("code_formatter", "has_fenced_code_block"),
+    "format_code_message_chunks": ("code_formatter", "format_code_message_chunks"),
+    "should_keep_tg_webapp_sdk": ("code_formatter", "should_keep_tg_webapp_sdk"),
+    "extract_and_bundle_code": ("code_sandbox_plugin", "extract_and_bundle_code"),
+    "build_sandbox_url": ("code_sandbox_plugin", "build_sandbox_url"),
+    "build_sandbox_button": ("code_sandbox_plugin", "build_sandbox_button"),
     "parse_image_intent": ("media_gen_service", "parse_image_intent"),
     "parse_video_intent": ("media_gen_service", "parse_video_intent"),
     "generate_ai_image": ("media_gen_service", "generate_ai_image"),
@@ -1040,19 +1046,42 @@ class TelegramBot:
         Strips accidental Thai characters when mixed with Khmer, while preserving pure Thai replies.
         """
         text = _clean_text(text, respect_thai=True)
-        chunks = self._chunk_message(text, max_chars=3800)
+        effective_parse_mode = parse_mode
+        chunks = None
+        if effective_parse_mode == "Markdown" and "```" in text:
+            try:
+                if _lazy("has_fenced_code_block")(text):
+                    formatted = _lazy("format_code_message_chunks")(text, max_chars=3900)
+                    if formatted:
+                        chunks = formatted
+                        effective_parse_mode = "HTML"
+            except Exception as fmt_err:
+                print(f"[CodeFormatter Send Hook Warning] {fmt_err}")
+                chunks = None
+                effective_parse_mode = parse_mode
+
+        if chunks is None:
+            chunks = self._chunk_message(text, max_chars=3800)
         total_chunks = len(chunks)
 
         for idx, chunk in enumerate(chunks):
-            header = f"*(ភាគ {idx+1}/{total_chunks})*\n\n" if total_chunks > 1 and parse_mode == "Markdown" else ""
+            if total_chunks > 1:
+                if effective_parse_mode == "HTML":
+                    header = f"<i>(ភាគ {idx+1}/{total_chunks})</i>\n\n"
+                elif effective_parse_mode == "Markdown":
+                    header = f"*(ភាគ {idx+1}/{total_chunks})*\n\n"
+                else:
+                    header = f"(ភាគ {idx+1}/{total_chunks})\n\n"
+            else:
+                header = ""
             msg_text = header + chunk
 
             payload = {
                 "chat_id": chat_id,
                 "text": msg_text,
             }
-            if parse_mode:
-                payload["parse_mode"] = parse_mode
+            if effective_parse_mode:
+                payload["parse_mode"] = effective_parse_mode
             if reply_to_message_id and idx == 0:
                 payload["reply_to_message_id"] = reply_to_message_id
             if reply_markup and idx == (total_chunks - 1):
@@ -1061,10 +1090,15 @@ class TelegramBot:
             try:
                 resp = http_post(f"{self.base_url}/sendMessage", headers=_JSON_UTF8_HEADERS, json=payload, timeout=20)
                 if resp.status_code != 200:
+                    if effective_parse_mode == "HTML":
+                        print(f"[send_message HTML fallback] status={resp.status_code} reason={resp.text[:160]}")
+                        plain_body = html.unescape(re.sub(r"<[^>]+>", "", chunk))
+                    else:
+                        plain_body = chunk
                     # Retry without formatting if Telegram entity parsing failed
                     payload.pop("parse_mode", None)
                     plain_header = f"(ភាគ {idx+1}/{total_chunks})\n\n" if total_chunks > 1 else ""
-                    payload["text"] = plain_header + chunk
+                    payload["text"] = plain_header + plain_body
                     http_post(f"{self.base_url}/sendMessage", headers=_JSON_UTF8_HEADERS, json=payload, timeout=20)
             except Exception as e:
                 print(f"Error sending message chunk: {e}")
@@ -1410,6 +1444,58 @@ class TelegramBot:
             return True
         return False
 
+    def _send_formatted_code_reply(
+        self,
+        chat_id: int,
+        answer: str,
+        reply_to_message_id: Optional[int] = None,
+        user_prompt: str = "",
+        existing_file_id: Optional[str] = None,
+        extra_buttons: Optional[List[List[Dict[str, Any]]]] = None,
+        header_html: str = "",
+    ) -> None:
+        """
+        Formats Markdown code blocks into Telegram HTML (`<pre><code class="language-...">`),
+        splits safely at line boundaries, and attaches the Interactive Code Sandbox Mini App button.
+        """
+        try:
+            keep_sdk = _lazy("should_keep_tg_webapp_sdk")(user_prompt)
+            chunks = _lazy("format_code_message_chunks")(answer, max_chars=3820, keep_tg_sdk=keep_sdk)
+            bundle = _lazy("extract_and_bundle_code")(answer, keep_tg_sdk=keep_sdk)
+            rows: List[List[Dict[str, Any]]] = list(extra_buttons or [])
+            if bundle:
+                sandbox_url = _lazy("build_sandbox_url")(
+                    bundle,
+                    bot=self,
+                    chat_id=chat_id,
+                    reply_to_message_id=reply_to_message_id,
+                    existing_file_id=existing_file_id,
+                )
+                rows.append([_lazy("build_sandbox_button")(bundle, sandbox_url)])
+
+            markup = {"inline_keyboard": rows} if rows else None
+            if not chunks:
+                chunks = [html.escape(_clean_text(answer, respect_thai=True))[:3800]]
+            if header_html:
+                if len(header_html) + len(chunks[0]) <= 3880:
+                    chunks[0] = f"{header_html}{chunks[0]}"
+                else:
+                    chunks.insert(0, header_html.strip())
+
+            total = len(chunks)
+            for idx, ch in enumerate(chunks):
+                prefix = f"<i>(ភាគ {idx+1}/{total})</i>\n\n" if total > 1 else ""
+                self.send_message(
+                    chat_id,
+                    prefix + ch,
+                    reply_to_message_id=reply_to_message_id if idx == 0 else None,
+                    reply_markup=markup if idx == (total - 1) else None,
+                    parse_mode="HTML",
+                )
+        except Exception as exc:
+            print(f"[FormattedCodeReply Fallback] {exc}")
+            self.send_message(chat_id, answer, reply_to_message_id=reply_to_message_id)
+
     def _send_rendered_solution_or_text(
         self,
         chat_id: int,
@@ -1425,6 +1511,13 @@ class TelegramBot:
         """
         # If it's natural conversation (or structured essay/health report), reply cleanly as ~3800-char UTF-8 text chunks
         if force_text or (not force_photo and not self._is_academic_math_or_exercise(answer)):
+            if "```" in answer:
+                try:
+                    if _lazy("has_fenced_code_block")(answer):
+                        self._send_formatted_code_reply(chat_id, answer, reply_to_message_id=message_id)
+                        return
+                except Exception as exc:
+                    print(f"[CodeFormatter Text Fallback] {exc}")
             self.send_message(chat_id, answer, reply_to_message_id=message_id)
             return
 
@@ -2026,7 +2119,8 @@ class TelegramBot:
         self,
         chat_id: int,
         message_id: int,
-        answer: str
+        answer: str,
+        user_prompt: str = "",
     ) -> None:
         """
         Processes Gemini's App Builder / Code Fix response:
@@ -2069,10 +2163,10 @@ class TelegramBot:
             parse_mode="HTML"
         )
 
-        # Prepare clean Khmer explanation message
-        clean_summary = _clean_text(summary_text).strip()
-        if len(clean_summary) > 2500:
-            clean_summary = clean_summary[:2490].rsplit("\n", 1)[0] + "\n..."
+        # Prepare clean Khmer explanation + syntax-highlighted Telegram code blocks + Mini App buttons
+        clean_fid = uploaded_file_id if (
+            uploaded_file_id and uploaded_file_id != "ok" and len(blocks) == 1 and not filename.endswith(".zip")
+        ) else None
 
         if ready_html:
             fid_for_url = uploaded_file_id if (uploaded_file_id and uploaded_file_id != "ok") else None
@@ -2082,32 +2176,28 @@ class TelegramBot:
                 stored_remotely=stored_remotely,
                 bot_token=self.token
             )
-            header = (
+            header_html = (
                 f"🛠️ <b>{safe_title}</b>\n"
                 f"🆔 <b>App ID:</b> <code>{app_id}</code>\n\n"
             )
-            body = html.escape(clean_summary) if clean_summary else "កូដកម្មវិធីត្រូវបានបង្កើតរួចរាល់ ១០០% ហើយមាន Comment ពន្យល់ជាភាសាខ្មែរ។"
-            footer = "\n\n👇 <i>ចុចប៊ូតុងខាងក្រោមដើម្បីបើកសាកល្បងកម្មវិធីផ្ទាល់ក្នុង Telegram Mini App៖</i>"
-            reply_markup = {
-                "inline_keyboard": [
-                    [{"text": "🚀 Preview កម្មវិធីផ្ទាល់", "web_app": {"url": preview_url}}]
-                ]
-            }
-            self.send_message(
-                chat_id,
-                header + body + footer,
+            self._send_formatted_code_reply(
+                chat_id=chat_id,
+                answer=answer,
                 reply_to_message_id=message_id,
-                reply_markup=reply_markup,
-                parse_mode="HTML"
+                user_prompt=user_prompt,
+                existing_file_id=clean_fid,
+                extra_buttons=[[{"text": "🚀 Preview កម្មវិធីផ្ទាល់", "web_app": {"url": preview_url}}]],
+                header_html=header_html,
             )
         else:
-            header = f"💻 <b>កូដត្រូវបានរៀបចំរួចរាល់!</b> (<code>{safe_fname}</code>)\n\n"
-            body = html.escape(clean_summary) if clean_summary else "សូមទាញយកឯកសារកូដខាងលើដើម្បីប្រើប្រាស់ ឬកែបន្ត។"
-            self.send_message(
-                chat_id,
-                header + body,
+            header_html = f"💻 <b>កូដត្រូវបានរៀបចំរួចរាល់!</b> (<code>{safe_fname}</code>)\n\n"
+            self._send_formatted_code_reply(
+                chat_id=chat_id,
+                answer=answer,
                 reply_to_message_id=message_id,
-                parse_mode="HTML"
+                user_prompt=user_prompt,
+                existing_file_id=clean_fid,
+                header_html=header_html,
             )
 
     def _handle_ai_image_generation(
@@ -3977,7 +4067,7 @@ class TelegramBot:
                     self.send_message(chat_id, answer, reply_to_message_id=message_id)
                     return
 
-                self._handle_code_response(chat_id, message_id, answer)
+                self._handle_code_response(chat_id, message_id, answer, user_prompt=user_req)
                 return
 
         # Handle Voice / Audio (Gemini Live Voice-to-Voice + Opposite-Gender Edge TTS)
@@ -4365,7 +4455,7 @@ class TelegramBot:
                     self.solver.maybe_reflect_async(chat_id, text)
                     return
 
-                self._handle_code_response(chat_id, message_id, answer)
+                self._handle_code_response(chat_id, message_id, answer, user_prompt=text)
                 self.solver.maybe_reflect_async(chat_id, text)
                 return
 
@@ -4430,7 +4520,7 @@ class TelegramBot:
                 if _lazy("find_previewable_html")(blocks):
                     if not solve_custom and hasattr(self.solver, "persist_turn_sync"):
                         SHARED_IO_POOL.submit(self.solver.persist_turn_sync, chat_id).result()
-                    self._handle_code_response(chat_id, message_id, answer)
+                    self._handle_code_response(chat_id, message_id, answer, user_prompt=text)
                     self.solver.maybe_reflect_async(chat_id, text)
                     return
 

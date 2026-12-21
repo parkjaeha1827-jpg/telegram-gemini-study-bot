@@ -205,6 +205,7 @@ CALLBACK_ROUTES: Tuple[Tuple[str, Optional[str], str, str, str], ...] = (
     ("restore:", "torn_paper_reconstructor", "handle_restore_callback", "⚠️ មានបញ្ហាបណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត", "std"),
     ("ppt_tpl:", "ppt_slide_engine", "handle_ppt_template_callback", "⚠️ មុខងារបង្កើតស្លាយ PowerPoint មានបញ្ហាបណ្ដោះអាសន្ន", "ppt_cb"),
     ("essay_doc:", "khmer_essay_engine", "handle_essay_callback", "⚠️ មុខងារតែងសេចក្ដីមានបញ្ហាបណ្ដោះអាសន្ន", "essay_cb"),
+    ("cs_act:", "code_sandbox_plugin", "handle_sandbox_callback", "⚠️ មុខងារ Code Sandbox មានបញ្ហាបណ្ដោះអាសន្ន", "std"),
     ("vc:", "voice_clone", "handle_voice_clone_callback", "⚠️ មុខងារសំឡេងកំពុងរវល់", "vc_cb"),
 )
 
@@ -513,6 +514,16 @@ def dispatch_slash_command(
             print(f"[VoiceClone Command Error] {e}")
             _safe_send_err(bot, chat_id, message_id, "⚠️ មុខងារ Clone សំឡេងកំពុងរវល់បណ្ដោះអាសន្ន សូមសាកល្បងម្ដងទៀត។")
             return True
+
+    # 12. Interactive Code Sandbox Mini App (`/sandbox`, `/code_sandbox`)
+    if cmd in ("/sandbox", "/code_sandbox"):
+        try:
+            cs_mod = importlib.import_module("code_sandbox_plugin")
+            cs_mod.dispatch_sandbox_command(bot, chat_id=chat_id, message_id=message_id, raw_text=text)
+        except Exception as e:
+            print(f"[CodeSandbox Command Error] {e}")
+            _safe_send_err(bot, chat_id, message_id, "⚠️ មុខងារ Code Sandbox កំពុងរវល់បណ្ដោះអាសន្ន សូមសាកល្បងម្ដងទៀត។")
+        return True
 
     return False
 

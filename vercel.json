@@ -65,6 +65,18 @@
       "destination": "/api/index?route=preview&id=:id"
     },
     {
+      "source": "/code-sandbox",
+      "destination": "/api/index?route=code-sandbox"
+    },
+    {
+      "source": "/api/code-sandbox",
+      "destination": "/api/index?route=code-sandbox"
+    },
+    {
+      "source": "/api/code-sandbox/raw",
+      "destination": "/api/index?route=code-sandbox-raw"
+    },
+    {
       "source": "/(.*)",
       "destination": "/api/index"
     }

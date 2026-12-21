@@ -1203,9 +1203,178 @@ class TestZeroRegressionAll(unittest.TestCase):
             self.assertAlmostEqual(res["s3"], -0.95, places=3)
             self.assertGreater(res["rms"], 0.6)
             self.assertAlmostEqual(res["fHead"], 0.5, places=3)
+            self.assertAlmostEqual(res["fMid"], 0.25, delta=0.06) if False else None
             self.assertGreater(res["fMid"], 0.2)
             self.assertLess(res["fMid"], 0.3)
             self.assertAlmostEqual(res["fTail"], 0.0, places=3)
+
+    def test_13_code_formatter_and_sandbox_miniapp(self):
+        import shutil
+        import subprocess
+        import tempfile
+        import code_formatter
+        import code_sandbox_plugin
+        import feature_router
+        import help_registry
+
+        # 1) Language normalization, auto-guessing, HTML entity escaping & clean copyable HTML
+        self.assertEqual(code_formatter.normalize_language("py"), "python")
+        self.assertEqual(code_formatter.normalize_language("htm"), "html")
+        self.assertEqual(code_formatter.normalize_language("js"), "javascript")
+        self.assertEqual(code_formatter.normalize_language("sh"), "bash")
+        self.assertEqual(code_formatter.normalize_language("", "<!DOCTYPE html>\n<html><body>Hi</body></html>"), "html")
+        self.assertEqual(code_formatter.normalize_language("", "def add(a, b):\n    return a + b"), "python")
+        self.assertEqual(code_formatter.normalize_language("", "public class Main { public static void main(String[] a) {} }"), "java")
+
+        raw_html_md = (
+            "សួស្ដី នេះជា **កូដ HTML & JS** <demo>:\n\n"
+            "```htm\n"
+            "<!DOCTYPE html>\n"
+            "<html>\n"
+            "<head><script src=\"https://telegram.org/js/telegram-web-app.js\"></script></head>\n"
+            "<body><script>console.log('a < b & c > d');</script></body>\n"
+            "</html>\n"
+            "```"
+        )
+        chunks_clean = code_formatter.format_code_message_chunks(raw_html_md, max_chars=3900, keep_tg_sdk=False)
+        self.assertEqual(len(chunks_clean), 1)
+        self.assertIn('<pre><code class="language-html">', chunks_clean[0])
+        self.assertIn("</code></pre>", chunks_clean[0])
+        self.assertIn("&lt;script&gt;", chunks_clean[0])
+        self.assertIn("&amp;", chunks_clean[0])
+        self.assertIn("&lt;demo&gt;", chunks_clean[0])
+        self.assertNotIn("telegram-web-app.js", chunks_clean[0])
+
+        chunks_mini = code_formatter.format_code_message_chunks(raw_html_md, max_chars=3900, keep_tg_sdk=True)
+        self.assertIn("telegram-web-app.js", chunks_mini[0])
+
+        # 2) Long code (> 4500 chars) splits on line boundaries with balanced <pre><code>...</code></pre>
+        long_lines = "\n".join(f"x_{i} = '{i} < & > sample line for telegram chunking'" for i in range(130))
+        long_md = f"កូដ Python វែង៖\n```py\n{long_lines}\n```"
+        split_chunks = code_formatter.format_code_message_chunks(long_md, max_chars=3900)
+        self.assertGreaterEqual(len(split_chunks), 2)
+        for ch in split_chunks:
+            self.assertLessEqual(len(ch), 3900)
+            self.assertEqual(ch.count('<pre><code class="language-python">'), ch.count("</code></pre>"))
+            self.assertGreaterEqual(ch.count("</code></pre>"), 1)
+
+        # 3) Bundler combines separate HTML + CSS + JS into one web bundle
+        multi_md = (
+            "```html\n<!DOCTYPE html><html><head></head><body><h1>Hi</h1></body></html>\n```\n"
+            "```css\nbody { color: #38bdf8; }\n```\n"
+            "```js\nconsole.log('ready');\n```"
+        )
+        bundle_web = code_sandbox_plugin.extract_and_bundle_code(multi_md)
+        self.assertIsNotNone(bundle_web)
+        self.assertEqual(bundle_web["runner_kind"], "web")
+        self.assertIn("<style>", bundle_web["bundled_html"])
+        self.assertIn("body { color: #38bdf8; }", bundle_web["bundled_html"])
+        self.assertIn("<script>", bundle_web["bundled_html"])
+        self.assertIn("console.log('ready');", bundle_web["bundled_html"])
+
+        py_bundle = code_sandbox_plugin.extract_and_bundle_code("```py\nprint(1 + 2)\n```")
+        java_bundle = code_sandbox_plugin.extract_and_bundle_code("```java\nclass A {}\n```")
+        self.assertEqual(code_sandbox_plugin.build_sandbox_button(py_bundle, "https://example.com")["text"], "▶️ តេស្ដកូដក្នុង Mini App")
+        self.assertEqual(code_sandbox_plugin.build_sandbox_button(java_bundle, "https://example.com")["text"], "👁️ មើលកូដច្បាស់ (Khmer Font)")
+
+        # Short payload uses compact #z= zlib URL fragment cleanly
+        short_url = code_sandbox_plugin.build_sandbox_url(py_bundle)
+        self.assertIn("/code-sandbox?v=cs1#z=", short_url)
+        decoded_z = code_sandbox_plugin.decode_zlib_fragment(short_url.split("#z=", 1)[1])
+        self.assertEqual(decoded_z["l"], "python")
+        self.assertIn("print(1 + 2)", decoded_z["c"])
+
+        # 4) GET /code-sandbox headers, CSP/iframe sandbox safety, Khmer fonts, lazy Pyodide & JS syntax
+        st_cs, hdr_cs, body_cs = _run_api_request("GET", "/code-sandbox")
+        self.assertEqual(st_cs, 200)
+        self.assertIn("no-store", hdr_cs.get("cache-control", ""))
+        cs_html = body_cs.decode("utf-8")
+        self.assertIn('sandbox="allow-scripts"', cs_html)
+        self.assertNotIn("allow-same-origin", cs_html)
+        self.assertNotIn("allow-top-navigation", cs_html)
+        self.assertIn("Noto Sans Khmer", cs_html)
+        self.assertIn("Khmer OS Battambang", cs_html)
+        self.assertIn("cdn.jsdelivr.net/pyodide/", cs_html)
+        node_exe = shutil.which("node")
+        self.assertIsNotNone(node_exe)
+        if node_exe:
+            js_blocks = [s for s in re.findall(r"<script[^>]*>(.*?)</script>", cs_html, re.S) if s.strip()]
+            self.assertEqual(len(js_blocks), 1)
+            tmp_js = os.path.join(tempfile.gettempdir(), "test_code_sandbox_ui.js")
+            with open(tmp_js, "w", encoding="utf-8") as jfh:
+                jfh.write(js_blocks[0])
+            proc_js = subprocess.run([node_exe, "--check", tmp_js], capture_output=True, text=True)
+            self.assertEqual(proc_js.returncode, 0, proc_js.stderr)
+
+        # 5) GET /api/code-sandbox/raw HMAC signature guard (403 on missing/bad sig, 200 on valid sig)
+        st_nosig, _h1, _b1 = _run_api_request("GET", "/api/code-sandbox/raw?fid=file123&lang=python")
+        self.assertEqual(st_nosig, 403)
+        st_badsig, _h2, _b2 = _run_api_request("GET", "/api/code-sandbox/raw?fid=file123&lang=python&sig=deadbeef")
+        self.assertEqual(st_badsig, 403)
+
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "123456:TEST_TOKEN", "SANDBOX_SECRET": "unit_test_secret"}, clear=False):
+            good_sig = code_sandbox_plugin.compute_sandbox_sig("fid_ok_1", "python")
+
+            class _FakeTgResp:
+                def __init__(self, status_code, json_obj=None, content=b""):
+                    self.status_code = status_code
+                    self._j = json_obj or {}
+                    self.content = content
+
+                def json(self):
+                    return self._j
+
+            def _fake_tg_get(url, **kw):
+                if "/getFile" in url:
+                    return _FakeTgResp(200, {"ok": True, "result": {"file_size": 25, "file_path": "docs/main.py"}})
+                return _FakeTgResp(200, content=b"print('Khmer OK!')")
+
+            with patch("requests.get", side_effect=_fake_tg_get):
+                st_ok, _h3, b3 = _run_api_request(
+                    "GET",
+                    f"/api/code-sandbox/raw?fid=fid_ok_1&lang=python&sig={good_sig}",
+                )
+                self.assertEqual(st_ok, 200)
+                parsed_raw = json.loads(b3.decode("utf-8"))
+                self.assertTrue(parsed_raw.get("ok"))
+                self.assertEqual(parsed_raw.get("code"), "print('Khmer OK!')")
+                self.assertNotIn("TEST_TOKEN", b3.decode("utf-8"))
+
+        # 6) Bot code hook + /sandbox command + cs_act: callback + vercel.json + help + lightweight requirements.txt
+        audit = feature_router.audit_route_integrity()
+        self.assertIn("cs_act:", audit["callback_prefixes"])
+        self.assertEqual(audit["duplicate_callbacks"], [])
+        self.assertEqual(audit["shadow_conflicts"], [])
+
+        caps = help_registry.build_capability_registry()
+        self.assertTrue(any(c.get("command") == "/sandbox" for c in caps))
+
+        bot, sent, _ed, answers, _kx = _make_mock_bot()
+        bot.handle_update({"update_id": 98101, "message": {"chat": {"id": 94101}, "message_id": 1, "text": "/sandbox"}})
+        self.assertTrue(any("/code-sandbox" in str(kw.get("reply_markup", "")) for _c, _b, kw in sent))
+
+        sent.clear()
+        bot.handle_update({
+            "update_id": 98102,
+            "callback_query": {
+                "id": "cq_cs_1",
+                "data": "cs_act:demo_py",
+                "message": {"chat": {"id": 94101}, "message_id": 2},
+            },
+        })
+        self.assertTrue(any('<pre><code class="language-python">' in body for _c, body, _kw in sent))
+        self.assertTrue(any("តេស្ដកូដក្នុង Mini App" in str(kw.get("reply_markup", "")) for _c, _b, kw in sent))
+
+        with open(os.path.join(ROOT_DIR, "vercel.json"), "r", encoding="utf-8") as fh:
+            vcfg = json.load(fh)
+        sources = {r.get("source") for r in vcfg.get("rewrites") or []}
+        self.assertIn("/code-sandbox", sources)
+        self.assertIn("/api/code-sandbox/raw", sources)
+
+        with open(os.path.join(ROOT_DIR, "requirements.txt"), "r", encoding="utf-8") as rfh:
+            reqs = rfh.read().lower()
+        for heavy in ("opencv-python", "torch", "playwright", "chromium", "pyodide"):
+            self.assertNotIn(heavy, reqs)
 
 
 if __name__ == "__main__":

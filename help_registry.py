@@ -90,6 +90,7 @@ KNOWN_CAPABILITY_MODULES: Tuple[str, ...] = (
     "gsheets_engine",
     "health_service",
     "proactive_service",
+    "code_sandbox_plugin",
 )
 
 # Files never imported automatically during Layer 1 folder scan
@@ -1003,16 +1004,22 @@ def build_help_message(
         return ensure_safe_html_length(rendered, max_len=MAX_HELP_TEXT_CHARS)
 
     if cat_key == "all":
-        lines = ["📋 <b>បញ្ជីសមត្ថភាព និងពាក្យបញ្ជាទាំងអស់</b>"]
-        for ck in CATEGORY_ORDER:
-            items = grouped.get(ck) or []
-            if not items:
-                continue
-            lines.append("")
-            lines.append(f"<b>{html.escape(CATEGORY_TITLES[ck])}</b>")
-            for cap in items:
-                lines.append(f"• {_fmt_cmd_badge(cap)} — {html.escape(cap['short_desc'])}")
-        return ensure_safe_html_length("\n".join(lines), max_len=MAX_HELP_TEXT_CHARS)
+        rendered_all = ""
+        for lim, max_al in ((200, 3), (84, 3), (64, 2), (48, 1), (34, 0)):
+            lines = ["📋 <b>បញ្ជីសមត្ថភាព និងពាក្យបញ្ជាទាំងអស់</b>"]
+            for ck in CATEGORY_ORDER:
+                items = grouped.get(ck) or []
+                if not items:
+                    continue
+                lines.append("")
+                lines.append(f"<b>{html.escape(CATEGORY_TITLES[ck])}</b>")
+                for cap in items:
+                    desc = _compact_desc(cap["short_desc"], lim) if lim < 180 else cap["short_desc"]
+                    lines.append(f"• {_fmt_cmd_badge(cap, max_aliases=max_al)} — {html.escape(desc)}")
+            rendered_all = "\n".join(lines)
+            if len(rendered_all) <= MAX_HELP_TEXT_CHARS:
+                return rendered_all
+        return ensure_safe_html_length(rendered_all, max_len=MAX_HELP_TEXT_CHARS)
 
     if cat_key not in CATEGORY_TITLES:
         cat_key = "lesson"

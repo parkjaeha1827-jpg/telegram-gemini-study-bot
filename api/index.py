@@ -46,6 +46,8 @@ _LAZY_EXPORTS = {
     "get_health_check_html": "health_service",
     "analyze_health_metrics_and_advice": "health_service",
     "ocr_lab_sheet_with_gemini": "health_service",
+    "get_code_sandbox_html": "code_sandbox_plugin",
+    "serve_code_sandbox_raw": "code_sandbox_plugin",
 }
 
 
@@ -410,6 +412,30 @@ class handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
             self.end_headers()
             self.wfile.write(html_live.encode("utf-8"))
+            return
+
+        # 4b. Handle /code-sandbox (Interactive HTML/CSS/JS/Python Mini App UI — strictly no-store)
+        if self._is_route("code-sandbox", ("/code-sandbox", "/api/code-sandbox")):
+            html_cs = _lazy("get_code_sandbox_html")()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+            self.end_headers()
+            self.wfile.write(html_cs.encode("utf-8"))
+            return
+
+        # 4c. Handle /api/code-sandbox/raw (HMAC-signed raw snippet retrieval endpoint)
+        if self._is_route("code-sandbox-raw", ("/api/code-sandbox/raw", "/code-sandbox/raw")):
+            try:
+                status_cs, res_cs = _lazy("serve_code_sandbox_raw")(query_params)
+            except Exception as exc:
+                status_cs = 500
+                res_cs = {"ok": False, "error": f"{type(exc).__name__}"}
+            self.send_response(status_cs)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.end_headers()
+            self.wfile.write(json.dumps(res_cs, ensure_ascii=False).encode("utf-8"))
             return
 
         # 3. Handle Telegram Mini App Live Preview route: /api/preview/<id> or /preview/<id>
