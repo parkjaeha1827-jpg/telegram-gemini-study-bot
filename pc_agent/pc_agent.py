@@ -22,9 +22,10 @@ import sys
 import time
 import urllib.parse
 import uuid
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-AGENT_DIR = os.path.dirname(os.path.abspath(__file__))
+AGENT_DIR = str(Path(__file__).resolve().parent)
 if AGENT_DIR not in sys.path:
     sys.path.insert(0, AGENT_DIR)
 
@@ -40,17 +41,18 @@ DEFAULT_MAX_STEPS: int = 15
 
 
 def load_local_env(env_path: Optional[str] = None) -> None:
-    path = env_path or os.path.join(AGENT_DIR, ".env")
-    if not os.path.isfile(path):
+    """Loads `.env` strictly from `Path(__file__).resolve().parent / '.env'` (`override=True`)."""
+    target_path = Path(env_path).resolve() if env_path else (Path(__file__).resolve().parent / ".env")
+    if not target_path.is_file():
         return
     try:
         from dotenv import load_dotenv
-        load_dotenv(path, override=False)
+        load_dotenv(target_path, override=True)
         return
     except Exception:
         pass
     try:
-        with open(path, "r", encoding="utf-8") as fh:
+        with open(target_path, "r", encoding="utf-8") as fh:
             for line in fh:
                 s = line.strip()
                 if not s or s.startswith("#") or "=" not in s:
@@ -58,7 +60,7 @@ def load_local_env(env_path: Optional[str] = None) -> None:
                 k, v = s.split("=", 1)
                 k = k.strip()
                 v = v.strip().strip('"').strip("'")
-                if k and k not in os.environ:
+                if k:
                     os.environ[k] = v
     except Exception:
         pass
@@ -234,23 +236,32 @@ def _send_heartbeat(
     step_summary: str = "",
 ) -> Dict[str, Any]:
     sw, sh = _da.get_screen_size()
-    _code, data = _api_request(
-        base_url,
-        "POST",
-        "/api/pc/heartbeat",
-        payload={
-            "host": socket.gethostname(),
-            "screen_w": sw,
-            "screen_h": sh,
-            "dry_run": dry_run,
-            "active_task_id": active_task_id,
-            "current_step": current_step,
-            "max_steps": max_steps,
-            "step_summary": step_summary,
-        },
-        timeout=6.0,
-    )
-    return data
+    try:
+        code, data = _api_request(
+            base_url,
+            "POST",
+            "/api/pc/heartbeat",
+            payload={
+                "host": socket.gethostname(),
+                "screen_w": sw,
+                "screen_h": sh,
+                "dry_run": dry_run,
+                "active_task_id": active_task_id,
+                "current_step": current_step,
+                "max_steps": max_steps,
+                "step_summary": step_summary,
+            },
+            timeout=6.0,
+        )
+        if code == 200 and isinstance(data, dict) and data.get("ok"):
+            print("[PC Agent] Heartbeat OK (200)", flush=True)
+        else:
+            body_preview = json.dumps(data, ensure_ascii=False)[:240]
+            print(f"[PC Agent] Heartbeat FAILED status={code} body={body_preview}", flush=True)
+        return data if isinstance(data, dict) else {}
+    except Exception as exc:
+        print(f"[PC Agent] Heartbeat FAILED status=ERR body={type(exc).__name__}: {str(exc)[:180]}", flush=True)
+        return {}
 
 
 def _check_abort(base_url: str, task_id: str) -> bool:
@@ -451,7 +462,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
     owner_chat_id = int(owner_id_str) if owner_id_str.lstrip("-").isdigit() else 0
 
-    print(f"[PC Agent] Started host={socket.gethostname()} dry_run={args.dry_run} poll_idle={IDLE_POLL_INTERVAL_SEC}s poll_active={ACTIVE_POLL_INTERVAL_SEC}s heartbeat={HEARTBEAT_INTERVAL_SEC}s")
+    print(f"[PC Agent] Started host={socket.gethostname()} dry_run={args.dry_run} poll_idle={IDLE_POLL_INTERVAL_SEC}s poll_active={ACTIVE_POLL_INTERVAL_SEC}s heartbeat={HEARTBEAT_INTERVAL_SEC}s", flush=True)
 
     last_hb_ts = 0.0
     last_task_activity_ts = 0.0
@@ -465,6 +476,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         has_task = False
         try:
             code, poll_res = _api_request(base_url, "GET", "/api/pc/poll", timeout=8.0)
+            if code != 200:
+                print(f"[PC Agent] Poll FAILED status={code} body={json.dumps(poll_res, ensure_ascii=False)[:200]}", flush=True)
             if code == 200 and isinstance(poll_res, dict) and poll_res.get("task"):
                 has_task = True
                 last_task_activity_ts = time.time()

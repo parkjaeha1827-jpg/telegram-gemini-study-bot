@@ -609,9 +609,30 @@ def handle_pc_callback(
 # Vercel Serverless HTTP API Handlers (`/api/pc/*` with HMAC-SHA256 Auth)
 # ---------------------------------------------------------------------------
 
+_CANONICAL_PC_API_PATHS: Dict[str, str] = {
+    "pc-poll": "/api/pc/poll",
+    "pc-task-state": "/api/pc/task_state",
+    "pc-result": "/api/pc/result",
+    "pc-heartbeat": "/api/pc/heartbeat",
+    "pc-request-confirm": "/api/pc/request_confirm",
+}
+
+
+def _resolve_pc_canonical_path(route_name: str, raw_path: str) -> str:
+    """
+    Maps rewritten Vercel paths (`/api/index?route=pc-heartbeat`) back to the canonical
+    public path (`/api/pc/heartbeat`) used when PC Agent computes its HMAC-SHA256 signature.
+    """
+    canonical = _CANONICAL_PC_API_PATHS.get(route_name)
+    if canonical:
+        return canonical
+    return raw_path or "/"
+
+
 def handle_pc_api_get(route_name: str, headers: Any, path: str, query_params: Dict[str, List[str]]) -> Tuple[int, Dict[str, Any]]:
     import pc_queue_adapter as _pq
-    ok_auth, reason = _pq.verify_hmac_request(headers, method="GET", path=path, body_bytes=b"")
+    verify_path = _resolve_pc_canonical_path(route_name, path)
+    ok_auth, reason = _pq.verify_hmac_request(headers, method="GET", path=verify_path, body_bytes=b"")
     if not ok_auth:
         return 401, {"ok": False, "error": reason}
 
@@ -626,7 +647,8 @@ def handle_pc_api_get(route_name: str, headers: Any, path: str, query_params: Di
 
 def handle_pc_api_post(route_name: str, headers: Any, path: str, raw_body: bytes) -> Tuple[int, Dict[str, Any]]:
     import pc_queue_adapter as _pq
-    ok_auth, reason = _pq.verify_hmac_request(headers, method="POST", path=path, body_bytes=raw_body)
+    verify_path = _resolve_pc_canonical_path(route_name, path)
+    ok_auth, reason = _pq.verify_hmac_request(headers, method="POST", path=verify_path, body_bytes=raw_body)
     if not ok_auth:
         return 401, {"ok": False, "error": reason}
 

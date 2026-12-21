@@ -1748,12 +1748,26 @@ class TestZeroRegressionAll(unittest.TestCase):
             })
             self.assertEqual(pqa.get_task_and_confirm_state("pc_fake_1", cfm["confirm_id"])["confirm_status"], "approved")
 
-            # Heartbeat -> /pc_status Online
+            # Heartbeat -> /pc_status Online (also verify rewritten /api/index?route=pc-heartbeat preserves HMAC canonical path!)
             hb_body = json.dumps({"host": "MY-WIN-PC", "screen_w": 1920, "screen_h": 1080, "dry_run": True}).encode("utf-8")
             hb_hdrs = pa.build_signed_headers("POST", "/api/pc/heartbeat", body_bytes=hb_body, secret=secret)
-            st_hb, _hhb, _bhb = _run_api_request("POST", "/api/pc/heartbeat", body=hb_body, headers=hb_hdrs)
+            st_hb, _hhb, _bhb = _run_api_request("POST", "/api/index?route=pc-heartbeat", body=hb_body, headers=hb_hdrs)
             self.assertEqual(st_hb, 200)
             self.assertTrue(pqa.get_status_snapshot()["online"])
+
+            poll_hdrs_rw = pa.build_signed_headers("GET", "/api/pc/poll", secret=secret)
+            st_prw, _hprw, _bprw = _run_api_request("GET", "/api/index?route=pc-poll", headers=poll_hdrs_rw)
+            self.assertEqual(st_prw, 200)
+
+            # Verify load_local_env(..., override=True) overrides parent shell env cleanly
+            import tempfile
+            with tempfile.TemporaryDirectory() as td:
+                tmp_env = os.path.join(td, ".env")
+                with open(tmp_env, "w", encoding="utf-8") as ef:
+                    ef.write("PC_ENV_OVERRIDE_TEST=from_pc_agent_env\n")
+                with patch.dict(os.environ, {"PC_ENV_OVERRIDE_TEST": "from_root_env"}, clear=False):
+                    pa.load_local_env(tmp_env)
+                    self.assertEqual(os.environ.get("PC_ENV_OVERRIDE_TEST"), "from_pc_agent_env")
 
             # Smart Adaptive Polling intervals (5.0s Idle / 1.5s Active & 90s post-task / 60s Heartbeat)
             self.assertEqual(pa.IDLE_POLL_INTERVAL_SEC, 5.0)
