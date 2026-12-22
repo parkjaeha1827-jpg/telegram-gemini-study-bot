@@ -19,13 +19,19 @@ from __future__ import annotations
 
 import base64
 import html as _html
+import io
 import json
 import os
 import re
+import time
+import unicodedata
 from typing import Any, Dict, List, Optional, Tuple
 
 
 MAX_IMAGE_BYTES = 8 * 1024 * 1024  # 8 MB hard limit
+_OCR_RESIZE_THRESHOLD_BYTES = 1500 * 1024  # 1.5 MB: preserve PNG/lossless crispness below 1.5MB
+_OCR_MAX_DIMENSION = 1600
+_LAST_VISION_TRACE: Dict[str, Any] = {"model": "", "gemini_ms": 0}
 CODE_COMMANDS = frozenset({"/code", "/solve_code", "/fix_code"})
 CODE_FORCE_REPLY_MARKER = "💻 <b>Image-to-Code (បម្លែងរូបភាពជាកូដ)</b>"
 
@@ -43,8 +49,8 @@ BOT_CAPABILITIES = [
 ]
 
 _NATURAL_CODE_CAPTION_RE = re.compile(
-    r"(?:សរសេរកូដ|ផ្ដល់កូដ|ផ្តល់កូដ|កែកូដ|ជួសជុលកូដ|កែ\s*error|ជួសជុល\s*error|"
-    r"បកជាកូដ|សរសេរកម្មវិធី|ដោះស្រាយកូដ|"
+    r"(?:សរសេរ\s*កូដ|ផ្ដល់\s*កូដ|ផ្តល់\s*កូដ|កែ\s*កូដ|ជួសជុល\s*កូដ|កែ\s*error|ជួសជុល\s*error|"
+    r"បក\s*ជា\s*កូដ|សរសេរ\s*កម្មវិធី|ដោះស្រាយ\s*កូដ|"
     r"\b(?:code|debug|fix\s*error|write\s*code|convert\s*to\s*code|"
     r"python|html|css|javascript|typescript|c\+\+|cpp|java|csharp|c#|php|sql|golang|rust|flowchart|pseudocode)\b)",
     re.IGNORECASE,
@@ -172,16 +178,46 @@ def _gemini_generate_urls(model_name: str, api_key: str) -> List[str]:
     return [primary]
 
 
+def _prepare_image_for_khmer_ocr(image_bytes: bytes, mime_type: str = "image/jpeg") -> Tuple[bytes, str]:
+    """
+    Preserves full clarity for Khmer subscripts/vowels and small IDE text:
+      - Keeps PNG/JPEG lossless as-is when <= 1.5MB.
+      - For oversized photos > 1.5MB, downscales gently only down to <= 1600px at JPEG quality=85.
+    """
+    norm_mime = _normalize_mime_from_bytes(image_bytes, fallback_mime=mime_type)
+    if not image_bytes or len(image_bytes) <= _OCR_RESIZE_THRESHOLD_BYTES:
+        return image_bytes, norm_mime
+    try:
+        from PIL import Image  # type: ignore
+
+        img = Image.open(io.BytesIO(image_bytes))
+        w, h = img.size
+        if max(w, h) > _OCR_MAX_DIMENSION:
+            scale = _OCR_MAX_DIMENSION / float(max(w, h))
+            img = img.resize((max(1, int(round(w * scale))), max(1, int(round(h * scale)))), Image.Resampling.LANCZOS)
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=85, optimize=True)
+        out = buf.getvalue()
+        if out and len(out) < len(image_bytes):
+            return out, "image/jpeg"
+    except Exception:
+        pass
+    return image_bytes, norm_mime
+
+
 def _call_gemini_vision(
     image_bytes: bytes,
     mime_type: str,
     prompt_text: str,
-    max_output_tokens: int = 3500,
+    max_output_tokens: int = 3200,
     temperature: float = 0.2,
     timeout_sec: Tuple[float, float] = (4.0, 20.0),
     fast_only: bool = False,
+    thinking_budget: Optional[int] = None,
 ) -> Tuple[bool, str, str]:
-    """Calls Gemini Vision REST API with multi-key rotation, cooldown failover & lite safety."""
+    """Calls Gemini Vision REST API (single pass) with multi-key rotation, cooldown failover & NFC."""
     import requests
     import gemini_key_manager as _gkm
     import model_config as _mc
@@ -192,23 +228,25 @@ def _call_gemini_vision(
     healthy_keys = _gkm.filter_healthy_keys(keys, advance_rotation=True)
 
     candidates = _mc.get_fast_models() if fast_only else _mc.get_smart_models()
-    b64_img = base64.b64encode(image_bytes).decode("ascii")
-    norm_mime = _normalize_mime_from_bytes(image_bytes, fallback_mime=mime_type)
+    prep_bytes, norm_mime = _prepare_image_for_khmer_ocr(image_bytes, mime_type=mime_type)
+    b64_img = base64.b64encode(prep_bytes).decode("ascii")
 
     parts = [
         {"inlineData": {"mimeType": norm_mime, "data": b64_img}},
         {"text": prompt_text},
     ]
 
+    budget = 0 if fast_only else (512 if thinking_budget is None else int(thinking_budget))
     last_err = ""
-    model_limit = 3 if fast_only else 5
+    model_limit = 3 if fast_only else 4
+    t_start = time.monotonic()
     for model_name in candidates[:model_limit]:
         gen_cfg: Dict[str, Any] = {
             "temperature": float(temperature),
             "maxOutputTokens": int(max_output_tokens),
         }
         if _mc.supports_thinking_config(model_name):
-            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": budget}
 
         model_404 = False
         for api_key in healthy_keys[:3]:
@@ -251,13 +289,17 @@ def _call_gemini_vision(
                         for p in ((cand.get("content") or {}).get("parts") or []):
                             if isinstance(p, dict) and p.get("text") and not p.get("thought"):
                                 txt_parts.append(str(p["text"]))
-                    joined = "\n".join(txt_parts).strip()
+                    joined = unicodedata.normalize("NFC", "\n".join(txt_parts)).strip()
                     if joined:
+                        _LAST_VISION_TRACE["model"] = model_name
+                        _LAST_VISION_TRACE["gemini_ms"] = int(round((time.monotonic() - t_start) * 1000))
                         return True, joined, ""
                     last_err = f"{model_name}:EmptyResponse"
                 except Exception as exc:
                     last_err = f"{model_name}:{type(exc).__name__}"
 
+    _LAST_VISION_TRACE["model"] = ""
+    _LAST_VISION_TRACE["gemini_ms"] = int(round((time.monotonic() - t_start) * 1000))
     return False, "", last_err or "ប្រព័ន្ធ Gemini Vision កំពុងរវល់បណ្ដោះអាសន្ន"
 
 
@@ -303,20 +345,24 @@ def build_image_to_code_prompt(instruction: str = "", target_lang: str = "") -> 
 
     return (
         "អ្នកគឺជាវិស្វករសូហ្វវែរ និងគ្រូបង្រៀនសរសេរកូដជំនាញ (Khmer + English)។\n"
-        "សូមពិនិត្យរូបភាពនេះដោយប្រុងប្រយ័ត្ន៖\n"
+        "សូមពិនិត្យរូបភាពនេះដោយប្រុងប្រយ័ត្ន (រក្សាតួអក្សរ ជើងអក្សរខ្មែរ និងឈ្មោះ Variable ឱ្យត្រឹមត្រូវ)៖\n"
         "ប្រសិនបើរូបភាពព្រិលខ្លាំង ងងឹត ឬកាត់ដាច់អក្សរ/កូដរហូតមើលមិនច្បាស់ និងមិនអាចដោះស្រាយបានត្រឹមត្រូវ "
         "សូមចាប់ផ្ដើមចម្លើយដោយពាក្យ `[UNREADABLE_IMAGE]` ហើយពន្យល់យ៉ាងគួរសមជាភាសាខ្មែរថាផ្នែកណាមើលមិនច្បាស់។\n\n"
-        "ប្រសិនបើមើលឃើញច្បាស់ សូមឆ្លើយជាភាសាខ្មែរតាមទម្រង់ខាងក្រោម៖\n"
-        "📌 **សង្ខេបបញ្ហា / Error ដែលអានបានពីរូបភាព**\n"
-        "- បញ្ជាក់ភាសាកម្មវិធី ឬប្រភេទលំហាត់/Error/UI ដែលឃើញក្នុងរូបភាពឱ្យច្បាស់។\n\n"
-        "💻 **កូដពេញលេញអាចរត់បាន**\n"
+        "ច្បាប់សំខាន់បំផុតដើម្បីឱ្យស្អាតលើ Telegram Desktop និងរត់បាន ១០០% (តែ ១ សារ < 3200 តួអក្សរ)៖\n"
+        "1) **ខាងក្នុង code block (```lang ... ```)៖** ដាក់កូដតែ ១ ប្រអប់ពេញលេញ ហើយប្រើ **Comment និង Console Input/Output ជាភាសាអង់គ្លេសខ្លីៗច្បាស់លាស់** "
+        "(ដើម្បីកុំឱ្យអក្សរខ្មែរដាច់តួ/ខូចជើងក្នុង Font Monospace របស់ Telegram Desktop និងកុំឱ្យ Error Encoding ពេល Compile/Run) — ប្រើអក្សរខ្មែរក្នុង string literal កូដ លុះត្រាតែអ្នកប្រើសុំច្បាស់ឱ្យកម្មវិធីបង្ហាញអក្សរខ្មែរ។\n"
+        "2) **ខាងក្រៅ code block៖** ប្រើភាសាខ្មែរត្រឹមត្រូវច្បាស់លាស់ រួមទាំងបកប្រែពាក្យគន្លឹះ (ឧ. `Filling Array` = បញ្ចូលធាតុ Array, `Sorting` = តម្រៀប)។\n"
+        "3) **ហាម**ប្រើបន្ទាត់ `---` ឬ `***` ឆៅៗ និង **ហាម**បំបែកជា Project ច្រើនឯកសារ លើកលែងតែអ្នកប្រើសុំ `zip`/`project`/`multi-file` ច្បាស់លាស់។\n\n"
+        "សូមឆ្លើយជាទម្រង់ខ្លីចំចំណុច ៤ ផ្នែកខាងក្រោម៖\n"
+        "📌 **សង្ខេបបញ្ហា / មេរៀន**\n"
+        "- បញ្ជាក់ភាសាកម្មវិធី និងប្រភេទលំហាត់/Error/UI ជាភាសាខ្មែរ។\n\n"
+        "💻 **កូដពេញលេញអាចចម្លងរត់បាន**\n"
         f"- {lang_rule}\n"
-        "- ដាក់កូដក្នុង Markdown fenced code block (ឧ. ```python ... ``` ឬ ```html ... ``` ឬ ```cpp ... ```) "
-        "ដោយមាន Comment ជាភាសាខ្មែរខ្លីៗងាយយល់ និងអាច Copy យកទៅរត់បានភ្លាម។\n\n"
-        "🔍 **ការពន្យល់ជំហានៗ / មូលហេតុដែលកែ**\n"
-        "- សង្ខេបជំហានដំណើរការ ឬមូលហេតុបង្ក Error និងវិធីកែឱ្យចំចំណុច។\n\n"
+        "- ដាក់កូដពេញលេញតែ ១ Markdown fenced code block (` ```java ... ``` `, ` ```python ... ``` `, ។ល។) ជាមួយ English comments & clean console output។\n\n"
+        "🔍 **ការពន្យល់ជំហានៗ / មូលហេតុកែ**\n"
+        "- ពន្យល់ជំហានសំខាន់ៗ ឬមូលហេតុ Error និងវិធីកែជាភាសាខ្មែរ។\n\n"
         "▶️ **លទ្ធផលរំពឹងទុក (Sample Output)**\n"
-        "- បង្ហាញឧទាហរណ៍ Input/Output និង Time/Space Complexity (ប្រសិនបើជាលំហាត់ Algorithm)។"
+        "- បង្ហាញលទ្ធផលឧទាហរណ៍ខ្លីៗជាអក្សរធម្មតា ឬ inline `code` (មិនបាច់បើក code block ទី ២ ទេ)។"
         f"{extra}"
     )
 
@@ -352,34 +398,57 @@ def _deliver_code_answer(
     message_id: Optional[int],
     answer: str,
     user_prompt: str = "",
-) -> None:
+) -> Tuple[bool, int]:
     """
-    Delivers the formatted code solution reusing existing `_handle_code_response` (portable file +
-    `<pre><code>` HTML chunks + Sandbox Mini App button), with safe standalone fallback for minimal mocks.
+    Delivers the formatted code solution as ONE clean Telegram HTML copyable message
+    (unless > 3750 chars or user explicitly asked for `.zip`/multi-file project / HTML preview).
+    Returns `(zip_used, msg_count)`.
     """
-    if "[UNREADABLE_IMAGE]" in (answer or ""):
-        cleaned = (answer or "").replace("[UNREADABLE_IMAGE]", "").strip()
+    norm_answer = unicodedata.normalize("NFC", answer or "")
+    if "[UNREADABLE_IMAGE]" in norm_answer:
+        cleaned = norm_answer.replace("[UNREADABLE_IMAGE]", "").strip()
         msg = (
             "📷 <b>រូបភាពរាងព្រិល ឬមើលអក្សរ/កូដមិនសូវច្បាស់!</b>\n\n"
             f"{_html.escape(cleaned[:1200])}\n\n"
             "💡 <i>សូមជួយថតឬ Screenshot រូបភាពឱ្យច្បាស់ និងភ្លឺជាងមុន រួចផ្ញើមកវិញជាមួយ <code>/code</code> ។</i>"
         )
         bot.send_message(chat_id, msg, reply_to_message_id=message_id, parse_mode="HTML")
-        return
+        return False, 1
 
     import code_formatter as _cf
 
-    formatted_answer = answer or ""
+    formatted_answer = norm_answer
     if not _cf.has_fenced_code_block(formatted_answer):
-        # Safety wrap if Gemini returned plain text without markdown code fence
-        lang_hint = extract_requested_language(user_prompt) or "text"
+        lang_hint = extract_requested_language(user_prompt) or _cf.guess_code_language(formatted_answer) or "text"
         formatted_answer = f"💻 **លទ្ធផលកូដ៖**\n\n```{lang_hint}\n{formatted_answer.strip()}\n```"
 
-    if hasattr(bot, "_handle_code_response"):
-        bot._handle_code_response(chat_id, message_id or 0, formatted_answer, user_prompt=user_prompt)
-        return
+    # Decide if .zip / standalone document packaging is genuinely requested or multi-file HTML app
+    wants_package = False
+    try:
+        import preview_service as _ps
+        blocks, _ = _ps.extract_code_blocks(formatted_answer)
+        raw_html = _ps.find_previewable_html(blocks) if blocks else None
+        wants_package = _cf.should_package_code_document(
+            user_prompt=user_prompt,
+            blocks=blocks,
+            has_previewable_html=bool(raw_html),
+        )
+    except Exception:
+        wants_package = bool(_cf._EXPLICIT_ZIP_OR_PROJECT_RE.search(user_prompt or ""))
 
-    # Minimal mock-bot fallback (HTML-escaped & cleanly split across chunks without breaking <pre><code>)
+    if wants_package and hasattr(bot, "_handle_code_response"):
+        bot._handle_code_response(chat_id, message_id or 0, formatted_answer, user_prompt=user_prompt)
+        return True, 2
+
+    if hasattr(bot, "_send_formatted_code_reply"):
+        sent_cnt = bot._send_formatted_code_reply(
+            chat_id,
+            formatted_answer,
+            reply_to_message_id=message_id,
+            user_prompt=user_prompt,
+        )
+        return False, (int(sent_cnt) if isinstance(sent_cnt, int) and sent_cnt > 0 else 1)
+
     chunks = _cf.format_code_message_chunks(formatted_answer, max_chars=3750)
     total = len(chunks)
     for idx, ch in enumerate(chunks):
@@ -390,6 +459,7 @@ def _deliver_code_answer(
             reply_to_message_id=message_id if idx == 0 else None,
             parse_mode="HTML",
         )
+    return False, max(1, total)
 
 
 def dispatch_code_command(
@@ -406,15 +476,14 @@ def dispatch_code_command(
 ) -> bool:
     """
     Main Image-to-Code command/caption/reply entry point.
-    Supports Telegram `photo`, `image/* document`, `/code [lang]`, natural-language captions,
-    and ForceReply / replying `/code` onto a previously sent screenshot.
+    Single Gemini Vision pass -> single clean HTML copyable reply (no auto-zip).
     """
+    t0 = time.monotonic()
     media = extract_code_media_target(photo=photo, document=document, reply_to_msg=reply_to_msg)
     clean_instr = (raw_text or "").strip()
     target_lang = extract_requested_language(clean_instr)
 
     if not media:
-        # Prompt user cleanly with ForceReply to attach a screenshot or photo of code/error/flowchart
         bot.send_message(
             chat_id,
             f"{CODE_FORCE_REPLY_MARKER}\n\n"
@@ -473,12 +542,18 @@ def dispatch_code_command(
         )
         return True
 
-    _deliver_code_answer(
+    zip_used, msg_cnt = _deliver_code_answer(
         bot=bot,
         chat_id=chat_id,
         message_id=message_id,
         answer=answer,
         user_prompt=clean_instr or f"code {target_lang}".strip(),
+    )
+    total_ms = int(round((time.monotonic() - t0) * 1000))
+    print(
+        f"[ImageToCode] model={_LAST_VISION_TRACE.get('model') or 'unknown'} "
+        f"zip_used={str(bool(zip_used)).lower()} gemini_ms={int(_LAST_VISION_TRACE.get('gemini_ms') or 0)} "
+        f"total_ms={total_ms} msg_count={msg_cnt}"
     )
     return True
 
@@ -498,6 +573,7 @@ def try_handle_smart_uncaptioned_code_image(
     if not image_bytes or len(image_bytes) < 128 or len(image_bytes) > MAX_IMAGE_BYTES:
         return False
 
+    t0 = time.monotonic()
     kind = classify_uncaptioned_image(image_bytes, mime_type=mime_type)
     if kind != "CODE":
         return False
@@ -515,11 +591,17 @@ def try_handle_smart_uncaptioned_code_image(
         print(f"[ImageToCode AutoDetect Error] bytes={len(image_bytes)} err={err[:120]}")
         return False
 
-    _deliver_code_answer(
+    zip_used, msg_cnt = _deliver_code_answer(
         bot=bot,
         chat_id=chat_id,
         message_id=message_id,
         answer=answer,
         user_prompt="image to code",
+    )
+    total_ms = int(round((time.monotonic() - t0) * 1000))
+    print(
+        f"[ImageToCode] model={_LAST_VISION_TRACE.get('model') or 'unknown'} "
+        f"zip_used={str(bool(zip_used)).lower()} gemini_ms={int(_LAST_VISION_TRACE.get('gemini_ms') or 0)} "
+        f"total_ms={total_ms} msg_count={msg_cnt}"
     )
     return True

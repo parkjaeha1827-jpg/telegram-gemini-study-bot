@@ -25,7 +25,8 @@ from __future__ import annotations
 import html
 import json
 import re
-from typing import Dict, List, Optional, Tuple
+import unicodedata
+from typing import Any, Dict, List, Optional, Tuple
 
 
 DEFAULT_MAX_TELEGRAM_HTML_CHARS = 3900
@@ -340,6 +341,49 @@ def normalize_language(raw_lang: Optional[str], code: str = "") -> str:
     return clean_slug or "text"
 
 
+def normalize_khmer_nfc(text: str) -> str:
+    """Normalizes Unicode text to NFC so Khmer base+coeng+vowel sequences stay canonical."""
+    return unicodedata.normalize("NFC", str(text or ""))
+
+
+_EXPLICIT_ZIP_OR_PROJECT_RE = re.compile(
+    r"(?:/project\b|\b(?:zip|project|multi[\s\-]?file|download)\b|ទាញយក|ជា\s*(?:file|ឯកសារ|zip))",
+    re.IGNORECASE,
+)
+
+
+def should_package_code_document(
+    user_prompt: str = "",
+    blocks: Optional[List[Dict[str, Any]]] = None,
+    has_previewable_html: bool = False,
+) -> bool:
+    """
+    Returns True ONLY when sending a `.zip` or standalone `.html` file via `sendDocument` is needed:
+      1) User explicitly asks for `zip`, `project`, `multi-file`, `/project`, or `ទាញយក`, OR
+      2) Response is a previewable HTML web app / Mini App (`has_previewable_html=True`), OR
+      3) Multiple genuine programming source files (`>= 2` blocks with distinct source languages/files
+         such as `html`+`css`/`js` or multi-module app) that clearly form a multi-file project.
+    Single-file Image-to-Code, `/code`, or bug-fix exercises return False -> 1 fast message only.
+    """
+    prompt_str = (user_prompt or "").strip()
+    if _EXPLICIT_ZIP_OR_PROJECT_RE.search(prompt_str):
+        return True
+    if has_previewable_html:
+        return True
+    blk_list = blocks or []
+    if len(blk_list) >= 2:
+        prog_blocks = [
+            b for b in blk_list
+            if (normalize_language(b.get("lang"), b.get("code", "")) in PROGRAMMING_LANG_SET)
+            and normalize_language(b.get("lang"), b.get("code", "")) not in ("text", "bash", "json")
+        ]
+        # True multi-file web/app projects (e.g. HTML+CSS/JS or >=2 non-trivial files with distinct filenames)
+        distinct_files = {str(b.get("filename") or "").strip().lower() for b in prog_blocks if b.get("filename")}
+        if len(prog_blocks) >= 2 and (len(distinct_files) >= 2 or any(b.get("is_html") for b in prog_blocks)):
+            return True
+    return False
+
+
 def has_fenced_code_block(text: str) -> bool:
     """Returns True if `text` contains at least one Markdown fenced code block."""
     if not text or "```" not in text:
@@ -356,6 +400,7 @@ def split_markdown_segments(text: str, keep_tg_sdk: bool = False) -> List[Dict[s
     if not text:
         return []
 
+    text = normalize_khmer_nfc(text)
     segments: List[Dict[str, str]] = []
     prose_lines: List[str] = []
     code_lines: List[str] = []
@@ -407,7 +452,15 @@ def split_markdown_segments(text: str, keep_tg_sdk: bool = False) -> List[Dict[s
 
 def _format_prose_line_html(line: str, sanitize_latex: bool = False) -> str:
     """Safely converts one Markdown prose line into Telegram-valid HTML."""
-    src_line = clean_prose_inline_latex(line) if sanitize_latex else line
+    raw = line or ""
+    # Strip ugly raw Markdown horizontal rules (`---`, `***`, `___`) completely
+    if re.match(r"^\s{0,3}(?:[-*_]\s*){3,}\s*$", raw):
+        return ""
+
+    # Normalize Markdown bullet prefix (`- text` / `* text`) cleanly to `• text`
+    raw = re.sub(r"^(\s{0,3})[-*]\s+(.+)$", r"\1• \2", raw)
+
+    src_line = clean_prose_inline_latex(raw) if sanitize_latex else raw
     tokens: List[str] = []
 
     def _stash_code(m: re.Match) -> str:
@@ -471,7 +524,7 @@ def format_code_message_chunks(
     messages (`<= max_chars`), splitting strictly on line boundaries and keeping
     `<pre><code class="language-...">...</code></pre>` cleanly balanced in every chunk.
     """
-    clean_input = (text or "").strip()
+    clean_input = normalize_khmer_nfc(text).strip()
     if not clean_input:
         return []
 
@@ -503,9 +556,14 @@ def format_code_message_chunks(
     for seg_idx, seg in enumerate(segments):
         if seg["type"] == "prose":
             prose_lines = seg["text"].split("\n")
-            # Separate adjacent prose cleanly from code block
+            prev_blank = False
+            # Separate adjacent prose cleanly from code block (collapsing stripped horizontal rules)
             for line_idx, raw_ln in enumerate(prose_lines):
                 formatted_ln = _format_prose_line_html(raw_ln, sanitize_latex=has_prog_code)
+                is_blank = (formatted_ln == "")
+                if is_blank and prev_blank:
+                    continue
+                prev_blank = is_blank
                 prefix = "\n" if cur_parts else ""
                 if len(formatted_ln) > chunk_limit - 32:
                     # Oversized prose line -> flush and split cleanly by raw chars

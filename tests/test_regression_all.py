@@ -2630,7 +2630,8 @@ class TestZeroRegressionAll(unittest.TestCase):
                 })
                 self.assertEqual(pqa.get_status_snapshot()["pending_count"], 0)
                 self.assertEqual(len(katex_calls), 0)
-                self.assertEqual(len(sent_docs), 1)
+                self.assertEqual(len(sent_docs), 0)
+                self.assertEqual(len(sent), 1)
                 self.assertTrue(any("<pre><code class=\"language-python\">" in body and "&lt;" in body for _c, body, _k in sent))
 
                 # 2b) Reply `/code cpp` on an earlier photo while Sticky PC Mode ON -> Bot handles it cleanly!
@@ -3743,19 +3744,20 @@ class TestZeroRegressionAll(unittest.TestCase):
         with self.assertRaises(InterruptedError):
             ha.type_human_unicode("សាកល្បង បញ្ឈប់", stop_event=abort_ev, pyperclip_mod=_FakeClip, pyautogui_mod=_FakeGUI, sleep_fn=lambda _s: None)
 
-        # live_office PowerPoint slide-by-slide & Excel cell-by-cell execution (mocked)
+        # live_office PowerPoint slide-by-slide & Excel cell-by-cell execution (mocked offline cleanly without host COM)
         gui_calls.clear()
-        with mock.patch.object(al, "focus_or_launch_app", return_value={"ok": True, "result": "ok"}):
-            with mock.patch.object(da, "generate_structured_excel_json", return_value=(True, {"headers": ["A", "B"], "rows": [["១", "២"]]}, "")):
-                res_lx = lo.execute_live_office_task("តារាង Excel", kind="excel", pyautogui_mod=_FakeGUI, pyperclip_mod=_FakeClip, sleep_fn=lambda _s: None)
-            self.assertTrue(res_lx["ok"])
-            self.assertIn(("press", "tab"), gui_calls)
+        with mock.patch.object(lo, "_try_import_win32com", return_value=(None, "No module win32com")):
+            with mock.patch.object(al, "focus_or_launch_app", return_value={"ok": True, "result": "ok"}):
+                with mock.patch.object(da, "generate_structured_excel_json", return_value=(True, {"headers": ["A", "B"], "rows": [["១", "២"]]}, "")):
+                    res_lx = lo.execute_live_office_task("តារាង Excel", kind="excel", pyautogui_mod=_FakeGUI, pyperclip_mod=_FakeClip, sleep_fn=lambda _s: None)
+                self.assertTrue(res_lx["ok"])
+                self.assertIn(("press", "tab"), gui_calls)
 
-            gui_calls.clear()
-            with mock.patch.object(da, "generate_structured_slides_json", return_value=(True, {"deck_title": "AI", "slides": [{"title": "S1", "bullets": ["B1"]}, {"title": "S2", "bullets": ["B2"]}]}, "")):
-                res_lp = lo.execute_live_office_task("ស្លាយ PowerPoint 2 ទំព័រ", kind="powerpoint", pyautogui_mod=_FakeGUI, pyperclip_mod=_FakeClip, sleep_fn=lambda _s: None)
-            self.assertTrue(res_lp["ok"])
-            self.assertIn(("hotkey", ("ctrl", "m")), gui_calls)
+                gui_calls.clear()
+                with mock.patch.object(da, "generate_structured_slides_json", return_value=(True, {"deck_title": "AI", "slides": [{"title": "S1", "bullets": ["B1"]}, {"title": "S2", "bullets": ["B2"]}]}, "")):
+                    res_lp = lo.execute_live_office_task("ស្លាយ PowerPoint 2 ទំព័រ", kind="powerpoint", pyautogui_mod=_FakeGUI, pyperclip_mod=_FakeClip, sleep_fn=lambda _s: None)
+                self.assertTrue(res_lp["ok"])
+                self.assertIn(("hotkey", ("ctrl", "m")), gui_calls)
 
         # 4) Simplified Widget front bar keeps Live/TTS off front bar; Tray holds optional toggles
         with open(os.path.join(pc_dir, "voice_widget.py"), "r", encoding="utf-8") as wf:
@@ -3964,6 +3966,195 @@ class TestZeroRegressionAll(unittest.TestCase):
             ex_txt = ef2.read()
         for line_req in ("PC_SILENCE_TIMEOUT=1.1", "PC_CHAR_DELAY=0.035", "PC_TYPING_WORD_DELAY=0.075", "PC_CELL_DELAY=0.18", "PC_MOUSE_DURATION=0.30"):
             self.assertIn(line_req, ex_txt)
+
+    def test_28_image_to_code_single_fast_reply_no_auto_zip_and_khmer_nfc(self):
+        """Image-to-Code returns 1 fast HTML copy-block message (no auto-zip for single files), cleans Khmer/Markdown, and keeps HTML preview + zip opt-in."""
+        import io
+        import contextlib
+        import unicodedata
+        from unittest import mock
+        from PIL import Image
+        import code_formatter as cf
+        import image_to_code_service as itc
+
+        # 1) Formatting + Khmer NFC normalization + stripping raw Markdown separators (--- / ***)
+        nfd_khmer = unicodedata.normalize("NFD", "កំណត់ត្រាសង្ខេប៖ សិស្សនិទ្ទេស A")
+        raw_md = (
+            f"📌 **សង្ខេបបញ្ហា**\n---\n{nfd_khmer}\n***\n"
+            "```java\n"
+            "// Compute sum safely\n"
+            "public class Main {\n"
+            "  public static void main(String[] args) {\n"
+            "    int x = 1; int y = 2;\n"
+            "    if (x < y && y > 0) System.out.println(\"A & B\");\n"
+            "  }\n"
+            "}\n"
+            "```\n"
+            "---\n"
+            "### 🔍 ការពន្យល់\n- ជំហាន 1: ចាប់ផ្ដើម Main\n"
+        )
+        chunks = cf.format_code_message_chunks(raw_md, max_chars=3750)
+        self.assertEqual(len(chunks), 1)
+        body = chunks[0]
+        self.assertIn('<pre><code class="language-java">', body)
+        self.assertIn("</code></pre>", body)
+        self.assertIn("&lt; y &amp;&amp; y &gt; 0", body)
+        self.assertIn(unicodedata.normalize("NFC", "សិស្សនិទ្ទេស"), body)
+        self.assertNotIn("\n---\n", body)
+        self.assertNotIn("\n***\n", body)
+        self.assertNotIn("###", body)
+        self.assertEqual(body.count("<pre>"), body.count("</pre>"))
+        self.assertEqual(body.count("<code"), body.count("</code>"))
+
+        # 2) Packaging gate: single/2-block fix skips auto-zip; explicit zip/project or previewable HTML enables export
+        single_java = [{"filename": "Main.java", "content": "class Main {}"}]
+        two_non_web = [{"filename": "a.py", "content": "x=1"}, {"filename": "b.py", "content": "y=2"}]
+        two_web = [{"filename": "index.html", "content": "<!DOCTYPE html><html></html>"}, {"filename": "style.css", "content": "body{}"}]
+        self.assertFalse(cf.should_package_code_document("Write code តាមរូបភាព", single_java, has_previewable_html=False))
+        self.assertFalse(cf.should_package_code_document("កែ error នេះ", two_non_web, has_previewable_html=False))
+        self.assertTrue(cf.should_package_code_document("Build multi-file zip project", two_non_web, has_previewable_html=False))
+        self.assertTrue(cf.should_package_code_document("បង្កើតវេបសាយ", two_web, has_previewable_html=True))
+
+        # 3) Prompt engineering keeps code comments/console output English (for clean monospace font) and Khmer outside code blocks
+        prompt_text = itc.build_image_to_code_prompt(instruction="Write code តាមរូបភាព", target_lang="java")
+        self.assertIn("Monospace", prompt_text)
+        self.assertIn("ជាភាសាខ្មែរ", prompt_text)
+        self.assertIn("3200", prompt_text)
+        self.assertIn("`java`", prompt_text)
+
+        # 4) OCR Image optimization: <=1.5MB PNG kept lossless; >1.5MB downscaled cleanly to <=1600px JPEG q=85
+        small_buf = io.BytesIO()
+        Image.new("RGB", (900, 600), color=(240, 240, 240)).save(small_buf, format="PNG")
+        out_bytes, out_mime = itc._prepare_image_for_khmer_ocr(small_buf.getvalue(), "image/png")
+        self.assertEqual(out_mime, "image/png")
+        self.assertEqual(out_bytes, small_buf.getvalue())
+
+        big_img = Image.effect_noise((2200, 2000), 50).convert("RGB")
+        big_buf = io.BytesIO()
+        big_img.save(big_buf, format="PNG")
+        if len(big_buf.getvalue()) <= itc._OCR_RESIZE_THRESHOLD_BYTES:
+            with mock.patch.object(itc, "_OCR_RESIZE_THRESHOLD_BYTES", 1024):
+                opt_bytes, opt_mime = itc._prepare_image_for_khmer_ocr(big_buf.getvalue(), "image/png")
+        else:
+            opt_bytes, opt_mime = itc._prepare_image_for_khmer_ocr(big_buf.getvalue(), "image/png")
+        self.assertEqual(opt_mime, "image/jpeg")
+        opt_im = Image.open(io.BytesIO(opt_bytes))
+        self.assertLessEqual(max(opt_im.size), 1600)
+
+        # 5) Vision call: thinkingBudget=512 on non-lite model + automatic retry without thinkingConfig on HTTP 400
+        import copy
+        seen_payloads = []
+        class _VisionResp:
+            def __init__(self, code, data):
+                self.status_code = code
+                self._data = data
+                self.text = ""
+            def json(self):
+                return self._data
+
+        def _mock_post(url, json=None, headers=None, timeout=None):
+            seen_payloads.append(copy.deepcopy(json or {}))
+            if len(seen_payloads) == 1:
+                return _VisionResp(400, {"error": {"message": "Unknown name thinkingConfig"}})
+            return _VisionResp(200, {"candidates": [{"content": {"parts": [{"text": "```python\nprint('ok')\n```"}]}}]})
+
+        with mock.patch("model_config.get_smart_models", return_value=["gemini-2.5-flash"]), \
+             mock.patch("model_config.supports_thinking_config", return_value=True), \
+             mock.patch("gemini_key_manager.get_all_gemini_keys", return_value=["AIzaFakeTestKeyForRegression0000"]), \
+             mock.patch("gemini_key_manager.filter_healthy_keys", return_value=["AIzaFakeTestKeyForRegression0000"]), \
+             mock.patch("requests.post", side_effect=_mock_post):
+            v_ok, v_ans, v_err = itc._call_gemini_vision(b"img", "image/jpeg", "prompt", fast_only=False)
+        self.assertTrue(v_ok, v_err)
+        self.assertEqual(seen_payloads[0]["generationConfig"].get("thinkingConfig"), {"thinkingBudget": 512})
+        self.assertNotIn("thinkingConfig", seen_payloads[1]["generationConfig"])
+
+        # 6) End-to-end Telegram Bot photo handling: 1 Vision call, 0 .zip/send_document, 1 clean HTML message + [ImageToCode] log
+        bot, sent_msgs, _ed, _ans, katex_calls = _make_mock_bot()
+        sent_docs = []
+        orig_send = bot.send_message
+        parse_modes = []
+        def _capture_send(chat_id, text, reply_markup=None, parse_mode=None, **kw):
+            parse_modes.append(parse_mode)
+            return orig_send(chat_id, text, reply_markup=reply_markup, parse_mode=parse_mode, **kw)
+        bot.send_message = _capture_send
+        bot.send_document = lambda *a, **kw: sent_docs.append((kw.get("filename") or (a[2] if len(a) > 2 else ""), a, kw)) or "doc_id_28"
+        bot.get_file_bytes = lambda _fid: b"fake_png_bytes"
+        bot.preview_store = mock.MagicMock()
+        bot.preview_store.generate_id.return_value = "app_itc_28"
+        bot.preview_store.save_preview.return_value = (True, None)
+        bot.preview_store.build_preview_url.return_value = "https://example.invalid/preview/app_itc_28"
+
+        vision_calls = []
+        java_answer = (
+            "📌 **សង្ខេបបញ្ហា**\n"
+            "---\n"
+            "កម្មវិធីបូកលេខពី 1 ដល់ 10 ជាភាសា Java។\n\n"
+            "💻 **កូដពេញលេញ**\n"
+            "```java\n"
+            "// Compute sum from 1 to 10\n"
+            "public class SumApp {\n"
+            "    public static void main(String[] args) {\n"
+            "        int sum = 0;\n"
+            "        for (int i = 1; i <= 10; i++) sum += i;\n"
+            "        System.out.println(\"Sum = \" + sum);\n"
+            "    }\n"
+            "}\n"
+            "```\n"
+            "🔍 **ការពន្យល់**\n"
+            "- រត់រង្វិលជុំ `i` ពី 1 ដល់ 10 រួចបូកបញ្ចូលក្នុង `sum`។\n"
+        )
+        def _fake_vision(*args, **kwargs):
+            vision_calls.append((args, kwargs))
+            itc._LAST_VISION_TRACE["model"] = "gemini-2.5-flash"
+            itc._LAST_VISION_TRACE["gemini_ms"] = 1850
+            return True, java_answer, ""
+
+        log_buf = io.StringIO()
+        with mock.patch.object(itc, "_call_gemini_vision", side_effect=_fake_vision), \
+             contextlib.redirect_stdout(log_buf):
+            ok_itc = itc.dispatch_code_command(
+                bot,
+                chat_id=123456,
+                message_id=77,
+                raw_text="Write code តាមរូបភាព",
+                photo=[{"file_id": "itc_photo_28"}],
+            )
+        self.assertTrue(ok_itc)
+        self.assertEqual(len(katex_calls), 0)
+        self.assertEqual(len(vision_calls), 1)
+        self.assertEqual(len(sent_docs), 0)
+        self.assertEqual(len(sent_msgs), 1)
+        _cid, msg_html, _markup = sent_msgs[0]
+        self.assertEqual(parse_modes[0], "HTML")
+        self.assertIn('<pre><code class="language-java">', msg_html)
+        self.assertNotIn("\n---\n", msg_html)
+        self.assertIn("[ImageToCode] model=gemini-2.5-flash zip_used=false gemini_ms=1850", log_buf.getvalue())
+        self.assertIn("msg_count=1", log_buf.getvalue())
+
+        # Explicit zip/project prompt via _handle_code_response still exports .zip
+        sent_msgs.clear()
+        sent_docs.clear()
+        multi_py = "```python\n# file: a.py\nx = 1\n```\n\n```python\n# file: b.py\ny = 2\n```"
+        bot._handle_code_response(123456, 78, multi_py, user_prompt="Please build a zip project")
+        self.assertEqual(len(sent_docs), 1)
+        self.assertTrue(str(sent_docs[0][0]).endswith(".zip"))
+
+        # HTML Mini App web builder flow still exports .html + Live Preview button (test_bot.py compat)
+        sent_msgs.clear()
+        sent_docs.clear()
+        html_app = "```html\n<!DOCTYPE html><html><head><title>Calc</title></head><body><h1>Hi</h1></body></html>\n```"
+        bot._handle_code_response(123456, 79, html_app, user_prompt="សូមបង្កើតកម្មវិធីគណនាស្អាតមួយ")
+        self.assertEqual(len(sent_docs), 1)
+        self.assertTrue(str(sent_docs[0][0]).endswith(".html"))
+        self.assertEqual(len(sent_msgs), 1)
+        self.assertIn("🚀 Preview កម្មវិធីផ្ទាល់", str(sent_msgs[0][2]))
+
+        # 7) Vercel requirements.txt stays clean (zero desktop/heavy bloat)
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(repo_root, "requirements.txt"), "r", encoding="utf-8") as rf:
+            req_low = rf.read().lower()
+        for banned in ("pyautogui", "pynput", "opencv-python", "torch", "playwright"):
+            self.assertNotIn(banned, req_low)
 
 
 if __name__ == "__main__":

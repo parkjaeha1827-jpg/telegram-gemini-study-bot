@@ -55,6 +55,7 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "format_code_message_chunks": ("code_formatter", "format_code_message_chunks"),
     "should_keep_tg_webapp_sdk": ("code_formatter", "should_keep_tg_webapp_sdk"),
     "should_render_as_code_message": ("code_formatter", "should_render_as_code_message"),
+    "should_package_code_document": ("code_formatter", "should_package_code_document"),
     "extract_and_bundle_code": ("code_sandbox_plugin", "extract_and_bundle_code"),
     "build_sandbox_url": ("code_sandbox_plugin", "build_sandbox_url"),
     "build_sandbox_button": ("code_sandbox_plugin", "build_sandbox_button"),
@@ -1462,10 +1463,11 @@ class TelegramBot:
         existing_file_id: Optional[str] = None,
         extra_buttons: Optional[List[List[Dict[str, Any]]]] = None,
         header_html: str = "",
-    ) -> None:
+    ) -> int:
         """
         Formats Markdown code blocks into Telegram HTML (`<pre><code class="language-...">`),
         splits safely at line boundaries, and attaches the Interactive Code Sandbox Mini App button.
+        Returns the number of messages sent.
         """
         try:
             keep_sdk = _lazy("should_keep_tg_webapp_sdk")(user_prompt)
@@ -1501,9 +1503,11 @@ class TelegramBot:
                     reply_markup=markup if idx == (total - 1) else None,
                     parse_mode="HTML",
                 )
+            return total
         except Exception as exc:
             print(f"[FormattedCodeReply Fallback] {exc}")
             self.send_message(chat_id, answer, reply_to_message_id=reply_to_message_id)
+            return 1
 
     def _send_rendered_solution_or_text(
         self,
@@ -2146,6 +2150,7 @@ class TelegramBot:
         message_id: int,
         answer: str,
         user_prompt: str = "",
+        export_document: Optional[bool] = None,
     ) -> None:
         """
         Processes Gemini's App Builder / Code Fix response:
@@ -2159,9 +2164,26 @@ class TelegramBot:
             self._send_rendered_solution_or_text(chat_id, answer, message_id)
             return
 
-        app_id = self.preview_store.generate_id()
         raw_html = _lazy("find_previewable_html")(blocks)
         ready_html = _lazy("inject_telegram_webapp_script")(raw_html) if raw_html else None
+
+        # Only attach .html / .zip / code file for explicit zip/project requests or previewable HTML Mini Apps.
+        # Single-file code, bug-fix, and Image-to-Code answers send ONE clean HTML message with <pre><code> blocks.
+        should_export = bool(export_document) if export_document is not None else _lazy("should_package_code_document")(
+            user_prompt=user_prompt,
+            blocks=blocks,
+            has_previewable_html=bool(ready_html),
+        )
+        if not should_export:
+            self._send_formatted_code_reply(
+                chat_id,
+                answer,
+                reply_to_message_id=message_id,
+                user_prompt=user_prompt,
+            )
+            return
+
+        app_id = self.preview_store.generate_id()
         app_title = _lazy("extract_html_title")(ready_html, fallback="កម្មវិធី Mini App") if ready_html else blocks[0]["filename"]
 
         stored_remotely = False
@@ -4135,7 +4157,7 @@ class TelegramBot:
                     self.send_message(chat_id, answer, reply_to_message_id=message_id)
                     return
 
-                self._handle_code_response(chat_id, message_id, answer, user_prompt=user_req)
+                self._handle_code_response(chat_id, message_id, answer, user_prompt=user_req, export_document=True)
                 return
 
         # Handle Voice / Audio (PC Control Voice Hook first, then Gemini Live Voice-to-Voice)
