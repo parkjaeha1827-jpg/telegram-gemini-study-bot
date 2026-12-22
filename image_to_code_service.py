@@ -236,7 +236,7 @@ def _call_gemini_vision(
         {"text": prompt_text},
     ]
 
-    budget = 0 if fast_only else (512 if thinking_budget is None else int(thinking_budget))
+    budget = 0 if fast_only else (2048 if thinking_budget is None else int(thinking_budget))
     last_err = ""
     model_limit = 3 if fast_only else 4
     t_start = time.monotonic()
@@ -344,27 +344,72 @@ def build_image_to_code_prompt(instruction: str = "", target_lang: str = "") -> 
     extra = f'\nសេចក្ដីបញ្ជាក់បន្ថែមពីអ្នកប្រើ៖ "{instruction.strip()}"' if (instruction or "").strip() else ""
 
     return (
-        "អ្នកគឺជាវិស្វករសូហ្វវែរ និងគ្រូបង្រៀនសរសេរកូដជំនាញ (Khmer + English)។\n"
+        "អ្នកគឺជាវិស្វករសូហ្វវែរ និងអ្នកត្រួតពិនិត្យកំហុសកូដជំនាញ (Senior Code Reviewer — Khmer + English)។\n"
         "សូមពិនិត្យរូបភាពនេះដោយប្រុងប្រយ័ត្ន (រក្សាតួអក្សរ ជើងអក្សរខ្មែរ និងឈ្មោះ Variable ឱ្យត្រឹមត្រូវ)៖\n"
         "ប្រសិនបើរូបភាពព្រិលខ្លាំង ងងឹត ឬកាត់ដាច់អក្សរ/កូដរហូតមើលមិនច្បាស់ និងមិនអាចដោះស្រាយបានត្រឹមត្រូវ "
         "សូមចាប់ផ្ដើមចម្លើយដោយពាក្យ `[UNREADABLE_IMAGE]` ហើយពន្យល់យ៉ាងគួរសមជាភាសាខ្មែរថាផ្នែកណាមើលមិនច្បាស់។\n\n"
-        "ច្បាប់សំខាន់បំផុតដើម្បីឱ្យស្អាតលើ Telegram Desktop និងរត់បាន ១០០% (តែ ១ សារ < 3200 តួអក្សរ)៖\n"
-        "1) **ខាងក្នុង code block (```lang ... ```)៖** ដាក់កូដតែ ១ ប្រអប់ពេញលេញ ហើយប្រើ **Comment និង Console Input/Output ជាភាសាអង់គ្លេសខ្លីៗច្បាស់លាស់** "
-        "(ដើម្បីកុំឱ្យអក្សរខ្មែរដាច់តួ/ខូចជើងក្នុង Font Monospace របស់ Telegram Desktop និងកុំឱ្យ Error Encoding ពេល Compile/Run) — ប្រើអក្សរខ្មែរក្នុង string literal កូដ លុះត្រាតែអ្នកប្រើសុំច្បាស់ឱ្យកម្មវិធីបង្ហាញអក្សរខ្មែរ។\n"
-        "2) **ខាងក្រៅ code block៖** ប្រើភាសាខ្មែរត្រឹមត្រូវច្បាស់លាស់ រួមទាំងបកប្រែពាក្យគន្លឹះ (ឧ. `Filling Array` = បញ្ចូលធាតុ Array, `Sorting` = តម្រៀប)។\n"
+        "[Deep Bug Review Audit — ត្រូវពិនិត្យគ្រប់ជួរមុនសរសេរកូដកែ]៖\n"
+        "1) **រុករកកំហុសគ្រប់ប្រភេទ៖** Syntax error, Compile/Type mismatch, Missing imports/semicolons/braces, "
+        "Runtime error (Null/None, Divide-by-zero, IndexOutOfBounds), Logic/Off-by-one/Condition inversion, "
+        "Variable scope/shadowing, Infinite loop, និង Edge cases (`empty`, `0`, `negative`, `duplicates`, boundary values)។\n"
+        "2) **Trace / Dry-run មុនឆ្លើយ៖** សាកដេញតម្លៃកូដដែលកែរួចលើ Normal input ១ និង Edge case ១ ដើម្បីប្រាកដថាត្រូវ ១០០%។\n\n"
+        "ច្បាប់ទម្រង់ Telegram Desktop (ត្រូវតែ ១ សារ < 3200 តួអក្សរ និង **ប្រអប់កូដតែ ១ គត់**)៖\n"
+        "1) **ខាងក្នុង code block (```lang ... ```)៖** ដាក់កូដពេញដែលកែរួច **តែ ១ ប្រអប់គត់** ហើយប្រើ **Comment និង Console Input/Output ជាភាសាអង់គ្លេសខ្លីៗច្បាស់លាស់** "
+        "(ដើម្បីកុំឱ្យអក្សរខ្មែរដាច់តួ/ខូចជើងក្នុង Font Monospace របស់ Telegram Desktop) — ប្រើអក្សរខ្មែរក្នុង string literal កូដ លុះត្រាតែអ្នកប្រើសុំច្បាស់។\n"
+        "2) **ខាងក្រៅ code block៖** ប្រើភាសាខ្មែរត្រឹមត្រូវ រួមទាំងបកប្រែពាក្យគន្លឹះ (ឧ. `Filling Array` = បញ្ចូលធាតុ Array, `Sorting` = តម្រៀប)។ ចំពោះកំហុសដើម ដាក់ជា inline `code` ខ្លីៗក្នុងបញ្ជីកំហុស (ហាមបើកប្រអប់ ``` ទី ២!)។\n"
         "3) **ហាម**ប្រើបន្ទាត់ `---` ឬ `***` ឆៅៗ និង **ហាម**បំបែកជា Project ច្រើនឯកសារ លើកលែងតែអ្នកប្រើសុំ `zip`/`project`/`multi-file` ច្បាស់លាស់។\n\n"
         "សូមឆ្លើយជាទម្រង់ខ្លីចំចំណុច ៤ ផ្នែកខាងក្រោម៖\n"
         "📌 **សង្ខេបបញ្ហា / មេរៀន**\n"
-        "- បញ្ជាក់ភាសាកម្មវិធី និងប្រភេទលំហាត់/Error/UI ជាភាសាខ្មែរ។\n\n"
-        "💻 **កូដពេញលេញអាចចម្លងរត់បាន**\n"
+        "- បញ្ជាក់ភាសាកម្មវិធី និងប្រភេទលំហាត់/Error/UI ជាភាសាខ្មែរ (ប្រសិនបើកូដដើមគ្មានកំហុស ឬខ្វះបរិបទ សូមបញ្ជាក់ត្រង់ៗ)។\n\n"
+        "🔍 **បញ្ជីកំហុសដែលរកឃើញ & មូលហេតុ**\n"
+        "- រាយកំហុសទាំងអស់ (បន្ទាត់/ទីតាំង + កូដដើមខ្លី `snippet` + មូលហេតុ + របៀបកែ) ជាភាសាខ្មែរ។\n\n"
+        "💻 **កូដពេញលេញដែលកែរួច (Copy & Run)**\n"
         f"- {lang_rule}\n"
-        "- ដាក់កូដពេញលេញតែ ១ Markdown fenced code block (` ```java ... ``` `, ` ```python ... ``` `, ។ល។) ជាមួយ English comments & clean console output។\n\n"
-        "🔍 **ការពន្យល់ជំហានៗ / មូលហេតុកែ**\n"
-        "- ពន្យល់ជំហានសំខាន់ៗ ឬមូលហេតុ Error និងវិធីកែជាភាសាខ្មែរ។\n\n"
-        "▶️ **លទ្ធផលរំពឹងទុក (Sample Output)**\n"
-        "- បង្ហាញលទ្ធផលឧទាហរណ៍ខ្លីៗជាអក្សរធម្មតា ឬ inline `code` (មិនបាច់បើក code block ទី ២ ទេ)។"
+        "- ដាក់កូដពេញលេញតែ **១** Markdown fenced code block (` ```java ... ``` `, ` ```python ... ``` `, ។ល។) ជាមួយ English comments & clean console output។\n\n"
+        "▶️ **លទ្ធផលរំពឹងទុក (Trace & Sample Output)**\n"
+        "- បង្ហាញលទ្ធផលឧទាហរណ៍ (Normal input + Edge case) ជាអក្សរធម្មតា ឬ inline `code` (ហាមបើក code block ទី ២ ដាច់ខាត)។"
         f"{extra}"
     )
+
+
+def _validate_and_repair_image_code(
+    image_bytes: bytes,
+    mime_type: str,
+    answer: str,
+    instruction: str = "",
+    target_lang: str = "",
+) -> str:
+    """Runs safe static check on extracted code block and performs max 1 repair retry if syntax/braces fail."""
+    import code_formatter as _cf
+
+    collapsed = _cf.collapse_to_single_code_block(answer, user_prompt=instruction)
+    if "[UNREADABLE_IMAGE]" in collapsed or not _cf.has_fenced_code_block(collapsed):
+        return collapsed
+
+    ok_stat, block_lang, _code, err_stat = _cf.validate_markdown_code_safely(collapsed)
+    if ok_stat:
+        return collapsed
+
+    repair_prompt = (
+        f"Your previous `{block_lang or target_lang}` answer had a static syntax/bracket error:\n"
+        f"ERROR: {err_stat}\n\n"
+        "Fix ONLY this error cleanly and return the complete 4-section Khmer review with STRICTLY ONE complete "
+        "fenced code block (no raw --- dividers, English comments inside code block). Keep original formatting.\n\n"
+        f"Previous answer:\n{collapsed[:3200]}"
+    )
+    ok_rep, rep_ans, _err = _call_gemini_vision(
+        image_bytes=image_bytes,
+        mime_type=mime_type,
+        prompt_text=repair_prompt,
+        max_output_tokens=3200,
+        temperature=0.1,
+        timeout_sec=(5.0, 20.0),
+        fast_only=False,
+        thinking_budget=1024,
+    )
+    if ok_rep and rep_ans and _cf.has_fenced_code_block(rep_ans):
+        return _cf.collapse_to_single_code_block(rep_ans, user_prompt=instruction)
+    return collapsed
 
 
 def generate_code_from_image(
@@ -373,7 +418,7 @@ def generate_code_from_image(
     instruction: str = "",
     target_lang: str = "",
 ) -> Tuple[bool, str, str]:
-    """Runs Gemini Vision Image-to-Code pipeline and returns `(ok, markdown_answer, error_text)`."""
+    """Runs Gemini Vision Deep Code-Review & Image-to-Code pipeline with safe static check."""
     if not image_bytes:
         return False, "", "មិនអាចទាញយករូបភាពបានទេ។"
     if len(image_bytes) > MAX_IMAGE_BYTES:
@@ -381,15 +426,26 @@ def generate_code_from_image(
 
     eff_lang = target_lang or extract_requested_language(instruction)
     prompt = build_image_to_code_prompt(instruction=instruction, target_lang=eff_lang)
-    return _call_gemini_vision(
+    ok, raw_ans, err = _call_gemini_vision(
         image_bytes=image_bytes,
         mime_type=mime_type,
         prompt_text=prompt,
         max_output_tokens=3600,
-        temperature=0.2,
-        timeout_sec=(5.0, 22.0),
+        temperature=0.1,
+        timeout_sec=(5.0, 26.0),
         fast_only=False,
+        thinking_budget=2048,
     )
+    if not ok:
+        return False, "", err
+    clean_ans = _validate_and_repair_image_code(
+        image_bytes=image_bytes,
+        mime_type=mime_type,
+        answer=raw_ans,
+        instruction=instruction,
+        target_lang=eff_lang,
+    )
+    return True, clean_ans, ""
 
 
 def _deliver_code_answer(
@@ -421,6 +477,8 @@ def _deliver_code_answer(
     if not _cf.has_fenced_code_block(formatted_answer):
         lang_hint = extract_requested_language(user_prompt) or _cf.guess_code_language(formatted_answer) or "text"
         formatted_answer = f"💻 **លទ្ធផលកូដ៖**\n\n```{lang_hint}\n{formatted_answer.strip()}\n```"
+    else:
+        formatted_answer = _cf.collapse_to_single_code_block(formatted_answer, user_prompt=user_prompt)
 
     # Decide if .zip / standalone document packaging is genuinely requested or multi-file HTML app
     wants_package = False

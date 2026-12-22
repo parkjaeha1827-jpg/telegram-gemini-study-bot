@@ -965,6 +965,35 @@ def resolve_confirmation(confirm_id: str, allow: bool) -> Dict[str, Any]:
     return {"ok": True, "confirm_id": cid, "status": rec["status"], "task_id": rec.get("task_id", "")}
 
 
+def claim_telegram_update_once(update_id: Any, ttl_sec: int = 300) -> bool:
+    """
+    Atomically claims a Telegram `update_id` (`SET tg_update:{update_id} 1 EX ttl NX`)
+    to prevent duplicate replies on Telegram webhook retries.
+    Returns True if this invocation should process the update, False if already claimed.
+    Fails open (returns True) if `update_id` is None/empty or Upstash is unreachable.
+    """
+    if update_id is None or isinstance(update_id, bool):
+        return True
+    uid_str = str(update_id).strip()
+    if not uid_str:
+        return True
+    key = f"tg_update:{uid_str}"
+    ttl = max(10, int(ttl_sec))
+    backend = resolve_queue_backend()
+    if backend == "memory":
+        return _kv_set_nx(key, {"claimed": 1}, ttl_sec=ttl)
+    if backend == "upstash":
+        try:
+            res = _upstash_pipeline([["SET", key, "1", "EX", ttl, "NX"]])
+            if res is None:
+                return True
+            return res[0] == "OK"
+        except Exception as e:
+            print(f"[TGUpdate Dedup Warning] {e}")
+            return True
+    return True
+
+
 def get_task_and_confirm_state(task_id: str = "", confirm_id: str = "") -> Dict[str, Any]:
     keys = [_KEY_STATE]
     tid = str(task_id or "").strip()

@@ -56,6 +56,8 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "should_keep_tg_webapp_sdk": ("code_formatter", "should_keep_tg_webapp_sdk"),
     "should_render_as_code_message": ("code_formatter", "should_render_as_code_message"),
     "should_package_code_document": ("code_formatter", "should_package_code_document"),
+    "collapse_to_single_code_block": ("code_formatter", "collapse_to_single_code_block"),
+    "validate_markdown_code_safely": ("code_formatter", "validate_markdown_code_safely"),
     "extract_and_bundle_code": ("code_sandbox_plugin", "extract_and_bundle_code"),
     "build_sandbox_url": ("code_sandbox_plugin", "build_sandbox_url"),
     "build_sandbox_button": ("code_sandbox_plugin", "build_sandbox_button"),
@@ -1471,8 +1473,9 @@ class TelegramBot:
         """
         try:
             keep_sdk = _lazy("should_keep_tg_webapp_sdk")(user_prompt)
-            chunks = _lazy("format_code_message_chunks")(answer, max_chars=3750, keep_tg_sdk=keep_sdk)
-            bundle = _lazy("extract_and_bundle_code")(answer, keep_tg_sdk=keep_sdk)
+            collapsed_answer = _lazy("collapse_to_single_code_block")(answer, user_prompt=user_prompt)
+            chunks = _lazy("format_code_message_chunks")(collapsed_answer, max_chars=3750, keep_tg_sdk=keep_sdk)
+            bundle = _lazy("extract_and_bundle_code")(collapsed_answer, keep_tg_sdk=keep_sdk)
             rows: List[List[Dict[str, Any]]] = list(extra_buttons or [])
             if bundle:
                 sandbox_url = _lazy("build_sandbox_url")(
@@ -2144,6 +2147,53 @@ class TelegramBot:
             parse_mode="HTML",
         )
 
+    def _validate_and_repair_code_answer(
+        self,
+        chat_id: int,
+        answer: str,
+        user_prompt: str = "",
+    ) -> str:
+        """
+        Collapses duplicate code blocks into a single fixed block (unless multi-file/web),
+        then runs safe static syntax/brace validation (`ast.parse` / balanced brackets, NO `exec`/`eval`)
+        with at most 1 automatic repair call on failure before sending to Telegram.
+        """
+        try:
+            collapsed = _lazy("collapse_to_single_code_block")(answer, user_prompt=user_prompt)
+            ok_stat, block_lang, _code, err_stat = _lazy("validate_markdown_code_safely")(collapsed)
+            if ok_stat:
+                return collapsed
+
+            print(f"[CodeStaticCheck] lang={block_lang} err={err_stat} -> repair retry (max 1)")
+            repair_prompt = (
+                f"Your previous `{block_lang}` response failed a static syntax/bracket check:\n"
+                f"ERROR: {err_stat}\n\n"
+                "Fix ONLY this syntax/bracket error and return the complete Khmer bug review with "
+                "STRICTLY ONE complete fenced code block (no raw --- dividers, concise English comments inside code block).\n\n"
+                f"Original user request:\n{(user_prompt or '')[:600]}\n\n"
+                f"Previous response:\n{collapsed[:3200]}"
+            )
+            solve_overridden = "solve" in getattr(self.solver, "__dict__", {})
+            if solve_overridden:
+                ok_rep, rep_ans = self.solver.solve(
+                    prompt=repair_prompt,
+                    chat_id=chat_id,
+                    is_code_request=True,
+                )
+            else:
+                ok_rep, rep_ans = self.solver.solve(
+                    prompt=repair_prompt,
+                    chat_id=chat_id,
+                    is_code_request=True,
+                    defer_persist=True,
+                )
+            if ok_rep and rep_ans and _lazy("has_fenced_code_block")(rep_ans):
+                return _lazy("collapse_to_single_code_block")(rep_ans, user_prompt=user_prompt)
+            return collapsed
+        except Exception as exc:
+            print(f"[CodeStaticCheck Fallback] {exc}")
+            return answer
+
     def _handle_code_response(
         self,
         chat_id: int,
@@ -2159,6 +2209,7 @@ class TelegramBot:
         3. Sends portable code file (.html, .py, .js, or .zip) via sendDocument.
         4. Sends summary message with Telegram Mini App Live Preview Inline Keyboard button.
         """
+        answer = _lazy("collapse_to_single_code_block")(answer, user_prompt=user_prompt)
         blocks, summary_text = _lazy("extract_code_blocks")(answer)
         if not blocks:
             self._send_rendered_solution_or_text(chat_id, answer, message_id)
@@ -2611,9 +2662,13 @@ class TelegramBot:
             payload["reply_markup"] = reply_markup
         try:
             resp = http_post(f"{self.base_url}/editMessageText", headers=_JSON_UTF8_HEADERS, json=payload, timeout=15)
-            if resp.status_code != 200 and parse_mode:
-                payload.pop("parse_mode", None)
-                resp = http_post(f"{self.base_url}/editMessageText", headers=_JSON_UTF8_HEADERS, json=payload, timeout=15)
+            if resp.status_code != 200:
+                print(f"[editMessageText HTTP {resp.status_code}] {(getattr(resp, 'text', '') or '')[:160]}")
+                if parse_mode:
+                    payload.pop("parse_mode", None)
+                    resp = http_post(f"{self.base_url}/editMessageText", headers=_JSON_UTF8_HEADERS, json=payload, timeout=15)
+                    if resp.status_code != 200:
+                        print(f"[editMessageText Plain Fallback HTTP {resp.status_code}] {(getattr(resp, 'text', '') or '')[:160]}")
             return resp.status_code == 200
         except Exception as e:
             print(f"Error editing message text: {e}")
@@ -3530,7 +3585,7 @@ class TelegramBot:
         except (TypeError, ValueError):
             is_private = False
 
-        if is_private and not data.startswith("autochat:"):
+        if is_private and not data.startswith(("autochat:", "access_approve:", "access_deny:", "access_revoke:")):
             should_run_reg = bool(
                 (os.environ.get("TELEGRAM_BOT_TOKEN") and not is_requests_mocked())
                 or getattr(self, "_force_register_first", False)
@@ -3703,7 +3758,17 @@ class TelegramBot:
         self.answer_callback_query(cq_id)
 
     def handle_update(self, update: Dict[str, Any]) -> None:
-        """Processes an incoming Telegram Update dictionary."""
+        """Processes an incoming Telegram Update dictionary with atomic `update_id` deduplication."""
+        uid_dedup = update.get("update_id")
+        if uid_dedup is not None:
+            try:
+                import pc_queue_adapter as _pqa
+                if not _pqa.claim_telegram_update_once(uid_dedup, ttl_sec=300):
+                    print(f"[Webhook Dedup] Skipping duplicate update_id={uid_dedup}")
+                    return
+            except Exception as _dedup_err:
+                print(f"[Webhook Dedup Warning] {_dedup_err}")
+
         callback_query = update.get("callback_query")
         if callback_query:
             self._handle_callback_query(callback_query)
@@ -4336,6 +4401,7 @@ class TelegramBot:
                     self.send_message(chat_id, answer, reply_to_message_id=message_id)
                     return
 
+                answer = self._validate_and_repair_code_answer(chat_id, answer, user_prompt=user_req)
                 self._handle_code_response(chat_id, message_id, answer, user_prompt=user_req, export_document=True)
                 return
 
@@ -4738,24 +4804,32 @@ class TelegramBot:
                 fut_typing.result()
 
             if ("is_code_or_app_request" in globals() or _FAST_CODE_HINT_RE.search(text)) and _lazy("is_code_or_app_request")(text):
+                self.send_chat_action(chat_id, "typing")
                 enhanced_prompt = _lazy("build_app_builder_prompt")(text)
-                success, answer, streamed_id = self.stream_text_with_typewriter(
-                    chat_id=chat_id,
-                    reply_to_message_id=message_id,
-                    prompt=enhanced_prompt,
-                    is_code_request=True,
-                    interval_sec=0.9,
-                    min_initial_chars=65,
-                    defer_initial_send=True
-                )
+                solve_overridden = "solve" in getattr(self.solver, "__dict__", {})
+                if solve_overridden:
+                    success, answer = self.solver.solve(
+                        prompt=enhanced_prompt,
+                        chat_id=chat_id,
+                        is_code_request=True,
+                    )
+                else:
+                    success, answer = self.solver.solve(
+                        prompt=enhanced_prompt,
+                        chat_id=chat_id,
+                        is_code_request=True,
+                        defer_persist=True,
+                    )
                 if not success:
-                    if not streamed_id:
-                        self.send_message(chat_id, answer, reply_to_message_id=message_id)
-                    return
-                if streamed_id:
-                    self.solver.maybe_reflect_async(chat_id, text)
+                    self.send_message(chat_id, answer, reply_to_message_id=message_id)
                     return
 
+                answer = self._validate_and_repair_code_answer(chat_id, answer, user_prompt=text)
+                if not solve_overridden and hasattr(self.solver, "persist_turn_sync"):
+                    try:
+                        self.solver.persist_turn_sync(chat_id)
+                    except Exception:
+                        pass
                 self._handle_code_response(chat_id, message_id, answer, user_prompt=text)
                 self.solver.maybe_reflect_async(chat_id, text)
                 return

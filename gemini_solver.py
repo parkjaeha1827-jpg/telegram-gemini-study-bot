@@ -1699,6 +1699,11 @@ class GeminiSolver:
         else:
             out_tokens = 8192
 
+        is_bug_review_req = bool(is_code_request and (
+            "Deep Bug Review Audit" in text_content
+            or re.search(r"(?:កែកូដ|ជួសជុល|ពិនិត្យកូដ|រកកំហុស|\b(?:fix|debug|bug|error|syntax|traceback|audit|review)\b)", text_content, re.IGNORECASE)
+        ))
+        temp_val = 0.1 if is_bug_review_req else (0.7 if is_code_request else 1.0)
         payload = {
             "contents": contents,
             "systemInstruction": {
@@ -1707,7 +1712,7 @@ class GeminiSolver:
                 ]
             },
             "generationConfig": {
-                "temperature": 0.7 if is_code_request else 1.0,
+                "temperature": temp_val,
                 "maxOutputTokens": out_tokens
             }
         }
@@ -1727,11 +1732,15 @@ class GeminiSolver:
         last_error = ""
 
         for model_name in models_to_try:
-            # Build per-model payload: enable thinkingBudget=0 on gemini-2.5-flash for ultra-fast 1-2s speed
+            # Build per-model payload: enable deeper reasoning (thinkingBudget=2048) for Code-Fix/Debug;
+            # keep thinkingBudget=0 for fast casual chat on gemini-2.5-flash.
             base_model_payload = dict(payload)
             gen_cfg = dict(payload["generationConfig"])
-            if model_name == FLASH_MODEL and not _mc_is_lite_model(model_name):
-                gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+            if not _mc_is_lite_model(model_name):
+                if is_code_request and not disable_tools:
+                    gen_cfg["thinkingConfig"] = {"thinkingBudget": 2048}
+                elif model_name == FLASH_MODEL:
+                    gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
             base_model_payload["generationConfig"] = gen_cfg
 
             # 25s Vercel-safe timeout on Pro so slow calls auto-failover to Flash / Flash-Lite cleanly

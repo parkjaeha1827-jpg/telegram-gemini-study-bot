@@ -22,6 +22,7 @@ Guarantees:
 
 from __future__ import annotations
 
+import ast
 import html
 import json
 import re
@@ -636,3 +637,231 @@ def format_code_message_chunks(
 
     _flush_chunk()
     return chunks
+
+
+_FENCED_BLOCK_RE = re.compile(r"```([a-zA-Z0-9_+\-\.]*)[ \t]*\r?\n(.*?)```", re.DOTALL)
+_BRACE_CHECK_LANGS = frozenset({
+    "java", "c", "cpp", "javascript", "typescript", "jsx", "tsx",
+    "csharp", "php", "css", "scss", "go", "rust", "kotlin", "swift", "dart",
+})
+
+
+def collapse_to_single_code_block(markdown_text: str, user_prompt: str = "") -> str:
+    """
+    Guarantees Code-Fix / single-file responses contain strictly ONE fenced code block
+    (the complete fixed program), unless user explicitly asked for a multi-file/zip project
+    or an HTML/CSS/JS previewable web app.
+    """
+    text = normalize_khmer_nfc(markdown_text or "").strip()
+    if not text or _EXPLICIT_ZIP_OR_PROJECT_RE.search(user_prompt or ""):
+        return text
+
+    matches = list(_FENCED_BLOCK_RE.finditer(text))
+    if len(matches) <= 1:
+        return text
+
+    parsed_blocks: List[Dict[str, Any]] = []
+    for idx, m in enumerate(matches):
+        raw_lang = (m.group(1) or "").strip()
+        body = (m.group(2) or "").strip()
+        norm_lang = normalize_language(raw_lang, body)
+        is_html_app = (
+            norm_lang == "html"
+            and ("<!doctype html" in body.lower() or ("<html" in body.lower() and "</html>" in body.lower()))
+        )
+        is_output_like = (not raw_lang or norm_lang == "text") and len(body.splitlines()) <= 6
+        parsed_blocks.append({
+            "idx": idx,
+            "match": m,
+            "lang": norm_lang,
+            "body": body,
+            "is_prog": (norm_lang in PROGRAMMING_LANG_SET) and not is_output_like,
+            "is_html_app": is_html_app,
+        })
+
+    # Keep separate HTML/CSS/JS intact when building a web preview app
+    if any(b["is_html_app"] for b in parsed_blocks) and any(b["lang"] in ("css", "javascript") for b in parsed_blocks):
+        return text
+
+    prog_blocks = [b for b in parsed_blocks if b["is_prog"] and b["body"]]
+    if prog_blocks:
+        # Fixed code almost always appears last when Gemini emits original snippet + fixed code
+        keep_idx = prog_blocks[-1]["idx"]
+    else:
+        non_empty = [b for b in parsed_blocks if b["body"]]
+        keep_idx = non_empty[-1]["idx"] if non_empty else 0
+
+    out_parts: List[str] = []
+    cursor = 0
+    for b in parsed_blocks:
+        m = b["match"]
+        out_parts.append(text[cursor:m.start()])
+        if b["idx"] == keep_idx:
+            out_parts.append(m.group(0))
+        else:
+            body_lines = [ln.strip() for ln in b["body"].splitlines() if ln.strip()]
+            if 1 <= len(body_lines) <= 2 and len(" ".join(body_lines)) <= 120:
+                inline_snip = " ".join(body_lines).replace("`", "'")
+                out_parts.append(f"`{inline_snip}`")
+            else:
+                out_parts.append("")
+        cursor = m.end()
+    out_parts.append(text[cursor:])
+    collapsed = re.sub(r"\n{3,}", "\n\n", "".join(out_parts)).strip()
+    return collapsed
+
+
+def validate_code_syntax_safely(code: str, lang: str = "") -> Tuple[bool, str]:
+    """
+    Safe static validator (NO `exec`/`eval` ever):
+    - Python: `ast.parse(code)` catches SyntaxError / IndentationError.
+    - JSON: `json.loads(code)`.
+    - C/C++/Java/JS/TS/C#/PHP/CSS/Go/Rust/etc.: quote & comment-aware `{}`, `()`, `[]` check.
+    """
+    src = (code or "").strip()
+    if not src:
+        return True, ""
+    norm = normalize_language(lang, src)
+
+    if norm == "python":
+        try:
+            ast.parse(src)
+            return True, ""
+        except SyntaxError as exc:
+            line = exc.lineno or 1
+            col = exc.offset or 1
+            return False, f"Python SyntaxError at line {line}, col {col}: {exc.msg}"
+        except Exception as exc:
+            return False, f"Python parse error: {exc}"
+
+    if norm == "json":
+        try:
+            json.loads(src)
+            return True, ""
+        except Exception as exc:
+            return False, f"JSON syntax error: {exc}"
+
+    if norm not in _BRACE_CHECK_LANGS:
+        return True, ""
+
+    pairs = {"{": "}", "(": ")", "[": "]"}
+    closing_to_open = {"}": "{", ")": "(", "]": "["}
+    stack: List[Tuple[str, int]] = []
+    n = len(src)
+    i = 0
+    line = 1
+    in_single = False
+    in_double = False
+    in_backtick = False
+    in_line_comment = False
+    in_block_comment = False
+
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if ch == "\n":
+            line += 1
+            in_line_comment = False
+            i += 1
+            continue
+        if in_line_comment:
+            i += 1
+            continue
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_single:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if in_backtick:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == "`":
+                in_backtick = False
+            i += 1
+            continue
+
+        # Comments
+        if ch == "/" and nxt == "/":
+            in_line_comment = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == "#" and norm == "php":
+            in_line_comment = True
+            i += 2
+            continue
+
+        # String literals
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == "`" and norm in ("javascript", "typescript", "jsx", "tsx"):
+            in_backtick = True
+            i += 1
+            continue
+
+        if ch in pairs:
+            stack.append((ch, line))
+        elif ch in closing_to_open:
+            want_open = closing_to_open[ch]
+            if not stack:
+                return False, f"Unexpected closing '{ch}' at line {line}"
+            top_ch, top_line = stack.pop()
+            if top_ch != want_open:
+                return False, f"Mismatched '{ch}' at line {line} (expected closing for '{top_ch}' from line {top_line})"
+        i += 1
+
+    if in_block_comment:
+        return False, "Unclosed /* block comment */"
+    if stack:
+        top_ch, top_line = stack[-1]
+        return False, f"Unclosed '{top_ch}' opened at line {top_line}"
+    return True, ""
+
+
+def validate_markdown_code_safely(markdown_text: str) -> Tuple[bool, str, str, str]:
+    """Extracts the primary fenced code block and runs `validate_code_syntax_safely`."""
+    text = markdown_text or ""
+    matches = list(_FENCED_BLOCK_RE.finditer(text))
+    if not matches:
+        return True, "", "", ""
+    # Validate all substantial programming blocks cleanly
+    for m in matches:
+        raw_lang = (m.group(1) or "").strip()
+        body = (m.group(2) or "").strip()
+        norm = normalize_language(raw_lang, body)
+        if not body or norm == "text":
+            continue
+        ok, err = validate_code_syntax_safely(body, norm)
+        if not ok:
+            return False, norm, body, err
+    last = matches[-1]
+    body = (last.group(2) or "").strip()
+    return True, normalize_language((last.group(1) or "").strip(), body), body, ""

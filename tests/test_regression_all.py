@@ -4073,7 +4073,7 @@ class TestZeroRegressionAll(unittest.TestCase):
              mock.patch("requests.post", side_effect=_mock_post):
             v_ok, v_ans, v_err = itc._call_gemini_vision(b"img", "image/jpeg", "prompt", fast_only=False)
         self.assertTrue(v_ok, v_err)
-        self.assertEqual(seen_payloads[0]["generationConfig"].get("thinkingConfig"), {"thinkingBudget": 512})
+        self.assertEqual(seen_payloads[0]["generationConfig"].get("thinkingConfig"), {"thinkingBudget": 2048})
         self.assertNotIn("thinkingConfig", seen_payloads[1]["generationConfig"])
 
         # 6) End-to-end Telegram Bot photo handling: 1 Vision call, 0 .zip/send_document, 1 clean HTML message + [ImageToCode] log
@@ -4233,10 +4233,10 @@ class TestZeroRegressionAll(unittest.TestCase):
             self.assertTrue(any("/unlock" in body for _c, body, _k in sent))
 
             # Locked non-owner: /start & /help work; casual chat works with tools/renderers disabled; features blocked
-            for allowed_cmd in ("/start", "/help"):
+            for idx_al, allowed_cmd in enumerate(("/start", "/help")):
                 sent.clear()
                 bot.handle_update({
-                    "update_id": 99712,
+                    "update_id": 997120 + idx_al,
                     "message": {"chat": {"id": user_a}, "from": {"id": user_a}, "message_id": 12, "text": allowed_cmd},
                 })
                 self.assertTrue(any("/unlock" in body for _c, body, _k in sent))
@@ -4260,10 +4260,10 @@ class TestZeroRegressionAll(unittest.TestCase):
                 patch("khmer_essay_engine.dispatch_essay_command", side_effect=AssertionError("Locked reached /essay!")),
                 patch("code_sandbox_plugin.dispatch_sandbox_command", side_effect=AssertionError("Locked reached /sandbox!")),
             ):
-                for blocked_cmd in ("/code python", "/ppt 5 AI", "/essay", "/live", "/sandbox", "/solve 1+1", "/math", "/doc", "/pdf", "/pc", "/pc_status"):
+                for idx_b, blocked_cmd in enumerate(("/code python", "/ppt 5 AI", "/essay", "/live", "/sandbox", "/solve 1+1", "/math", "/doc", "/pdf", "/pc", "/pc_status")):
                     sent.clear()
                     bot.handle_update({
-                        "update_id": 99714,
+                        "update_id": 997140 + idx_b,
                         "message": {"chat": {"id": user_a}, "from": {"id": user_a}, "message_id": 14, "text": blocked_cmd},
                     })
                     self.assertEqual(len(sent), 1, f"{blocked_cmd} did not send lock/deny notice")
@@ -4273,13 +4273,13 @@ class TestZeroRegressionAll(unittest.TestCase):
                         self.assertTrue(any("/unlock" in b for _c, b, _k in sent))
 
                 # Media blocked: photo, voice, document
-                for media_msg in (
+                for idx_m, media_msg in enumerate((
                     {"chat": {"id": user_a}, "from": {"id": user_a}, "message_id": 15, "photo": [{"file_id": "p1"}]},
                     {"chat": {"id": user_a}, "from": {"id": user_a}, "message_id": 16, "voice": {"file_id": "v1"}},
                     {"chat": {"id": user_a}, "from": {"id": user_a}, "message_id": 17, "document": {"file_id": "d1", "file_name": "a.py"}},
-                ):
+                )):
                     sent.clear()
-                    bot.handle_update({"update_id": 99715, "message": media_msg})
+                    bot.handle_update({"update_id": 997180 + idx_m, "message": media_msg})
                     self.assertTrue(any("/unlock" in b for _c, b, _k in sent))
             self.assertEqual(len(katex_calls), 0)
 
@@ -4372,10 +4372,10 @@ class TestZeroRegressionAll(unittest.TestCase):
             })
             self.assertEqual(len(katex_calls), 1)
 
-            for owner_only_cmd in ("/pc notepad", "/pc_status", "/approved_users", f"/revoke {user_a}"):
+            for idx_o, owner_only_cmd in enumerate(("/pc notepad", "/pc_status", "/approved_users", f"/revoke {user_a}")):
                 sent.clear()
                 bot.handle_update({
-                    "update_id": 99744,
+                    "update_id": 997440 + idx_o,
                     "message": {"chat": {"id": user_a}, "from": {"id": user_a}, "message_id": 44, "text": owner_only_cmd},
                 })
                 self.assertTrue(any("បដិសេធសិទ្ធិ" in b for _c, b, _k in sent), f"{owner_only_cmd} was not rejected!")
@@ -4426,6 +4426,189 @@ class TestZeroRegressionAll(unittest.TestCase):
             req_low = rf.read().lower()
         for banned in ("pyautogui", "pynput", "opencv-python", "torch", "playwright", "pywin32"):
             self.assertNotIn(banned, req_low)
+
+    def test_30_access_callbacks_update_dedup_single_block_and_static_validator(self):
+        """Verifies emoji-safe owner callbacks, update_id dedup, 2-block collapse to 1, and static syntax/brace validation + 1 repair retry."""
+        import access_control as ac
+        import code_formatter as cf
+        import image_to_code_service as itc
+        import pc_queue_adapter as pqa
+        import preview_service as ps
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(repo_root, "setup_webhook.py"), "r", encoding="utf-8") as swf:
+            sw_txt = swf.read()
+        self.assertIn("callback_query", sw_txt)
+        self.assertIn("allowed_updates", sw_txt)
+
+        env_cfg = {k: v for k, v in os.environ.items() if not k.startswith("BOT_ACCESS_")}
+        env_cfg.update({
+            "PC_QUEUE_BACKEND": "memory",
+            "PC_OWNER_TELEGRAM_ID": ' "820806749" , 777888999 ',
+            "BOT_ACCESS_PASSCODE": "GateBugAudit#30",
+        })
+
+        with patch.dict(os.environ, env_cfg, clear=True):
+            pqa.reset_memory_store()
+            bot, sent, edited, answers, katex_calls = _make_mock_bot()
+            target_uid = 820806748
+            emoji_name = "🌈✨ PHORN CHANDARA ✨🌈"
+
+            # 1) Create pending request with emoji name + approve/deny with owner int ID & HTML edit failure fallback
+            ac.create_pending_request(target_uid, chat_id=target_uid, full_name=emoji_name, username="Moreoptio")
+            bot.edit_message_text = lambda *a, **kw: False  # Simulate Telegram 400 rejecting editMessageText
+
+            answers.clear()
+            sent.clear()
+            bot.handle_update({
+                "update_id": 998010,
+                "callback_query": {
+                    "id": "cq_emoji_app",
+                    "from": {"id": 777888999},  # int actor vs quoted spaced env str
+                    "data": f"access_approve:{target_uid}",
+                    "message": {"chat": {"id": 777888999}, "message_id": 10},
+                },
+            })
+            self.assertTrue(ac.is_user_approved(target_uid))
+            self.assertIsNone(pqa._kv_get_json(f"bot_access:pending:{target_uid}"))
+            self.assertTrue(any(cq == "cq_emoji_app" and "✅" in kw.get("text", "") for cq, kw in answers))
+            # Even when editMessageText fails, fallback send_message notifies owner cleanly
+            self.assertTrue(any(cid == 777888999 and emoji_name in body for cid, body, _k in sent))
+            self.assertTrue(any(cid == target_uid and "យល់ព្រម" in body for cid, body, _k in sent))
+
+            # Non-owner callback rejected with alert
+            answers.clear()
+            bot.handle_update({
+                "update_id": 998011,
+                "callback_query": {
+                    "id": "cq_stranger_deny",
+                    "from": {"id": 111222},
+                    "data": f"access_deny:{target_uid}",
+                    "message": {"chat": {"id": 777888999}, "message_id": 10},
+                },
+            })
+            self.assertTrue(any(cq == "cq_stranger_deny" and kw.get("show_alert") is True for cq, kw in answers))
+
+            # Deny removes pending safely
+            uid_deny = 820806750
+            ac.create_pending_request(uid_deny, chat_id=uid_deny, full_name="Test <User>", username="test_u")
+            sent.clear()
+            answers.clear()
+            bot.handle_update({
+                "update_id": 998012,
+                "callback_query": {
+                    "id": "cq_owner_deny",
+                    "from": {"id": 820806749},
+                    "data": f"access_deny:{uid_deny}",
+                    "message": {"chat": {"id": 820806749}, "message_id": 11},
+                },
+            })
+            self.assertIsNone(pqa._kv_get_json(f"bot_access:pending:{uid_deny}"))
+            self.assertFalse(ac.is_user_approved(uid_deny))
+            self.assertTrue(any(cq == "cq_owner_deny" and "❌" in kw.get("text", "") for cq, kw in answers))
+
+            # 2) Repeated webhook update_id deduplication skips duplicate processing
+            sent.clear()
+            dup_update = {
+                "update_id": 998020,
+                "message": {"chat": {"id": target_uid}, "from": {"id": target_uid}, "message_id": 20, "text": "/start"},
+            }
+            bot.handle_update(dup_update)
+            first_count = len(sent)
+            bot.handle_update(dup_update)
+            self.assertEqual(len(sent), first_count, "Duplicate update_id was processed twice!")
+
+            # 3) Deep Bug Review prompt + collapsing 2 code blocks into strictly ONE <pre><code> + NO .zip on text Code-Fix
+            bug_prompt = ps.build_app_builder_prompt("កែកូដ Python នេះឱ្យផង\n```python\ndef f(x)\n  return 1/x\n```")
+            self.assertIn("Deep Bug Review Audit", bug_prompt)
+            self.assertIn("Edge cases", bug_prompt)
+
+            two_box_py_reply = (
+                "📌 **កំហុសដើម**\n"
+                "```python\ndef add(a, b)\n    return a + b\n```\n\n"
+                "💻 **កូដពេញលេញដែលកែរួច**\n"
+                "```python\ndef add(a: int, b: int) -> int:\n    return a + b\nprint(add(2, 3))\n```"
+            )
+            sent_docs = []
+            bot.send_document = lambda *a, **kw: sent_docs.append(kw) or "doc_30"
+            bot.solver.solve = lambda **kw: (True, two_box_py_reply)
+            sent.clear()
+            bot.handle_update({
+                "update_id": 998021,
+                "message": {"chat": {"id": target_uid}, "from": {"id": target_uid}, "message_id": 21, "text": "ជួយកែកូដ Python នេះផង def add(a, b) return a + b"},
+            })
+            self.assertEqual(len(sent_docs), 0)
+            self.assertEqual(len(sent), 1)
+            msg_out = sent[0][1]
+            self.assertEqual(msg_out.count("<pre><code"), 1)
+            self.assertIn("def add(a: int, b: int) -&gt; int:", msg_out)
+
+            # Same single-block guarantee for Image-to-Code when Vision emits 2 code blocks
+            sent.clear()
+            sent_docs.clear()
+            bot.get_file_bytes = lambda _fid: b"\x89PNG\r\n\x1a\n" + (b"\x00" * 200)
+            with patch.object(itc, "_call_gemini_vision", return_value=(True, two_box_py_reply, "")):
+                bot.handle_update({
+                    "update_id": 998022,
+                    "message": {"chat": {"id": target_uid}, "from": {"id": target_uid}, "message_id": 22, "caption": "/code fix bug", "photo": [{"file_id": "p_30"}]},
+                })
+            self.assertEqual(len(sent_docs), 0)
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0][1].count("<pre><code"), 1)
+
+            # 4) Safe static validator checks Python SyntaxError & Java/JS unbalanced braces (ignoring braces in strings/comments)
+            ok_py, err_py = cf.validate_code_syntax_safely("def g():\n    return 1\n", "python")
+            self.assertTrue(ok_py, err_py)
+            bad_py, err_bad_py = cf.validate_code_syntax_safely("def g()\n    return 1\n", "python")
+            self.assertFalse(bad_py)
+            self.assertIn("SyntaxError", err_bad_py)
+
+            ok_java, err_j = cf.validate_code_syntax_safely(
+                'public class A { // ignore }\n  public static void main(String[] a) { System.out.println("{[(ok"); }\n}',
+                "java",
+            )
+            self.assertTrue(ok_java, err_j)
+            bad_java, err_bj = cf.validate_code_syntax_safely("public class A { public static void main(String[] a) { }", "java")
+            self.assertFalse(bad_java)
+            self.assertIn("Unclosed '{'", err_bj)
+
+            # Text repair flow triggers max 1 retry when solver emits Python SyntaxError first
+            repair_calls = []
+            def _repairing_solve(**kw):
+                repair_calls.append(kw.get("prompt", ""))
+                if len(repair_calls) == 1:
+                    return True, "```python\ndef broken(x)\n    return x\n```"
+                return True, "```python\ndef fixed(x):\n    return x\n```"
+
+            bot.solver.solve = _repairing_solve
+            sent.clear()
+            bot.handle_update({
+                "update_id": 998023,
+                "message": {"chat": {"id": target_uid}, "from": {"id": target_uid}, "message_id": 23, "text": "ជួយកែកូដ Python: def broken(x)"},
+            })
+            self.assertEqual(len(repair_calls), 2)
+            self.assertIn("SyntaxError", repair_calls[1])
+            self.assertEqual(len(sent), 1)
+            self.assertIn("def fixed(x):", sent[0][1])
+
+            # Image-to-Code static check also triggers max 1 Vision repair retry on unbalanced Java braces
+            vis_repair_prompts = []
+            def _repairing_vision(image_bytes, mime_type, prompt_text, **kw):
+                vis_repair_prompts.append(prompt_text)
+                if len(vis_repair_prompts) == 1:
+                    return True, "```java\nclass X {\n  void m() { System.out.println(1);\n}\n```", ""
+                return True, "```java\nclass X {\n  void m() { System.out.println(1); }\n}\n```", ""
+
+            sent.clear()
+            with patch.object(itc, "_call_gemini_vision", side_effect=_repairing_vision):
+                bot.handle_update({
+                    "update_id": 998024,
+                    "message": {"chat": {"id": target_uid}, "from": {"id": target_uid}, "message_id": 24, "caption": "/code java fix", "photo": [{"file_id": "p_30_j"}]},
+                })
+            self.assertEqual(len(vis_repair_prompts), 2)
+            self.assertIn("Unclosed '{'", vis_repair_prompts[1])
+            self.assertEqual(len(sent), 1)
+            self.assertIn("System.out.println(1); }", sent[0][1])
 
 
 if __name__ == "__main__":

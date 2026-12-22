@@ -87,11 +87,16 @@ def get_pending_ttl_seconds() -> int:
 
 
 def get_owner_ids() -> List[str]:
-    """Reads `PC_OWNER_TELEGRAM_ID` (fail-closed empty list if unset)."""
+    """Reads `PC_OWNER_TELEGRAM_ID` (fail-closed empty list if unset), stripping whitespace and quotes."""
     raw = (os.environ.get("PC_OWNER_TELEGRAM_ID") or "").strip()
     if not raw:
         return []
-    return [tok.strip() for tok in raw.split(",") if tok.strip()]
+    out: List[str] = []
+    for tok in raw.split(","):
+        clean = tok.strip().strip('"').strip("'").strip()
+        if clean:
+            out.append(clean)
+    return out
 
 
 def _norm_uid(user_id: Any) -> str:
@@ -563,6 +568,62 @@ def handle_unlock_command(
     return True
 
 
+def _safe_answer_callback(bot: Any, cq_id: str, text: str = "", show_alert: bool = False) -> None:
+    if not cq_id or not hasattr(bot, "answer_callback_query"):
+        return
+    try:
+        bot.answer_callback_query(cq_id, text=text, show_alert=show_alert)
+    except Exception as exc:
+        print(f"[AccessCallback Answer Error] {exc}")
+
+
+def _edit_or_send_owner_confirmation(
+    bot: Any,
+    chat_id: int,
+    message_id: Optional[int],
+    html_text: str,
+    plain_text: str,
+    reply_markup: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Updates owner confirmation message via HTML edit, plain-text edit fallback, or standalone send_message."""
+    if message_id and hasattr(bot, "edit_message_text"):
+        try:
+            ok_edit = bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=message_id,
+                text=html_text,
+                reply_markup=reply_markup,
+                parse_mode="HTML",
+            )
+            if ok_edit:
+                return True
+        except Exception as exc:
+            print(f"[AccessCallback HTML Edit Fallback] {exc}")
+        try:
+            ok_plain = bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=message_id,
+                text=plain_text,
+                reply_markup=reply_markup,
+                parse_mode=None,
+            )
+            if ok_plain:
+                return True
+        except Exception as exc:
+            print(f"[AccessCallback Plain Edit Fallback] {exc}")
+
+    try:
+        if bot.send_message(chat_id, html_text, reply_markup=reply_markup, parse_mode="HTML"):
+            return True
+    except Exception as exc:
+        print(f"[AccessCallback HTML Send Fallback] {exc}")
+    try:
+        return bool(bot.send_message(chat_id, plain_text, reply_markup=reply_markup, parse_mode=None))
+    except Exception as exc:
+        print(f"[AccessCallback Plain Send Fallback] {exc}")
+        return False
+
+
 def handle_access_callback(
     bot: Any,
     cq_id: str,
@@ -576,84 +637,115 @@ def handle_access_callback(
     if not raw.startswith(("access_approve:", "access_deny:", "access_revoke:")):
         return False
 
+    actor_str = _norm_uid(user_id)
+    action, target_raw = raw.split(":", 1)
+    target_uid = _norm_uid(target_raw)
+
     if not is_owner(user_id):
-        try:
-            bot.answer_callback_query(
-                cq_id,
-                text="⛔ បដិសេធសិទ្ធិ៖ មានតែម្ចាស់ Bot ម្នាក់គត់ទើបអាចចុចប៊ូតុងនេះបាន!",
-                show_alert=True,
-            )
-        except Exception:
-            pass
+        _safe_answer_callback(
+            bot,
+            cq_id,
+            text="⛔ បដិសេធសិទ្ធិ៖ មានតែម្ចាស់ Bot ម្នាក់គត់ទើបអាចចុចប៊ូតុងនេះបាន!",
+            show_alert=True,
+        )
+        print(f"[AccessCallback] action={action} actor={actor_str} target={target_uid} ok=False err=not_owner")
         return True
 
-    action, target_uid = raw.split(":", 1)
-    target_uid = _norm_uid(target_uid)
     if not target_uid:
-        bot.answer_callback_query(cq_id, text="⚠️ User ID មិនត្រឹមត្រូវទេ", show_alert=True)
+        _safe_answer_callback(bot, cq_id, text="⚠️ User ID មិនត្រឹមត្រូវទេ", show_alert=True)
+        print(f"[AccessCallback] action={action} actor={actor_str} target= ok=False err=invalid_target")
         return True
 
-    if action == "access_approve":
-        info = approve_user(target_uid)
-        lbl = _format_user_label_html(info.get("full_name", ""), info.get("username", ""), target_uid)
-        bot.answer_callback_query(cq_id, text="✅ បានយល់ព្រមរួចរាល់!")
-        if message_id:
-            bot.edit_message_text(
+    try:
+        if action == "access_approve":
+            info = approve_user(target_uid)
+            if not info.get("ok"):
+                _safe_answer_callback(bot, cq_id, text="⚠️ មិនអាចរក្សាទុកការយល់ព្រមក្នុង Redis បានទេ!", show_alert=True)
+                print(f"[AccessCallback] action={action} actor={actor_str} target={target_uid} ok=False err=store_write_failed")
+                return True
+            _safe_answer_callback(bot, cq_id, text="✅ បានយល់ព្រមរួចរាល់!")
+            full_name = str(info.get("full_name", "") or "").strip()
+            uname = str(info.get("username", "") or "").lstrip("@").strip()
+            lbl = _format_user_label_html(full_name, uname, target_uid)
+            plain_lbl = f"{full_name or 'អ្នកប្រើប្រាស់'}" + (f" (@{uname})" if uname else "") + f" [{target_uid}]"
+            approved_at = str(info.get("approved_at") or _now_ict_str())
+            html_txt = (
+                f"✅ <b>បានយល់ព្រម</b>\n\n"
+                f"👤 អ្នកប្រើ៖ {lbl}\n"
+                f"🕒 ម៉ោង៖ <code>{_html.escape(approved_at)}</code>\n"
+                "🔓 អនុញ្ញាតឱ្យប្រើមុខងារ Bot ទាំងអស់ (លើកលែង /pc)។"
+            )
+            plain_txt = (
+                f"✅ បានយល់ព្រម\n\n"
+                f"👤 អ្នកប្រើ៖ {plain_lbl}\n"
+                f"🕒 ម៉ោង៖ {approved_at}\n"
+                "🔓 អនុញ្ញាតឱ្យប្រើមុខងារ Bot ទាំងអស់ (លើកលែង /pc)។"
+            )
+            _edit_or_send_owner_confirmation(
+                bot,
                 chat_id=chat_id,
                 message_id=message_id,
-                text=(
-                    f"✅ <b>បានយល់ព្រម</b>\n\n"
-                    f"👤 អ្នកប្រើ៖ {lbl}\n"
-                    f"🕒 ម៉ោង៖ <code>{_html.escape(str(info.get('approved_at') or _now_ict_str()))}</code>\n"
-                    "🔓 អនុញ្ញាតឱ្យប្រើមុខងារ Bot ទាំងអស់ (លើកលែង /pc)។"
-                ),
+                html_text=html_txt,
+                plain_text=plain_txt,
                 reply_markup={"inline_keyboard": [[{"text": "🔒 ចាក់សោវិញ", "callback_data": f"access_revoke:{target_uid}"}]]},
-                parse_mode="HTML",
             )
-        _safe_dm_user(
-            bot,
-            target_uid,
-            "🎉 <b>ម្ចាស់ Bot បានយល់ព្រមលើសំណើរបស់អ្នកហើយ!</b>\n"
-            "ឥឡូវនេះអ្នកអាចប្រើសមត្ថភាព Bot ទាំងអស់ (រូបភាព, លំហាត់ KaTeX, កូដ, PowerPoint, Word/PDF, /live...) បានជាធម្មតា។",
-        )
-        return True
+            _safe_dm_user(
+                bot,
+                target_uid,
+                "🎉 <b>ម្ចាស់ Bot បានយល់ព្រមលើសំណើរបស់អ្នកហើយ!</b>\n"
+                "ឥឡូវនេះអ្នកអាចប្រើសមត្ថភាព Bot ទាំងអស់ (រូបភាព, លំហាត់ KaTeX, កូដ, PowerPoint, Word/PDF, /live...) បានជាធម្មតា។",
+            )
+            print(f"[AccessCallback] action={action} actor={actor_str} target={target_uid} ok=True err=")
+            return True
 
-    if action == "access_deny":
-        info = deny_user(target_uid)
-        lbl = _format_user_label_html(info.get("full_name", ""), info.get("username", ""), target_uid)
-        bot.answer_callback_query(cq_id, text="❌ បានបដិសេធសំណើ")
-        if message_id:
-            bot.edit_message_text(
+        if action == "access_deny":
+            info = deny_user(target_uid)
+            _safe_answer_callback(bot, cq_id, text="❌ បានបដិសេធសំណើ")
+            full_name = str(info.get("full_name", "") or "").strip()
+            uname = str(info.get("username", "") or "").lstrip("@").strip()
+            lbl = _format_user_label_html(full_name, uname, target_uid)
+            plain_lbl = f"{full_name or 'អ្នកប្រើប្រាស់'}" + (f" (@{uname})" if uname else "") + f" [{target_uid}]"
+            _edit_or_send_owner_confirmation(
+                bot,
                 chat_id=chat_id,
                 message_id=message_id,
-                text=f"❌ <b>បានបដិសេធ</b>\n\n👤 សំណើរបស់៖ {lbl}",
+                html_text=f"❌ <b>បានបដិសេធ</b>\n\n👤 សំណើរបស់៖ {lbl}",
+                plain_text=f"❌ បានបដិសេធ\n\n👤 សំណើរបស់៖ {plain_lbl}",
                 reply_markup={"inline_keyboard": []},
-                parse_mode="HTML",
             )
-        _safe_dm_user(
-            bot,
-            target_uid,
-            "❌ សុំទោស សំណើដោះសោរបស់អ្នកត្រូវបានម្ចាស់ Bot បដិសេធ។ អ្នកនៅតែអាចតបឆាតជជែកលេងធម្មតាបាន។",
-        )
-        return True
+            _safe_dm_user(
+                bot,
+                target_uid,
+                "❌ សុំទោស សំណើដោះសោរបស់អ្នកត្រូវបានម្ចាស់ Bot បដិសេធ។ អ្នកនៅតែអាចតបឆាតជជែកលេងធម្មតាបាន។",
+            )
+            print(f"[AccessCallback] action={action} actor={actor_str} target={target_uid} ok=True err=")
+            return True
 
-    if action == "access_revoke":
-        info = revoke_user(target_uid)
-        lbl = _format_user_label_html(info.get("full_name", ""), info.get("username", ""), target_uid)
-        bot.answer_callback_query(cq_id, text="🔒 បានចាក់សោវិញរួចរាល់!")
-        if message_id:
-            bot.edit_message_text(
+        if action == "access_revoke":
+            info = revoke_user(target_uid)
+            _safe_answer_callback(bot, cq_id, text="🔒 បានចាក់សោវិញរួចរាល់!")
+            full_name = str(info.get("full_name", "") or "").strip()
+            uname = str(info.get("username", "") or "").lstrip("@").strip()
+            lbl = _format_user_label_html(full_name, uname, target_uid)
+            plain_lbl = f"{full_name or 'អ្នកប្រើប្រាស់'}" + (f" (@{uname})" if uname else "") + f" [{target_uid}]"
+            _edit_or_send_owner_confirmation(
+                bot,
                 chat_id=chat_id,
                 message_id=message_id,
-                text=f"🔒 <b>បានចាក់សោវិញ</b>\n\n👤 អ្នកប្រើ៖ {lbl} ត្រូវបានដកសិទ្ធិប្រើមុខងារ Bot ហើយ។",
+                html_text=f"🔒 <b>បានចាក់សោវិញ</b>\n\n👤 អ្នកប្រើ៖ {lbl} ត្រូវបានដកសិទ្ធិប្រើមុខងារ Bot ហើយ។",
+                plain_text=f"🔒 បានចាក់សោវិញ\n\n👤 អ្នកប្រើ៖ {plain_lbl} ត្រូវបានដកសិទ្ធិប្រើមុខងារ Bot ហើយ។",
                 reply_markup={"inline_keyboard": []},
-                parse_mode="HTML",
             )
-        _safe_dm_user(
-            bot,
-            target_uid,
-            "🔒 សិទ្ធិប្រើប្រាស់មុខងារពិសេសរបស់អ្នកត្រូវបានចាក់សោវិញ — គណនីរបស់អ្នកត្រឡប់មករបៀបជជែកធម្មតាវិញហើយ។",
-        )
+            _safe_dm_user(
+                bot,
+                target_uid,
+                "🔒 សិទ្ធិប្រើប្រាស់មុខងារពិសេសរបស់អ្នកត្រូវបានចាក់សោវិញ — គណនីរបស់អ្នកត្រឡប់មករបៀបជជែកធម្មតាវិញហើយ។",
+            )
+            print(f"[AccessCallback] action={action} actor={actor_str} target={target_uid} ok=True err=")
+            return True
+    except Exception as exc:
+        _safe_answer_callback(bot, cq_id, text=f"⚠️ មានបញ្ហា៖ {type(exc).__name__}", show_alert=True)
+        print(f"[AccessCallback] action={action} actor={actor_str} target={target_uid} ok=False err={type(exc).__name__}:{exc}")
         return True
 
     return False

@@ -38,7 +38,10 @@ def main():
     if args.set:
         url = args.set.strip()
         secret = args.secret or os.environ.get("WEBHOOK_SECRET")
-        payload = {"url": url}
+        payload = {
+            "url": url,
+            "allowed_updates": ["message", "edited_message", "callback_query"],
+        }
         if args.drop_pending:
             payload["drop_pending_updates"] = True
         if secret:
@@ -72,6 +75,7 @@ def main():
             print(f"Current Webhook URL: {info.get('url') or '(None / Polling mode)'}")
             print(f"Custom Certificate: {info.get('has_custom_certificate')}")
             print(f"Pending update count: {info.get('pending_update_count', 0)}")
+            print(f"Allowed updates: {info.get('allowed_updates', '(default)')}")
             if info.get("last_error_message"):
                 print(f"⚠️ Last error: {info.get('last_error_message')}")
         else:

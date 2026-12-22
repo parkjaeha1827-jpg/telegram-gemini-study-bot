@@ -179,6 +179,26 @@ def is_code_or_app_request(text: str) -> bool:
     return False
 
 
+def is_code_fix_request(text: str) -> bool:
+    """Detects debugging, code review, or error-fixing prompts (text or pasted code)."""
+    if not text:
+        return False
+    low = text.lower()
+    if re.search(
+        r"(?:កែកូដ|ជួសជុលកូដ|ជួយកែ|ពិនិត្យកូដ|រកកំហុស|បញ្ហាកូដ|កំហុសកូដ|ហេតុអ្វីខុស|ពន្យល់កូដ|"
+        r"\b(?:fix|debug|bug|error|syntax|traceback|exception|review|audit|wrong|broken|doesn't work|not working)\b)",
+        low,
+    ):
+        return True
+    # Pasted code snippet without an explicit app-builder verb
+    has_code_snippet = bool(
+        "```" in text
+        or re.search(r"^\s*(?:def\s+\w+\(|class\s+\w+[:\(]|public\s+class\b|function\s+\w+\(|#include\s*<)", text, re.MULTILINE)
+    )
+    wants_web_app = bool(re.search(r"\b(?:web\s*app|website|mini\s*app|html\s*app|landing\s*page|game|calculator)\b|គេហទំព័រ|វេបសាយ", low))
+    return has_code_snippet and not wants_web_app
+
+
 def build_app_builder_prompt(
     user_text: str,
     uploaded_filename: Optional[str] = None,
@@ -186,9 +206,10 @@ def build_app_builder_prompt(
 ) -> str:
     """
     Wraps user's app-building or code-fixing request with clear formatting instructions
-    so Gemini returns complete, runnable code with Khmer comments and a single-file HTML preview.
+    so Gemini returns complete, runnable code or a thorough 4-step Deep Bug Audit.
     """
-    parts = [user_text.strip() if user_text else "សូមពិនិត្យ និងកែលម្អកូដនេះឱ្យដើរបានល្អប្រសើរ។"]
+    clean_user = user_text.strip() if user_text else "សូមពិនិត្យ និងកែលម្អកូដនេះឱ្យដើរបានល្អប្រសើរ។"
+    parts = [clean_user]
 
     if uploaded_filename and uploaded_code:
         parts.append(
@@ -196,16 +217,38 @@ def build_app_builder_prompt(
             f"```\n{uploaded_code[:24000]}\n```"
         )
 
-    parts.append(
-        "\n\n[ការណែនាំពិសេសសម្រាប់មុខងារ Full-Stack App Builder & Live Preview]:\n"
-        "១. សរសេរកូដពេញលេញ ១០០% ដែលអាចដំណើរការបានពិតប្រាកដភ្លាមៗ (ហាមកាត់កូដ ហាមដាក់ `// ... rest of code` ឬទុកចន្លោះ)។\n"
-        "២. បន្ថែម Comment ពន្យល់ជាភាសាខ្មែរត្រឹមត្រូវនៅក្នុងកូដ (ហាមប្រើអក្សរថៃដាច់ខាត)។\n"
-        "៣. បើសំណើជាគេហទំព័រ ហ្គេម កម្មវិធីគណនា Dashboard ឧបករណ៍ ឬ UI ណាមួយ៖ "
-        "ត្រូវរៀបចំកូដរួមបញ្ចូលគ្នាជា Single-file HTML មួយច្បាប់ពេញលេញក្នុងប្លុក ```html (ចាប់ផ្ដើមពី `<!DOCTYPE html>` "
-        "ដោយដាក់ `<style>` និង `<script>` នៅខាងក្នុងតែមួយ) រចនាឱ្យស្អាតទំនើប Responsive ល្អលើទូរស័ព្ទ និង Telegram Mini App។\n"
-        "៤. បើអ្នកប្រើប្រាស់ស្នើសុំកូដភាសាផ្សេង (ដូចជា Python, Java, C++, SQL, Node.js...) សូមផ្ដល់កូដពេញលេញដោយបញ្ជាក់ language tag ឱ្យច្បាស់លាស់ (ឧ. ```python, ```java, ```sql)។\n"
-        "៥. សរសេរការពន្យល់ខ្លីៗជាភាសាខ្មែរនៅខាងលើកូដអំពីមុខងារ និងរបៀបប្រើប្រាស់ ដោយប្រើ inline backticks (ឧ. `n`, `range(1, n + 1)`) ឬនិមិត្តសញ្ញា Unicode (`×`, `÷`, `≤`, `≥`, `²`) ជំនួសឱ្យ LaTeX `$...$` ឬ `$$...$$` ក្នុងអត្ថបទពន្យល់ដាច់ខាត។"
-    )
+    explicit_multi_or_web = bool(re.search(
+        r"\b(?:zip|project|multi[- ]?file|web\s*app|website|mini\s*app|landing\s*page|game|calculator|html\s*\+\s*css)\b|គេហទំព័រ|វេបសាយ|កម្មវិធីគណនា|ម៉ាស៊ីនគិតលេខ",
+        clean_user,
+        re.IGNORECASE,
+    ))
+    is_bug_review = (not explicit_multi_or_web) and (is_code_fix_request(clean_user) or bool(uploaded_filename))
+
+    if is_bug_review:
+        parts.append(
+            "\n\n[Deep Bug Review Audit — ច្បាប់ ៤ ជំហានដាច់ខាត (Strict Single-Code-Block)]:\n"
+            "១. **វិភាគគ្រប់ជួរកូដរកកំហុសគ្រប់ប្រភេទ៖** Syntax error, Compile/Type mismatch, Missing imports/semicolons/braces, "
+            "Runtime error (Null/None, Divide-by-zero, IndexOutOfBounds), Logic/Off-by-one/Condition inversion, "
+            "Variable scope/shadowing, Infinite loop, និង Edge cases (`empty`, `0`, `negative`, `duplicates`, boundary values)។\n"
+            "២. **បង្ហាញបញ្ជីកំហុសទាំងអស់ជាភាសាខ្មែរ (ខាងក្រៅប្រអប់កូដ)៖** រៀបរាប់គ្រប់ចំណុចខុសនីមួយៗដោយបញ្ជាក់បន្ទាត់/ទីតាំង + កូដដើមខ្លីជា inline `code` + មូលហេតុខុស + វិធីកែ "
+            "(ប្រសិនបើកូដដើមគ្មានកំហុស ឬខ្វះបរិបទ សូមបញ្ជាក់ត្រង់ៗ)។\n"
+            "៣. **Trace / Dry-run ផ្ទៀងផ្ទាត់មុនឆ្លើយ៖** សាកល្បងដេញតម្លៃកូដដែលកែរួចលើ Normal input ១ និង Edge case ១ ដើម្បីធានាថាដំណើរការត្រូវ ១០០%។\n"
+            "៤. **ប្រអប់កូដតែ ១ គត់ (Strictly ONE Fenced Code Block)៖** បញ្ចេញ Markdown fenced code block (` ```python `, ` ```java `, ។ល។) "
+            "តែ **១ ប្រអប់គត់** សម្រាប់កូដពេញដែលកែរួចរាល់ (ហាមដាក់ប្រអប់កូដខុសដើម ឬប្រអប់ Sample Output ទី ២!)។ "
+            "ខាងក្នុងប្រអប់កូដ ត្រូវដាក់ **Comment និង Console Output ជាភាសាអង់គ្លេសខ្លីៗ** ដើម្បីកុំឱ្យដាច់ជើងអក្សរខ្មែរលើ Telegram Desktop។\n"
+            "៥. **▶️ លទ្ធផលរំពឹងទុក (Sample Output)៖** បង្ហាញជាអក្សរធម្មតា ឬ inline `code`។ **ហាម**ប្រើបន្ទាត់ `---` ឬ `***` ឆៅៗ។"
+        )
+    else:
+        parts.append(
+            "\n\n[ការណែនាំពិសេសសម្រាប់មុខងារ Full-Stack App Builder & Live Preview]:\n"
+            "១. សរសេរកូដពេញលេញ ១០០% ដែលអាចដំណើរការបានពិតប្រាកដភ្លាមៗ (ហាមកាត់កូដ ហាមដាក់ `// ... rest of code` ឬទុកចន្លោះ)។\n"
+            "២. បើសំណើជាគេហទំព័រ ហ្គេម កម្មវិធីគណនា Dashboard ឧបករណ៍ ឬ UI ណាមួយ៖ "
+            "ត្រូវរៀបចំកូដរួមបញ្ចូលគ្នាជា Single-file HTML មួយច្បាប់ពេញលេញក្នុងប្លុក ```html (ចាប់ផ្ដើមពី `<!DOCTYPE html>` "
+            "ដោយដាក់ `<style>` និង `<script>` នៅខាងក្នុងតែមួយ) រចនាឱ្យស្អាតទំនើប Responsive ល្អលើទូរស័ព្ទ និង Telegram Mini App។\n"
+            "៣. បើអ្នកប្រើប្រាស់ស្នើសុំកូដភាសាផ្សេង (ដូចជា Python, Java, C++, SQL, Node.js...) សូមផ្ដល់កូដពេញលេញ **តែ ១ ប្រអប់ (` ```python `, ` ```java `, ` ```sql `)** "
+            "ដោយប្រើ Comment និង Console Output ជាភាសាអង់គ្លេសខ្លីៗកុំឱ្យដាច់ជើងអក្សរខ្មែរលើ Telegram Desktop ហើយពន្យល់ជាភាសាខ្មែរត្រឹមត្រូវនៅខាងក្រៅប្រអប់។\n"
+            "៤. ប្រើ inline backticks (ឧ. `n`, `range(1, n + 1)`) ឬនិមិត្តសញ្ញា Unicode (`×`, `÷`, `≤`, `≥`, `²`) ជំនួសឱ្យ LaTeX `$...$` ឬ `$$...$$` ក្នុងអត្ថបទពន្យល់ ហើយហាមប្រើបន្ទាត់ `---` ឬ `***` ឆៅៗ។"
+        )
     return "\n".join(parts)
 
 
