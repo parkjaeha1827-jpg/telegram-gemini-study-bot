@@ -675,10 +675,11 @@ class handler(BaseHTTPRequestHandler):
 
         try:
             update = json.loads(body.decode("utf-8"))
+            print(f"[WebhookIn] update_id={update.get('update_id')} keys={list(update.keys())}", flush=True)
             bot = _lazy("TelegramBot")()
             bot.handle_update(update)
         except Exception as e:
-            print(f"[Webhook Error] {e}")
+            print(f"[Webhook Error] {type(e).__name__}: {e}", flush=True)
 
         # Always return 200 OK immediately so Telegram webhook closes cleanly
         self.send_response(200)

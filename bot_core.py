@@ -3570,6 +3570,13 @@ class TelegramBot:
         chat_id = msg.get("chat", {}).get("id")
         message_id = msg.get("message_id")
         from_user = callback_query.get("from") or {}
+        from_id = from_user.get("id")
+        try:
+            import access_control as _ac_log
+            owner_ok = _ac_log.is_owner(from_id)
+        except Exception:
+            owner_ok = False
+        print(f"[CallbackIn] id_len={len(str(cq_id))} from_id={from_id} is_owner={owner_ok} data={data}", flush=True)
         chat_info = msg.get("chat") or {}
         first_name = (from_user.get("first_name") or chat_info.get("first_name") or "").strip()
         username = (from_user.get("username") or chat_info.get("username") or "").lstrip("@").strip()
@@ -3758,21 +3765,21 @@ class TelegramBot:
         self.answer_callback_query(cq_id)
 
     def handle_update(self, update: Dict[str, Any]) -> None:
-        """Processes an incoming Telegram Update dictionary with atomic `update_id` deduplication."""
+        """Processes an incoming Telegram Update dictionary with atomic `update_id` deduplication for messages."""
+        callback_query = update.get("callback_query")
+        if callback_query:
+            self._handle_callback_query(callback_query)
+            return
+
         uid_dedup = update.get("update_id")
         if uid_dedup is not None:
             try:
                 import pc_queue_adapter as _pqa
                 if not _pqa.claim_telegram_update_once(uid_dedup, ttl_sec=300):
-                    print(f"[Webhook Dedup] Skipping duplicate update_id={uid_dedup}")
+                    print(f"[Webhook Dedup] Skipping duplicate update_id={uid_dedup}", flush=True)
                     return
             except Exception as _dedup_err:
-                print(f"[Webhook Dedup Warning] {_dedup_err}")
-
-        callback_query = update.get("callback_query")
-        if callback_query:
-            self._handle_callback_query(callback_query)
-            return
+                print(f"[Webhook Dedup Warning] {_dedup_err}", flush=True)
 
         message = update.get("message") or update.get("edited_message") or update.get("channel_post")
         if not message:
@@ -4050,6 +4057,24 @@ class TelegramBot:
                         user_id=sender_id,
                     )
                     return
+                if gate_cmd == "/approve":
+                    _ac.handle_approve_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=text,
+                        user_id=sender_id,
+                    )
+                    return
+                if gate_cmd == "/deny":
+                    _ac.handle_deny_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=text,
+                        user_id=sender_id,
+                    )
+                    return
 
             if _ac.is_access_lock_enabled() and not _ac.is_owner(sender_id) and not _ac.is_user_approved(sender_id):
                 video_obj = message.get("video") or message.get("video_note")
@@ -4063,7 +4088,7 @@ class TelegramBot:
                     if cmd_tok == "/help":
                         _ac.send_locked_start_or_help_notice(self, chat_id, message_id, is_help=True)
                         return
-                    if cmd_tok.startswith("/pc") or cmd_tok == "/exit_pc" or cmd_tok in ("/approved_users", "/access_list", "/revoke"):
+                    if cmd_tok.startswith("/pc") or cmd_tok == "/exit_pc" or cmd_tok in ("/approved_users", "/access_list", "/approve", "/deny", "/revoke"):
                         self.send_message(
                             chat_id,
                             f"⛔ <b>បដិសេធសិទ្ធិ៖</b> មុខងារ <code>{html.escape(cmd_tok)}</code> សម្រាប់តែម្ចាស់ Bot (Owner) ម្នាក់គត់!",

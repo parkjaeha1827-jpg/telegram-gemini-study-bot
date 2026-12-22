@@ -1056,9 +1056,15 @@ def run_proactive_broadcast(
             expected_wh = f"{expected_base}/api/webhook"
             wh_resp = requests.get(f"{TELEGRAM_API_BASE}/bot{token}/getWebhookInfo", timeout=5.0)
             if wh_resp.status_code == 200:
-                cur_wh = ((wh_resp.json() or {}).get("result") or {}).get("url") or ""
-                if cur_wh != expected_wh:
-                    wh_payload: Dict[str, Any] = {"url": expected_wh}
+                wh_res = (wh_resp.json() or {}).get("result") or {}
+                cur_wh = wh_res.get("url") or ""
+                cur_allowed = wh_res.get("allowed_updates") or []
+                needs_cb_heal = bool(cur_allowed) and ("callback_query" not in cur_allowed)
+                if cur_wh != expected_wh or needs_cb_heal:
+                    wh_payload: Dict[str, Any] = {
+                        "url": expected_wh,
+                        "allowed_updates": ["message", "edited_message", "callback_query"],
+                    }
                     wh_sec = (os.environ.get("WEBHOOK_SECRET") or "").strip()
                     if wh_sec:
                         wh_payload["secret_token"] = wh_sec

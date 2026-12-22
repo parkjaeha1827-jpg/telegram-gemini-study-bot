@@ -603,6 +603,36 @@ def dispatch_slash_command(
             _safe_send_err(bot, chat_id, message_id, "⚠️ មិនអាចចាក់សោអ្នកប្រើវិញបានទេ។")
         return True
 
+    if cmd == "/approve":
+        try:
+            ac_mod = importlib.import_module("access_control")
+            ac_mod.handle_approve_command(
+                bot,
+                chat_id=chat_id,
+                message_id=message_id,
+                raw_text=text,
+                user_id=user_id,
+            )
+        except Exception as e:
+            print(f"[AccessControl Approve Error] {e}")
+            _safe_send_err(bot, chat_id, message_id, "⚠️ មិនអាចយល់ព្រមអ្នកប្រើបានទេ។")
+        return True
+
+    if cmd == "/deny":
+        try:
+            ac_mod = importlib.import_module("access_control")
+            ac_mod.handle_deny_command(
+                bot,
+                chat_id=chat_id,
+                message_id=message_id,
+                raw_text=text,
+                user_id=user_id,
+            )
+        except Exception as e:
+            print(f"[AccessControl Deny Error] {e}")
+            _safe_send_err(bot, chat_id, message_id, "⚠️ មិនអាចបដិសេធសំណើបានទេ។")
+        return True
+
     if cmd == "/unlock":
         try:
             ac_mod = importlib.import_module("access_control")

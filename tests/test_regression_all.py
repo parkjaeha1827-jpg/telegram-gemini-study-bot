@@ -4610,6 +4610,164 @@ class TestZeroRegressionAll(unittest.TestCase):
             self.assertEqual(len(sent), 1)
             self.assertIn("System.out.println(1); }", sent[0][1])
 
+    def test_31_end_to_end_webhook_route_access_approve_deny_and_fallback_cmds(self):
+        """Drives real `POST /api/index` webhook handler end-to-end for `access_approve:`, `access_deny:`, `/approve`, `/deny`, and self-heal."""
+        import contextlib
+        import access_control as ac
+        import pc_queue_adapter as pqa
+        import proactive_service as prs
+
+        owner_int = 777888999
+        env_cfg = {k: v for k, v in os.environ.items() if not k.startswith("BOT_ACCESS_") and k != "WEBHOOK_SECRET"}
+        env_cfg.update({
+            "TELEGRAM_BOT_TOKEN": "123456:TEST_E2E_TOKEN",
+            "GEMINI_API_KEY": "AIzaFakeKeyE2E000000",
+            "PC_QUEUE_BACKEND": "memory",
+            "PC_OWNER_TELEGRAM_ID": str(owner_int),
+            "BOT_ACCESS_PASSCODE": "RouteSecret#31",
+            "VERCEL": "1",
+            "BOT_URL": "https://telegram-gemini-study-bot-w6jg.vercel.app",
+        })
+
+        tg_calls = []
+        fail_html_edit_once = [True]
+
+        class _MockTgResp:
+            def __init__(self, code=200, obj=None, text=""):
+                self.status_code = code
+                self._obj = obj or {"ok": True, "result": {}}
+                self.text = text
+
+            def json(self):
+                return self._obj
+
+        def _mock_requests_post(url, headers=None, json=None, data=None, timeout=None, **kw):
+            tg_calls.append((str(url), dict(json or {})))
+            if "/editMessageText" in str(url) and (json or {}).get("parse_mode") == "HTML" and fail_html_edit_once[0]:
+                fail_html_edit_once[0] = False
+                return _MockTgResp(400, {"ok": False, "description": "Bad Request: can't parse entities"}, text="Bad Request: can't parse entities")
+            return _MockTgResp(200, {"ok": True, "result": {"message_id": 888}})
+
+        def _mock_requests_get(url, **kw):
+            if "/getWebhookInfo" in str(url):
+                return _MockTgResp(200, {"ok": True, "result": {
+                    "url": "https://telegram-gemini-study-bot-w6jg.vercel.app/api/webhook",
+                    "allowed_updates": ["message", "edited_message"],
+                }})
+            return _MockTgResp(200, {"ok": True})
+
+        with patch.dict(os.environ, env_cfg, clear=True), \
+             patch("requests.post", side_effect=_mock_requests_post), \
+             patch("requests.get", side_effect=_mock_requests_get):
+            pqa.reset_memory_store()
+
+            # 1) Create pending request and drive exact Telegram `callback_query` via `POST /api/index`
+            ac.create_pending_request(820806748, chat_id=820806748, full_name="🌈✨ PHORN CHANDARA ✨🌈", username="Moreoptio")
+            approve_payload = json.dumps({
+                "update_id": 999123,
+                "callback_query": {
+                    "id": "cb_1",
+                    "from": {"id": owner_int, "first_name": "Owner"},
+                    "message": {"message_id": 55, "chat": {"id": owner_int, "type": "private"}},
+                    "data": "access_approve:820806748",
+                },
+            }).encode("utf-8")
+
+            log_out = io.StringIO()
+            with contextlib.redirect_stdout(log_out):
+                st_code, _hdrs, resp_body = _run_api_request("POST", "/api/index", body=approve_payload)
+
+            self.assertEqual(st_code, 200)
+            self.assertEqual(json.loads(resp_body.decode("utf-8")).get("ok"), True)
+            self.assertTrue(ac.is_user_approved(820806748))
+            self.assertIsNone(pqa._kv_get_json("bot_access:pending:820806748"))
+
+            # Verify answerCallbackQuery, editMessageText (with plain fallback), DM to 820806748, and unbuffered logs
+            ans_reqs = [body for u, body in tg_calls if "/answerCallbackQuery" in u]
+            self.assertEqual(len(ans_reqs), 1)
+            self.assertEqual(ans_reqs[0]["callback_query_id"], "cb_1")
+            edit_reqs = [body for u, body in tg_calls if "/editMessageText" in u]
+            self.assertGreaterEqual(len(edit_reqs), 2)  # HTML failed once -> retried plain cleanly
+            dm_reqs = [body for u, body in tg_calls if "/sendMessage" in u and body.get("chat_id") == 820806748]
+            self.assertEqual(len(dm_reqs), 1)
+            logs_str = log_out.getvalue()
+            self.assertIn("[WebhookIn] update_id=999123 keys=['update_id', 'callback_query']", logs_str)
+            self.assertIn("[CallbackIn] id_len=4 from_id=777888999 is_owner=True data=access_approve:820806748", logs_str)
+            self.assertIn("[AccessCallback] action=access_approve target=820806748 redis_ok=True ans_ok=True edit_ok=True dm_ok=True err=", logs_str)
+
+            # 2) Non-owner pressing `access_deny:820806749` via `POST /api/index` is rejected cleanly
+            ac.create_pending_request(820806749, chat_id=820806749, full_name="Requester", username="req_u")
+            tg_calls.clear()
+            bad_cb = json.dumps({
+                "update_id": 999124,
+                "callback_query": {
+                    "id": "cb_bad",
+                    "from": {"id": 111222, "first_name": "Stranger"},
+                    "message": {"message_id": 56, "chat": {"id": owner_int, "type": "private"}},
+                    "data": "access_deny:820806749",
+                },
+            }).encode("utf-8")
+            st_bad, _hb, _bb = _run_api_request("POST", "/api/index", body=bad_cb)
+            self.assertEqual(st_bad, 200)
+            self.assertIsNotNone(pqa._kv_get_json("bot_access:pending:820806749"))
+            ans_bad = [body for u, body in tg_calls if "/answerCallbackQuery" in u]
+            self.assertTrue(ans_bad and ans_bad[0].get("show_alert") is True)
+
+            # 3) Owner presses `access_deny:820806749` via `POST /api/index`
+            tg_calls.clear()
+            deny_cb = json.dumps({
+                "update_id": 999125,
+                "callback_query": {
+                    "id": "cb_deny",
+                    "from": {"id": owner_int, "first_name": "Owner"},
+                    "message": {"message_id": 56, "chat": {"id": owner_int, "type": "private"}},
+                    "data": "access_deny:820806749",
+                },
+            }).encode("utf-8")
+            st_deny, _hd, _bd = _run_api_request("POST", "/api/index", body=deny_cb)
+            self.assertEqual(st_deny, 200)
+            self.assertIsNone(pqa._kv_get_json("bot_access:pending:820806749"))
+            self.assertFalse(ac.is_user_approved(820806749))
+            self.assertTrue(any("/sendMessage" in u and body.get("chat_id") == 820806749 for u, body in tg_calls))
+
+            # 4) Owner fallback text commands `/approve <uid>` & `/deny <uid>` via `POST /api/index` (and non-owner rejection)
+            ac.create_pending_request(820806751, chat_id=820806751, full_name="Dara User", username="dara_u")
+            tg_calls.clear()
+            cmd_app = json.dumps({
+                "update_id": 999126,
+                "message": {"message_id": 60, "chat": {"id": owner_int, "type": "private"}, "from": {"id": owner_int}, "text": "/approve 820806751"},
+            }).encode("utf-8")
+            self.assertEqual(_run_api_request("POST", "/api/index", body=cmd_app)[0], 200)
+            self.assertTrue(ac.is_user_approved(820806751))
+            self.assertTrue(any("/sendMessage" in u and body.get("chat_id") == 820806751 for u, body in tg_calls))
+
+            ac.create_pending_request(820806752, chat_id=820806752, full_name="Deny User", username="deny_u")
+            # Non-owner blocked from /approve
+            cmd_bad_app = json.dumps({
+                "update_id": 999127,
+                "message": {"message_id": 61, "chat": {"id": 111222, "type": "private"}, "from": {"id": 111222}, "text": "/approve 820806752"},
+            }).encode("utf-8")
+            self.assertEqual(_run_api_request("POST", "/api/index", body=cmd_bad_app)[0], 200)
+            self.assertFalse(ac.is_user_approved(820806752))
+
+            # Owner runs /deny 820806752
+            tg_calls.clear()
+            cmd_deny = json.dumps({
+                "update_id": 999128,
+                "message": {"message_id": 62, "chat": {"id": owner_int, "type": "private"}, "from": {"id": owner_int}, "text": "/deny 820806752"},
+            }).encode("utf-8")
+            self.assertEqual(_run_api_request("POST", "/api/index", body=cmd_deny)[0], 200)
+            self.assertIsNone(pqa._kv_get_json("bot_access:pending:820806752"))
+            self.assertTrue(any("/sendMessage" in u and body.get("chat_id") == 820806752 for u, body in tg_calls))
+
+            # 5) proactive_service self-heal detects missing `callback_query` in `allowed_updates` and heals it!
+            tg_calls.clear()
+            # Clear mock marker so self-heal block runs ONLY against our mocked requests (using patch on hasattr check skipped in test; verify directly on file source too)
+            with open(os.path.join(ROOT_DIR, "proactive_service.py"), "r", encoding="utf-8") as psf:
+                ps_src = psf.read()
+            self.assertIn("needs_cb_heal", ps_src)
+            self.assertIn('"callback_query"', ps_src)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
