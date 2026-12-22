@@ -190,6 +190,7 @@ class TestZeroRegressionAll(unittest.TestCase):
             return lambda *a, **kw: dispatched.append(name) or True
 
         with (
+            patch.dict(os.environ, {"BOT_ACCESS_LOCK_ENABLED": "false"}, clear=False),
             patch("khmer_reading_engine.dispatch_khmer_command", side_effect=_rec("khmer")),
             patch("khmer_reading_engine.dispatch_khmer_setup_command", side_effect=_rec("khmer_setup")),
             patch("science_lesson_engine.dispatch_science_command", side_effect=_rec("science")),
@@ -287,6 +288,7 @@ class TestZeroRegressionAll(unittest.TestCase):
         ]
 
         with (
+            patch.dict(os.environ, {"BOT_ACCESS_LOCK_ENABLED": "false"}, clear=False),
             patch("khmer_reading_engine.dispatch_khmer_command", side_effect=lambda *a, **k: hits.append("khmer")),
             patch("science_lesson_engine.dispatch_science_command", side_effect=lambda *a, **k: hits.append("science")),
             patch("social_studies_engine.dispatch_social_command", side_effect=lambda *a, **k: hits.append("social")),
@@ -325,10 +327,11 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertEqual(len(katex_calls), 0, "Special command or album photo leaked to KaTeX Solver!")
 
         # Plain homework photo without special caption MUST go to KaTeX Photo Solver 100%
-        bot.handle_update({
-            "update_id": uid + 500,
-            "message": {"chat": {"id": 92999}, "message_id": 999, "photo": [{"file_id": "hw_plain"}]},
-        })
+        with patch.dict(os.environ, {"BOT_ACCESS_LOCK_ENABLED": "false"}, clear=False):
+            bot.handle_update({
+                "update_id": uid + 500,
+                "message": {"chat": {"id": 92999}, "message_id": 999, "photo": [{"file_id": "hw_plain"}]},
+            })
         self.assertEqual(len(katex_calls), 1, "Plain homework photo did not reach KaTeX Solver!")
 
     def test_04_callbacks_isolation_and_error_boundaries(self):
@@ -342,6 +345,7 @@ class TestZeroRegressionAll(unittest.TestCase):
         bot, sent, _ed, answers, katex_calls = _make_mock_bot()
         cb_hits = []
         with (
+            patch.dict(os.environ, {"BOT_ACCESS_LOCK_ENABLED": "false"}, clear=False),
             patch("khmer_reading_engine.handle_khmer_callback", side_effect=lambda *a, **k: cb_hits.append("khmer:") or True),
             patch("science_lesson_engine.handle_science_callback", side_effect=lambda *a, **k: cb_hits.append("science:") or True),
             patch("social_studies_engine.handle_social_callback", side_effect=lambda *a, **k: cb_hits.append("social:") or True),
@@ -371,6 +375,7 @@ class TestZeroRegressionAll(unittest.TestCase):
         # Error boundary isolation: one crashing feature must NOT crash webhook or break sibling engines
         sent.clear()
         with (
+            patch.dict(os.environ, {"BOT_ACCESS_LOCK_ENABLED": "false"}, clear=False),
             patch("ppt_slide_engine.dispatch_ppt_command", side_effect=RuntimeError("PPT crash simulated")),
             patch("khmer_reading_engine.is_khmer_session_active", side_effect=RuntimeError("Khmer check boom")),
             patch("science_lesson_engine.is_science_session_active", return_value=True),
@@ -393,6 +398,7 @@ class TestZeroRegressionAll(unittest.TestCase):
         # ForceReply text error on a plugin must NOT fall through into normal AI solver chat
         sent.clear()
         with (
+            patch.dict(os.environ, {"BOT_ACCESS_LOCK_ENABLED": "false"}, clear=False),
             patch("science_lesson_engine.is_science_force_reply", return_value=True),
             patch("science_lesson_engine.dispatch_science_command", side_effect=RuntimeError("ForceReply boom")),
         ):
@@ -1357,20 +1363,21 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertTrue(any(c.get("command") == "/sandbox" for c in caps))
 
         bot, sent, _ed, answers, _kx = _make_mock_bot()
-        bot.handle_update({"update_id": 98101, "message": {"chat": {"id": 94101}, "message_id": 1, "text": "/sandbox"}})
-        self.assertTrue(any("/code-sandbox" in str(kw.get("reply_markup", "")) for _c, _b, kw in sent))
+        with patch.dict(os.environ, {"BOT_ACCESS_LOCK_ENABLED": "false"}, clear=False):
+            bot.handle_update({"update_id": 98101, "message": {"chat": {"id": 94101}, "message_id": 1, "text": "/sandbox"}})
+            self.assertTrue(any("/code-sandbox" in str(kw.get("reply_markup", "")) for _c, _b, kw in sent))
 
-        sent.clear()
-        bot.handle_update({
-            "update_id": 98102,
-            "callback_query": {
-                "id": "cq_cs_1",
-                "data": "cs_act:demo_py",
-                "message": {"chat": {"id": 94101}, "message_id": 2},
-            },
-        })
-        self.assertTrue(any('<pre><code class="language-python">' in body for _c, body, _kw in sent))
-        self.assertTrue(any("តេស្ដកូដក្នុង Mini App" in str(kw.get("reply_markup", "")) for _c, _b, kw in sent))
+            sent.clear()
+            bot.handle_update({
+                "update_id": 98102,
+                "callback_query": {
+                    "id": "cq_cs_1",
+                    "data": "cs_act:demo_py",
+                    "message": {"chat": {"id": 94101}, "message_id": 2},
+                },
+            })
+            self.assertTrue(any('<pre><code class="language-python">' in body for _c, body, _kw in sent))
+            self.assertTrue(any("តេស្ដកូដក្នុង Mini App" in str(kw.get("reply_markup", "")) for _c, _b, kw in sent))
 
         with open(os.path.join(ROOT_DIR, "vercel.json"), "r", encoding="utf-8") as fh:
             vcfg = json.load(fh)
@@ -1413,77 +1420,78 @@ class TestZeroRegressionAll(unittest.TestCase):
         bot1.send_photo = lambda *a, **k: katex_png_calls1.append("photo") or True
         bot1.solver.solve = lambda **kw: (True, py_ai_reply)
 
-        with patch("bot_core.render_solution_to_png", side_effect=lambda *a, **k: katex_png_calls1.append("render") or b"PNG"):
-            bot1.handle_update({
-                "update_id": 99101,
-                "message": {"chat": {"id": 95101}, "message_id": 10, "text": "សរសេរ Python គណនាលេខបូកពី 1 ដល់ n"},
+        with patch.dict(os.environ, {"BOT_ACCESS_LOCK_ENABLED": "false"}, clear=False):
+            with patch("bot_core.render_solution_to_png", side_effect=lambda *a, **k: katex_png_calls1.append("render") or b"PNG"):
+                bot1.handle_update({
+                    "update_id": 99101,
+                    "message": {"chat": {"id": 95101}, "message_id": 10, "text": "សរសេរ Python គណនាលេខបូកពី 1 ដល់ n"},
+                })
+
+            self.assertEqual(katex_png_calls1, [], "Python code reply leaked to KaTeX image renderer!")
+            self.assertTrue(any('<pre><code class="language-python">' in body for _c, body, _k in sent1))
+            self.assertTrue(any("▶️ តេស្ដកូដក្នុង Mini App" in str(kw.get("reply_markup", "")) for _c, _b, kw in sent1))
+            full_out1 = "\n".join(body for _c, body, _k in sent1)
+            outside_pre1 = re.sub(r"<pre>[\s\S]*?</pre>", "", full_out1)
+            self.assertNotIn("$n$", outside_pre1)
+            self.assertIn("×", outside_pre1)
+            self.assertIn("<code>n + 1</code>", outside_pre1)
+
+            # Case 1b: Long multi-chunk Python (> 4500 chars) keeps <pre><code class="language-python"> per chunk + Mini App button on last chunk
+            long_py_body = "\n".join(f"total_{i} = sum(range(1, {i + 2}))  # step {i}" for i in range(130))
+            long_py_reply = f"ផលបូក $n$៖\n```python\n{long_py_body}\n```"
+            sent_long = []
+            katex_long = []
+            bot_long = bot_core.TelegramBot(token="tok_long_py")
+            bot_long.send_chat_action = lambda *a, **k: True
+            bot_long.send_message = lambda *a, **kw: sent_long.append((a[0] if a else kw.get("chat_id"), a[1] if len(a) > 1 else kw.get("text", ""), kw)) or True
+            with patch("bot_core.render_solution_to_png", side_effect=lambda *a, **k: katex_long.append("render") or b"PNG"):
+                bot_long._send_rendered_solution_or_text(95102, long_py_reply, 11, user_prompt="សរសេរ Python គណនាលេខបូកពី 1 ដល់ n")
+            self.assertEqual(katex_long, [])
+            self.assertGreaterEqual(len(sent_long), 2)
+            for _c, chunk_body, _k in sent_long:
+                self.assertEqual(chunk_body.count('<pre><code class="language-python">'), chunk_body.count("</code></pre>"))
+                self.assertIn('<pre><code class="language-python">', chunk_body)
+            self.assertIn("▶️ តេស្ដកូដក្នុង Mini App", str(sent_long[-1][2].get("reply_markup", "")))
+
+            # Case 2: Java salary calculation + $x$ -> language-java + viewer button, never KaTeX PNG
+            java_reply = "រូបមន្តប្រាក់ខែ $x$៖\n```java\npublic class Salary {\n  public static void main(String[] a) { System.out.println(500); }\n}\n```"
+            sent2 = []
+            katex2 = []
+            bot2 = bot_core.TelegramBot(token="tok_case2")
+            bot2.send_chat_action = lambda *a, **k: True
+            bot2.send_document = lambda *a, **k: "fid_java_1"
+            bot2.send_message = lambda *a, **kw: sent2.append((a[0] if a else kw.get("chat_id"), a[1] if len(a) > 1 else kw.get("text", ""), kw)) or True
+            bot2.solver.solve = lambda **kw: (True, java_reply)
+            with patch("bot_core.render_solution_to_png", side_effect=lambda *a, **k: katex2.append("render") or b"PNG"):
+                bot2.handle_update({
+                    "update_id": 99102,
+                    "message": {"chat": {"id": 95103}, "message_id": 12, "text": "សរសេរ Java គណនាប្រាក់ខែ"},
+                })
+            self.assertEqual(katex2, [])
+            self.assertTrue(any('<pre><code class="language-java">' in body for _c, body, _k in sent2))
+            self.assertTrue(any("👁️ មើលកូដច្បាស់" in str(kw.get("reply_markup", "")) for _c, _b, kw in sent2))
+
+            # Case 3: True math equation prompt with $$x = 2$$ (no programming code block) STILL uses KaTeX image renderer
+            math_reply = "**លំហាត់ ១**\n$$2x + 3 = 7$$\n$$x = 2$$"
+            self.assertFalse(code_formatter.should_render_as_code_message("ដោះស្រាយសមីការ 2x + 3 = 7", math_reply))
+            katex3 = []
+            bot3 = bot_core.TelegramBot(token="tok_case3")
+            bot3.send_chat_action = lambda *a, **k: True
+            bot3.send_photo = lambda *a, **kw: katex3.append(kw.get("caption", "")) or True
+            bot3.send_message = lambda *a, **kw: True
+            with patch("bot_core.split_solution_into_cards", return_value=[math_reply]), \
+                 patch("bot_core.render_solution_to_png", return_value=b"PNG_MATH"):
+                bot3._send_rendered_solution_or_text(95104, math_reply, 13, user_prompt="ដោះស្រាយសមីការ 2x + 3 = 7")
+            self.assertEqual(len(katex3), 1)
+            self.assertIn("ដំណោះស្រាយលំហាត់", katex3[0])
+
+            # Case 4: Plain homework photo STILL routes to KaTeX Photo Solver
+            bot4, _s4, _e4, _a4, kx_photo = _make_mock_bot()
+            bot4.handle_update({
+                "update_id": 99104,
+                "message": {"chat": {"id": 95105}, "message_id": 14, "photo": [{"file_id": "hw_eq_1"}]},
             })
-
-        self.assertEqual(katex_png_calls1, [], "Python code reply leaked to KaTeX image renderer!")
-        self.assertTrue(any('<pre><code class="language-python">' in body for _c, body, _k in sent1))
-        self.assertTrue(any("▶️ តេស្ដកូដក្នុង Mini App" in str(kw.get("reply_markup", "")) for _c, _b, kw in sent1))
-        full_out1 = "\n".join(body for _c, body, _k in sent1)
-        outside_pre1 = re.sub(r"<pre>[\s\S]*?</pre>", "", full_out1)
-        self.assertNotIn("$n$", outside_pre1)
-        self.assertIn("×", outside_pre1)
-        self.assertIn("<code>n + 1</code>", outside_pre1)
-
-        # Case 1b: Long multi-chunk Python (> 4500 chars) keeps <pre><code class="language-python"> per chunk + Mini App button on last chunk
-        long_py_body = "\n".join(f"total_{i} = sum(range(1, {i + 2}))  # step {i}" for i in range(130))
-        long_py_reply = f"ផលបូក $n$៖\n```python\n{long_py_body}\n```"
-        sent_long = []
-        katex_long = []
-        bot_long = bot_core.TelegramBot(token="tok_long_py")
-        bot_long.send_chat_action = lambda *a, **k: True
-        bot_long.send_message = lambda *a, **kw: sent_long.append((a[0] if a else kw.get("chat_id"), a[1] if len(a) > 1 else kw.get("text", ""), kw)) or True
-        with patch("bot_core.render_solution_to_png", side_effect=lambda *a, **k: katex_long.append("render") or b"PNG"):
-            bot_long._send_rendered_solution_or_text(95102, long_py_reply, 11, user_prompt="សរសេរ Python គណនាលេខបូកពី 1 ដល់ n")
-        self.assertEqual(katex_long, [])
-        self.assertGreaterEqual(len(sent_long), 2)
-        for _c, chunk_body, _k in sent_long:
-            self.assertEqual(chunk_body.count('<pre><code class="language-python">'), chunk_body.count("</code></pre>"))
-            self.assertIn('<pre><code class="language-python">', chunk_body)
-        self.assertIn("▶️ តេស្ដកូដក្នុង Mini App", str(sent_long[-1][2].get("reply_markup", "")))
-
-        # Case 2: Java salary calculation + $x$ -> language-java + viewer button, never KaTeX PNG
-        java_reply = "រូបមន្តប្រាក់ខែ $x$៖\n```java\npublic class Salary {\n  public static void main(String[] a) { System.out.println(500); }\n}\n```"
-        sent2 = []
-        katex2 = []
-        bot2 = bot_core.TelegramBot(token="tok_case2")
-        bot2.send_chat_action = lambda *a, **k: True
-        bot2.send_document = lambda *a, **k: "fid_java_1"
-        bot2.send_message = lambda *a, **kw: sent2.append((a[0] if a else kw.get("chat_id"), a[1] if len(a) > 1 else kw.get("text", ""), kw)) or True
-        bot2.solver.solve = lambda **kw: (True, java_reply)
-        with patch("bot_core.render_solution_to_png", side_effect=lambda *a, **k: katex2.append("render") or b"PNG"):
-            bot2.handle_update({
-                "update_id": 99102,
-                "message": {"chat": {"id": 95103}, "message_id": 12, "text": "សរសេរ Java គណនាប្រាក់ខែ"},
-            })
-        self.assertEqual(katex2, [])
-        self.assertTrue(any('<pre><code class="language-java">' in body for _c, body, _k in sent2))
-        self.assertTrue(any("👁️ មើលកូដច្បាស់" in str(kw.get("reply_markup", "")) for _c, _b, kw in sent2))
-
-        # Case 3: True math equation prompt with $$x = 2$$ (no programming code block) STILL uses KaTeX image renderer
-        math_reply = "**លំហាត់ ១**\n$$2x + 3 = 7$$\n$$x = 2$$"
-        self.assertFalse(code_formatter.should_render_as_code_message("ដោះស្រាយសមីការ 2x + 3 = 7", math_reply))
-        katex3 = []
-        bot3 = bot_core.TelegramBot(token="tok_case3")
-        bot3.send_chat_action = lambda *a, **k: True
-        bot3.send_photo = lambda *a, **kw: katex3.append(kw.get("caption", "")) or True
-        bot3.send_message = lambda *a, **kw: True
-        with patch("bot_core.split_solution_into_cards", return_value=[math_reply]), \
-             patch("bot_core.render_solution_to_png", return_value=b"PNG_MATH"):
-            bot3._send_rendered_solution_or_text(95104, math_reply, 13, user_prompt="ដោះស្រាយសមីការ 2x + 3 = 7")
-        self.assertEqual(len(katex3), 1)
-        self.assertIn("ដំណោះស្រាយលំហាត់", katex3[0])
-
-        # Case 4: Plain homework photo STILL routes to KaTeX Photo Solver
-        bot4, _s4, _e4, _a4, kx_photo = _make_mock_bot()
-        bot4.handle_update({
-            "update_id": 99104,
-            "message": {"chat": {"id": 95105}, "message_id": 14, "photo": [{"file_id": "hw_eq_1"}]},
-        })
-        self.assertEqual(len(kx_photo), 1)
+            self.assertEqual(len(kx_photo), 1)
 
         # Case 5: `$` inside bash / javascript / php code blocks MUST stay 100% preserved
         mixed_shell_md = (
@@ -2611,7 +2619,7 @@ class TestZeroRegressionAll(unittest.TestCase):
                 return _FakeCodeVisionResp(sample_cpp_reply)
             return _FakeCodeVisionResp(sample_py_reply)
 
-        with patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaFakeKey1234567890", "PC_QUEUE_BACKEND": "memory", "PC_OWNER_TELEGRAM_ID": "777888999"}, clear=False):
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaFakeKey1234567890", "PC_QUEUE_BACKEND": "memory", "PC_OWNER_TELEGRAM_ID": "777888999", "BOT_ACCESS_LOCK_ENABLED": "false"}, clear=False):
             with patch("requests.post", side_effect=_fake_vision_post):
                 # 2a) Photo + caption /code (with Sticky PC Mode ON — MUST still go to Bot, NOT PC queue!)
                 pqa.reset_memory_store()
@@ -4154,6 +4162,269 @@ class TestZeroRegressionAll(unittest.TestCase):
         with open(os.path.join(repo_root, "requirements.txt"), "r", encoding="utf-8") as rf:
             req_low = rf.read().lower()
         for banned in ("pyautogui", "pynput", "opencv-python", "torch", "playwright"):
+            self.assertNotIn(banned, req_low)
+
+    def test_29_two_step_passcode_and_owner_approval_access_gate(self):
+        """Verifies 2-step passcode + owner approval gate, fail-closed env, lockout, casual chat, and strict owner-only /pc & /revoke."""
+        import access_control as ac
+        import feature_router
+        import pc_queue_adapter as pqa
+
+        test_secret = "GateSecret#2026"
+        owner_id = 777888999
+        user_a = 222333
+        user_b = 333444
+        stranger_c = 444555
+
+        def _base_env(extra=None):
+            env = {k: v for k, v in os.environ.items() if not k.startswith("BOT_ACCESS_")}
+            env["PC_QUEUE_BACKEND"] = "memory"
+            env["PC_OWNER_TELEGRAM_ID"] = str(owner_id)
+            if extra:
+                env.update(extra)
+            return env
+
+        # 1) Default lock enabled when BOT_ACCESS_LOCK_ENABLED unset; fail-closed when BOT_ACCESS_PASSCODE unset
+        with patch.dict(os.environ, _base_env({"BOT_ACCESS_PASSCODE": ""}), clear=True):
+            pqa.reset_memory_store()
+            self.assertTrue(ac.is_access_lock_enabled())
+            self.assertFalse(ac.is_passcode_configured())
+            self.assertFalse(ac.verify_passcode("anything"))
+            self.assertTrue(ac.is_owner(owner_id))
+            self.assertFalse(ac.is_owner(user_a))
+
+            bot, sent, edited, answers, katex_calls = _make_mock_bot()
+            deleted_msgs = []
+            bot.delete_message = lambda cid, mid: deleted_msgs.append((cid, mid)) or True
+            bot.send_document = lambda *a, **kw: AssertionError("Locked gate must NOT call send_document!")
+
+            # Missing passcode env var -> fail-closed
+            bot.handle_update({
+                "update_id": 99701,
+                "message": {"chat": {"id": user_a}, "from": {"id": user_a, "first_name": "Sok", "username": "sok_kh"}, "message_id": 1, "text": "/unlock anything"},
+            })
+            self.assertTrue(any("មិនទាន់" in body for _c, body, _k in sent))
+            self.assertFalse(ac.is_user_approved(user_a))
+
+        # 2) Full flow with BOT_ACCESS_PASSCODE set (real secret in env only)
+        with patch.dict(os.environ, _base_env({"BOT_ACCESS_PASSCODE": test_secret}), clear=True):
+            pqa.reset_memory_store()
+            bot, sent, edited, answers, katex_calls = _make_mock_bot()
+            deleted_msgs = []
+            sent_docs = []
+            katex_renders = []
+            bot.delete_message = lambda cid, mid: deleted_msgs.append((cid, mid)) or True
+            bot.send_document = lambda *a, **kw: sent_docs.append(kw) or "doc_29"
+
+            # Owner bypasses lock completely (including /pc_status, photo, /code)
+            bot.handle_update({
+                "update_id": 99710,
+                "message": {"chat": {"id": owner_id}, "from": {"id": owner_id, "first_name": "Owner"}, "message_id": 10, "text": "/pc_status"},
+            })
+            self.assertTrue(any("PC Agent" in body or "ស្ថានភាព" in body for _c, body, _k in sent))
+
+            # Group message using owner chat.id MUST still enforce from.id (non-owner locked!)
+            sent.clear()
+            with patch("ppt_slide_engine.dispatch_ppt_command", side_effect=AssertionError("Locked group non-owner reached /ppt!")):
+                bot.handle_update({
+                    "update_id": 99711,
+                    "message": {"chat": {"id": owner_id}, "from": {"id": user_a, "first_name": "Sok"}, "message_id": 11, "text": "/ppt 5 AI"},
+                })
+            self.assertTrue(any("/unlock" in body for _c, body, _k in sent))
+
+            # Locked non-owner: /start & /help work; casual chat works with tools/renderers disabled; features blocked
+            for allowed_cmd in ("/start", "/help"):
+                sent.clear()
+                bot.handle_update({
+                    "update_id": 99712,
+                    "message": {"chat": {"id": user_a}, "from": {"id": user_a}, "message_id": 12, "text": allowed_cmd},
+                })
+                self.assertTrue(any("/unlock" in body for _c, body, _k in sent))
+
+            sent.clear()
+            with patch("bot_core.render_solution_to_png", side_effect=AssertionError("Locked casual chat reached KaTeX PNG!")):
+                bot.handle_update({
+                    "update_id": 99713,
+                    "message": {"chat": {"id": user_a}, "from": {"id": user_a, "first_name": "Sok"}, "message_id": 13, "text": "សួស្ដី សុខសប្បាយទេ?"},
+                })
+            self.assertEqual(len(sent_docs), 0)
+            self.assertEqual(len(katex_calls), 1)
+            self.assertEqual(katex_calls[0]["is_code_request"], False)
+            self.assertIn("Casual Chat Mode Only", katex_calls[0]["prompt"])
+
+            # Locked user sends blocked slash commands & media -> NONE invoke Gemini Vision/KaTeX/Tools/PPT/Sandbox
+            katex_calls.clear()
+            with (
+                patch("image_to_code_service.dispatch_code_command", side_effect=AssertionError("Locked reached /code!")),
+                patch("ppt_slide_engine.dispatch_ppt_command", side_effect=AssertionError("Locked reached /ppt!")),
+                patch("khmer_essay_engine.dispatch_essay_command", side_effect=AssertionError("Locked reached /essay!")),
+                patch("code_sandbox_plugin.dispatch_sandbox_command", side_effect=AssertionError("Locked reached /sandbox!")),
+            ):
+                for blocked_cmd in ("/code python", "/ppt 5 AI", "/essay", "/live", "/sandbox", "/solve 1+1", "/math", "/doc", "/pdf", "/pc", "/pc_status"):
+                    sent.clear()
+                    bot.handle_update({
+                        "update_id": 99714,
+                        "message": {"chat": {"id": user_a}, "from": {"id": user_a}, "message_id": 14, "text": blocked_cmd},
+                    })
+                    self.assertEqual(len(sent), 1, f"{blocked_cmd} did not send lock/deny notice")
+                    if blocked_cmd.startswith("/pc"):
+                        self.assertTrue(any("បដិសេធសិទ្ធិ" in b for _c, b, _k in sent))
+                    else:
+                        self.assertTrue(any("/unlock" in b for _c, b, _k in sent))
+
+                # Media blocked: photo, voice, document
+                for media_msg in (
+                    {"chat": {"id": user_a}, "from": {"id": user_a}, "message_id": 15, "photo": [{"file_id": "p1"}]},
+                    {"chat": {"id": user_a}, "from": {"id": user_a}, "message_id": 16, "voice": {"file_id": "v1"}},
+                    {"chat": {"id": user_a}, "from": {"id": user_a}, "message_id": 17, "document": {"file_id": "d1", "file_name": "a.py"}},
+                ):
+                    sent.clear()
+                    bot.handle_update({"update_id": 99715, "message": media_msg})
+                    self.assertTrue(any("/unlock" in b for _c, b, _k in sent))
+            self.assertEqual(len(katex_calls), 0)
+
+            # Blocked callback when locked
+            answers.clear()
+            with patch("ppt_slide_engine.handle_ppt_template_callback", side_effect=AssertionError("Locked callback reached PPT!")):
+                bot.handle_update({
+                    "update_id": 99716,
+                    "callback_query": {"id": "cq_blk", "from": {"id": user_a}, "data": "ppt_tpl:t1", "message": {"chat": {"id": user_a}, "message_id": 18}},
+                })
+            self.assertTrue(any(kw.get("show_alert") is True for _cq, kw in answers))
+
+            # 3) Correct passcode -> pending + notify owner with inline buttons + cooldown + STILL locked until approved
+            sent.clear()
+            deleted_msgs.clear()
+            bot.handle_update({
+                "update_id": 99720,
+                "message": {"chat": {"id": user_a}, "from": {"id": user_a, "first_name": "Sok", "last_name": "Dara", "username": "sokdara"}, "message_id": 20, "text": f"/unlock {test_secret}"},
+            })
+            self.assertIn((user_a, 20), deleted_msgs)
+            self.assertFalse(ac.is_user_approved(user_a))
+            owner_notifs = [(cid, body, kw) for cid, body, kw in sent if cid == owner_id]
+            self.assertEqual(len(owner_notifs), 1)
+            self.assertIn("Sok Dara", owner_notifs[0][1])
+            self.assertIn("@sokdara", owner_notifs[0][1])
+            self.assertIn(str(user_a), owner_notifs[0][1])
+            kb_str = str(owner_notifs[0][2].get("reply_markup", ""))
+            self.assertIn(f"access_approve:{user_a}", kb_str)
+            self.assertIn(f"access_deny:{user_a}", kb_str)
+            self.assertTrue(any(cid == user_a and "រង់ចាំម្ចាស់" in body for cid, body, _k in sent))
+
+            # Repeated valid passcode within 10-min cooldown MUST NOT spam owner
+            sent.clear()
+            bot.handle_update({
+                "update_id": 99721,
+                "message": {"chat": {"id": user_a}, "from": {"id": user_a, "first_name": "Sok"}, "message_id": 21, "text": f"  {test_secret}  "},
+            })
+            self.assertFalse(any(cid == owner_id for cid, _b, _k in sent))
+            self.assertTrue(any(cid == user_a and "រង់ចាំម្ចាស់" in body for cid, body, _k in sent))
+
+            # 4) 5 wrong passcode attempts -> 15 min lockout (even right code rejected while locked out)
+            for idx_w in range(5):
+                sent.clear()
+                bot.handle_update({
+                    "update_id": 99730 + idx_w,
+                    "message": {"chat": {"id": user_b}, "from": {"id": user_b}, "message_id": 30 + idx_w, "text": "/unlock wrong_pass"},
+                })
+            self.assertTrue(ac.is_locked_out(user_b))
+            sent.clear()
+            bot.handle_update({
+                "update_id": 99736,
+                "message": {"chat": {"id": user_b}, "from": {"id": user_b}, "message_id": 36, "text": f"/unlock {test_secret}"},
+            })
+            self.assertTrue(any("១៥ នាទី" in b or "15 នាទី" in b for _c, b, _k in sent))
+            self.assertIsNone(pqa._kv_get_json(f"bot_access:pending:{user_b}"))
+
+            # 5) Non-owner pressing access_approve: callback -> rejected cleanly
+            answers.clear()
+            bot.handle_update({
+                "update_id": 99740,
+                "callback_query": {"id": "cq_stranger_app", "from": {"id": stranger_c}, "data": f"access_approve:{user_a}", "message": {"chat": {"id": owner_id}, "message_id": 50}},
+            })
+            self.assertTrue(any("បដិសេធសិទ្ធិ" in kw.get("text", "") and kw.get("show_alert") is True for _cq, kw in answers))
+            self.assertFalse(ac.is_user_approved(user_a))
+
+            # 6) Owner presses access_approve: -> user_a unlocked for Bot features (/code, /ppt, photo), NOT /pc or admin
+            edited.clear()
+            sent.clear()
+            bot.handle_update({
+                "update_id": 99741,
+                "callback_query": {"id": "cq_owner_app", "from": {"id": owner_id}, "data": f"access_approve:{user_a}", "message": {"chat": {"id": owner_id}, "message_id": 50}},
+            })
+            self.assertTrue(ac.is_user_approved(user_a))
+            self.assertTrue(any(f"access_revoke:{user_a}" in str(kw.get("reply_markup", "")) for _c, _m, _t, kw in edited))
+            self.assertTrue(any(cid == user_a and "យល់ព្រម" in b for cid, b, _k in sent))
+
+            # Approved user_a can use /ppt & photo KaTeX, but STILL blocked on /pc, /pc_status, /approved_users, /revoke
+            ppt_hits = []
+            with patch("ppt_slide_engine.dispatch_ppt_command", side_effect=lambda *a, **k: ppt_hits.append(True)):
+                bot.handle_update({
+                    "update_id": 99742,
+                    "message": {"chat": {"id": user_a}, "from": {"id": user_a}, "message_id": 42, "text": "/ppt 5 AI"},
+                })
+            self.assertEqual(len(ppt_hits), 1)
+
+            katex_calls.clear()
+            bot.handle_update({
+                "update_id": 99743,
+                "message": {"chat": {"id": user_a}, "from": {"id": user_a}, "message_id": 43, "photo": [{"file_id": "hw_unlocked"}]},
+            })
+            self.assertEqual(len(katex_calls), 1)
+
+            for owner_only_cmd in ("/pc notepad", "/pc_status", "/approved_users", f"/revoke {user_a}"):
+                sent.clear()
+                bot.handle_update({
+                    "update_id": 99744,
+                    "message": {"chat": {"id": user_a}, "from": {"id": user_a}, "message_id": 44, "text": owner_only_cmd},
+                })
+                self.assertTrue(any("បដិសេធសិទ្ធិ" in b for _c, b, _k in sent), f"{owner_only_cmd} was not rejected!")
+
+            # Owner runs /approved_users -> lists user_a with revoke button
+            sent.clear()
+            bot.handle_update({
+                "update_id": 99745,
+                "message": {"chat": {"id": owner_id}, "from": {"id": owner_id}, "message_id": 45, "text": "/approved_users"},
+            })
+            self.assertTrue(any(str(user_a) in b and f"access_revoke:{user_a}" in str(kw.get("reply_markup", "")) for _c, b, kw in sent))
+
+            # 7) Owner revokes via access_revoke: OR /revoke <uid> -> user_a locked back to casual chat only
+            bot.handle_update({
+                "update_id": 99746,
+                "callback_query": {"id": "cq_rev", "from": {"id": owner_id}, "data": f"access_revoke:{user_a}", "message": {"chat": {"id": owner_id}, "message_id": 51}},
+            })
+            self.assertFalse(ac.is_user_approved(user_a))
+            self.assertEqual(ac.list_approved_users(), [])
+
+            # Re-approve then test /revoke command
+            ac.approve_user(user_a, full_name="Sok Dara", username="sokdara")
+            self.assertTrue(ac.is_user_approved(user_a))
+            bot.handle_update({
+                "update_id": 99747,
+                "message": {"chat": {"id": owner_id}, "from": {"id": owner_id}, "message_id": 47, "text": f"/revoke {user_a}"},
+            })
+            self.assertFalse(ac.is_user_approved(user_a))
+            sent.clear()
+            bot.handle_update({
+                "update_id": 99748,
+                "message": {"chat": {"id": user_a}, "from": {"id": user_a}, "message_id": 48, "text": "/ppt 5 AI"},
+            })
+            self.assertTrue(any("/unlock" in b for _c, b, _k in sent))
+
+            # Callback prefix integrity stays clean (no overlapping access_* callbacks)
+            audit = feature_router.audit_route_integrity()
+            self.assertEqual(audit["duplicate_callbacks"], [])
+            self.assertEqual(audit["shadow_conflicts"], [])
+
+        # 8) Verify NO hardcoded forbidden default passcode or heavy/Windows packages
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        forbidden_tok = "dara" + "123"
+        for src_rel in ("access_control.py", "bot_core.py", "feature_router.py", "pc_queue_adapter.py", os.path.join("tests", "test_regression_all.py")):
+            with open(os.path.join(repo_root, src_rel), "r", encoding="utf-8") as sf:
+                self.assertNotIn(forbidden_tok, sf.read(), f"Forbidden hardcoded passcode found in {src_rel}")
+        with open(os.path.join(repo_root, "requirements.txt"), "r", encoding="utf-8") as rf:
+            req_low = rf.read().lower()
+        for banned in ("pyautogui", "pynput", "opencv-python", "torch", "playwright", "pywin32"):
             self.assertNotIn(banned, req_low)
 
 

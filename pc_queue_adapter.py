@@ -418,6 +418,43 @@ def _kv_set_nx(key: str, val: Dict[str, Any], ttl_sec: int = NONCE_TTL_SEC) -> b
     return _kv_set_json(key, payload, ttl_sec=ttl_sec)
 
 
+def _kv_delete(key: str) -> bool:
+    """Deletes a key cleanly across memory, Upstash Redis, Cloudflare KV, or Firestore."""
+    backend = resolve_queue_backend()
+    if backend == "memory":
+        with _MEM_LOCK:
+            _MEM_STORE.pop(key, None)
+        return True
+
+    if backend == "upstash":
+        try:
+            res = _upstash_pipeline([["DEL", key]])
+            return res is not None
+        except Exception as e:
+            print(f"[PCQueue Upstash DEL Warning] {e}")
+            return False
+
+    if backend == "cloudflare_kv":
+        try:
+            code, _ = _cloudflare_kv_req("DELETE", key)
+            return code in (200, 404)
+        except Exception as e:
+            print(f"[PCQueue Cloudflare DELETE Warning] {e}")
+            return False
+
+    if backend == "firestore":
+        try:
+            import requests
+            url, params = _firestore_doc_url(key)
+            resp = requests.delete(url, params=params, timeout=4.0)
+            return resp.status_code in (200, 404)
+        except Exception as e:
+            print(f"[PCQueue Firestore DELETE Warning] {e}")
+            return False
+
+    return False
+
+
 # ---------------------------------------------------------------------------
 # High-Level PC State, Queue, Confirmation & Smart Adaptive Poll Helpers
 # ---------------------------------------------------------------------------

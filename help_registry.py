@@ -92,6 +92,7 @@ KNOWN_CAPABILITY_MODULES: Tuple[str, ...] = (
     "proactive_service",
     "code_sandbox_plugin",
     "pc_control_plugin",
+    "access_control",
 )
 
 # Files never imported automatically during Layer 1 folder scan

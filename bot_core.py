@@ -3575,6 +3575,33 @@ class TelegramBot:
         user_id: Optional[int] = None,
     ) -> None:
         try:
+            import access_control as _ac
+            if data.startswith(("access_approve:", "access_deny:", "access_revoke:")):
+                if _ac.handle_access_callback(
+                    self,
+                    cq_id=cq_id,
+                    data=data,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    user_id=user_id,
+                ):
+                    return
+            if (
+                _ac.is_access_lock_enabled()
+                and not _ac.is_owner(user_id)
+                and not _ac.is_user_approved(user_id)
+                and not _ac.is_callback_allowed_while_locked(data)
+            ):
+                self.answer_callback_query(
+                    cq_id,
+                    text="🔒 មុខងារនេះត្រូវបានចាក់សោ! សូមវាយ /unlock <លេខកូដ> រួចរង់ចាំម្ចាស់យល់ព្រមជាមុនសិន។",
+                    show_alert=True,
+                )
+                return
+        except Exception as e:
+            print(f"[AccessControl Callback Gate Error] {e}")
+
+        try:
             import feature_router as _feature_router
             if _feature_router.dispatch_callback(
                 self,
@@ -3845,6 +3872,61 @@ class TelegramBot:
 
         return False
 
+    def _handle_locked_casual_chat(
+        self,
+        chat_id: int,
+        message_id: Any,
+        text: str,
+        first_name: str = "",
+        tg_lang_code: str = "",
+        username: str = "",
+    ) -> None:
+        """
+        Casual Chat-Only Gemini path for locked non-owner/non-approved users:
+        Replies conversationally via `send_message` ONLY — disables tools, code-sandbox,
+        `.zip` project builder, KaTeX PNG solver, and PPT/Word document generators.
+        """
+        self.send_chat_action(chat_id, "typing")
+        casual_prompt = (
+            "[Casual Chat Mode Only: Answer concisely and warmly in Khmer/English as a normal friend. "
+            "Do NOT invoke tools, write multi-file projects, produce LaTeX/KaTeX worksheets, or build PPT/Word files.]\n\n"
+            f"{text}"
+        )
+        solve_custom = "solve" in getattr(self.solver, "__dict__", {})
+        if solve_custom:
+            success, answer = self.solver.solve(
+                prompt=casual_prompt,
+                chat_id=chat_id,
+                is_code_request=False,
+            )
+        else:
+            success, answer = self.solver.solve(
+                prompt=casual_prompt,
+                chat_id=chat_id,
+                is_code_request=False,
+                defer_persist=True,
+                disable_tools=True,
+            )
+        if not success:
+            self.send_message(chat_id, answer, reply_to_message_id=message_id)
+            return
+
+        if not solve_custom and hasattr(self.solver, "persist_turn_sync"):
+            try:
+                self.solver.persist_turn_sync(chat_id)
+            except Exception:
+                pass
+        self._register_proactive_chat_sync(
+            chat_id,
+            first_name=first_name,
+            sample_text=text,
+            tg_language_code=tg_lang_code,
+            force=bool(getattr(self, "_force_parallel_send_save", False)),
+            username=username,
+        )
+        clean_reply = _clean_text(answer, respect_thai=True) or "សួស្ដី! តើមានអ្វីអាចជជែកលេងជាមួយគ្នាបានទេ?"
+        self.send_message(chat_id, clean_reply, reply_to_message_id=message_id)
+
     def _dispatch_message_update(
         self,
         message: Dict[str, Any],
@@ -3863,6 +3945,103 @@ class TelegramBot:
         username: str = "",
         update_id: Optional[int] = None,
     ) -> None:
+        from_user = message.get("from") or {}
+        sender_id = from_user.get("id")
+        last_name = (from_user.get("last_name") or "").strip()
+        full_name = f"{first_name} {last_name}".strip() if last_name else first_name
+
+        # 2-Step Passcode + Owner Approval Access Gate (strictly checks `from.id`, never `chat.id`)
+        try:
+            import access_control as _ac
+            if text.startswith("/"):
+                gate_cmd = text.split()[0].lower().split("@", 1)[0]
+                if gate_cmd == "/unlock":
+                    _ac.handle_unlock_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=text,
+                        user_id=sender_id,
+                        full_name=full_name,
+                        username=username,
+                        direct_passcode=False,
+                    )
+                    return
+                if gate_cmd in ("/approved_users", "/access_list"):
+                    _ac.handle_approved_users_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=text,
+                        user_id=sender_id,
+                    )
+                    return
+                if gate_cmd == "/revoke":
+                    _ac.handle_revoke_command(
+                        self,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        raw_text=text,
+                        user_id=sender_id,
+                    )
+                    return
+
+            if _ac.is_access_lock_enabled() and not _ac.is_owner(sender_id) and not _ac.is_user_approved(sender_id):
+                video_obj = message.get("video") or message.get("video_note")
+                has_blocked_media = bool(photo or document or voice or audio or video_obj)
+
+                if text.startswith("/"):
+                    cmd_tok = text.split()[0].lower().split("@", 1)[0]
+                    if cmd_tok == "/start":
+                        _ac.send_locked_start_or_help_notice(self, chat_id, message_id, is_help=False)
+                        return
+                    if cmd_tok == "/help":
+                        _ac.send_locked_start_or_help_notice(self, chat_id, message_id, is_help=True)
+                        return
+                    if cmd_tok.startswith("/pc") or cmd_tok == "/exit_pc" or cmd_tok in ("/approved_users", "/access_list", "/revoke"):
+                        self.send_message(
+                            chat_id,
+                            f"⛔ <b>បដិសេធសិទ្ធិ៖</b> មុខងារ <code>{html.escape(cmd_tok)}</code> សម្រាប់តែម្ចាស់ Bot (Owner) ម្នាក់គត់!",
+                            reply_to_message_id=message_id,
+                            parse_mode="HTML",
+                        )
+                        return
+                    _ac.send_locked_feature_notice(self, chat_id, message_id, feature_label=cmd_tok)
+                    return
+
+                if has_blocked_media:
+                    _ac.send_locked_feature_notice(self, chat_id, message_id, feature_label="ឯកសារ/រូបភាព/សំឡេង/វីដេអូ")
+                    return
+
+                if text:
+                    if _ac.verify_passcode(text):
+                        _ac.handle_unlock_command(
+                            self,
+                            chat_id=chat_id,
+                            message_id=message_id,
+                            raw_text=text,
+                            user_id=sender_id,
+                            full_name=full_name,
+                            username=username,
+                            direct_passcode=True,
+                        )
+                        return
+                    if _looks_like_video_url(text) and _lazy("detect_video_url")(text):
+                        _ac.send_locked_feature_notice(self, chat_id, message_id, feature_label="ទាញយកវីដេអូ")
+                        return
+                    self._handle_locked_casual_chat(
+                        chat_id,
+                        message_id,
+                        text,
+                        first_name=first_name,
+                        tg_lang_code=tg_lang_code,
+                        username=username,
+                    )
+                    return
+                return
+        except Exception as e:
+            print(f"[AccessControl Gate Error] {e}")
+
         # Handle /img, /video, /setaddress, /weather, /model, /live, /autochat, /sendcare, /essay, /health commands
         if text.startswith("/"):
             lower_cmd = text.split()[0].lower()

@@ -1623,7 +1623,8 @@ class GeminiSolver:
         chat_id: Optional[int] = None,
         is_voice: bool = False,
         is_code_request: bool = False,
-        defer_persist: bool = False
+        defer_persist: bool = False,
+        disable_tools: bool = False,
     ) -> Tuple[bool, str]:
         """
         Sends question/exercise/chat/voice to Gemini API with Google Search Grounding
@@ -1689,7 +1690,9 @@ class GeminiSolver:
         )
 
         # Keep casual Flash maxOutputTokens compact (~512) for 0.8-1.5s latency; keep full tokens for creative/Pro
-        if is_fast_flash and not _LONG_CREATIVE_PATTERN.search(text_content):
+        if disable_tools:
+            out_tokens = 512
+        elif is_fast_flash and not _LONG_CREATIVE_PATTERN.search(text_content):
             out_tokens = 512
         elif is_fast_flash:
             out_tokens = 2048
@@ -1709,7 +1712,7 @@ class GeminiSolver:
             }
         }
         # Only attach googleSearch tool when needed (Pro deep analysis or explicit factual/search query on Flash)
-        needs_search_grounding = (not is_code_request) and (
+        needs_search_grounding = (not disable_tools) and (not is_code_request) and (
             not is_fast_flash
             or bool(re.search(
                 r'(?:ព័ត៌មាន|តម្លៃ|ហាងឆេង|មាត្រា|ច្បាប់|ប្រវត្តិ|នាយករដ្ឋមន្ត្រី|ប្រធានាធិបតី|ថ្ងៃទី|ឆ្នាំ\s*\d|'

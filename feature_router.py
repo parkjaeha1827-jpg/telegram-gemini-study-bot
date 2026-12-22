@@ -207,6 +207,9 @@ CALLBACK_ROUTES: Tuple[Tuple[str, Optional[str], str, str, str], ...] = (
     ("essay_doc:", "khmer_essay_engine", "handle_essay_callback", "⚠️ មុខងារតែងសេចក្ដីមានបញ្ហាបណ្ដោះអាសន្ន", "essay_cb"),
     ("cs_act:", "code_sandbox_plugin", "handle_sandbox_callback", "⚠️ មុខងារ Code Sandbox មានបញ្ហាបណ្ដោះអាសន្ន", "std"),
     ("pc_act:", "pc_control_plugin", "handle_pc_callback", "⚠️ មុខងារបញ្ជាកុំព្យូទ័រមានបញ្ហាបណ្ដោះអាសន្ន", "pc_cb"),
+    ("access_approve:", "access_control", "handle_access_callback", "⚠️ មុខងារអនុញ្ញាតសិទ្ធិមានបញ្ហាបណ្ដោះអាសន្ន", "pc_cb"),
+    ("access_deny:", "access_control", "handle_access_callback", "⚠️ មុខងារអនុញ្ញាតសិទ្ធិមានបញ្ហាបណ្ដោះអាសន្ន", "pc_cb"),
+    ("access_revoke:", "access_control", "handle_access_callback", "⚠️ មុខងារអនុញ្ញាតសិទ្ធិមានបញ្ហាបណ្ដោះអាសន្ន", "pc_cb"),
     ("vc:", "voice_clone", "handle_voice_clone_callback", "⚠️ មុខងារសំឡេងកំពុងរវល់", "vc_cb"),
 )
 
@@ -567,6 +570,52 @@ def dispatch_slash_command(
         except Exception as e:
             print(f"[PCControl Command Error] {e}")
             _safe_send_err(bot, chat_id, message_id, "⚠️ មុខងារបញ្ជាកុំព្យូទ័រ (/pc) កំពុងរវល់បណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត។")
+        return True
+
+    # 14. 2-Step Access Gate Commands (`/approved_users`, `/access_list`, `/revoke`, `/unlock`)
+    if cmd in ("/approved_users", "/access_list"):
+        try:
+            ac_mod = importlib.import_module("access_control")
+            ac_mod.handle_approved_users_command(
+                bot,
+                chat_id=chat_id,
+                message_id=message_id,
+                raw_text=text,
+                user_id=user_id,
+            )
+        except Exception as e:
+            print(f"[AccessControl List Error] {e}")
+            _safe_send_err(bot, chat_id, message_id, "⚠️ មិនអាចបង្ហាញបញ្ជីអ្នកប្រើបានទេ។")
+        return True
+
+    if cmd == "/revoke":
+        try:
+            ac_mod = importlib.import_module("access_control")
+            ac_mod.handle_revoke_command(
+                bot,
+                chat_id=chat_id,
+                message_id=message_id,
+                raw_text=text,
+                user_id=user_id,
+            )
+        except Exception as e:
+            print(f"[AccessControl Revoke Error] {e}")
+            _safe_send_err(bot, chat_id, message_id, "⚠️ មិនអាចចាក់សោអ្នកប្រើវិញបានទេ។")
+        return True
+
+    if cmd == "/unlock":
+        try:
+            ac_mod = importlib.import_module("access_control")
+            ac_mod.handle_unlock_command(
+                bot,
+                chat_id=chat_id,
+                message_id=message_id,
+                raw_text=text,
+                user_id=user_id,
+            )
+        except Exception as e:
+            print(f"[AccessControl Unlock Error] {e}")
+            _safe_send_err(bot, chat_id, message_id, "⚠️ មុខងារដោះសោមានបញ្ហាបណ្ដោះអាសន្ន។")
         return True
 
     return False
