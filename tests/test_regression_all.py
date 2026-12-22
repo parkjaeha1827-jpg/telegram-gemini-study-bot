@@ -4768,6 +4768,306 @@ class TestZeroRegressionAll(unittest.TestCase):
             self.assertIn("needs_cb_heal", ps_src)
             self.assertIn('"callback_query"', ps_src)
 
+    def test_32_multi_column_200q_answer_sheet_pdf_docx_image_and_batch_jobs(self):
+        import docx
+        from docx.shared import Inches
+        import pdfplumber
+        from PIL import Image, ImageDraw
+        from pypdf import PdfReader
+        from reportlab.lib.pagesizes import A4
+        from reportlab.pdfgen import canvas
+        import access_control as ac
+        import exercise_marker as em
+        import pc_queue_adapter as pqa
+        import sheet_marker as sm
+
+        # 1) Dense Answer Key Parser (1..200, Khmer & punctuation variants)
+        sample_key = "1.B 2-D 3) A\n151.C (end up) 152:ខ 200.D style=circle color=red score=auto"
+        parsed = sm.parse_answer_key(sample_key)
+        self.assertEqual(parsed[1]["ans"], "B")
+        self.assertEqual(parsed[2]["ans"], "D")
+        self.assertEqual(parsed[3]["ans"], "A")
+        self.assertEqual(parsed[151]["ans"], "C")
+        self.assertEqual(parsed[151]["word"], "end up")
+        self.assertEqual(parsed[152]["ans"], "B")  # ខ -> B normalized
+        self.assertEqual(parsed[200]["ans"], "D")
+        opts = sm.parse_mark_options(sample_key)
+        self.assertEqual(opts["style"], "circle")
+        self.assertEqual(opts["color"], "red")
+        self.assertEqual(opts["score_mode"], "auto")
+
+        # 200 sample answers cycling A/B/C/D
+        all_200 = {q: {"ans": "ABCD"[(q - 1) % 4], "word": ""} for q in range(1, 201)}
+
+        # 2) Build synthetic 2-page 4-column 200-question PDF (`# | Ans | A B C D` x 4)
+        pdf_buf = io.BytesIO()
+        c = canvas.Canvas(pdf_buf, pagesize=A4)
+        pw, ph = A4
+        col_starts = [36.0, 174.0, 312.0, 450.0]
+        for page_idx in range(2):
+            c.setFont("Helvetica-Bold", 11)
+            c.drawString(36, ph - 32, f"PCU 200 Questions Answer Sheet - Page {page_idx + 1}")
+            y_hdr = ph - 58
+            for col_i, sx in enumerate(col_starts):
+                c.setFont("Helvetica-Bold", 8)
+                c.drawString(sx + 4, y_hdr, "#")
+                c.drawString(sx + 24, y_hdr, "Ans")
+                c.drawString(sx + 56, y_hdr, "A")
+                c.drawString(sx + 74, y_hdr, "B")
+                c.drawString(sx + 92, y_hdr, "C")
+                c.drawString(sx + 110, y_hdr, "D")
+                c.setFont("Helvetica", 8)
+                for row_i in range(25):
+                    q_num = page_idx * 100 + col_i * 25 + row_i + 1
+                    ry = y_hdr - 18 - row_i * 24
+                    c.rect(sx, ry - 4, 128, 20, stroke=1, fill=0)
+                    c.drawString(sx + 3, ry + 2, f"{q_num}.")
+                    c.drawString(sx + 56, ry + 2, "A")
+                    c.drawString(sx + 74, ry + 2, "B")
+                    c.drawString(sx + 92, ry + 2, "C")
+                    c.drawString(sx + 110, ry + 2, "D")
+            if page_idx == 1:
+                c.setFont("Helvetica-Bold", 10)
+                c.drawString(36, 62, "Score:")
+            c.showPage()
+        c.save()
+        blank_pdf = pdf_buf.getvalue()
+
+        for st_mode in ("fill", "circle", "check"):
+            marked_pdf, pdf_stats = sm.mark_pdf_sheet(
+                blank_pdf, all_200, style=st_mode, color="blue", score_mode="auto"
+            )
+            self.assertEqual(pdf_stats["detected_count"], 200)
+            self.assertEqual(pdf_stats["filled_count"], 200)
+            orig_reader = PdfReader(io.BytesIO(blank_pdf))
+            out_reader = PdfReader(io.BytesIO(marked_pdf))
+            self.assertEqual(len(out_reader.pages), len(orig_reader.pages))
+            self.assertEqual(tuple(out_reader.pages[0].mediabox), tuple(orig_reader.pages[0].mediabox))
+
+        # Verify filled text & score exist cleanly on marked PDF via pdfplumber
+        marked_fill_pdf, _ = sm.mark_pdf_sheet(blank_pdf, all_200, style="fill", color="blue", score_mode="auto")
+        with pdfplumber.open(io.BytesIO(marked_fill_pdf)) as pp:
+            p1_txt = pp.pages[0].extract_text() or ""
+            p2_txt = pp.pages[1].extract_text() or ""
+            self.assertIn("200/200", p2_txt)
+            # Check Ans column letters aligned near expected `sx + 32` coordinates on Page 1
+            p1_words = pp.pages[0].extract_words()
+            ans_letters_col1 = [w for w in p1_words if 56.0 <= float(w["x0"]) <= 82.0 and w["text"] in ("A", "B", "C", "D")]
+            self.assertGreaterEqual(len(ans_letters_col1), 25)
+            self.assertIn("1.", p1_txt)
+
+        # 3) Build synthetic 4-column 200-question Word `.docx` preserving margins, header & footer
+        doc = docx.Document()
+        sec = doc.sections[0]
+        sec.top_margin = Inches(0.45)
+        sec.left_margin = Inches(0.4)
+        sec.header.paragraphs[0].text = "PCU HEADER TEST"
+        sec.footer.paragraphs[0].text = "PCU FOOTER TEST"
+        # 4 groups of (#, Ans, ABCD) = 12 cols across 51 rows (1 header + 50 rows)
+        tbl = doc.add_table(rows=51, cols=12)
+        for g in range(4):
+            tbl.cell(0, g * 3).text = "#"
+            tbl.cell(0, g * 3 + 1).text = "Ans"
+            tbl.cell(0, g * 3 + 2).text = "ABCD"
+            for r in range(50):
+                qn = g * 50 + r + 1
+                tbl.cell(r + 1, g * 3).text = f"{qn}."
+                tbl.cell(r + 1, g * 3 + 1).text = ""
+                tbl.cell(r + 1, g * 3 + 2).text = "A B C D"
+        docx_buf = io.BytesIO()
+        doc.save(docx_buf)
+        blank_docx = docx_buf.getvalue()
+
+        marked_docx_bytes, docx_stats = sm.mark_docx_sheet(blank_docx, all_200, style="fill", color="blue")
+        self.assertEqual(docx_stats["detected_count"], 200)
+        self.assertEqual(docx_stats["filled_count"], 200)
+        out_doc = docx.Document(io.BytesIO(marked_docx_bytes))
+        self.assertEqual(out_doc.sections[0].header.paragraphs[0].text, "PCU HEADER TEST")
+        self.assertEqual(out_doc.sections[0].footer.paragraphs[0].text, "PCU FOOTER TEST")
+        self.assertAlmostEqual(out_doc.sections[0].top_margin.inches, 0.45, places=2)
+        self.assertEqual(out_doc.tables[0].cell(1, 1).text.strip(), "A")
+        self.assertEqual(out_doc.tables[0].cell(50, 10).text.strip(), "D")
+
+        # 4) Dense Image Grid Detector + 2x Anti-Aliased Pillow Overlay
+        im = Image.new("RGB", (640, 840), (255, 255, 255))
+        dr = ImageDraw.Draw(im)
+        for rx in range(25):
+            yy = 60 + rx * 30
+            dr.line([(30, yy), (610, yy)], fill=(40, 40, 40), width=2)
+        for cx in (30, 65, 105, 310, 345, 385, 610):
+            dr.line([(cx, 60), (cx, 60 + 24 * 30)], fill=(40, 40, 40), width=2)
+        img_buf = io.BytesIO()
+        im.save(img_buf, format="PNG")
+        grid = sm.detect_dense_image_grid(img_buf.getvalue())
+        self.assertTrue(grid["is_dense_grid"])
+        marked_img_bytes, img_stats = sm.mark_image_sheet_bytes(
+            img_buf.getvalue(),
+            {q: all_200[q] for q in range(1, 49)},
+            style="circle",
+            color="red",
+            mime_type="image/png",
+        )
+        self.assertGreater(len(marked_img_bytes), 1000)
+        self.assertGreaterEqual(img_stats["filled_count"], 24)
+
+        # 5) End-to-End Two-File Batch Workflow & Access Gate Enforcement
+        q_txt_50 = "\n".join(f"{i}. Choose option A?\nA. yes  B. no  C. maybe  D. none" for i in range(1, 51))
+        q_pdf_buf = io.BytesIO()
+        qc = canvas.Canvas(q_pdf_buf, pagesize=A4)
+        qy = ph - 40
+        qc.setFont("Helvetica", 8)
+        for ln in q_txt_50.splitlines():
+            qc.drawString(30, qy, ln)
+            qy -= 14
+            if qy < 40:
+                qc.showPage()
+                qc.setFont("Helvetica", 8)
+                qy = ph - 40
+        qc.save()
+        q_pdf_bytes = q_pdf_buf.getvalue()
+
+        with patch.dict(os.environ, {"PC_QUEUE_BACKEND": "memory", "GEMINI_API_KEY": "AIzaFakeKeyUnitTest999", "PC_OWNER_TELEGRAM_ID": "777888999"}, clear=False):
+            pqa.reset_memory_store()
+            bot, sent, edited, answers_cb, _kx = _make_mock_bot()
+            sent_docs = []
+            bot.send_document = lambda **kw: sent_docs.append(kw) or "doc_fid_out"
+            file_store = {"blank_sheet_fid": blank_pdf, "q_paper_fid": q_pdf_bytes}
+            bot.get_file_bytes = lambda fid: file_store.get(fid)
+
+            # Locked non-approved stranger cannot run /sheet_start
+            bot.handle_update({
+                "update_id": 999201,
+                "message": {
+                    "chat": {"id": 555111},
+                    "from": {"id": 555111},
+                    "message_id": 1,
+                    "caption": "/sheet_start",
+                    "document": {"file_id": "blank_sheet_fid", "file_name": "PCU_200.pdf", "mime_type": "application/pdf", "file_size": len(blank_pdf)},
+                },
+            })
+            self.assertIsNone(sm.get_sheet_job(555111))
+
+            # Owner runs /sheet_start -> Redis stores file_id ONLY (no base64 PDF blob)
+            sent.clear()
+            bot.handle_update({
+                "update_id": 999202,
+                "message": {
+                    "chat": {"id": 777888999},
+                    "from": {"id": 777888999},
+                    "message_id": 2,
+                    "caption": "/sheet_start",
+                    "document": {"file_id": "blank_sheet_fid", "file_name": "PCU_200.pdf", "mime_type": "application/pdf", "file_size": len(blank_pdf)},
+                },
+            })
+            saved_job = sm.get_sheet_job(777888999)
+            self.assertIsNotNone(saved_job)
+            self.assertEqual(saved_job["sheet_file_id"], "blank_sheet_fid")
+            self.assertLess(len(json.dumps(saved_job)), 2000)
+
+            # Fast Key Fill via `/sheet_fill` uses 0 Gemini HTTP calls and produces `PCU_200_answered.pdf`
+            with patch("requests.post", side_effect=AssertionError("sheet_fill must NOT call Gemini!")):
+                bot.handle_update({
+                    "update_id": 999203,
+                    "message": {
+                        "chat": {"id": 777888999},
+                        "from": {"id": 777888999},
+                        "message_id": 3,
+                        "text": "/sheet_fill 1.B 2.D 3.A 151.C (end up)",
+                    },
+                })
+            self.assertEqual(len(sent_docs), 1)
+            self.assertEqual(sent_docs[0]["filename"], "PCU_200_answered.pdf")
+            self.assertIsNone(sm.get_sheet_job(777888999))  # cleared after delivery
+
+            # Two-step Gemini Batch Workflow: /sheet_start -> /sheet_solve (50 Qs -> 2 batches) -> sheet_next: -> Final PDF
+            sent_docs.clear()
+            bot.handle_update({
+                "update_id": 999204,
+                "message": {
+                    "chat": {"id": 777888999},
+                    "from": {"id": 777888999},
+                    "message_id": 4,
+                    "caption": "/sheet_start",
+                    "document": {"file_id": "blank_sheet_fid", "file_name": "PCU_200.pdf", "mime_type": "application/pdf", "file_size": len(blank_pdf)},
+                },
+            })
+
+            class _FakeBatchGeminiResp:
+                def __init__(self, start_q, end_q):
+                    self.status_code = 200
+                    self.text = ""
+                    self._payload = {str(q): {"ans": "ABCD"[(q - 1) % 4], "word": "", "confidence": "high"} for q in range(start_q, end_q + 1)}
+                def json(self):
+                    return {"candidates": [{"content": {"parts": [{"text": json.dumps(self._payload)}]}}]}
+
+            call_idx = {"n": 0}
+            def _mock_post_batch(url, **kw):
+                call_idx["n"] += 1
+                if call_idx["n"] == 1:
+                    return _FakeBatchGeminiResp(1, 35)
+                return _FakeBatchGeminiResp(36, 50)
+
+            with patch("requests.post", side_effect=_mock_post_batch):
+                bot.handle_update({
+                    "update_id": 999205,
+                    "message": {
+                        "chat": {"id": 777888999},
+                        "from": {"id": 777888999},
+                        "message_id": 5,
+                        "caption": "/sheet_solve",
+                        "document": {"file_id": "q_paper_fid", "file_name": "questions.pdf", "mime_type": "application/pdf", "file_size": len(q_pdf_bytes)},
+                    },
+                })
+                # Batch 1 done -> saved 35 answers + progress message with `sheet_next:` button
+                mid_job = sm.get_sheet_job(777888999)
+                self.assertEqual(len(mid_job["answers"]), 35)
+                self.assertEqual(len(sent_docs), 0)
+
+                # Non-owner blocked from clicking `sheet_next:777888999`
+                answers_cb.clear()
+                bot.handle_update({
+                    "update_id": 999206,
+                    "callback_query": {
+                        "id": "cb_stranger",
+                        "from": {"id": 111222},
+                        "message": {"chat": {"id": 777888999}, "message_id": 99},
+                        "data": "sheet_next:777888999",
+                    },
+                })
+                self.assertTrue(answers_cb and answers_cb[-1][1].get("show_alert") is True)
+
+                # Owner clicks `sheet_next:777888999` -> completes Batch 2 (50/50) & sends `PCU_200_answered.pdf`!
+                bot.handle_update({
+                    "update_id": 999207,
+                    "callback_query": {
+                        "id": "cb_owner_next",
+                        "from": {"id": 777888999},
+                        "message": {"chat": {"id": 777888999}, "message_id": 99},
+                        "data": "sheet_next:777888999",
+                    },
+                })
+                self.assertEqual(len(sent_docs), 1)
+                self.assertEqual(sent_docs[0]["filename"], "PCU_200_answered.pdf")
+                self.assertIsNone(sm.get_sheet_job(777888999))
+
+                # `/sheet_cancel` deletes active job cleanly
+                bot.handle_update({
+                    "update_id": 999208,
+                    "message": {
+                        "chat": {"id": 777888999},
+                        "from": {"id": 777888999},
+                        "message_id": 6,
+                        "caption": "/sheet_start",
+                        "document": {"file_id": "blank_sheet_fid", "file_name": "PCU_200.pdf", "mime_type": "application/pdf", "file_size": len(blank_pdf)},
+                    },
+                })
+                self.assertIsNotNone(sm.get_sheet_job(777888999))
+                bot.handle_update({
+                    "update_id": 999209,
+                    "message": {"chat": {"id": 777888999}, "from": {"id": 777888999}, "message_id": 7, "text": "/sheet_cancel"},
+                })
+                self.assertIsNone(sm.get_sheet_job(777888999))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -183,6 +183,7 @@ _SPECIAL_ALBUM_COMMANDS = frozenset({
     "/lesson", "/ktk",
     "/restore", "/stitch",
     "/code", "/solve_code", "/fix_code",
+    "/mark", "/sheet_start", "/sheet_solve", "/sheet_fill",
 })
 _CLAIMED_MEDIA_LOCK = threading.Lock()
 _CLAIMED_MEDIA_MEM: Dict[str, Dict[str, Any]] = {}
@@ -363,6 +364,28 @@ def is_media_group_claimed(
             pass
 
     return False
+
+
+def get_media_group_claim_cmd(
+    chat_id: int,
+    media_group_id: str,
+) -> str:
+    """Returns the command string that claimed `media_group_id`, or `""` if not found."""
+    mg = str(media_group_id or "").strip()
+    if not mg:
+        return ""
+    now = time.time()
+    with _CLAIMED_MEDIA_LOCK:
+        for key in (f"{chat_id}:{mg}", f"mg:{mg}"):
+            v = _CLAIMED_MEDIA_MEM.get(key)
+            if isinstance(v, dict) and float(v.get("exp") or 0) > now:
+                return str(v.get("cmd") or "")
+        disk = _load_claimed_media_disk()
+        for key in (f"{chat_id}:{mg}", f"mg:{mg}"):
+            v = disk["groups"].get(key)
+            if isinstance(v, dict) and float(v.get("exp") or 0) > now:
+                return str(v.get("cmd") or "")
+    return ""
 
 
 def _clean_text(text: Optional[str], respect_thai: bool = False) -> str:
@@ -3891,6 +3914,7 @@ class TelegramBot:
         update_id: Optional[int] = None,
         media_group_id: str = "",
         msg_date: Optional[int] = None,
+        user_id: Optional[int] = None,
     ) -> bool:
         """
         Top-priority router for `/khmer` (`/kh`, `/omnan`, `/reading`), `/science` (`/sci`, `/ktk_sci`),
@@ -3926,6 +3950,7 @@ class TelegramBot:
                 media_group_id=mg,
                 msg_date=msg_date,
                 update_id=update_id,
+                user_id=user_id,
             ):
                 return True
         except Exception as e:
@@ -3934,12 +3959,26 @@ class TelegramBot:
         # Uncaptioned album photo (`media_group_id` set, `caption == ""`):
         # Check Claim Guard immediately, and wait 0.35s (<= 0.4s) once if not found (in case Photo #2 arrived first).
         if mg and not caption:
-            if is_media_group_claimed(chat_id, mg, msg_date=msg_date):
+            claimed = is_media_group_claimed(chat_id, mg, msg_date=msg_date)
+            if not claimed:
+                time.sleep(0.35)
+                claimed = is_media_group_claimed(chat_id, mg, msg_date=msg_date)
+            if claimed:
+                if get_media_group_claim_cmd(chat_id, mg) == "/sheet_solve":
+                    try:
+                        fid = ""
+                        mime = "image/jpeg"
+                        if isinstance(photo, list) and photo and isinstance(photo[-1], dict):
+                            fid = str(photo[-1].get("file_id") or "")
+                        elif img_doc and isinstance(img_doc, dict):
+                            fid = str(img_doc.get("file_id") or "")
+                            mime = str(img_doc.get("mime_type") or "image/jpeg")
+                        if fid:
+                            import sheet_marker as _sm_mod
+                            _sm_mod.append_album_question_photo(user_id if user_id is not None else chat_id, fid, mime=mime)
+                    except Exception as _ae:
+                        print(f"[SheetSolve Album Append Error] {_ae}")
                 print(f"[AlbumClaimGuard] Skipping secondary album photo chat={chat_id} mg={mg}")
-                return True
-            time.sleep(0.35)
-            if is_media_group_claimed(chat_id, mg, msg_date=msg_date):
-                print(f"[AlbumClaimGuard] Skipping out-of-order album photo chat={chat_id} mg={mg}")
                 return True
 
         return False
@@ -4253,6 +4292,7 @@ class TelegramBot:
             update_id=update_id,
             media_group_id=str(message.get("media_group_id") or "").strip(),
             msg_date=message.get("date"),
+            user_id=(message.get("from") or {}).get("id"),
         ):
             return
 
@@ -4377,6 +4417,24 @@ class TelegramBot:
                             return
             except Exception as e:
                 print(f"[ImageToCode Document AutoDetect Error] {e}")
+
+        # Handle Answer Sheet & Exercise Marking Documents (PDF / Word .docx with `/mark`, `/sheet_start`, `/sheet_solve`, `/sheet_fill`)
+        if document and caption:
+            try:
+                import feature_router as _feature_router
+                if _feature_router.dispatch_sheet_document_command(
+                    self,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    caption=caption,
+                    document=document,
+                    reply_to_msg=reply_to_msg,
+                    update_id=update_id,
+                    user_id=(message.get("from") or {}).get("id"),
+                ):
+                    return
+            except Exception as e:
+                print(f"[SheetMark Document Route Error] {e}")
 
         # Handle Read-Aloud Document (PDF / Word .docx / .doc / .txt / .md / Image Document with read caption)
         if document and caption:

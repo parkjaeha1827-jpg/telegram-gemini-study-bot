@@ -210,6 +210,9 @@ CALLBACK_ROUTES: Tuple[Tuple[str, Optional[str], str, str, str], ...] = (
     ("access_approve:", "access_control", "handle_access_callback", "⚠️ មុខងារអនុញ្ញាតសិទ្ធិមានបញ្ហាបណ្ដោះអាសន្ន", "pc_cb"),
     ("access_deny:", "access_control", "handle_access_callback", "⚠️ មុខងារអនុញ្ញាតសិទ្ធិមានបញ្ហាបណ្ដោះអាសន្ន", "pc_cb"),
     ("access_revoke:", "access_control", "handle_access_callback", "⚠️ មុខងារអនុញ្ញាតសិទ្ធិមានបញ្ហាបណ្ដោះអាសន្ន", "pc_cb"),
+    ("sheet_next:", "sheet_marker", "handle_sheet_callback", "⚠️ មុខងារបំពេញសន្លឹកចម្លើយមានបញ្ហាបណ្ដោះអាសន្ន", "pc_cb"),
+    ("sheet_render:", "sheet_marker", "handle_sheet_callback", "⚠️ មុខងារបំពេញសន្លឹកចម្លើយមានបញ្ហាបណ្ដោះអាសន្ន", "pc_cb"),
+    ("sheet_cancel:", "sheet_marker", "handle_sheet_callback", "⚠️ មុខងារបំពេញសន្លឹកចម្លើយមានបញ្ហាបណ្ដោះអាសន្ន", "pc_cb"),
     ("vc:", "voice_clone", "handle_voice_clone_callback", "⚠️ មុខងារសំឡេងកំពុងរវល់", "vc_cb"),
 )
 
@@ -223,6 +226,7 @@ MEDIA_CAPTION_ROUTES: Tuple[Tuple[frozenset, str, Optional[str], str, str, str],
     (frozenset({"/ppt", "/slide", "/slides", "/pptx"}), "ppt_slide_engine", "dispatch_ppt_command", "PPTSlide Photo Caption Error", "⚠️ មុខងារបង្កើតស្លាយ PowerPoint មានបញ្ហា", "full_uid"),
     (frozenset({"/essay", "/somner", "/teng", "/taeng"}), "khmer_essay_engine", "dispatch_essay_command", "KhmerEssay Photo Caption Error", "⚠️ មុខងារបង្កើតតែងសេចក្ដីខ្មែរមានបញ្ហា", "full_uid"),
     (frozenset({"/code", "/solve_code", "/fix_code"}), "image_to_code_service", "dispatch_code_command", "ImageToCode Photo Caption Error", "⚠️ មុខងារបម្លែងរូបភាពជាកូដមានបញ្ហា", "full_uid"),
+    (frozenset({"/mark", "/sheet_start", "/sheet_solve", "/sheet_fill"}), "exercise_marker", "dispatch_mark_or_sheet_command", "SheetMark Photo Caption Error", "⚠️ មុខងារបំពេញសន្លឹកចម្លើយមានបញ្ហា", "full_uid"),
     (frozenset({"/lesson", "/ktk"}), "__self__", "dispatch_lesson_hub_command", "LessonHub Photo Caption Error", "⚠️ មុខងារកិច្ចតែងការមានបញ្ហា", "full_uid"),
 )
 
@@ -263,6 +267,7 @@ def _invoke_engine_dispatch(
     from_force_reply: Optional[bool] = None,
     update_id: Optional[int] = None,
     extra_args: Optional[str] = None,
+    user_id: Optional[int] = None,
 ) -> Any:
     mod = globals() if mod_name == "__self__" else importlib.import_module(mod_name)
     fn = mod[fn_name] if mod_name == "__self__" else getattr(mod, fn_name)
@@ -276,6 +281,8 @@ def _invoke_engine_dispatch(
     }
     if from_force_reply is not None:
         kwargs["from_force_reply"] = from_force_reply
+    if mod_name == "exercise_marker" and user_id is not None:
+        kwargs["user_id"] = user_id
     if mod_name != "science_lesson_engine":
         if update_id is not None:
             kwargs["update_id"] = update_id
@@ -648,6 +655,26 @@ def dispatch_slash_command(
             _safe_send_err(bot, chat_id, message_id, "⚠️ មុខងារដោះសោមានបញ្ហាបណ្ដោះអាសន្ន។")
         return True
 
+    # 15. Multi-Column Sheet & Exercise Marking Commands
+    if cmd in ("/mark", "/sheet_start", "/sheet_solve", "/sheet_fill", "/sheet_cancel"):
+        try:
+            em_mod = importlib.import_module("exercise_marker")
+            em_mod.dispatch_mark_or_sheet_command(
+                bot,
+                chat_id=chat_id,
+                message_id=message_id,
+                raw_text=text,
+                photo=photo,
+                document=document,
+                reply_to_msg=reply_to_msg,
+                update_id=update_id,
+                user_id=user_id,
+            )
+        except Exception as e:
+            print(f"[ExerciseMarker Command Error] {e}")
+            _safe_send_err(bot, chat_id, message_id, "⚠️ មុខងារបំពេញសន្លឹកចម្លើយ (/mark) កំពុងរវល់បណ្ដោះអាសន្ន។")
+        return True
+
     return False
 
 
@@ -761,6 +788,7 @@ def dispatch_photo_or_doc_caption_or_reply(
     media_group_id: str = "",
     msg_date: Optional[int] = None,
     update_id: Optional[int] = None,
+    user_id: Optional[int] = None,
 ) -> bool:
     """
     Isolated Photo / Image-Document Caption & ForceReply Router for lesson/document engines.
@@ -782,6 +810,7 @@ def dispatch_photo_or_doc_caption_or_reply(
                 photo=photo, document=img_doc, reply_to_msg=reply_to_msg,
                 update_id=(update_id if uid_mode == "full_uid" else None),
                 extra_args=(extra_args if uid_mode == "full_uid" else None),
+                user_id=user_id,
             )
         except Exception as e:
             print(f"[{err_tag}] {e}")
@@ -838,6 +867,43 @@ def dispatch_photo_or_doc_caption_or_reply(
     return False
 
 
+def dispatch_sheet_document_command(
+    bot: Any,
+    chat_id: int,
+    message_id: Any,
+    caption: str,
+    document: Any,
+    reply_to_msg: Optional[Dict[str, Any]] = None,
+    update_id: Optional[int] = None,
+    user_id: Optional[int] = None,
+) -> bool:
+    """Routes `.pdf` / `.docx` documents captioned with `/mark`, `/sheet_start`, `/sheet_solve`, `/sheet_fill`."""
+    clean_cap = (caption or "").strip()
+    if not clean_cap or not document:
+        return False
+    first_tok = clean_cap.split()[0].lower().split("@", 1)[0]
+    if first_tok not in ("/mark", "/sheet_start", "/sheet_solve", "/sheet_fill"):
+        return False
+    try:
+        em_mod = importlib.import_module("exercise_marker")
+        return bool(
+            em_mod.dispatch_mark_or_sheet_command(
+                bot,
+                chat_id=chat_id,
+                message_id=message_id,
+                raw_text=caption,
+                document=document,
+                reply_to_msg=reply_to_msg,
+                update_id=update_id,
+                user_id=user_id,
+            )
+        )
+    except Exception as e:
+        print(f"[SheetDocument Command Error] {e}")
+        _safe_send_err(bot, chat_id, message_id, "⚠️ មុខងារបំពេញសន្លឹកចម្លើយមានបញ្ហាបណ្ដោះអាសន្ន។")
+        return True
+
+
 def dispatch_smart_uncaptioned_code_image(
     bot: Any,
     chat_id: int,
@@ -873,6 +939,7 @@ def dispatch_active_session_media(
     media_group_id: str = "",
     msg_date: Optional[int] = None,
     update_id: Optional[int] = None,
+    user_id: Optional[int] = None,
 ) -> bool:
     """
     Checks active uncaptioned photo/document sessions per engine, each wrapped in its own
