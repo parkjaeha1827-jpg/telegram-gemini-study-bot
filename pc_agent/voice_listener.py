@@ -25,7 +25,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 DEFAULT_SAMPLE_RATE = 16000
 DEFAULT_CHANNELS = 1
 DEFAULT_FRAME_MS = 100
-DEFAULT_SILENCE_STOP_SEC = 1.8
+DEFAULT_SILENCE_STOP_SEC = 1.1
 DEFAULT_MAX_RECORD_SEC = 25.0
 DEFAULT_HANDS_FREE_MAX_SEC = 12.0
 DEFAULT_HANDS_FREE_COOLDOWN_SEC = 4.0
@@ -734,7 +734,7 @@ class LocalMicrophoneRecorder:
 
         raw_pcm = detector.get_audio_bytes(include_partial=(stop_reason == "manual_stop"))
         if not detector.heard_speech:
-            if stop_reason == "manual_stop" and raw_pcm and compute_pcm16_rms(raw_pcm) >= 100.0:
+            if stop_reason == "manual_stop" and raw_pcm and compute_pcm16_rms(raw_pcm) >= 60.0:
                 pass
             else:
                 return True, b"", stop_reason or "no_speech", ""

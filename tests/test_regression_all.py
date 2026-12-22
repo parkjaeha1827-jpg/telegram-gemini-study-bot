@@ -3783,6 +3783,188 @@ class TestZeroRegressionAll(unittest.TestCase):
         for pkg in ("sounddevice", "numpy", "pynput", "rapidfuzz", "pyaudio", "pystray", "pygetwindow", "pyautogui", "mss", "pyperclip", "pycaw", "pywin32", "psutil"):
             self.assertNotIn(pkg, v_reqs)
 
+    def test_27_strict_human_mode_khmer_cluster_typing_streaming_and_no_bulk_fallback(self):
+        import threading
+        from unittest import mock
+
+        pc_dir = os.path.join(ROOT_DIR, "pc_agent")
+        if pc_dir not in sys.path:
+            sys.path.insert(0, pc_dir)
+        import app_launcher as al
+        import desktop_agent as da
+        import human_actions as ha
+        import live_office as lo
+        import office_tools as ot
+        import pc_agent as pa
+        import voice_listener as vl
+
+        # 1) split_khmer_human_units splits Excel/English char-by-char and Khmer into unbroken clusters
+        formula_units = ha.split_khmer_human_units("=SUM(C2:C6)")
+        self.assertEqual(formula_units, ["=", "S", "U", "M", "(", "C", "2", ":", "C", "6", ")"])
+
+        for sample in ("សួស្ដីប្រទេសកម្ពុជា", "តារាងពិន្ទុសិស្ស"):
+            units = ha.split_khmer_human_units(sample)
+            self.assertEqual("".join(units), sample)
+            self.assertGreater(len(units), 4)
+            for u in units:
+                first_cp = ord(u[0])
+                # Coeng (0x17D2) & combining vowels/signs (0x17B4..0x17D3, 0x17DD) MUST NEVER stand orphaned at unit start
+                self.assertNotEqual(first_cp, 0x17D2, f"Broken coeng in {units!r}")
+                self.assertFalse(0x17B4 <= first_cp <= 0x17D3, f"Broken combining vowel in {units!r}")
+                self.assertNotEqual(first_cp, 0x17DD, f"Broken sign in {units!r}")
+
+        # Mixed Khmer + English preserves each unit cleanly
+        mixed = ha.split_khmer_human_units("សួស្ដី AI 2026")
+        self.assertEqual("".join(mixed), "សួស្ដី AI 2026")
+        self.assertIn("A", mixed)
+        self.assertIn("I", mixed)
+
+        # 2) COM typing hook (com_type_fn) receives units without touching clipboard; stop_event interrupts mid-typing
+        com_seen = []
+        ha.type_human_unicode(
+            "សួស្ដីប្រទេសកម្ពុជា",
+            com_type_fn=lambda u: com_seen.append(u),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertEqual("".join(com_seen), "សួស្ដីប្រទេសកម្ពុជា")
+        self.assertGreater(len(com_seen), 5)
+
+        mid_stop = threading.Event()
+        partial_units = []
+
+        def _stop_on_third(u: str) -> None:
+            partial_units.append(u)
+            if len(partial_units) >= 3:
+                mid_stop.set()
+
+        with self.assertRaises(InterruptedError):
+            ha.type_human_unicode(
+                "តារាងពិន្ទុសិស្ស",
+                stop_event=mid_stop,
+                com_type_fn=_stop_on_third,
+                sleep_fn=lambda _s: None,
+            )
+        self.assertEqual(len(partial_units), 3)
+
+        # 3) Strict Human Mode MUST NEVER silently fall back to office_tools bulk .docx/.xlsx/.pptx creation
+        with mock.patch.object(lo, "execute_live_office_task", return_value={"ok": False, "aborted": False, "result": "word gui failed"}):
+            with mock.patch.object(da, "execute_fast_office_task", side_effect=AssertionError("Human mode must NEVER fall back to fast office_tools!")):
+                st_fail, msg_fail = pa.run_single_task(
+                    task={"task_id": "strict_h1", "source": "local_voice", "goal": "សរសេរអត្ថបទ Word អំពី AI", "execution_mode": "human"},
+                    base_url="https://example.invalid",
+                    bot_token="",
+                    owner_chat_id=777888999,
+                    notify_text_fn=lambda _m: None,
+                    abort_check_fn=lambda: False,
+                )
+        self.assertEqual(st_fail, "failed")
+        self.assertIn("failed", msg_fail)
+
+        with mock.patch.object(ot, "create_word_doc", side_effect=AssertionError("execute_desktop_action in human mode must NOT call office_tools.create_word_doc!")):
+            with mock.patch.object(lo, "execute_live_office_spec", return_value={"ok": True, "filepath": "", "result": "live word ok"}) as mock_spec:
+                res_wd = da.execute_desktop_action("create_word_doc", {"title": "Test"}, 1280, 720, execution_mode="human")
+        self.assertTrue(res_wd["ok"])
+        mock_spec.assert_called_once()
+
+        # When COM is unavailable (`_try_import_win32com` returns None), Word uses visible GUI automation (NOT office_tools!)
+        gui_log = []
+
+        class _FakeGUI27:
+            @staticmethod
+            def position():
+                return (50, 50)
+            @staticmethod
+            def moveTo(x, y, **_kw):
+                gui_log.append(("move", x, y))
+            @staticmethod
+            def click(x, y, **_kw):
+                gui_log.append(("click", x, y))
+            @staticmethod
+            def hotkey(*keys):
+                gui_log.append(("hotkey", keys))
+            @staticmethod
+            def press(key):
+                gui_log.append(("press", key))
+            @staticmethod
+            def write(ch):
+                gui_log.append(("write", ch))
+
+        class _FakeClip27:
+            val = "OLD"
+            @classmethod
+            def paste(cls):
+                return cls.val
+            @classmethod
+            def copy(cls, v):
+                cls.val = v
+
+        with mock.patch.object(lo, "_try_import_win32com", return_value=(None, "No module win32com")):
+            with mock.patch.object(al, "focus_or_launch_app", return_value={"ok": True, "result": "launched"}):
+                with mock.patch.object(ot, "create_word_doc", side_effect=AssertionError("GUI fallback must NOT call office_tools!")):
+                    with mock.patch.object(
+                        lo,
+                        "_stream_word_commands",
+                        side_effect=lambda topic, on_item, **_kw: (on_item("TITLE", "សួស្ដី AI"), True, "សួស្ដី AI", "")[1:],
+                    ):
+                        res_gui_w = lo.execute_live_office_task(
+                            "សរសេរ Word AI",
+                            kind="word",
+                            pyautogui_mod=_FakeGUI27,
+                            pyperclip_mod=_FakeClip27,
+                            sleep_fn=lambda _s: None,
+                        )
+        self.assertTrue(res_gui_w["ok"])
+        self.assertEqual(res_gui_w["perf"]["route"], "gui")
+        self.assertTrue(res_gui_w["perf"]["fallback_used"])
+        self.assertIn(("hotkey", ("ctrl", "n")), gui_log)
+
+        # 4) Direct non-Vision route skips Vision for Chrome Search & Notepad
+        self.assertEqual(da.detect_direct_non_vision_route("បើក Chrome ស្វែងរក មេរៀន Python")["route"], "chrome_open")
+        self.assertEqual(da.detect_direct_non_vision_route("បើក Notepad ហើយវាយ សួស្ដីកម្ពុជា")["route"], "notepad_write")
+        self.assertIsNone(da.detect_direct_non_vision_route("បើក Chrome រួចសង្ខេបដាក់ Word"))
+
+        # 5) thinkingConfig HTTP 400 retry fallback removes thinkingConfig cleanly + preserves AQ./AIza compat
+        import copy
+        post_payloads = []
+
+        class _FakeResp400Then200:
+            def __init__(self, code, payload=None, txt=""):
+                self.status_code = code
+                self._payload = payload or {}
+                self.text = txt
+            def json(self):
+                return self._payload
+
+        def _post_400_retry(url, headers=None, json=None, **kw):
+            post_payloads.append(copy.deepcopy(json or {}))
+            if "thinkingConfig" in ((json or {}).get("generationConfig") or {}):
+                return _FakeResp400Then200(400, txt="Unknown field thinkingConfig")
+            return _FakeResp400Then200(200, {"candidates": [{"content": {"parts": [{"text": '{"action": "done"}'}]}}]})
+
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "AQ.FakeVertexKey123456"}, clear=False):
+            with mock.patch("requests.post", side_effect=_post_400_retry):
+                ok_tc, res_tc, err_tc = da._call_gemini_rest_json(
+                    system_instruction="test",
+                    user_parts=[{"text": "hi"}],
+                    vision_model="gemini-2.5-flash",
+                )
+        self.assertTrue(ok_tc, err_tc)
+        self.assertEqual(res_tc.get("action"), "done")
+        self.assertGreaterEqual(len(post_payloads), 2)
+        self.assertIn("thinkingConfig", post_payloads[0]["generationConfig"])
+        self.assertNotIn("thinkingConfig", post_payloads[1]["generationConfig"])
+
+        # 6) Timing & silence env defaults
+        self.assertEqual(vl.DEFAULT_SILENCE_STOP_SEC, 1.1)
+        self.assertEqual(ha.DEFAULT_CHAR_DELAY_SEC, 0.035)
+        self.assertEqual(ha.DEFAULT_WORD_DELAY_SEC, 0.075)
+        self.assertEqual(ha.DEFAULT_CELL_DELAY_SEC, 0.18)
+        self.assertEqual(ha.DEFAULT_MOUSE_DURATION_SEC, 0.30)
+        with open(os.path.join(pc_dir, ".env.example"), "r", encoding="utf-8") as ef2:
+            ex_txt = ef2.read()
+        for line_req in ("PC_SILENCE_TIMEOUT=1.1", "PC_CHAR_DELAY=0.035", "PC_TYPING_WORD_DELAY=0.075", "PC_CELL_DELAY=0.18", "PC_MOUSE_DURATION=0.30"):
+            self.assertIn(line_req, ex_txt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

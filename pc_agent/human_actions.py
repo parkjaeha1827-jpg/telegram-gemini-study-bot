@@ -1,21 +1,32 @@
 """
-pc_agent/human_actions.py - Human-Like Desktop Mouse, Keyboard & Step-Delay Engine
-==================================================================================
-Provides smooth eased cursor movement (`move_and_click_human`), natural chunked
-Khmer/English Unicode typing (`type_human_unicode`) with instant `stop_event` /
-`abort_check_fn` & mouse corner failsafe interruption, and shared execution-mode helpers.
+pc_agent/human_actions.py - Human-Like Desktop Mouse, Keyboard & Timing Engine
+==============================================================================
+Provides:
+  - True character-by-character typing for English/numbers/Excel formulas (`=SUM(...)`)
+  - Safe Khmer grapheme/syllable-cluster splitting (`split_khmer_human_units`) that NEVER
+    splits `\u17d2` (coeng/subscript) or combining vowels/signs (`\u17b6-\u17d3`, `\u17dd`)
+  - COM `Selection.TypeText` hook (`com_type_fn`) OR atomic clipboard/ASCII typing fallback
+  - Smooth `easeInOutQuad` cursor movement (`move_and_click_human`, `PC_MOUSE_DURATION=0.30s`)
+  - Instant `stop_event` / `abort_check_fn` & mouse corner failsafe interruption every unit/step
 """
 
 from __future__ import annotations
 
 import os
+import random
 import re
 import time
-from typing import Any, Callable, List, Optional, Sequence
+from typing import Any, Callable, List, Optional
 
 
 DEFAULT_EXECUTION_MODE = "human"
+DEFAULT_CHAR_DELAY_SEC = 0.035
+DEFAULT_WORD_DELAY_SEC = 0.075
+DEFAULT_CELL_DELAY_SEC = 0.18
+DEFAULT_MOUSE_DURATION_SEC = 0.30
 DEFAULT_STEP_DELAY_SEC = 0.25
+
+_KHMER_CHAR_RE = re.compile(r"[\u1780-\u17FF\u19E0-\u19FF]")
 
 _FAST_INTENT_HINTS: tuple[str, ...] = (
     "ធ្វើឱ្យលឿន",
@@ -27,6 +38,16 @@ _FAST_INTENT_HINTS: tuple[str, ...] = (
     "super fast",
     "instant mode",
 )
+
+
+def _read_float_env(name: str, default: float, min_v: float = 0.0, max_v: float = 5.0) -> float:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return max(min_v, min(max_v, float(raw)))
+    except Exception:
+        return default
 
 
 def get_execution_mode(explicit_mode: Optional[str] = None, goal_text: str = "") -> str:
@@ -48,16 +69,34 @@ def wants_fast_mode_from_text(text: str) -> bool:
     return any(h in low for h in _FAST_INTENT_HINTS)
 
 
+def get_char_delay(explicit_delay: Optional[float] = None) -> float:
+    if explicit_delay is not None:
+        return max(0.0, min(1.0, float(explicit_delay)))
+    return _read_float_env("PC_CHAR_DELAY", DEFAULT_CHAR_DELAY_SEC, 0.0, 1.0)
+
+
+def get_word_delay(explicit_delay: Optional[float] = None) -> float:
+    if explicit_delay is not None:
+        return max(0.0, min(1.5, float(explicit_delay)))
+    return _read_float_env("PC_TYPING_WORD_DELAY", DEFAULT_WORD_DELAY_SEC, 0.0, 1.5)
+
+
+def get_cell_delay(explicit_delay: Optional[float] = None) -> float:
+    if explicit_delay is not None:
+        return max(0.0, min(2.0, float(explicit_delay)))
+    return _read_float_env("PC_CELL_DELAY", DEFAULT_CELL_DELAY_SEC, 0.0, 2.0)
+
+
+def get_mouse_duration(explicit_duration: Optional[float] = None) -> float:
+    if explicit_duration is not None:
+        return max(0.05, min(2.0, float(explicit_duration)))
+    return _read_float_env("PC_MOUSE_DURATION", DEFAULT_MOUSE_DURATION_SEC, 0.05, 2.0)
+
+
 def get_step_delay(explicit_delay: Optional[float] = None) -> float:
     if explicit_delay is not None:
         return max(0.0, min(2.0, float(explicit_delay)))
-    raw = (os.environ.get("PC_STEP_DELAY") or "").strip()
-    if not raw:
-        return DEFAULT_STEP_DELAY_SEC
-    try:
-        return max(0.0, min(2.0, float(raw)))
-    except Exception:
-        return DEFAULT_STEP_DELAY_SEC
+    return _read_float_env("PC_STEP_DELAY", DEFAULT_STEP_DELAY_SEC, 0.0, 2.0)
 
 
 def is_abort_requested(
@@ -92,19 +131,24 @@ def interruptible_sleep(
     abort_check_fn: Optional[Callable[[], bool]] = None,
     sleep_fn: Optional[Callable[[float], None]] = None,
 ) -> None:
-    """Sleeps in tiny 40ms slices so `⏹` / `F9` / `/pc_stop` aborts immediately."""
+    """Sleeps in tiny slices so `⏹` / `F9` / `/pc_stop` aborts immediately."""
     total = max(0.0, float(seconds or 0.0))
     if total <= 0.0:
         ensure_not_aborted(stop_event, abort_check_fn)
         return
     slp = sleep_fn or time.sleep
+    if sleep_fn is not None:
+        ensure_not_aborted(stop_event, abort_check_fn)
+        slp(total)
+        ensure_not_aborted(stop_event, abort_check_fn)
+        return
     deadline = time.monotonic() + total
     while True:
         ensure_not_aborted(stop_event, abort_check_fn)
         rem = deadline - time.monotonic()
         if rem <= 0.0:
             break
-        slp(min(0.04, rem))
+        slp(min(0.03, rem))
 
 
 def move_and_click_human(
@@ -112,15 +156,15 @@ def move_and_click_human(
     y: int,
     button: str = "left",
     clicks: int = 1,
-    duration_sec: float = 0.24,
+    duration_sec: Optional[float] = None,
     stop_event: Any = None,
     abort_check_fn: Optional[Callable[[], bool]] = None,
     pyautogui_mod: Any = None,
     sleep_fn: Optional[Callable[[float], None]] = None,
 ) -> bool:
     """
-    Smoothly glides the mouse pointer to `(x, y)` in small eased steps checking
-    `stop_event` / `abort_check_fn` and PyAutoGUI failsafe, then performs click(s).
+    Smoothly glides the mouse pointer to `(x, y)` using `easeInOutQuad` interpolation
+    (`PC_MOUSE_DURATION=0.30s`) checking `stop_event`/`abort_check_fn` on every micro-step.
     """
     ensure_not_aborted(stop_event, abort_check_fn)
     gui = pyautogui_mod
@@ -129,7 +173,8 @@ def move_and_click_human(
 
     tx = int(x)
     ty = int(y)
-    steps = max(3, min(14, int(round(max(0.08, float(duration_sec)) / 0.025))))
+    dur = get_mouse_duration(duration_sec)
+    steps = max(4, min(18, int(round(dur / 0.022))))
     try:
         cur_pos = gui.position() if hasattr(gui, "position") else (tx, ty)
         sx, sy = int(cur_pos[0]), int(cur_pos[1])
@@ -137,13 +182,13 @@ def move_and_click_human(
         sx, sy = tx, ty
 
     slp = sleep_fn or time.sleep
-    step_wait = max(0.01, float(duration_sec) / float(steps))
+    step_wait = max(0.008, dur / float(steps))
     if abs(tx - sx) > 2 or abs(ty - sy) > 2:
         for idx in range(1, steps + 1):
             ensure_not_aborted(stop_event, abort_check_fn)
             t = idx / float(steps)
-            # Quadratic ease-out so cursor decelerates naturally onto target
-            ease = 1.0 - (1.0 - t) * (1.0 - t)
+            # easeInOutQuad: slow start, smooth glide, soft settle
+            ease = 2.0 * t * t if t < 0.5 else 1.0 - ((-2.0 * t + 2.0) ** 2) / 2.0
             nx = int(round(sx + (tx - sx) * ease))
             ny = int(round(sy + (ty - sy) * ease))
             gui.moveTo(nx, ny)
@@ -161,47 +206,164 @@ def move_and_click_human(
     return True
 
 
-def split_human_typing_chunks(text: str, words_per_chunk: int = 3) -> List[str]:
+def _is_khmer_combining_mark(cp: int) -> bool:
+    return (
+        0x17B4 <= cp <= 0x17D1
+        or cp == 0x17D3
+        or cp == 0x17DD
+        or cp in (0x200C, 0x200D)
+        or 0xFE00 <= cp <= 0xFE0F
+    )
+
+
+def _is_khmer_subjoined_base(cp: int) -> bool:
+    return 0x1780 <= cp <= 0x17B3
+
+
+def split_khmer_human_units(text: str) -> List[str]:
     """
-    Splits Khmer/English text into short visible chunks while preserving spaces,
-    tabs, and newlines (`\n` emitted as separate newline tokens for Enter).
+    Splits text into fine human typing units:
+      - Newlines (`\\n`) & tabs (`\\t`) as single control units
+      - English / numbers / symbols / Excel formulas (`=SUM(C2:C6)`): 1 character per unit
+      - Khmer script (`\\u1780-\\u17FF`): safe grapheme/syllable clusters keeping base
+        consonant + subscript coeng (`\\u17d2` + consonant) + dependent vowels/diacritics
+        (`\\u17b6-\\u17d3`, `\\u17dd`) unbroken so subscript letters never tear apart.
     """
-    raw = str(text or "")
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
     if not raw:
         return []
-    out: List[str] = []
-    lines = raw.splitlines(keepends=False)
-    for li, line in enumerate(lines):
-        if line:
-            tokens = re.findall(r"\S+\s*", line)
-            if not tokens:
-                out.append(line)
+
+    units: List[str] = []
+    n = len(raw)
+    i = 0
+    while i < n:
+        ch = raw[i]
+        cp = ord(ch)
+
+        if ch in ("\n", "\t"):
+            units.append(ch)
+            i += 1
+            continue
+
+        # Khmer base letter / independent vowel -> absorb all stacked coengs + combining marks
+        if _is_khmer_subjoined_base(cp):
+            j = i + 1
+            while j < n:
+                nxt = ord(raw[j])
+                if nxt == 0x17D2:  # Coeng (subscript sign)
+                    if j + 1 < n and _is_khmer_subjoined_base(ord(raw[j + 1])):
+                        j += 2
+                        continue
+                    j += 1
+                    continue
+                if _is_khmer_combining_mark(nxt):
+                    j += 1
+                    continue
+                break
+            units.append(raw[i:j])
+            i = j
+            continue
+
+        # Stray combining mark -> attach to previous cluster if possible
+        if _is_khmer_combining_mark(cp) or (0x0300 <= cp <= 0x036F):
+            if units and units[-1] not in ("\n", "\t", " "):
+                units[-1] += ch
             else:
-                step = max(1, int(words_per_chunk))
-                for i in range(0, len(tokens), step):
-                    out.append("".join(tokens[i : i + step]))
-        if li < len(lines) - 1:
-            out.append("\n")
-    return out
+                units.append(ch)
+            i += 1
+            continue
+
+        # Latin / digit / symbol / Khmer digit / punctuation -> 1 character (+ Unicode combining marks if any)
+        j = i + 1
+        while j < n and (0x0300 <= ord(raw[j]) <= 0x036F or ord(raw[j]) in (0xFE0F, 0x200D)):
+            j += 1
+        units.append(raw[i:j])
+        i = j
+
+    return units
+
+
+# Backward-compatible helper alias
+def split_human_typing_chunks(text: str, words_per_chunk: int = 1) -> List[str]:
+    return split_khmer_human_units(text)
+
+
+def _compute_unit_pause(
+    unit: str,
+    char_delay: float,
+    word_delay: float,
+    jitter: bool = True,
+) -> float:
+    if unit in ("\n", " ", ",", "។", "៕", ".", "!", "?"):
+        base = max(char_delay, min(0.24, max(word_delay * 2.1, 0.16 if word_delay > 0.02 else word_delay)))
+    elif _KHMER_CHAR_RE.search(unit):
+        base = word_delay
+    else:
+        base = char_delay
+    if base <= 0.0 or not jitter:
+        return base
+    delta = min(0.015, base * 0.32)
+    return max(0.005, base + random.uniform(-delta, delta))
+
+
+def _safe_clip_copy(clip: Any, val: str, slp: Any) -> None:
+    """Copies `val` to clipboard with tiny retries to survive transient Windows OpenClipboard locks."""
+    for attempt in range(4):
+        try:
+            clip.copy(val)
+            return
+        except Exception:
+            if attempt >= 3:
+                raise
+            slp(0.025 * (attempt + 1))
 
 
 def type_human_unicode(
     text: str,
     press_enter: bool = False,
-    chunk_delay: float = 0.06,
-    words_per_chunk: int = 3,
+    char_delay: Optional[float] = None,
+    word_delay: Optional[float] = None,
+    chunk_delay: Optional[float] = None,  # Legacy alias for word/char scaling
+    words_per_chunk: int = 1,             # Kept for backward signature compatibility
     stop_event: Any = None,
     abort_check_fn: Optional[Callable[[], bool]] = None,
+    com_type_fn: Optional[Callable[[str], None]] = None,
+    on_first_char: Optional[Callable[[], None]] = None,
     pyperclip_mod: Any = None,
     pyautogui_mod: Any = None,
     sleep_fn: Optional[Callable[[float], None]] = None,
 ) -> bool:
     """
-    Types arbitrary Khmer Unicode / UTF-8 text visibly word/phrase-by-phrase using
-    safe clipboard paste (`Ctrl+V`), checking `stop_event`/`abort_check_fn` between chunks
-    and always restoring the user's prior clipboard afterwards.
+    Types text visibly unit-by-unit (character-by-character for English/numbers/formulas,
+    syllable-cluster-by-cluster for Khmer) via COM `Selection.TypeText` (`com_type_fn`) OR
+    direct GUI typing / safe clipboard paste (`Ctrl+V` per cluster with clipboard restore).
     """
     ensure_not_aborted(stop_event, abort_check_fn)
+    txt = str(text or "")
+    if not txt and not press_enter:
+        return True
+
+    c_delay = get_char_delay(char_delay if char_delay is not None else chunk_delay)
+    w_delay = get_word_delay(word_delay if word_delay is not None else chunk_delay)
+    slp = sleep_fn or time.sleep
+    units = split_khmer_human_units(txt)
+    fired_first = False
+
+    if com_type_fn is not None:
+        for unit in units:
+            ensure_not_aborted(stop_event, abort_check_fn)
+            if not fired_first:
+                fired_first = True
+                if on_first_char is not None:
+                    on_first_char()
+            com_type_fn(unit)
+            pause = _compute_unit_pause(unit, c_delay, w_delay, jitter=(sleep_fn is None))
+            interruptible_sleep(pause, stop_event, abort_check_fn, sleep_fn=slp)
+        if press_enter:
+            ensure_not_aborted(stop_event, abort_check_fn)
+            com_type_fn("\n")
+        return True
+
     clip = pyperclip_mod
     if clip is None:
         import pyperclip as clip  # type: ignore
@@ -209,11 +371,6 @@ def type_human_unicode(
     if gui is None:
         import pyautogui as gui  # type: ignore
 
-    txt = str(text or "")
-    if not txt and not press_enter:
-        return True
-
-    slp = sleep_fn or time.sleep
     old_clip = None
     has_old = False
     try:
@@ -222,18 +379,30 @@ def type_human_unicode(
     except Exception:
         old_clip = None
 
+    has_ascii_write = hasattr(gui, "write")
     try:
-        chunks = split_human_typing_chunks(txt, words_per_chunk=words_per_chunk)
-        for ch in chunks:
+        for unit in units:
             ensure_not_aborted(stop_event, abort_check_fn)
-            if ch == "\n":
+            if not fired_first:
+                fired_first = True
+                if on_first_char is not None:
+                    on_first_char()
+            if unit == "\n":
                 gui.press("enter")
-                interruptible_sleep(max(0.03, float(chunk_delay)), stop_event, abort_check_fn, sleep_fn=slp)
-                continue
-            clip.copy(ch)
-            interruptible_sleep(0.03, stop_event, abort_check_fn, sleep_fn=slp)
-            gui.hotkey("ctrl", "v")
-            interruptible_sleep(max(0.03, float(chunk_delay)), stop_event, abort_check_fn, sleep_fn=slp)
+            elif unit == "\t":
+                gui.press("tab")
+            elif has_ascii_write and len(unit) == 1 and unit.isascii() and unit.isprintable():
+                gui.write(unit)
+            else:
+                _safe_clip_copy(clip, unit, slp)
+                if sleep_fn is None:
+                    slp(0.015)
+                gui.hotkey("ctrl", "v")
+                if sleep_fn is None:
+                    slp(0.012)
+            pause = _compute_unit_pause(unit, c_delay, w_delay, jitter=(sleep_fn is None))
+            interruptible_sleep(pause, stop_event, abort_check_fn, sleep_fn=slp)
+
         if press_enter:
             ensure_not_aborted(stop_event, abort_check_fn)
             gui.press("enter")
@@ -241,7 +410,8 @@ def type_human_unicode(
     finally:
         if has_old and old_clip is not None:
             try:
-                slp(0.04)
-                clip.copy(old_clip)
+                if sleep_fn is None:
+                    slp(0.03)
+                _safe_clip_copy(clip, old_clip, slp)
             except Exception:
                 pass

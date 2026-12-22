@@ -30,7 +30,7 @@ import voice_speaker as _vs
 DEFAULT_GLOSSARY_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "voice_glossary.txt")
 DEFAULT_HISTORY_TURNS = 8
 DEFAULT_LIVE_IDLE_TIMEOUT_SEC = 12.0
-DEFAULT_SILENCE_TIMEOUT_SEC = 1.8
+DEFAULT_SILENCE_TIMEOUT_SEC = 1.1
 
 _END_SESSION_HINTS = (
     "បញ្ចប់ការជជែក",

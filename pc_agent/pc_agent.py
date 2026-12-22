@@ -665,9 +665,12 @@ def _run_single_task_locked(
         return ("done" if res.get("ok") else "failed"), str(res.get("result") or "")
 
     cont_ctx = task.get("continuation_context") if isinstance(task.get("continuation_context"), dict) else {}
+    perf_meta = task.get("_perf") if isinstance(task.get("_perf"), dict) else {}
+    perf_meta.setdefault("route", "fast" if exec_mode == "fast" else "gui")
+    perf_meta.setdefault("fallback_used", False)
 
-    # Office Execution: Live Human-Step GUI (`live_office.py` + `human_actions.py`) for Direct Voice Human Mode;
-    # Fast-Path (`office_tools.py`) when explicitly Fast Mode or remote `/pc` Telegram task.
+    # Office Execution: Live Human-Step GUI (`live_office.py` + `human_actions.py`) when `exec_mode == "human"`;
+    # `office_tools.py` Fast-Path ONLY when `exec_mode == "fast"` (or remote Telegram `/pc` without human override).
     fast_kind = "" if (dry_run or cont_ctx) else _da.detect_fast_office_intent(goal)
     if fast_kind:
         use_live_human_office = (is_local_voice or str(task.get("execution_mode") or "").lower() == "human") and exec_mode == "human"
@@ -680,11 +683,15 @@ def _run_single_task_locked(
                 abort_check_fn=_is_aborted,
                 progress_fn=_emit_progress,
             )
+            if isinstance(live_res.get("perf"), dict):
+                perf_meta.update(live_res["perf"])
             _da.append_audit_log({
                 "task_id": task_id,
                 "step": 1,
                 "action": f"live_{fast_kind}",
                 "mode": "human",
+                "route": perf_meta.get("route", "gui"),
+                "fallback_used": bool(perf_meta.get("fallback_used", False)),
                 "ok": bool(live_res.get("ok")),
                 "aborted": bool(live_res.get("aborted")),
             })
@@ -704,8 +711,13 @@ def _run_single_task_locked(
                     final_jpeg, _, _ = _da.capture_screen_jpeg()
                     _emit_photo(final_jpeg, f"✅ <b>រួចរាល់!</b>\n{live_res.get('result', '')}")
                 return "done", str(live_res.get("result") or "")
-            agent_log(f"[PC Agent LiveOffice Fallback] kind={fast_kind} err={live_res.get('result')}", "warning")
+            # Strict Human Mode: NEVER silent fallback to office_tools.py bulk generation!
+            err_live = str(live_res.get("result") or f"មិនអាចដំណើរការ {fast_kind} លើអេក្រង់បានទេ")
+            agent_log(f"[PC Agent LiveOffice Failed] kind={fast_kind} mode=human err={err_live}", "warning")
+            _emit_text(f"⚠️ {err_live}")
+            return "failed", err_live
 
+        perf_meta["route"] = "fast"
         _emit_progress(f"កំពុងបង្កើត ({fast_kind.upper()}) ដោយផ្ទាល់...")
         _emit_text(f"⚡ <b>កំពុងបង្កើត ({fast_kind.upper()}) ដោយផ្ទាល់...</b>\n• គោលដៅ៖ {goal[:220]}")
         fast_res = _da.execute_fast_office_task(
@@ -737,6 +749,46 @@ def _run_single_task_locked(
             _emit_photo(final_jpeg, f"✅ <b>រួចរាល់!</b>\n{fast_res.get('result', '')}{fname_badge}")
             return "done", str(fast_res.get("result") or "")
         agent_log(f"[PC Agent Fast-Path Fallback] kind={fast_kind} err={fast_res.get('result')}", "warning")
+
+    # Skip unnecessary Vision screenshot round-trips for clear Chrome / Notepad commands
+    direct_route = None if (dry_run or cont_ctx) else _da.detect_direct_non_vision_route(goal)
+    if isinstance(direct_route, dict):
+        r_kind = direct_route.get("route")
+        r_target = direct_route.get("target") or ""
+        t_dir0 = time.monotonic()
+        if r_kind == "chrome_open" and r_target:
+            perf_meta["route"] = "gui"
+            sw, sh = _da.get_screen_size()
+            res_ch = _da.execute_desktop_action(
+                "chrome_open",
+                {"url_or_search": r_target},
+                screen_w=sw,
+                screen_h=sh,
+                dry_run=False,
+                allowed_dirs=allowed_dirs,
+                apps_allowlist=apps_allow,
+                execution_mode=exec_mode,
+                abort_check_fn=_is_aborted,
+            )
+            perf_meta.setdefault("first_action_ms", int(round((time.monotonic() - t_dir0) * 1000)))
+            _da.append_audit_log({"task_id": task_id, "step": 1, "action": "chrome_open_direct", "ok": bool(res_ch.get("ok"))})
+            if res_ch.get("aborted"):
+                return "aborted", str(res_ch.get("result") or "បានបញ្ឈប់ការងារ")
+            return ("done" if res_ch.get("ok") else "failed"), str(res_ch.get("result") or "")
+        if r_kind == "notepad_write" and r_target:
+            res_np = _lo.execute_live_notepad_task(
+                r_target,
+                abort_check_fn=_is_aborted,
+                progress_fn=_emit_progress,
+            )
+            if isinstance(res_np.get("perf"), dict):
+                perf_meta.update(res_np["perf"])
+            _da.append_audit_log({"task_id": task_id, "step": 1, "action": "notepad_write_direct", "ok": bool(res_np.get("ok"))})
+            if res_np.get("aborted"):
+                return "aborted", str(res_np.get("result") or "បានបញ្ឈប់ការងារ")
+            return ("done" if res_np.get("ok") else "failed"), str(res_np.get("result") or "")
+
+    perf_meta["route"] = "vision" if exec_mode == "human" else perf_meta.get("route", "fast")
 
     # Multi-Step Autonomous Vision-Action Loop + Working Session Continuation + Auto-Checkpoint
     effective_max_steps = max(1, min(30, int(task.get("max_steps_override") or max_steps)))
@@ -1329,11 +1381,14 @@ class LocalVoiceOrchestrator:
             self._working = True
 
         try:
+            t_cmd0 = time.monotonic()
             if not from_hands_free:
                 self.widget.set_status("working", "🟡 កំពុងវិភាគសំឡេង...", auto_hide=False)
 
             sess = session_state if session_state is not None else _da.load_session_state()
+            t_stt0 = time.monotonic()
             ok_parse, parsed, err_parse = _da.parse_audio_command_to_goal(wav_bytes, session_state=sess)
+            stt_ms = int(round((time.monotonic() - t_stt0) * 1000))
             if not ok_parse:
                 if not from_hands_free:
                     _vl.play_sound_chime("error", enabled=self._sounds_on)
@@ -1397,6 +1452,12 @@ class LocalVoiceOrchestrator:
             if self._tray is not None:
                 self._tray.set_status("working", paused=bool(self.local_state.get("paused")))
 
+            perf_meta: Dict[str, Any] = {
+                "route": "quick" if intent_type == "quick_action" else self._execution_mode,
+                "fallback_used": False,
+                "first_action_ms": None,
+                "first_char_ms": None,
+            }
             task_obj = {
                 "task_id": f"voice_{int(time.time() * 1000)}",
                 "source": "local_voice",
@@ -1407,6 +1468,7 @@ class LocalVoiceOrchestrator:
                 "quick_params": quick_params,
                 "execution_mode": self._execution_mode,
                 "chat_id": self.owner_chat_id,
+                "_perf": perf_meta,
             }
 
             status, summary = run_single_task(
@@ -1423,6 +1485,16 @@ class LocalVoiceOrchestrator:
                 progress_fn=lambda msg: self.widget.set_chat_subtitle("working", user_text=heard_text, ai_text=msg, auto_hide=False),
                 abort_check_fn=lambda: self._task_abort_event.is_set() or self.stop_event.is_set(),
                 acquire_exec_lock=True,
+            )
+
+            total_ms = int(round((time.monotonic() - t_cmd0) * 1000))
+            fa_ms = perf_meta.get("first_action_ms")
+            fc_ms = perf_meta.get("first_char_ms")
+            agent_log(
+                f"[Perf] mode={self._execution_mode} route={perf_meta.get('route', 'gui')} "
+                f"fallback_used={str(bool(perf_meta.get('fallback_used', False))).lower()} "
+                f"stt_ms={stt_ms} first_action_ms={fa_ms if fa_ms is not None else -1} "
+                f"first_char_ms={fc_ms if fc_ms is not None else -1} total_ms={total_ms}"
             )
 
             clean_sum = str(summary or "").replace("<b>", "").replace("</b>", "").replace("<code>", "").replace("</code>", "")

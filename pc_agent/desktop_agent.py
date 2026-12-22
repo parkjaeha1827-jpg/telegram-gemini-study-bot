@@ -653,6 +653,133 @@ def _gemini_generate_urls(model: str, api_key: str) -> List[str]:
     return [primary]
 
 
+def _gemini_stream_urls(model: str, api_key: str) -> List[str]:
+    return [u.replace(":generateContent?", ":streamGenerateContent?alt=sse&") for u in _gemini_generate_urls(model, api_key)]
+
+
+def _call_gemini_stream_lines(
+    system_instruction: str,
+    user_parts: List[Dict[str, Any]],
+    on_line: Any,
+    api_key: Optional[str] = None,
+    vision_model: Optional[str] = None,
+    max_output_tokens: int = 3200,
+    temperature: float = 0.25,
+    timeout_sec: Tuple[float, float] = (5.0, 26.0),
+    stop_event: Any = None,
+    abort_check_fn: Optional[Any] = None,
+) -> Tuple[bool, str, str]:
+    """
+    Streams lines in real time from Gemini `streamGenerateContent?alt=sse` (supporting `AQ.` + `AIza`
+    rotation + `thinkingConfig: {"thinkingBudget": 0}` with HTTP 400 fallback) so the first
+    line arrives and begins typing on screen within ~1-2 seconds.
+    Returns `(ok, full_text, err_msg)`.
+    """
+    import requests
+    import human_actions as _ha
+
+    keys = _gather_pc_gemini_keys(api_key)
+    if not keys:
+        return False, "", "GEMINI_API_KEY / GEMINI_API_KEYS មិនទាន់បានកំណត់ត្រឹមត្រូវក្នុង pc_agent/.env ទេ"
+
+    model_chain = _get_vision_model_chain(vision_model)
+    base_gen_cfg: Dict[str, Any] = {
+        "temperature": float(temperature),
+        "maxOutputTokens": int(max_output_tokens),
+    }
+    contents_block = [{"role": "user", "parts": user_parts}]
+
+    last_err = ""
+    for model in model_chain:
+        gen_cfg = dict(base_gen_cfg)
+        if not _is_lite_model(model):
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+
+        model_404 = False
+        for k in keys:
+            if model_404:
+                break
+            for url in _gemini_stream_urls(model, k):
+                _ha.ensure_not_aborted(stop_event, abort_check_fn)
+                try:
+                    cur_payload: Dict[str, Any] = {
+                        "systemInstruction": {"parts": [{"text": system_instruction}]},
+                        "contents": contents_block,
+                        "generationConfig": dict(gen_cfg),
+                    }
+                    resp = requests.post(
+                        url,
+                        headers={"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": k},
+                        json=cur_payload,
+                        stream=True,
+                        timeout=timeout_sec,
+                    )
+                    if resp.status_code == 400 and "thinkingConfig" in cur_payload.get("generationConfig", {}):
+                        cur_payload["generationConfig"].pop("thinkingConfig", None)
+                        resp = requests.post(
+                            url,
+                            headers={"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": k},
+                            json=cur_payload,
+                            stream=True,
+                            timeout=timeout_sec,
+                        )
+                    if resp.status_code == 404:
+                        last_err = f"{model}:HTTP404"
+                        model_404 = True
+                        continue
+                    if resp.status_code != 200:
+                        last_err = f"{model}:HTTP{resp.status_code}: {(resp.text or '')[:140]}"
+                        if resp.status_code in (400, 401, 403, 429, 503):
+                            continue
+                        break
+
+                    full_chunks: List[str] = []
+                    buf = ""
+                    if hasattr(resp, "iter_lines"):
+                        for raw_line in resp.iter_lines(decode_unicode=True):
+                            _ha.ensure_not_aborted(stop_event, abort_check_fn)
+                            if not raw_line:
+                                continue
+                            s_line = str(raw_line).strip()
+                            if s_line.startswith("data:"):
+                                payload_str = s_line[5:].strip()
+                                if not payload_str or payload_str == "[DONE]":
+                                    continue
+                                try:
+                                    pkt = json.loads(payload_str)
+                                except Exception:
+                                    continue
+                            elif s_line.startswith("{"):
+                                try:
+                                    pkt = json.loads(s_line)
+                                except Exception:
+                                    continue
+                            else:
+                                continue
+                            for cand in pkt.get("candidates") or []:
+                                for part in ((cand.get("content") or {}).get("parts") or []):
+                                    if isinstance(part, dict) and part.get("text") and not part.get("thought"):
+                                        delta = str(part["text"])
+                                        full_chunks.append(delta)
+                                        buf += delta
+                                        while "\n" in buf:
+                                            line_out, buf = buf.split("\n", 1)
+                                            clean_l = line_out.strip()
+                                            if clean_l:
+                                                on_line(clean_l)
+                    if buf.strip():
+                        on_line(buf.strip())
+                    combined = "".join(full_chunks).strip()
+                    if combined:
+                        return True, combined, ""
+                    last_err = f"{model}:EmptyStream"
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    last_err = f"{model}:{type(exc).__name__}: {str(exc)[:100]}"
+    return False, "", last_err or "Gemini Stream កំពុងរវល់"
+
+
 def _get_vision_model_chain(vision_model: Optional[str] = None) -> List[str]:
     configured = (vision_model or os.environ.get("PC_VISION_MODEL") or DEFAULT_VISION_MODEL).strip()
     if configured.startswith("models/"):
@@ -1271,6 +1398,42 @@ def detect_fast_office_intent(goal: str) -> str:
     return ""
 
 
+def detect_direct_non_vision_route(goal: str) -> Optional[Dict[str, str]]:
+    """
+    Detects clear Chrome Search / URL or Notepad writing goals that can execute directly
+    without taking a screenshot or calling Gemini Vision first (saves ~2-4s latency).
+    """
+    clean = (goal or "").strip()
+    low = clean.lower()
+    if not low or any(k in low for k in ("telegram", "តេលេក្រាម", "word", "excel", "powerpoint", "បន្ត", "continue")):
+        return None
+
+    # Chrome search / HTTPS URL direct route
+    if any(k in low for k in ("chrome", "ក្រូម", "google search", "ស្វែងរកលើ google")):
+        m_url = re.search(r"https://[^\s\"'<>]+", clean, re.IGNORECASE)
+        if m_url:
+            return {"route": "chrome_open", "target": m_url.group(0)}
+        q = re.sub(
+            r"(?i)^\s*(?:សូម|ជួយ|អាច)?\s*(?:បើក(?:កម្មវិធី)?\s*)?(?:google\s+chrome|chrome|ក្រូម)\s*(?:ហើយ|រួច)?\s*(?:ស្វែងរក|រក|search|google)?\s*(?:អំពី|ព័ត៌មានអំពី|ពាក្យ|for)?\s*",
+            "",
+            clean,
+        ).strip()
+        if q and len(q) >= 2:
+            return {"route": "chrome_open", "target": q}
+
+    # Notepad writing direct route
+    if any(k in low for k in ("notepad", "ណូតផេត")):
+        txt = re.sub(
+            r"(?i)^\s*(?:សូម|ជួយ)?\s*(?:បើក(?:កម្មវិធី)?\s*)?(?:notepad|ណូតផេត)\s*(?:ហើយ|រួច)?\s*(?:វាយ(?:អត្ថបទ|ពាក្យ|ថា)?|សរសេរ(?:អត្ថបទ|ថា)?|type|write)?\s*",
+            "",
+            clean,
+        ).strip()
+        if txt and len(txt) >= 2:
+            return {"route": "notepad_write", "target": txt}
+
+    return None
+
+
 def execute_fast_office_task(
     goal: str,
     kind: Optional[str] = None,
@@ -1448,7 +1611,7 @@ def execute_desktop_action(
         txt = str(prms.get("text") or "")
         enter_flag = bool(prms.get("press_enter", False))
         try:
-            if mode == "human" and len(txt) > 24:
+            if mode == "human":
                 _ha.type_human_unicode(txt, press_enter=enter_flag, stop_event=stop_event, abort_check_fn=abort_check_fn, pyautogui_mod=pyautogui)
             else:
                 type_unicode_text(txt, press_enter=enter_flag)
@@ -1522,22 +1685,38 @@ def execute_desktop_action(
         import app_launcher as _al
         target = str(prms.get("url_or_search") or prms.get("url") or prms.get("query") or "").strip()
         allow = apps_allowlist if apps_allowlist is not None else _al.load_apps_allowlist()
-        _al.focus_or_launch_app("chrome", wait_sec=1.0, allowlist=allow)
-        if "://" in target.lower():
+        _al.focus_or_launch_app("chrome", wait_sec=0.8, allowlist=allow)
+        is_url = "://" in target.lower()
+        if is_url:
             if not is_safe_https_url(target):
                 return {"ok": False, "result": "URL ត្រូវតែជា HTTPS ប៉ុណ្ណោះ", "terminal_state": ""}
             dest_url = target
         else:
-            dest_url = "https://www.google.com/search?q=" + urllib.parse.quote_plus(target)
+            dest_url = target
         pyautogui.hotkey("ctrl", "t")
-        time.sleep(0.25)
+        time.sleep(0.22)
         pyautogui.hotkey("ctrl", "l")
-        time.sleep(0.15)
-        type_unicode_text(dest_url, press_enter=True)
-        time.sleep(1.2)
+        time.sleep(0.12)
+        if mode == "human":
+            try:
+                if is_url:
+                    _ha.type_human_unicode(dest_url, press_enter=True, char_delay=0.015, stop_event=stop_event, abort_check_fn=abort_check_fn, pyautogui_mod=pyautogui)
+                else:
+                    # Type search phrase directly into Chrome Omnibox character/cluster by cluster!
+                    _ha.type_human_unicode(dest_url, press_enter=True, stop_event=stop_event, abort_check_fn=abort_check_fn, pyautogui_mod=pyautogui)
+            except InterruptedError as exc:
+                return {"ok": False, "aborted": True, "result": str(exc), "terminal_state": ""}
+        else:
+            final_u = dest_url if is_url else ("https://www.google.com/search?q=" + urllib.parse.quote_plus(target))
+            type_unicode_text(final_u, press_enter=True)
+        time.sleep(0.8)
         return {"ok": True, "result": f"បានបើក Chrome ទៅ {target[:80]}", "terminal_state": ""}
 
     if act == "create_word_doc":
+        if str(execution_mode or "").strip().lower() == "human" and bool(prms.get("open_after", True)):
+            import live_office as _lo
+            res_w = _lo.execute_live_office_spec(kind="word", spec=prms, stop_event=stop_event, abort_check_fn=abort_check_fn, pyautogui_mod=pyautogui)
+            return {"ok": bool(res_w.get("ok")), "aborted": bool(res_w.get("aborted")), "filepath": res_w.get("filepath", ""), "result": str(res_w.get("result") or ""), "terminal_state": ""}
         import office_tools as _ot
         res_w = _ot.create_word_doc(
             filename=str(prms.get("filename") or ""),
@@ -1562,6 +1741,10 @@ def execute_desktop_action(
         return {"ok": bool(res_aw.get("ok")), "filepath": res_aw.get("filepath", ""), "result": str(res_aw.get("result") or ""), "terminal_state": ""}
 
     if act == "create_excel_workbook":
+        if str(execution_mode or "").strip().lower() == "human" and bool(prms.get("open_after", True)):
+            import live_office as _lo
+            res_x = _lo.execute_live_office_spec(kind="excel", spec=prms, stop_event=stop_event, abort_check_fn=abort_check_fn, pyautogui_mod=pyautogui)
+            return {"ok": bool(res_x.get("ok")), "aborted": bool(res_x.get("aborted")), "filepath": res_x.get("filepath", ""), "result": str(res_x.get("result") or ""), "terminal_state": ""}
         import office_tools as _ot
         res_x = _ot.create_excel_workbook(
             filename=str(prms.get("filename") or ""),
@@ -1588,6 +1771,10 @@ def execute_desktop_action(
         return {"ok": bool(res_ux.get("ok")), "filepath": res_ux.get("filepath", ""), "result": str(res_ux.get("result") or ""), "terminal_state": ""}
 
     if act == "create_powerpoint_deck":
+        if str(execution_mode or "").strip().lower() == "human" and bool(prms.get("open_after", True)):
+            import live_office as _lo
+            res_p = _lo.execute_live_office_spec(kind="powerpoint", spec=prms, stop_event=stop_event, abort_check_fn=abort_check_fn, pyautogui_mod=pyautogui)
+            return {"ok": bool(res_p.get("ok")), "aborted": bool(res_p.get("aborted")), "filepath": res_p.get("filepath", ""), "result": str(res_p.get("result") or ""), "terminal_state": ""}
         import office_tools as _ot
         res_p = _ot.create_powerpoint_deck(
             filename=str(prms.get("filename") or ""),
@@ -1614,23 +1801,35 @@ def execute_desktop_action(
         if not contact:
             return {"ok": False, "result": "ខ្វះឈ្មោះអ្នកទទួលសម្រាប់ស្វែងរកក្នុង Telegram", "terminal_state": ""}
         allow = apps_allowlist if apps_allowlist is not None else _al.load_apps_allowlist()
-        res_tg = _al.focus_or_launch_app("telegram", wait_sec=1.0, allowlist=allow)
+        res_tg = _al.focus_or_launch_app("telegram", wait_sec=0.8, allowlist=allow)
         if not res_tg.get("ok"):
             return {"ok": False, "result": str(res_tg.get("result") or "មិនអាចបើក Telegram Desktop"), "terminal_state": "need_help"}
-        time.sleep(0.6)
+        time.sleep(0.5)
         pyautogui.hotkey("ctrl", "k")
-        time.sleep(0.25)
-        type_unicode_text(contact, press_enter=False)
-        time.sleep(0.8)
+        time.sleep(0.22)
+        if mode == "human":
+            try:
+                _ha.type_human_unicode(contact, press_enter=False, stop_event=stop_event, abort_check_fn=abort_check_fn, pyautogui_mod=pyautogui)
+            except InterruptedError as exc:
+                return {"ok": False, "aborted": True, "result": str(exc), "terminal_state": ""}
+        else:
+            type_unicode_text(contact, press_enter=False)
+        time.sleep(0.6)
         return {"ok": True, "result": f"បានស្វែងរកឈ្មោះ «{contact}» ក្នុង Telegram — សូមពិនិត្យលទ្ធផលលើអេក្រង់", "terminal_state": ""}
 
     if act == "telegram_prepare_message":
         msg_txt = str(prms.get("message_text") or prms.get("text") or "").strip()
         if not msg_txt:
             return {"ok": False, "result": "ខ្វះអត្ថបទសារសម្រាប់វាយទុក", "terminal_state": ""}
-        # Safety: Paste draft into Telegram message box WITHOUT pressing Enter!
-        type_unicode_text(msg_txt, press_enter=False)
-        time.sleep(0.3)
+        # Safety: Paste/type draft into Telegram message box WITHOUT pressing Enter!
+        if mode == "human":
+            try:
+                _ha.type_human_unicode(msg_txt, press_enter=False, stop_event=stop_event, abort_check_fn=abort_check_fn, pyautogui_mod=pyautogui)
+            except InterruptedError as exc:
+                return {"ok": False, "aborted": True, "result": str(exc), "terminal_state": ""}
+        else:
+            type_unicode_text(msg_txt, press_enter=False)
+        time.sleep(0.25)
         return {"ok": True, "result": f"បានវាយសារទុកក្នុងប្រអប់ Telegram (មិនទាន់ផ្ញើទេ): «{msg_txt[:80]}»", "terminal_state": ""}
 
     if act == "telegram_send_message":
