@@ -207,7 +207,7 @@ def discover_windows_apps(
                 seen.add(k)
                 merged.append(entry)
         try:
-            for it in _ac.load_app_catalog() or []:
+            for it in _ac.load_installed_apps_catalog() or []:
                 if isinstance(it, dict):
                     nm = str(it.get("name") or "").strip()
                     if nm and nm.lower() not in seen:

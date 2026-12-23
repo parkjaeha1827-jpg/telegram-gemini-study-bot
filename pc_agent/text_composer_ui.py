@@ -366,10 +366,10 @@ class StandaloneTextCommandDrawer:
         root.attributes("-topmost", True)
         root.configure(bg="#0F172A")
         root.resizable(True, True)
-        root.minsize(740, 390)
+        root.minsize(790, 390)
         sw = root.winfo_screenwidth()
         sh = root.winfo_screenheight()
-        w, h = 790, 445
+        w, h = 820, 445
         root.geometry(f"{w}x{h}+{max(20, (sw - w) // 2)}+{max(40, (sh - h) // 3)}")
         root.protocol("WM_DELETE_WINDOW", self.hide)
 
@@ -500,28 +500,16 @@ class StandaloneTextCommandDrawer:
                 sel_row1,
                 text=app_lbl,
                 relief="flat",
-                padx=8,
+                padx=10,
                 pady=4,
                 font=f_small_b,
                 cursor="hand2",
                 command=lambda k=app_key: self._set_target_app(k),
             )
-            btn.pack(side="left", padx=(0, 5))
+            btn.pack(side="left", padx=(0, 6))
             self._app_btns[app_key] = btn
 
-        self._speed_btn = tk.Button(
-            sel_row1,
-            text="⚡ Fast" if self._speed_mode == "fast" else "🚶 Human",
-            relief="flat",
-            padx=12,
-            pady=4,
-            font=f_small_b,
-            cursor="hand2",
-            command=self._toggle_speed_mode,
-        )
-        self._speed_btn.pack(side="right")
-
-        # 2B. Selector Row 2: Action Mode Toggle + Open-Document Picker Dropdown + Refresh (`🔄`)
+        # 2B. Selector Row 2: Action Mode Toggle + Open-Document Picker + Refresh + Speed Toggle (`Human / Fast`)
         sel_row2 = tk.Frame(root, bg="#0F172A", padx=12)
         sel_row2.pack(fill="x", side="top", pady=(2, 5))
         tk.Label(sel_row2, text="របៀប៖", bg="#0F172A", fg="#94A3B8", font=f_small).pack(side="left", padx=(0, 6))
@@ -555,7 +543,7 @@ class StandaloneTextCommandDrawer:
             sel_row2,
             textvariable=self._doc_combo_var,
             state="readonly",
-            width=22,
+            width=19,
             font=(font_fam, 8),
         )
         self._doc_combo["values"] = ["(ស្វ័យប្រវត្តិ)"]
@@ -574,6 +562,19 @@ class StandaloneTextCommandDrawer:
             cursor="hand2",
             command=self._refresh_open_docs_async,
         ).pack(side="left")
+
+        self._speed_btn = tk.Button(
+            sel_row2,
+            text="⚡ Fast" if self._speed_mode == "fast" else "🚶 Human",
+            relief="flat",
+            width=10,
+            padx=8,
+            pady=3,
+            font=f_small_b,
+            cursor="hand2",
+            command=self._toggle_speed_mode,
+        )
+        self._speed_btn.pack(side="right")
 
         # 3. Quick Khmer Presets Bar (click pre-fills ONLY, never auto-sends!)
         preset_wrap = tk.Frame(root, bg="#0F172A", padx=12)

@@ -6966,6 +6966,160 @@ class TestZeroRegressionAll(unittest.TestCase):
         for banned in ("pywin32", "comtypes", "tkinter", "pystray"):
             self.assertNotIn(banned, req_txt)
 
+    def test_45_fetch_wikimedia_image_cross_module_audit_and_drawer_human_btn(self):
+        import ast
+        import glob
+        import importlib
+        import io
+        import json
+        import threading
+        from unittest.mock import patch
+        from PIL import Image
+
+        pc_dir = os.path.join(ROOT_DIR, "pc_agent")
+        if pc_dir not in sys.path:
+            sys.path.insert(0, pc_dir)
+        import office_tools as ot
+        import pc_agent as pa
+
+        # 1) office_tools.fetch_wikimedia_image exists and validates public URLs (rejects non-http(s) & private IPs)
+        self.assertTrue(callable(ot.fetch_wikimedia_image))
+        self.assertTrue(ot._is_safe_public_image_url("https://upload.wikimedia.org/wikipedia/commons/a/ab/Test.jpg"))
+        self.assertFalse(ot._is_safe_public_image_url("file:///C:/Windows/win.ini"))
+        self.assertFalse(ot._is_safe_public_image_url("http://127.0.0.1/secret.png"))
+        self.assertFalse(ot._is_safe_public_image_url("http://192.168.1.5/internal.jpg"))
+        self.assertFalse(ot._is_safe_public_image_url("http://10.0.0.1/x.png"))
+
+        # Make valid tiny PNG & WEBP test image bytes (> 512 bytes realistic texture)
+        def _make_img(fmt):
+            import random
+            im = Image.new("RGB", (320, 240))
+            px = im.load()
+            for y in range(240):
+                for x in range(320):
+                    px[x, y] = ((x * 3 + y) % 256, (x + y * 5) % 256, (x * y) % 256)
+            buf = io.BytesIO()
+            im.save(buf, format=fmt)
+            return buf.getvalue()
+        png_bytes = _make_img("PNG")
+        webp_bytes = _make_img("WEBP")
+
+        class _FakeHttpResp:
+            def __init__(self, status, body=b"", ctype="application/json"):
+                self.status_code = status
+                self.content = body
+                self.headers = {"Content-Type": ctype}
+                self.text = body.decode("utf-8", errors="replace") if isinstance(body, (bytes, bytearray)) else ""
+            def json(self):
+                return json.loads(self.content.decode("utf-8", errors="replace"))
+
+        wm_json = json.dumps({
+            "query": {
+                "pages": {
+                    "1": {
+                        "imageinfo": [{
+                            "mime": "image/webp",
+                            "width": 800,
+                            "thumburl": "https://upload.wikimedia.org/test_photo.webp",
+                        }]
+                    }
+                }
+            }
+        }).encode("utf-8")
+
+        # 2) Mocked Wikimedia WEBP success -> converts cleanly to JPEG bytes!
+        def _mock_get_ok(url, headers=None, params=None, timeout=None):
+            self.assertIn("User-Agent", headers or {})
+            if "commons.wikimedia.org" in url:
+                return _FakeHttpResp(200, wm_json, "application/json")
+            if "upload.wikimedia.org" in url:
+                return _FakeHttpResp(200, webp_bytes, "image/webp")
+            return _FakeHttpResp(404)
+
+        with patch("requests.get", side_effect=_mock_get_ok):
+            img_out = ot.fetch_wikimedia_image("solar system planets", timeout_sec=3.0)
+        self.assertIsInstance(img_out, bytes)
+        self.assertTrue(img_out.startswith(b"\xff\xd8"))  # Converted to JPEG bytes for PowerPoint COM!
+
+        # 3) HTTP 403 / timeout / empty search -> graceful None (NEVER raises!)
+        with patch("requests.get", return_value=_FakeHttpResp(403, b"Forbidden", "text/plain")):
+            self.assertIsNone(ot.fetch_wikimedia_image("forbidden topic", timeout_sec=2.0))
+        with patch("requests.get", side_effect=TimeoutError("timed out")):
+            self.assertIsNone(ot.fetch_wikimedia_image("slow topic", timeout_sec=2.0))
+        with patch("requests.get", return_value=_FakeHttpResp(200, b'{"query":{}}', "application/json")):
+            self.assertIsNone(ot.fetch_wikimedia_image("empty topic", timeout_sec=2.0))
+
+        # 4) stop_event immediately short-circuits returning None
+        ev = threading.Event(); ev.set()
+        self.assertIsNone(ot.fetch_wikimedia_image("cancelled topic", stop_event=ev))
+
+        # 5) PowerPoint creation works BOTH with image bytes AND with None fallback
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            deck = {
+                "filename": "lesson_test.pptx",
+                "deck_title": "មេរៀនសាកល្បង",
+                "slides": [
+                    {"title": "ទំព័រដើម", "layout": "cover", "image_query": "earth"},
+                    {"title": "ខ្លឹមសារ", "layout": "image_right", "bullets": ["ចំណុចទី ១"], "image_query": "missing"},
+                ],
+            }
+            ppt_ok = ot.render_rich_powerpoint_with_images(
+                deck_spec=deck,
+                open_after=False,
+                allowed_dirs=[td],
+                image_fetcher=lambda q: png_bytes if q == "earth" else None,
+            )
+            self.assertTrue(ppt_ok["ok"])
+            self.assertEqual(ppt_ok["images_count"], 1)
+
+        # 6) Cross-module AST missing-attribute audit across ALL local modules in pc_agent/ MUST be 0!
+        local_names = {
+            "office_tools", "human_actions", "live_office", "office_bridge",
+            "office_copilot_engine", "office_presets", "app_catalog", "app_launcher",
+            "telegram_desktop_controller", "pc_universal_controller", "win32_unicode_input",
+            "desktop_agent", "voice_listener", "voice_widget", "text_composer_ui",
+        }
+        loaded = {n: set(dir(importlib.import_module(n))) for n in sorted(local_names)}
+        missing = []
+        for fp in sorted(glob.glob(os.path.join(pc_dir, "*.py"))):
+            with open(fp, encoding="utf-8") as sf:
+                tree = ast.parse(sf.read(), filename=fp)
+            aliases = {}
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for a in node.names:
+                        if a.name in loaded:
+                            aliases[a.asname or a.name] = a.name
+                elif isinstance(node, ast.ImportFrom):
+                    mod = (node.module or "").split(".")[-1]
+                    if mod in loaded:
+                        for a in node.names:
+                            if a.name != "*" and a.name not in loaded[mod]:
+                                missing.append(f"{os.path.basename(fp)}:{node.lineno}:{mod}.{a.name}")
+                    elif node.module in ("pc_agent", None):
+                        for a in node.names:
+                            if a.name in loaded:
+                                aliases[a.asname or a.name] = a.name
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in aliases:
+                    mod = aliases[node.value.id]
+                    if node.attr not in loaded[mod]:
+                        missing.append(f"{os.path.basename(fp)}:{node.lineno}:{mod}.{node.attr}")
+        self.assertEqual(missing, [], f"Missing cross-module attributes: {missing}")
+
+        # 7) Zero-regression checks & Drawer `Human` button width
+        with open(os.path.join(pc_dir, "text_composer_ui.py"), "r", encoding="utf-8") as tf:
+            tcu_src = tf.read()
+        self.assertIn("w, h = 820, 445", tcu_src)
+        self.assertIn("sel_row2,\n            text=\"⚡ Fast\"", tcu_src)
+        self.assertFalse(pa._parse_bool_env("PC_OFFICE_COPILOT_UNSET_TEST", default=False))
+        self.assertFalse(pa._parse_bool_env("PC_AUTO_SEND_TELEGRAM_UNSET_TEST", default=False))
+        with open(os.path.join(ROOT_DIR, "requirements.txt"), "r", encoding="utf-8") as rf:
+            req_txt = rf.read().lower()
+        for banned in ("pywin32", "comtypes", "tkinter", "pystray"):
+            self.assertNotIn(banned, req_txt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

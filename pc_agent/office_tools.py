@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import io
+import json
 import os
 import re
 import threading
@@ -783,6 +784,32 @@ def _validate_and_encode_slide_image(raw_bytes: bytes, max_px: int = 1280) -> Op
         return None
 
 
+MAX_IMAGE_BYTES = 6 * 1024 * 1024
+
+
+def _is_safe_public_image_url(url: str) -> bool:
+    """Rejects non-http(s) schemes and private/loopback/link-local hosts (SSRF guard)."""
+    import ipaddress
+    import urllib.parse
+
+    try:
+        parsed = urllib.parse.urlparse(str(url or "").strip())
+        if parsed.scheme.lower() not in ("http", "https"):
+            return False
+        host = (parsed.hostname or "").strip().lower()
+        if not host or host in ("localhost", "127.0.0.1", "0.0.0.0", "::1"):
+            return False
+        try:
+            ip = ipaddress.ip_address(host)
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                return False
+        except ValueError:
+            pass
+        return True
+    except Exception:
+        return False
+
+
 def _search_wikimedia_urls(query: str, timeout_sec: float = 5.0) -> List[str]:
     import requests
 
@@ -798,14 +825,16 @@ def _search_wikimedia_urls(query: str, timeout_sec: float = 5.0) -> List[str]:
                 "gsrlimit": "5",
                 "prop": "imageinfo",
                 "iiprop": "url|mime|size",
-                "iiurlwidth": "1200",
+                "iiurlwidth": "1280",
                 "format": "json",
             },
             headers=_PHOTO_HTTP_HEADERS,
             timeout=timeout_sec,
         )
         if r.status_code == 200:
-            pages = ((r.json() or {}).get("query") or {}).get("pages") or {}
+            raw_b = getattr(r, "content", None)
+            data = json.loads(raw_b.decode("utf-8", errors="replace")) if isinstance(raw_b, (bytes, bytearray)) and raw_b else (r.json() or {})
+            pages = ((data or {}).get("query") or {}).get("pages") or {}
             for p in pages.values():
                 for ii in p.get("imageinfo") or []:
                     mime = str(ii.get("mime") or "").lower()
@@ -815,7 +844,7 @@ def _search_wikimedia_urls(query: str, timeout_sec: float = 5.0) -> List[str]:
                     if w and w < 300:
                         continue
                     u = str(ii.get("thumburl") or ii.get("url") or "").strip()
-                    if u:
+                    if u and _is_safe_public_image_url(u):
                         urls.append(u)
     except Exception:
         pass
@@ -826,29 +855,34 @@ def _search_wikipedia_urls(query: str, timeout_sec: float = 5.0) -> List[str]:
     import requests
 
     urls: List[str] = []
-    try:
-        r = requests.get(
-            "https://en.wikipedia.org/w/api.php",
-            params={
-                "action": "query",
-                "generator": "search",
-                "gsrsearch": query,
-                "gsrlimit": "4",
-                "prop": "pageimages",
-                "pithumbsize": "1200",
-                "format": "json",
-            },
-            headers=_PHOTO_HTTP_HEADERS,
-            timeout=timeout_sec,
-        )
-        if r.status_code == 200:
-            pages = ((r.json() or {}).get("query") or {}).get("pages") or {}
-            for p in pages.values():
-                src = str(((p.get("thumbnail") or {}).get("source")) or "").strip()
-                if src and not src.lower().endswith((".svg", ".gif")):
-                    urls.append(src)
-    except Exception:
-        pass
+    for lang in ("en", "km"):
+        try:
+            r = requests.get(
+                f"https://{lang}.wikipedia.org/w/api.php",
+                params={
+                    "action": "query",
+                    "generator": "search",
+                    "gsrsearch": query,
+                    "gsrlimit": "4",
+                    "prop": "pageimages",
+                    "pithumbsize": "1280",
+                    "format": "json",
+                },
+                headers=_PHOTO_HTTP_HEADERS,
+                timeout=timeout_sec,
+            )
+            if r.status_code == 200:
+                raw_b = getattr(r, "content", None)
+                data = json.loads(raw_b.decode("utf-8", errors="replace")) if isinstance(raw_b, (bytes, bytearray)) and raw_b else (r.json() or {})
+                pages = ((data or {}).get("query") or {}).get("pages") or {}
+                for p in pages.values():
+                    src = str(((p.get("thumbnail") or {}).get("source")) or "").strip()
+                    if src and _is_safe_public_image_url(src) and not src.lower().endswith((".svg", ".gif")):
+                        urls.append(src)
+            if urls:
+                break
+        except Exception:
+            continue
     return urls
 
 
@@ -892,19 +926,28 @@ def _search_duckduckgo_image_urls(query: str, timeout_sec: float = 5.0) -> List[
 
 def fetch_slide_image_bytes(
     query: str,
-    timeout_sec: float = 5.0,
+    timeout_sec: float = 6.0,
     used_urls: Optional[set] = None,
     url_lock: Optional[threading.Lock] = None,
+    stop_event: Any = None,
 ) -> Optional[bytes]:
-    """Fetches a real clean image via Wikimedia Commons / Wikipedia / DuckDuckGo (`<= 5s`)."""
+    """Fetches a real clean image via Wikimedia Commons / Wikipedia / DuckDuckGo (`<= 6s`, `<= 6MB`)."""
     import requests
 
     clean_q = re.sub(r"[^\w\s-]+", " ", str(query or "")).strip()
     if not clean_q:
         return None
 
+    last_reason = "no_match"
     for search_fn in (_search_wikimedia_urls, _search_wikipedia_urls, _search_duckduckgo_image_urls):
+        if stop_event is not None and bool(getattr(stop_event, "is_set", lambda: False)()):
+            return None
         for candidate_url in search_fn(clean_q, timeout_sec=timeout_sec)[:5]:
+            if stop_event is not None and bool(getattr(stop_event, "is_set", lambda: False)()):
+                return None
+            if not _is_safe_public_image_url(candidate_url):
+                last_reason = "unsafe_url"
+                continue
             if used_urls is not None:
                 with (url_lock or threading.Lock()):
                     if candidate_url in used_urls:
@@ -912,19 +955,53 @@ def fetch_slide_image_bytes(
             try:
                 resp = requests.get(candidate_url, headers=_PHOTO_HTTP_HEADERS, timeout=timeout_sec)
                 if resp.status_code != 200:
+                    last_reason = f"http_{resp.status_code}"
                     continue
                 ctype = str(resp.headers.get("Content-Type") or "").lower()
                 if "svg" in ctype or "html" in ctype or "gif" in ctype:
+                    last_reason = f"bad_mime_{ctype[:20]}"
                     continue
-                valid_bytes = _validate_and_encode_slide_image(resp.content)
+                body = resp.content or b""
+                if len(body) > MAX_IMAGE_BYTES:
+                    last_reason = "too_large"
+                    continue
+                valid_bytes = _validate_and_encode_slide_image(body)
                 if valid_bytes:
                     if used_urls is not None:
                         with (url_lock or threading.Lock()):
                             used_urls.add(candidate_url)
                     return valid_bytes
-            except Exception:
+                last_reason = "invalid_image"
+            except Exception as exc:
+                last_reason = type(exc).__name__
                 continue
+    print(f"[WikimediaImg] query={clean_q[:40]!r} ok=false reason={last_reason}", flush=True)
     return None
+
+
+def fetch_wikimedia_image(
+    query: str,
+    timeout_sec: float = 6.0,
+    used_urls: Optional[set] = None,
+    url_lock: Optional[threading.Lock] = None,
+    stop_event: Any = None,
+) -> Optional[bytes]:
+    """
+    Public Wikimedia-first image fetcher matching `live_office.py`'s caller signature.
+    Returns validated JPEG `bytes` (safe for PowerPoint COM `AddPicture`) or `None` on
+    offline / HTTP 403 / timeout / empty search so slide creation NEVER crashes.
+    """
+    try:
+        return fetch_slide_image_bytes(
+            query=query,
+            timeout_sec=timeout_sec,
+            used_urls=used_urls,
+            url_lock=url_lock,
+            stop_event=stop_event,
+        )
+    except Exception as exc:
+        print(f"[WikimediaImg] query={str(query or '')[:40]!r} ok=false reason={type(exc).__name__}", flush=True)
+        return None
 
 
 def fetch_slide_images_parallel(
