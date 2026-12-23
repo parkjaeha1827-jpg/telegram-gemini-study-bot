@@ -76,6 +76,135 @@ DEFAULT_KHMER_HEADING_FONT = "Khmer OS Moul Light"
 
 
 # ---------------------------------------------------------------------------
+# Khmer Complex-Script (`Bi`) Word Font Helper & Sticky Document Helpers
+# ---------------------------------------------------------------------------
+
+def apply_word_font(
+    font_obj: Any,
+    name: str,
+    size_pt: Optional[float] = None,
+    bold: Optional[bool] = None,
+    italic: Optional[bool] = None,
+    color_rgb: Optional[Tuple[int, int, int]] = None,
+    ascii_name: Optional[str] = None,
+) -> None:
+    """
+    Sets BOTH Latin (`Name`, `Size`, `Bold`, `Italic`) AND Complex Script / Khmer
+    (`NameBi`, `SizeBi`, `BoldBi`, `ItalicBi`) properties on a Word COM `Font` object
+    so Khmer titles/headings render at the EXACT intended size (never smaller than body!).
+    """
+    if font_obj is None:
+        return
+    clean_name = str(name or DEFAULT_KHMER_BODY_FONT).strip()
+    for attr, val in (
+        ("Name", clean_name),
+        ("NameBi", clean_name),
+        ("NameAscii", str(ascii_name or clean_name).strip()),
+    ):
+        try:
+            setattr(font_obj, attr, val)
+        except Exception:
+            pass
+    if size_pt is not None:
+        sz = float(size_pt)
+        for attr in ("Size", "SizeBi"):
+            try:
+                setattr(font_obj, attr, sz)
+            except Exception:
+                pass
+    if bold is not None:
+        b = bool(bold)
+        for attr in ("Bold", "BoldBi"):
+            try:
+                setattr(font_obj, attr, b)
+            except Exception:
+                pass
+    if italic is not None:
+        it = bool(italic)
+        for attr in ("Italic", "ItalicBi"):
+            try:
+                setattr(font_obj, attr, it)
+            except Exception:
+                pass
+    if color_rgb is not None and len(color_rgb) == 3:
+        try:
+            r, g, b_c = int(color_rgb[0]), int(color_rgb[1]), int(color_rgb[2])
+            font_obj.Color = (b_c << 16) | (g << 8) | r  # Word COM expects BGR
+        except Exception:
+            pass
+
+
+_EXPLICIT_NEW_FILE_PHRASES = (
+    "បង្កើតផ្ទាំងថ្មី",
+    "បង្កើតឯកសារថ្មី",
+    "បើកឯកសារថ្មី",
+    "បើកផ្ទាំងថ្មី",
+    "file ថ្មី",
+    "word ថ្មី",
+    "excel ថ្មី",
+    "powerpoint ថ្មី",
+    "ppt ថ្មី",
+    "new document",
+    "new file",
+    "new workbook",
+    "new presentation",
+    "new word",
+    "new excel",
+)
+
+_IN_PLACE_NEW_ITEM_PHRASES = (
+    "បន្ថែមស្លាយថ្មី",
+    "add slide",
+    "new slide",
+    "បន្ថែម sheet ថ្មី",
+    "add sheet",
+    "new sheet",
+    "បន្ថែមតារាង",
+    "បន្ថែមចំណុច",
+    "បន្ថែមជំពូក",
+    "បន្ថែមកថាខណ្ឌ",
+)
+
+
+def detect_explicit_new_file_intent(prompt: str) -> bool:
+    """
+    Returns `True` ONLY when the user explicitly requests opening a brand-new FILE.
+    'បន្ថែមស្លាយថ្មី' / 'add slide' / 'បន្ថែម sheet ថ្មី' / 'add sheet' return `False`
+    (they add inside the SAME open presentation/workbook!).
+    """
+    low = str(prompt or "").strip().lower()
+    if not low:
+        return False
+    if any(p in low for p in _EXPLICIT_NEW_FILE_PHRASES):
+        return True
+    if any(p in low for p in _IN_PLACE_NEW_ITEM_PHRASES):
+        return False
+    return False
+
+
+def resolve_effective_doc_mode(
+    prompt: str,
+    requested_mode: str,
+    active_doc_exists: bool,
+) -> str:
+    """
+    Sticky same-document routing rule:
+      - Returns `'new'` ONLY if:
+        (1) user explicitly requested a new file via words,
+        (2) user explicitly chose `'new'` mode button, OR
+        (3) no open document exists for that app.
+      - Otherwise returns `'edit'` (continue in same open document!).
+    """
+    if detect_explicit_new_file_intent(prompt):
+        return "new"
+    if str(requested_mode or "").strip().lower() == "new":
+        return "new"
+    if active_doc_exists:
+        return "edit"
+    return "new"
+
+
+# ---------------------------------------------------------------------------
 # COM Thread Lifecycle Helper
 # ---------------------------------------------------------------------------
 
@@ -593,7 +722,9 @@ def execute_office_action(
                             cell_rng = tbl.Cell(r_i, c_i).Range
                             cell_rng.Text = val
                             if headers and r_i == 1:
-                                cell_rng.Font.Bold = True
+                                apply_word_font(cell_rng.Font, DEFAULT_KHMER_BODY_FONT, size_pt=11.0, bold=True)
+                            else:
+                                apply_word_font(cell_rng.Font, DEFAULT_KHMER_BODY_FONT, size_pt=11.0, bold=False)
                             if norm_mode == "human":
                                 _ha.sleep_interruptible(0.06, stop_event=stop_event)
                     return {"ok": True, "action": act, "summary": f"Inserted Word table {n_r}x{n_c}"}
@@ -602,10 +733,7 @@ def execute_office_action(
                     font_name = str(prms.get("font_name") or DEFAULT_KHMER_BODY_FONT).strip()
                     size_pt = prms.get("size_pt")
                     target_rng = sel.Range if str(getattr(sel, "Text", "") or "").strip() else doc.Content
-                    target_rng.Font.Name = font_name
-                    target_rng.Font.NameBi = font_name
-                    if size_pt:
-                        target_rng.Font.Size = float(size_pt)
+                    apply_word_font(target_rng.Font, font_name, size_pt=float(size_pt) if size_pt else None)
                     return {"ok": True, "action": act, "summary": f"Applied font {font_name}"}
             finally:
                 if undo_rec is not None:

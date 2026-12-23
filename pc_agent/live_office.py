@@ -24,6 +24,10 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import human_actions as _ha
+try:
+    import office_bridge as _ob
+except ImportError:
+    from pc_agent import office_bridge as _ob  # type: ignore
 
 _LOGGER = logging.getLogger("dara.pc_agent")
 
@@ -161,9 +165,7 @@ def _word_com_worker_init() -> Tuple[Any, Any, str]:
             pass
         sel = app.Selection
         try:
-            sel.Font.Name = "Khmer OS Battambang"
-            sel.Font.NameAscii = "Times New Roman"
-            sel.Font.Size = 12
+            _ob.apply_word_font(sel.Font, "Khmer OS Battambang", size_pt=11.5, bold=False, italic=False, ascii_name="Times New Roman")
         except Exception:
             pass
         return (pythoncom, app, doc, sel), app, ""
@@ -200,27 +202,11 @@ def _emit_word_item_com(
             _com_call_retry(lambda: sel.TypeText(unit))
 
     if tag == "TITLE":
-        try:
-            sel.Font.Bold = True
-            sel.Font.Size = 16
-            sel.Font.Name = "Khmer OS Moul Light"
-        except Exception:
-            pass
-    elif tag == "H2":
-        try:
-            sel.Font.Bold = True
-            sel.Font.Size = 13
-            sel.Font.Name = "Khmer OS Battambang"
-        except Exception:
-            pass
+        _ob.apply_word_font(sel.Font, "Khmer OS Moul Light", size_pt=17.0, bold=True, italic=False, color_rgb=(0x1E, 0x3A, 0x8A))
+    elif tag in ("SUBTITLE", "H2"):
+        _ob.apply_word_font(sel.Font, "Khmer OS Moul Light", size_pt=13.5, bold=True, italic=False, color_rgb=(0x1D, 0x4E, 0xD8))
     else:
-        try:
-            sel.Font.Bold = False
-            sel.Font.Size = 12
-            sel.Font.Name = "Khmer OS Battambang"
-            sel.Font.NameAscii = "Times New Roman"
-        except Exception:
-            pass
+        _ob.apply_word_font(sel.Font, "Khmer OS Battambang", size_pt=11.5, bold=False, italic=False, color_rgb=(0x11, 0x18, 0x27), ascii_name="Times New Roman")
 
     txt = f"• {val}" if tag == "B" else (f"សេចក្ដីសន្និដ្ឋាន៖\n{val}" if tag == "CONCLUSION" else val)
     _ha.type_human_unicode(
@@ -261,16 +247,13 @@ def _flush_word_table_com(
             cell = tbl.Cell(r_idx, c_idx)
             cell.Select()
             if r_idx == 1:
+                _ob.apply_word_font(sel.Font, "Khmer OS Battambang", size_pt=11.0, bold=True, italic=False)
                 try:
-                    sel.Font.Bold = True
                     cell.Shading.BackgroundPatternColor = 0xF7EAD9  # BGR light blue (#D9EAF7)
                 except Exception:
                     pass
             else:
-                try:
-                    sel.Font.Bold = False
-                except Exception:
-                    pass
+                _ob.apply_word_font(sel.Font, "Khmer OS Battambang", size_pt=11.0, bold=False, italic=False)
             text_val = str(row[c_idx - 1]) if (c_idx - 1) < len(row) else ""
             if text_val:
                 _ha.type_human_unicode(
@@ -438,8 +421,14 @@ def _execute_word_live(
                 pyautogui_mod=gui,
                 sleep_fn=sleep_fn,
             )
+        doc_name_seen = ""
         if com_ctx is not None and not com_failed_midway and pending_table:
             _flush_word_table_com(com_ctx[2], com_ctx[3], pending_table, stop_event, abort_check_fn, _mark_first_char)
+        if com_ctx is not None:
+            try:
+                doc_name_seen = str(getattr(com_ctx[2], "Name", "") or "")
+            except Exception:
+                doc_name_seen = ""
     finally:
         if com_ctx is not None:
             try:
@@ -448,8 +437,8 @@ def _execute_word_live(
                 pass
 
     if not typed_any and gen_err["err"]:
-        return {"ok": False, "filepath": "", "result": gen_err["err"]}
-    return {"ok": True, "filepath": "", "result": f"បានវាយអត្ថបទ «{gen_err['title']}» តាមជំហានក្នុង Word រួចរាល់"}
+        return {"ok": False, "filepath": "", "doc_name": doc_name_seen, "result": gen_err["err"]}
+    return {"ok": True, "filepath": "", "doc_name": doc_name_seen, "result": f"បានវាយអត្ថបទ «{gen_err['title']}» តាមជំហានក្នុង Word រួចរាល់"}
 
 
 # ---------------------------------------------------------------------------
@@ -1010,22 +999,28 @@ def _record_created_file_in_session(
     goal: str,
     app_kind: str,
     session_state_path: Optional[str] = None,
+    doc_name: str = "",
 ) -> None:
-    if not filepath:
+    if not filepath and not doc_name:
         return
     try:
         import desktop_agent as _da
         prev = _da.load_session_state(state_path=session_state_path) or {}
         files = list(prev.get("last_created_files") or [])
-        if filepath not in files:
+        if filepath and filepath not in files:
             files.append(filepath)
+        resolved_doc = str(doc_name or (os.path.basename(filepath) if filepath else "") or prev.get("last_doc_name") or "")
         _da.save_session_state(
             {
                 "last_task_id": prev.get("last_task_id") or f"create_{int(time.time())}",
                 "last_goal": goal or prev.get("last_goal") or "",
-                "last_steps_summary": list(prev.get("last_steps_summary") or []) + [f"Created {app_kind}: {os.path.basename(filepath)}"],
+                "last_steps_summary": list(prev.get("last_steps_summary") or []) + [f"Created {app_kind}: {resolved_doc}"],
                 "last_created_files": files[-10:],
                 "last_active_app": app_kind,
+                "last_target_app": app_kind,
+                "last_doc_name": resolved_doc,
+                "last_doc_hwnd": prev.get("last_doc_hwnd") or 0,
+                "last_tg_chat_title": prev.get("last_tg_chat_title") or "",
                 "last_status": "done",
             },
             state_path=session_state_path,
@@ -1281,8 +1276,16 @@ def run_office_create_job(
         route = str(((res.get("perf") or {}).get("route")) or "gui")
 
     saved_path = str(res.get("filepath") or "").strip()
-    if saved_path:
-        _record_created_file_in_session(saved_path, goal=goal, app_kind=app_kind, session_state_path=session_state_path)
+    doc_name = str(res.get("doc_name") or (os.path.basename(saved_path) if saved_path else "") or "").strip()
+    if saved_path or doc_name:
+        _record_created_file_in_session(
+            saved_path,
+            goal=goal,
+            app_kind=app_kind,
+            session_state_path=session_state_path,
+            doc_name=doc_name,
+        )
+    res["doc_name"] = doc_name
 
     total_ms = int(round((time.monotonic() - t0) * 1000)) + max(0, int(plan_ms or 0))
     log_line = (

@@ -28,6 +28,7 @@ try:
     import office_bridge as _ob
     import office_copilot_engine as _oce
     import office_presets as _op
+    import telegram_desktop_controller as _tg
     import voice_listener as _vl
     import win32_unicode_input as _wui
 except ImportError:
@@ -35,6 +36,7 @@ except ImportError:
     from pc_agent import office_bridge as _ob  # type: ignore
     from pc_agent import office_copilot_engine as _oce  # type: ignore
     from pc_agent import office_presets as _op  # type: ignore
+    from pc_agent import telegram_desktop_controller as _tg  # type: ignore
     from pc_agent import voice_listener as _vl  # type: ignore
     from pc_agent import win32_unicode_input as _wui  # type: ignore
 
@@ -202,7 +204,10 @@ class StandaloneTextCommandDrawer:
         self._on_status_change = on_status_change
 
         self._target_app = "auto"
-        self._doc_mode = "new"  # default `new` from Floating Widget / standalone drawer
+        self._doc_mode = "new"  # Auto-switches to `edit` once an Office doc is created or detected!
+        self._last_doc_name = ""
+        self._last_target_app = ""
+        self._pending_tg_confirm: Optional[Dict[str, Any]] = None
         self._busy = False
         self._visible = False
 
@@ -306,12 +311,13 @@ class StandaloneTextCommandDrawer:
         root.protocol("WM_DELETE_WINDOW", self.hide)
 
         # 0. ALWAYS-VISIBLE Status Bar — MUST be packed FIRST (`side="bottom"`) so Tk NEVER clips it!
-        self._status_var = tk.StringVar(value="🟢 រួចរាល់ — ជ្រើសកម្មវិធី ឬវាយបំណងដើម្បីបង្កើតឯកសារ!")
+        self._default_status_text = "🟢 រួចរាល់ — ជ្រើសកម្មវិធី ឬសរសេរបញ្ជាខាងលើ"
+        self._status_var = tk.StringVar(value=self._default_status_text)
         status_bar = tk.Frame(
             root,
             bg="#0B1220",
-            padx=12,
-            pady=7,
+            padx=4,
+            pady=2,
             highlightbackground="#38BDF8",
             highlightthickness=1,
             bd=0,
@@ -319,15 +325,52 @@ class StandaloneTextCommandDrawer:
         status_bar.pack(fill="x", side="bottom")
         self._status_lbl = tk.Label(
             status_bar,
-            textvariable=self._status_var,
+            text=self._default_status_text,
             bg="#0B1220",
-            fg="#86EFAC",
+            fg="#E2E8F0",
             font=(font_fam, 9),
             anchor="w",
-            wraplength=720,
+            wraplength=710,
+            justify="left",
+            padx=8,
+            pady=5,
+        )
+        self._status_lbl.pack(fill="x", expand=True)
+        status_bar.bind("<Configure>", lambda e: self._status_lbl.configure(wraplength=max(320, int(e.width) - 24)))
+
+        # 0B. Inline Telegram Send Confirmation Bar (hidden unless `needs_send_confirm=True`)
+        self._tg_confirm_bar = tk.Frame(
+            root,
+            bg="#1E3A8A",
+            padx=10,
+            pady=6,
+            highlightbackground="#60A5FA",
+            highlightthickness=1,
+        )
+        self._tg_confirm_lbl = tk.Label(
+            self._tg_confirm_bar,
+            text="",
+            bg="#1E3A8A",
+            fg="#F8FAFC",
+            font=(font_fam, 8, "bold"),
+            anchor="w",
             justify="left",
         )
-        self._status_lbl.pack(fill="x")
+        self._tg_confirm_lbl.pack(fill="x", pady=(0, 4))
+        tg_c_btns = tk.Frame(self._tg_confirm_bar, bg="#1E3A8A")
+        tg_c_btns.pack(fill="x")
+        tk.Button(
+            tg_c_btns, text="✅ ផ្ញើសារឥឡូវ", bg="#16A34A", fg="#FFFFFF", relief="flat",
+            padx=10, pady=3, font=f_small_b, cursor="hand2", command=self._on_tg_confirm_send,
+        ).pack(side="left", padx=(0, 6))
+        tk.Button(
+            tg_c_btns, text="🧹 សម្អាតប្រអប់សារ", bg="#334155", fg="#E2E8F0", relief="flat",
+            padx=10, pady=3, font=f_small, cursor="hand2", command=self._on_tg_clear_box,
+        ).pack(side="left", padx=(0, 6))
+        tk.Button(
+            tg_c_btns, text="❌ បោះបង់", bg="#DC2626", fg="#FFFFFF", relief="flat",
+            padx=10, pady=3, font=f_small_b, cursor="hand2", command=self._on_tg_cancel_send,
+        ).pack(side="left")
 
         # 1. Header
         hdr = tk.Frame(root, bg="#1E293B", padx=12, pady=6)
@@ -352,6 +395,7 @@ class StandaloneTextCommandDrawer:
             ("word", "📘 Word"),
             ("excel", "📗 Excel"),
             ("powerpoint", "📙 PowerPoint"),
+            ("telegram", "✈️ Telegram"),
         ]
         for app_key, app_lbl in app_defs:
             btn = tk.Button(
@@ -527,20 +571,87 @@ class StandaloneTextCommandDrawer:
             pass
 
     def _set_status(self, text: str, level: str = "ready") -> None:
-        msg = str(text or "")
-        color_map = {"ready": "#86EFAC", "working": "#FCD34D", "error": "#FCA5A5"}
-        fg = color_map.get(level, "#86EFAC")
+        msg = str(text or "").strip() or getattr(self, "_default_status_text", "🟢 រួចរាល់")
+        color_map = {"ready": "#E2E8F0", "ok": "#86EFAC", "working": "#FCD34D", "error": "#FCA5A5"}
+        fg = color_map.get(level, "#E2E8F0")
         try:
             self._status_var.set(msg)
             if getattr(self, "_status_lbl", None) is not None:
-                self._status_lbl.configure(fg=fg)
+                self._status_lbl.configure(text=msg, fg=fg)
         except Exception:
             pass
         if self._on_status_change is not None:
             try:
-                self._on_status_change(level, msg)
+                self._on_status_change("ready" if level == "ok" else level, msg)
             except Exception:
                 pass
+
+    def _hide_tg_confirm_bar(self) -> None:
+        self._pending_tg_confirm = None
+        try:
+            if getattr(self, "_tg_confirm_bar", None) is not None:
+                self._tg_confirm_bar.pack_forget()
+        except Exception:
+            pass
+
+    def _show_tg_confirm_bar(self, chat_title: str, prompt_text: str) -> None:
+        self._pending_tg_confirm = {"chat_title": chat_title, "prompt": prompt_text}
+        try:
+            if getattr(self, "_tg_confirm_bar", None) is not None:
+                self._tg_confirm_lbl.configure(text=f"✈️ ត្រៀមផ្ញើសារទៅ «{chat_title}» — សូមពិនិត្យក្នុង Telegram រួចបញ្ជាក់៖")
+                self._tg_confirm_bar.pack(fill="x", side="bottom", after=self._status_lbl.master)
+        except Exception:
+            pass
+
+    def _on_tg_confirm_send(self) -> None:
+        self._hide_tg_confirm_bar()
+        self._set_status("✈️ កំពុងផ្ញើសារក្នុង Telegram...", "working")
+        def _do_send() -> None:
+            res = _tg.confirm_send_telegram_now()
+            self._ui_queue.put(("done", (bool(res.get("ok")), str(res.get("result") or ""))))
+        threading.Thread(target=_do_send, name="dara_tg_confirm_send", daemon=True).start()
+
+    def _on_tg_clear_box(self) -> None:
+        self._hide_tg_confirm_bar()
+        self._set_status("🧹 កំពុងសម្អាតប្រអប់សារ Telegram...", "working")
+        def _do_clear() -> None:
+            res = _tg.clear_telegram_input_box()
+            self._ui_queue.put(("done", (False, str(res.get("result") or "🧹 បានសម្អាត"))))
+        threading.Thread(target=_do_clear, name="dara_tg_clear_box", daemon=True).start()
+
+    def _on_tg_cancel_send(self) -> None:
+        self._hide_tg_confirm_bar()
+        self._set_status("✋ បានបោះបង់ការផ្ញើ — អត្ថបទនៅក្នុងប្រអប់ Telegram ដដែល", "ready")
+
+    def _sync_sticky_mode_on_open(self) -> None:
+        """Keeps `edit` sticky when an active Office document or recent session doc exists."""
+        if self._target_app == "telegram":
+            return
+        if self._last_doc_name:
+            self._doc_mode = "edit"
+            self._refresh_toggle_styles()
+            self._set_status(
+                f"✏️ ភ្ជាប់ជាមួយ៖ {self._last_doc_name} ({self._last_target_app or self._target_app}) — បញ្ជាបន្តនឹងធ្វើក្នុងឯកសារនេះ",
+                "ready",
+            )
+            return
+        try:
+            cands = [self._target_app] if self._target_app in ("word", "excel", "powerpoint") else ["word", "excel", "powerpoint"]
+            for cand in cands:
+                ctx = _ob.read_office_context(cand)
+                if ctx.get("ok"):
+                    dname = str(ctx.get("doc_name") or cand.capitalize())
+                    self._last_doc_name = dname
+                    self._last_target_app = cand
+                    self._doc_mode = "edit"
+                    self._refresh_toggle_styles()
+                    self._set_status(
+                        f"✏️ ភ្ជាប់ជាមួយ៖ {dname} ({cand.capitalize()}) — បញ្ជាបន្តនឹងធ្វើក្នុងឯកសារនេះ",
+                        "ready",
+                    )
+                    return
+        except Exception:
+            pass
 
     def _refresh_toggle_styles(self) -> None:
         for k, btn in self._app_btns.items():
@@ -700,37 +811,73 @@ class StandaloneTextCommandDrawer:
                 com_inited = False
         route_used = ""
         try:
-            if doc_mode == "edit":
+            # 1) Telegram Desktop direct human-step messaging (`✈️ Telegram` pill OR `Auto` intent!)
+            if app_sel == "telegram" or (app_sel == "auto" and _tg.infer_is_telegram_prompt(prompt)):
+                self._log(f"[TextCmd] route_select=telegram mode={doc_mode}")
+                if not self._exec_lock.acquire(timeout=1.5):
+                    self._ui_queue.put(("done", (False, "⚠️ មានការងារផ្សេងកំពុងដំណើរការ — ចុច ⏹ ឬរង់ចាំបន្តិច")))
+                    return
+                try:
+                    same_chat_flag = (doc_mode == "edit")
+                    tg_res = _tg.run_telegram_desktop_task(
+                        prompt=prompt,
+                        same_chat=same_chat_flag,
+                        execution_mode=speed_mode,
+                        stop_event=self._action_stop,
+                        progress_fn=lambda m: self._ui_queue.put(("status", m)),
+                        log_fn=self._log,
+                    )
+                    if tg_res.get("ok") and tg_res.get("needs_send_confirm"):
+                        self._ui_queue.put(("tg_confirm", (str(tg_res.get("chat_title") or ""), prompt, str(tg_res.get("result") or ""))))
+                    elif tg_res.get("ok"):
+                        self._ui_queue.put(("done", (True, str(tg_res.get("result") or "✅ Telegram រួចរាល់"))))
+                    else:
+                        self._ui_queue.put(("done", (False, str(tg_res.get("result") or "❌ Telegram Error"))))
+                finally:
+                    self._exec_lock.release()
+                return
+
+            # 2) Sticky Same-Document Mode check (`new` ONLY if explicit button / new-file words / no open doc!)
+            active_doc_ctx: Dict[str, Any] = {"ok": False, "kind": ""}
+            check_cands = [app_sel] if app_sel in ("word", "excel", "powerpoint") else (
+                [self._last_target_app] if self._last_target_app in ("word", "excel", "powerpoint") else ["word", "excel", "powerpoint"]
+            )
+            if not _ob.detect_explicit_new_file_intent(prompt):
+                for cand in check_cands:
+                    c_try = _ob.read_office_context(cand)
+                    if c_try.get("ok"):
+                        active_doc_ctx = c_try
+                        break
+            effective_mode = _ob.resolve_effective_doc_mode(
+                prompt=prompt,
+                requested_mode=doc_mode,
+                active_doc_exists=bool(active_doc_ctx.get("ok")),
+            )
+
+            if effective_mode == "edit":
                 self._ui_queue.put(("status", "📘 កំពុងអានឯកសារ Office ដែលកំពុងបើក..."))
-                kind = app_sel if app_sel in ("word", "excel", "powerpoint") else ""
-                ctx = _ob.read_office_context(kind) if kind else {"ok": False, "kind": ""}
-                if not ctx.get("ok"):
-                    for cand in ("word", "excel", "powerpoint"):
-                        c_try = _ob.read_office_context(cand)
-                        if c_try.get("ok"):
-                            ctx = c_try
-                            kind = cand
-                            break
+                ctx = active_doc_ctx
+                kind = str(ctx.get("kind") or "")
                 if not kind or not ctx.get("ok"):
-                    self._log("[TextCmd] done ok=False route=edit err=no_open_office_doc")
+                    self._log("[TextCmd] exec_done ok=False route=edit err=no_open_office_doc")
                     self._ui_queue.put(("done", (False, "❌ កំហុស៖ រកមិនឃើញឯកសារ Office កំពុងបើកទេ — សូមប្ដូរទៅ «📄 បង្កើតថ្មី»!")))
                     return
                 plan = _oce.plan_office_copilot_turn(user_text=prompt, context=ctx)
                 if not plan.get("ok"):
                     err_p = str(plan.get("reply_kh") or "Planning failed")
-                    self._log(f"[TextCmd] done ok=False route=edit err={err_p[:120]}")
+                    self._log(f"[TextCmd] exec_done ok=False route=edit err={err_p[:120]}")
                     self._ui_queue.put(("done", (False, f"❌ កំហុស៖ {err_p}")))
                     return
                 if plan.get("action") == "answer":
-                    self._log("[TextCmd] done ok=True route=answer err=")
+                    self._log("[TextCmd] exec_done ok=True route=answer err=")
                     self._ui_queue.put(("done", (True, f"✅ {plan.get('reply_kh') or 'រួចរាល់'}")))
                     return
                 if plan.get("needs_confirm"):
-                    self._log("[TextCmd] done ok=False route=edit err=needs_confirm")
+                    self._log("[TextCmd] exec_done ok=False route=edit err=needs_confirm")
                     self._ui_queue.put(("done", (False, f"⚠️ ត្រូវការបញ្ជាក់៖ {plan.get('confirm_summary_kh') or plan.get('reply_kh')}")))
                     return
                 if not self._exec_lock.acquire(timeout=1.5):
-                    self._log("[TextCmd] done ok=False route=edit err=lock_busy")
+                    self._log("[TextCmd] exec_done ok=False route=edit err=lock_busy")
                     self._ui_queue.put(("done", (False, "⚠️ មានការងារផ្សេងកំពុងដំណើរការ — សូមរង់ចាំ ឬចុច ⏹ បញ្ឈប់")))
                     return
                 try:
@@ -743,11 +890,13 @@ class StandaloneTextCommandDrawer:
                         stop_event=self._action_stop,
                     )
                     if res.get("ok"):
-                        self._log("[TextCmd] done ok=True route=edit err=")
-                        self._ui_queue.put(("done", (True, f"✅ រួចរាល់ — {res.get('summary') or plan.get('reply_kh')}")))
+                        dname = str(ctx.get("doc_name") or kind.capitalize())
+                        self._log(f"[TextCmd] exec_done ok=True route=edit saved={dname} err=")
+                        self._ui_queue.put(("sticky_doc", (kind, dname)))
+                        self._ui_queue.put(("done", (True, f"✅ រួចរាល់ក្នុង {dname} — {res.get('summary') or plan.get('reply_kh')}")))
                     else:
                         err_a = str(res.get("error") or "Action failed")
-                        self._log(f"[TextCmd] done ok=False route=edit err={err_a[:120]}")
+                        self._log(f"[TextCmd] exec_done ok=False route=edit err={err_a[:120]}")
                         self._ui_queue.put(("done", (False, f"❌ កំហុស៖ {err_a}")))
                 finally:
                     self._exec_lock.release()
@@ -810,10 +959,14 @@ class StandaloneTextCommandDrawer:
                         self._ui_queue.put(("done", (False, f"❌ កំហុស៖ {err_r}")))
                         return
                     saved_fp = str(res.get("filepath") or "")
-                    label = os.path.basename(saved_fp) or str(job.get("filename") or app_name)
+                    doc_nm = str(res.get("doc_name") or "")
+                    label = os.path.basename(saved_fp) or doc_nm or str(job.get("filename") or app_name)
+                    if doc_nm or saved_fp:
+                        # Auto-switch Drawer to sticky `edit` mode after creating a new document!
+                        self._ui_queue.put(("sticky_doc", (app_name.lower(), doc_nm or os.path.basename(saved_fp))))
                     summaries.append(label)
                 self._log(f"[TextCmd] exec_done ok=True route={route_used} saved={','.join(summaries)} err=")
-                self._ui_queue.put(("done", (True, "✅ រួចរាល់ — " + ", ".join(summaries))))
+                self._ui_queue.put(("done", (True, f"🟢 កំពុងភ្ជាប់៖ {', '.join(summaries)} — បញ្ជាបន្តនឹងធ្វើក្នុងឯកសារនេះ")))
             finally:
                 self._exec_lock.release()
         except Exception as exc:
@@ -846,6 +999,7 @@ class StandaloneTextCommandDrawer:
                     self._root.deiconify()
                     self._root.lift()
                     self._root.attributes("-topmost", True)
+                    self._sync_sticky_mode_on_open()
                     try:
                         self._root.after(20, self._input_text.focus)
                     except Exception:
@@ -853,6 +1007,21 @@ class StandaloneTextCommandDrawer:
                 elif kind == "hide":
                     self._visible = False
                     self._root.withdraw()
+                elif kind == "sticky_doc":
+                    sk_app, sk_name = payload
+                    self._last_target_app = str(sk_app or "")
+                    self._last_doc_name = str(sk_name or "")
+                    self._doc_mode = "edit"
+                    self._refresh_toggle_styles()
+                elif kind == "tg_confirm":
+                    c_title, p_txt, st_txt = payload
+                    self._busy = False
+                    try:
+                        self._send_btn.configure(state="normal")
+                    except Exception:
+                        pass
+                    self._set_status(st_txt, "ok")
+                    self._show_tg_confirm_bar(c_title, p_txt)
                 elif kind == "status":
                     self._set_status(str(payload), "working")
                 elif kind == "done":
@@ -862,7 +1031,7 @@ class StandaloneTextCommandDrawer:
                         self._send_btn.configure(state="normal")
                     except Exception:
                         pass
-                    self._set_status(str(msg_d), "ready" if ok_d else "error")
+                    self._set_status(str(msg_d), "ok" if ok_d else "error")
                     if ok_d:
                         try:
                             self._input_text.clear()

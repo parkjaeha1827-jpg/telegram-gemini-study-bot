@@ -91,16 +91,36 @@ PPT_PRESETS: List[Tuple[str, str]] = [
     ),
 ]
 
+TELEGRAM_PRESETS: List[Tuple[str, str]] = [
+    (
+        "សារសួរសុខទុក្ខ",
+        "ផ្ញើសារតេលេក្រាមទៅ [ឈ្មោះ/@username] សួរសុខទុក្ខដោយសុភាព និងរួសរាយ។",
+    ),
+    (
+        "សារការងារ/ផ្លូវការ",
+        "ផ្ញើសារតេលេក្រាមផ្លូវការទៅ [ឈ្មោះ/@username] ស្ដីពី «[ប្រធានបទការងារ]» ដោយប្រើភាសាសុភាព។",
+    ),
+    (
+        "សារជូនពរ",
+        "ផ្ញើសារតេលេក្រាមជូនពរទៅ [ឈ្មោះ/@username] ឱ្យមានសុខភាពល្អ និងជោគជ័យក្នុងការងារ។",
+    ),
+    (
+        "សរសេរបន្តក្នុងឆាតនេះ",
+        "បន្ថែមប្រយោគថា «[សារបន្ត]» នៅក្នុងឆាតតេលេក្រាមដែលកំពុងបើក។",
+    ),
+]
+
 PRESETS_BY_APP: Dict[str, List[Tuple[str, str]]] = {
     "word": WORD_PRESETS,
     "excel": EXCEL_PRESETS,
     "powerpoint": PPT_PRESETS,
-    "auto": [WORD_PRESETS[0], EXCEL_PRESETS[0], PPT_PRESETS[0]],
+    "telegram": TELEGRAM_PRESETS,
+    "auto": [WORD_PRESETS[0], EXCEL_PRESETS[0], PPT_PRESETS[0], TELEGRAM_PRESETS[0]],
 }
 
 
 def get_presets_for_app(target_app: str = "auto") -> List[Tuple[str, str]]:
-    """Returns quick Khmer presets for `auto`/`word`/`excel`/`powerpoint`."""
+    """Returns quick Khmer presets for `auto`/`word`/`excel`/`powerpoint`/`telegram`."""
     key = str(target_app or "auto").strip().lower()
     if key in ("ppt", "pptx", "slides"):
         key = "powerpoint"
@@ -108,6 +128,8 @@ def get_presets_for_app(target_app: str = "auto") -> List[Tuple[str, str]]:
         key = "word"
     elif key in ("xls", "xlsx"):
         key = "excel"
+    elif key in ("tg", "tele", "telegram"):
+        key = "telegram"
     return list(PRESETS_BY_APP.get(key, PRESETS_BY_APP["auto"]))
 
 

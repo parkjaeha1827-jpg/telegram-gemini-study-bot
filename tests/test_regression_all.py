@@ -6036,6 +6036,151 @@ class TestZeroRegressionAll(unittest.TestCase):
         for banned in ("pywin32", "comtypes", "tkinter", "pystray"):
             self.assertNotIn(banned, req_txt)
 
+    def test_40_sticky_doc_telegram_desktop_bi_font_and_status_bar(self):
+        import re
+        import threading
+        from unittest.mock import patch
+
+        pc_dir = os.path.join(ROOT_DIR, "pc_agent")
+        if pc_dir not in sys.path:
+            sys.path.insert(0, pc_dir)
+        import office_bridge as ob
+        import office_copilot_engine as oce
+        import office_presets as op
+        import pc_agent as pa
+        import telegram_desktop_controller as tgc
+        import text_composer_ui as tcu
+
+        # 1) Sticky Same-Document Mode: in-place additions stay in `edit`, only explicit new-file phrases return `new`
+        self.assertFalse(ob.detect_explicit_new_file_intent("បន្ថែមចំណុចទី ៣"))
+        self.assertFalse(ob.detect_explicit_new_file_intent("បន្ថែមស្លាយថ្មី"))
+        self.assertFalse(ob.detect_explicit_new_file_intent("add slide"))
+        self.assertFalse(ob.detect_explicit_new_file_intent("បន្ថែម sheet ថ្មី"))
+        self.assertFalse(ob.detect_explicit_new_file_intent("add sheet"))
+        self.assertTrue(ob.detect_explicit_new_file_intent("បង្កើតផ្ទាំងថ្មី"))
+        self.assertTrue(ob.detect_explicit_new_file_intent("បង្កើតឯកសារថ្មី"))
+        self.assertTrue(ob.detect_explicit_new_file_intent("new document"))
+        self.assertEqual(ob.resolve_effective_doc_mode("បន្ថែមស្លាយថ្មី", "edit", True), "edit")
+        self.assertEqual(ob.resolve_effective_doc_mode("បង្កើតផ្ទាំងថ្មី", "edit", True), "new")
+        self.assertEqual(ob.resolve_effective_doc_mode("បន្ថែមចំណុចទី ៣", "new", True), "new")
+        self.assertEqual(ob.resolve_effective_doc_mode("បន្ថែមចំណុចទី ៣", "edit", False), "new")
+
+        # Auto-switch drawer to `edit` after creating `Document4` (no Add() on follow-up!)
+        drawer = tcu.StandaloneTextCommandDrawer(exec_lock=threading.Lock(), enabled=False)
+        events = []
+        drawer._ui_queue.put = lambda item: events.append(item)
+        with patch.object(ob, "read_office_context", return_value={"ok": False, "kind": ""}), \
+             patch.object(oce, "plan_document_from_wish", return_value={"ok": True, "jobs": [{"app": "word", "filename": "story.docx", "spec": {"title": "រឿង"}}], "reply_kh": "ok"}), \
+             patch("live_office.run_office_create_job", return_value={"ok": True, "route": "com", "doc_name": "Document4", "result": "OK"}):
+            drawer._run_request_worker("បង្កើតរឿងកំប្លែង", "word", "new", "human")
+        self.assertTrue(any(k == "sticky_doc" and p == ("word", "Document4") for k, p in events))
+
+        # Follow-up in `edit` when `Document4` is open -> calls execute_office_action, NOT run_office_create_job!
+        events2 = []
+        drawer._ui_queue.put = lambda item: events2.append(item)
+        with patch.object(ob, "read_office_context", return_value={"ok": True, "kind": "word", "doc_name": "Document4"}), \
+             patch.object(oce, "plan_office_copilot_turn", return_value={"ok": True, "action": "word_append_paragraph", "params": {"text": "ចំណុចទី ៣"}, "needs_confirm": False, "reply_kh": "ok"}), \
+             patch.object(ob, "execute_office_action", return_value={"ok": True, "summary": "appended"}) as mock_exec, \
+             patch("live_office.run_office_create_job", side_effect=AssertionError("Must NOT call Add() on follow-up edit!")):
+            drawer._run_request_worker("បន្ថែមចំណុចទី ៣", "word", "edit", "human")
+        self.assertEqual(mock_exec.call_count, 1)
+
+        # 2) apply_word_font sets BOTH Latin & Complex Script (`Bi`) properties
+        class _FakeFont:
+            pass
+        ff = _FakeFont()
+        ob.apply_word_font(ff, "Khmer OS Moul Light", size_pt=17.0, bold=True, italic=False, color_rgb=(0x1E, 0x3A, 0x8A))
+        self.assertEqual(ff.Name, "Khmer OS Moul Light")
+        self.assertEqual(ff.NameBi, "Khmer OS Moul Light")
+        self.assertEqual(ff.Size, 17.0)
+        self.assertEqual(ff.SizeBi, 17.0)
+        self.assertTrue(ff.Bold)
+        self.assertTrue(ff.BoldBi)
+        self.assertFalse(ff.ItalicBi)
+        self.assertEqual(ff.Color, (0x8A << 16) | (0x3A << 8) | 0x1E)
+
+        # 3) Telegram Desktop presets, intent parser, Shift+Enter newlines, safety gate, ambiguous stop, sticky same-chat
+        self.assertEqual(len(op.get_presets_for_app("telegram")), 4)
+        p_new = tgc.parse_telegram_intent('ផ្ញើសារតេលេក្រាមទៅ @sokha_dev ថា "សួស្ដីបង"')
+        self.assertTrue(p_new["is_telegram"])
+        self.assertEqual(p_new["recipient"], "@sokha_dev")
+        self.assertEqual(p_new["message_text"], "សួស្ដីបង")
+        self.assertFalse(p_new["same_chat"])
+
+        p_same = tgc.parse_telegram_intent("បន្ថែមប្រយោគថា «អរគុណច្រើន»", force_same_chat=True)
+        self.assertTrue(p_same["same_chat"])
+        self.assertEqual(p_same["message_text"], "អរគុណច្រើន")
+
+        # `\n` MUST use `shift+enter`, NEVER bare `enter`!
+        keys_pressed = []
+        hotkeys_pressed = []
+        class _FakeGui:
+            def press(self, k): keys_pressed.append(k)
+            def hotkey(self, *ks): hotkeys_pressed.append(tuple(ks))
+            def click(self, x, y): pass
+        class _FakeClip:
+            def copy(self, s): pass
+            def paste(self): return ""
+
+        tgc.type_telegram_message_human("បន្ទាត់១\nបន្ទាត់២", pyautogui_mod=_FakeGui(), pyperclip_mod=_FakeClip(), sleep_fn=lambda _s: None)
+        self.assertIn(("shift", "enter"), hotkeys_pressed)
+        self.assertNotIn("enter", keys_pressed)
+
+        # PC_AUTO_SEND_TELEGRAM=false default NEVER presses Enter before confirmation!
+        keys_pressed.clear()
+        hotkeys_pressed.clear()
+        with patch.dict(os.environ, {"PC_AUTO_SEND_TELEGRAM": "false"}, clear=False):
+            self.assertFalse(tgc.is_auto_send_enabled())
+            res_tg = tgc.run_telegram_desktop_task(
+                'បន្ថែមប្រយោគថា "សួស្ដី"',
+                same_chat=True,
+                launcher_fn=lambda _a: {"ok": True},
+                pyautogui_mod=_FakeGui(),
+                pyperclip_mod=_FakeClip(),
+                sleep_fn=lambda _s: None,
+            )
+        self.assertTrue(res_tg["ok"])
+        self.assertTrue(res_tg["needs_send_confirm"])
+        self.assertFalse(res_tg["sent"])
+        self.assertNotIn("enter", keys_pressed)
+        self.assertNotIn(("ctrl", "f"), hotkeys_pressed)  # Sticky same-chat skips search!
+
+        # Ambiguous search result STOPS safely without clicking or sending!
+        keys_pressed.clear()
+        hotkeys_pressed.clear()
+        res_amb = tgc.run_telegram_desktop_task(
+            'ផ្ញើសារតេលេក្រាមទៅ @sokha ថា "សួស្ដី"',
+            same_chat=False,
+            launcher_fn=lambda _a: {"ok": True},
+            vision_fn=lambda _r, **kw: {"ok": False, "status": "ambiguous", "confidence": 0.42, "reason_kh": "⚠️ រកឃើញឆាតស្រដៀងគ្នាច្រើន"},
+            pyautogui_mod=_FakeGui(),
+            pyperclip_mod=_FakeClip(),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertFalse(res_amb["ok"])
+        self.assertTrue(res_amb["ambiguous"])
+        self.assertNotIn("enter", keys_pressed)
+
+        # 4) `.env.example` sets PC_AUTO_SEND_TELEGRAM=false & PC_OFFICE_COPILOT=false
+        with open(os.path.join(pc_dir, ".env.example"), "r", encoding="utf-8") as ef:
+            ex_txt = ef.read()
+        self.assertIsNotNone(re.search(r"(?m)^PC_AUTO_SEND_TELEGRAM=false\s*$", ex_txt))
+        self.assertIsNotNone(re.search(r"(?m)^PC_OFFICE_COPILOT=false\s*$", ex_txt))
+
+        # 5) Drawer status bar uses explicit non-empty `text=` with high-contrast `fg != bg`
+        with open(os.path.join(pc_dir, "text_composer_ui.py"), "r", encoding="utf-8") as tf:
+            tcu_src = tf.read()
+        self.assertIn('self._default_status_text = "🟢 រួចរាល់ — ជ្រើសកម្មវិធី ឬសរសេរបញ្ជាខាងលើ"', tcu_src)
+        self.assertIn("text=self._default_status_text", tcu_src)
+        self.assertIn('fg="#E2E8F0"', tcu_src)
+        self.assertIn("✈️ Telegram", tcu_src)
+
+        # 6) Vercel requirements.txt remains clean
+        with open(os.path.join(ROOT_DIR, "requirements.txt"), "r", encoding="utf-8") as rf:
+            req_txt = rf.read().lower()
+        for banned in ("pywin32", "comtypes", "tkinter", "pystray"):
+            self.assertNotIn(banned, req_txt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
