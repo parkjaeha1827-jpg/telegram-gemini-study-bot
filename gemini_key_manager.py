@@ -41,6 +41,71 @@ _LOCK = threading.Lock()
 _ROTATION_INDEX = random.randint(0, 999999)
 # Maps key_hash -> {"until": epoch_float, "reason": str}
 _COOLDOWNS: Dict[str, Dict[str, Any]] = {}
+# Maps (model_name, key_hash) -> {"until": epoch_float, "reason": str}
+_MODEL_KEY_COOLDOWNS: Dict[Tuple[str, str], Dict[str, Any]] = {}
+
+
+def get_key_type(api_key: str) -> str:
+    """Returns `'AQ'` for Vertex Express keys (`AQ.`), else `'AIza'`."""
+    clean_k = _clean_single_key(api_key)
+    return "AQ" if clean_k.startswith("AQ.") else "AIza"
+
+
+def report_model_key_error(
+    model_name: str,
+    api_key: str,
+    status_code: Optional[int] = None,
+    error_text: str = "",
+    cooldown_sec: Optional[float] = None,
+) -> None:
+    """Records a short cooldown strictly on `(model_name, key_hash)` so 403/404 on one model never burns the whole key."""
+    clean_k = _clean_single_key(api_key)
+    clean_m = (model_name or "").strip()
+    if clean_m.startswith("models/"):
+        clean_m = clean_m[len("models/"):]
+    if not clean_k or not clean_m:
+        return
+    if cooldown_sec is not None:
+        dur = max(15.0, float(cooldown_sec))
+    elif status_code in (403, 404):
+        dur = 180.0
+    elif status_code == 429:
+        dur = 90.0
+    elif status_code == 503:
+        dur = 30.0
+    else:
+        dur = 60.0
+    kh = _key_hash(clean_k)
+    now_epoch = time.time()
+    with _LOCK:
+        _MODEL_KEY_COOLDOWNS[(clean_m.lower(), kh)] = {
+            "until": now_epoch + dur,
+            "reason": f"HTTP{status_code}" if status_code else (error_text or "err")[:24],
+        }
+
+
+def is_model_key_in_cooldown(model_name: str, api_key: str) -> bool:
+    clean_k = _clean_single_key(api_key)
+    clean_m = (model_name or "").strip().lower()
+    if clean_m.startswith("models/"):
+        clean_m = clean_m[len("models/"):]
+    if not clean_k or not clean_m:
+        return False
+    kh = _key_hash(clean_k)
+    now_epoch = time.time()
+    with _LOCK:
+        entry = _MODEL_KEY_COOLDOWNS.get((clean_m, kh))
+        if not entry:
+            return False
+        if now_epoch >= float(entry.get("until") or 0.0):
+            _MODEL_KEY_COOLDOWNS.pop((clean_m, kh), None)
+            return False
+        return True
+
+
+def clear_model_key_cooldowns() -> None:
+    with _LOCK:
+        _MODEL_KEY_COOLDOWNS.clear()
 
 
 def _cooldown_file_path() -> str:
@@ -281,6 +346,7 @@ def clear_key_cooldowns(remove_disk_file: bool = True) -> None:
     """Clears all recorded cooldowns (useful for unit tests)."""
     with _LOCK:
         _COOLDOWNS.clear()
+        _MODEL_KEY_COOLDOWNS.clear()
         if remove_disk_file:
             try:
                 p = _cooldown_file_path()

@@ -29,6 +29,7 @@ import time
 import json
 import base64
 import datetime
+import unicodedata
 from typing import Dict, Any, Optional, Tuple, List
 import requests
 
@@ -494,14 +495,14 @@ def _build_hd_khmer_turn_prompt(
     is_female = (voice or "Aoede").strip() in _HD_FEMALE_VOICES
     gender_tag = "ស្ត្រី (ប្រើ «ចាស»)" if is_female else "បុរស (ប្រើ «បាទ»)"
     hist_lines: List[str] = []
-    for item in (history or [])[-6:]:
+    for item in (history or [])[-8:]:
         if not isinstance(item, dict):
             continue
         u_txt = str(item.get("user") or "").strip()[:160]
         a_txt = str(item.get("ai") or "").strip()[:220]
         if u_txt or a_txt:
             hist_lines.append(f"- អ្នកប្រើ៖ {u_txt or '...'} | ចម្លើយមុន៖ {a_txt or '...'}")
-    hist_block = ("\n[ប្រវត្តិសន្ទនា ៦ ជុំចុងក្រោយ]\n" + "\n".join(hist_lines)) if hist_lines else ""
+    hist_block = ("\n[ប្រវត្តិសន្ទនា ៨ ជុំចុងក្រោយ]\n" + "\n".join(hist_lines)) if hist_lines else ""
 
     cam_note = (
         "\n- រូបភាពកាមេរ៉ាផ្ទាល់ត្រូវបានភ្ជាប់មកជាមួយ៖ ចូរពិនិត្យអក្សរ ឬវត្ថុក្នុងរូបភាពឱ្យច្បាស់ រួចយកមកឆ្លើយចំសំណួរ។"
@@ -698,6 +699,19 @@ def _prepare_live_khmer_turn_context(req_data: Dict[str, Any]) -> Dict[str, Any]
 
     has_audio = len(audio_b64) >= 64
     has_image = len(image_b64) >= 64
+    raw_audio_len = 0
+    if has_audio:
+        try:
+            raw_audio_len = len(base64.b64decode(audio_b64, validate=False))
+        except Exception:
+            raw_audio_len = 0
+    raw_img_len = 0
+    if has_image:
+        try:
+            raw_img_len = len(base64.b64decode(image_b64, validate=False))
+        except Exception:
+            raw_img_len = 0
+    silent_audio = bool(has_audio and raw_audio_len < 64 and not text_prompt)
     raw_search = req_data.get("search")
     force_search = bool(raw_search) if raw_search is not None else False
     use_search = should_use_google_search(depth, text_prompt=text_prompt, force_search=force_search)
@@ -731,6 +745,10 @@ def _prepare_live_khmer_turn_context(req_data: Dict[str, Any]) -> Dict[str, Any]
     return {
         "has_audio": has_audio,
         "has_image": has_image,
+        "silent_audio": silent_audio,
+        "mime_type": mime_type,
+        "audio_kb": round(raw_audio_len / 1024.0, 1),
+        "img_kb": round(raw_img_len / 1024.0, 1),
         "text_prompt": text_prompt,
         "voice": voice,
         "depth": depth,
@@ -789,7 +807,37 @@ def _finalize_khmer_turn_texts(
         reply_kh = HD_UNCLEAR_REPLY_KH
     elif not reply_kh:
         reply_kh = HD_UNCLEAR_REPLY_KH
+    heard_kh = unicodedata.normalize("NFC", heard_kh) if heard_kh else ""
+    reply_kh = unicodedata.normalize("NFC", reply_kh) if reply_kh else HD_UNCLEAR_REPLY_KH
     return heard_kh, reply_kh
+
+
+def _build_live_rest_urls(model_name: str, api_key: str, stream: bool = False) -> List[str]:
+    clean_m = model_name[len("models/"):] if model_name.startswith("models/") else model_name
+    clean_k = api_key.strip()
+    op = "streamGenerateContent?alt=sse&" if stream else "generateContent?"
+    urls = [f"{GEMINI_API_BASE_V1BETA}/models/{clean_m}:{op}key={clean_k}"]
+    if clean_k.startswith("AQ."):
+        urls.append(f"https://aiplatform.googleapis.com/v1/publishers/google/models/{clean_m}:{op}key={clean_k}")
+    return urls
+
+
+def _log_live_perf(
+    model_used: str,
+    key_type: str,
+    ctx: Dict[str, Any],
+    ai_ms: int,
+    tts_ms: int,
+    total_ms: int,
+    status: str,
+) -> None:
+    print(
+        f"[LiveChatPerf] model={model_used or 'none'} key_type={key_type or 'none'} "
+        f"mime={ctx.get('mime_type') or 'none'} audio_kb={ctx.get('audio_kb', 0)} "
+        f"img_kb={ctx.get('img_kb', 0)} ai_ms={ai_ms} tts_ms={tts_ms} "
+        f"total_ms={total_ms} status={status}",
+        flush=True,
+    )
 
 
 def iter_live_khmer_turn_sse_events(req_data: Dict[str, Any]):
@@ -805,7 +853,8 @@ def iter_live_khmer_turn_sse_events(req_data: Dict[str, Any]):
 
     t_start = time.monotonic()
     ctx = _prepare_live_khmer_turn_context(req_data if isinstance(req_data, dict) else {})
-    if not ctx["has_audio"] and not ctx["text_prompt"]:
+    if (not ctx["has_audio"] and not ctx["text_prompt"]) or ctx.get("silent_audio"):
+        _log_live_perf("", "", ctx, 0, 0, 0, "silent_skip")
         yield _sse({
             "type": "done",
             "ok": True,
@@ -848,140 +897,155 @@ def iter_live_khmer_turn_sse_events(req_data: Dict[str, Any]):
         for api_key in ordered_keys[:2]:
             if streamed_ok or time.monotonic() >= t_deadline - 1.5:
                 break
+            if hasattr(_gkm, "is_model_key_in_cooldown") and _gkm.is_model_key_in_cooldown(model_name, api_key):
+                errors.append(f"{model_name}:CooldownSkip")
+                continue
             payload = _build_khmer_turn_payload(model_name, ctx)
-            url = f"{GEMINI_API_BASE_V1BETA}/models/{model_name}:streamGenerateContent?alt=sse&key={api_key}"
             headers = {"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": api_key}
+            ktype = _gkm.get_key_type(api_key) if hasattr(_gkm, "get_key_type") else "AIza"
             t_req = time.monotonic()
-            try:
-                rem = max(3.5, min(6.5 if ctx["depth"] == "fast" else 10.0, t_deadline - time.monotonic()))
-                resp = requests.post(url, json=payload, headers=headers, stream=True, timeout=(3.0, rem))
-                for container_kind, cfg_key in (("root", "tools"), ("cfg", "thinkingConfig")):
-                    if resp.status_code != 400:
-                        break
-                    snip = (resp.text or "")[:180].lower()
-                    if "api key not valid" in snip or "api_key_invalid" in snip:
-                        break
-                    changed = False
-                    if container_kind == "root" and cfg_key in payload:
-                        payload.pop(cfg_key, None)
-                        changed = True
-                    elif container_kind == "cfg" and cfg_key in payload.get("generationConfig", {}):
-                        payload["generationConfig"].pop(cfg_key, None)
-                        changed = True
-                    if changed:
-                        t_req = time.monotonic()
-                        resp = requests.post(url, json=payload, headers=headers, stream=True, timeout=(3.0, max(3.0, rem - 1.0)))
+            for url in _build_live_rest_urls(model_name, api_key, stream=True):
+                if streamed_ok or time.monotonic() >= t_deadline - 1.5:
+                    break
+                try:
+                    rem = max(3.5, min(6.5 if ctx["depth"] == "fast" else 10.0, t_deadline - time.monotonic()))
+                    resp = requests.post(url, json=payload, headers=headers, stream=True, timeout=(3.0, rem))
+                    for container_kind, cfg_key in (("root", "tools"), ("cfg", "thinkingConfig")):
+                        if resp.status_code != 400:
+                            break
+                        snip = (resp.text or "")[:180].lower()
+                        if "api key not valid" in snip or "api_key_invalid" in snip:
+                            break
+                        changed = False
+                        if container_kind == "root" and cfg_key in payload:
+                            payload.pop(cfg_key, None)
+                            changed = True
+                        elif container_kind == "cfg" and cfg_key in payload.get("generationConfig", {}):
+                            payload["generationConfig"].pop(cfg_key, None)
+                            changed = True
+                        if changed:
+                            t_req = time.monotonic()
+                            resp = requests.post(url, json=payload, headers=headers, stream=True, timeout=(3.0, max(3.0, rem - 1.0)))
 
-                if resp.status_code != 200:
-                    code = resp.status_code
-                    err_snip = (resp.text or "")[:120]
-                    errors.append(f"{model_name}:HTTP{code}")
-                    _gkm.report_key_error(api_key, status_code=code, error_text=err_snip)
-                    if code not in (429, 400, 403):
-                        break
-                    continue
-
-                raw_accum = ""
-                emitted_heard = (not ctx["has_audio"] and bool(ctx["text_prompt"]))
-                emitted_reply_len = 0
-                got_any_text = False
-
-                resp.encoding = "utf-8"
-                for raw_line in resp.iter_lines(decode_unicode=False):
-                    if not raw_line:
-                        continue
-                    line_s = (
-                        raw_line.decode("utf-8", errors="replace")
-                        if isinstance(raw_line, (bytes, bytearray))
-                        else str(raw_line)
-                    ).strip()
-                    if not line_s.startswith("data:"):
-                        continue
-                    data_s = line_s[5:].strip()
-                    if not data_s or data_s == "[DONE]":
-                        continue
-                    try:
-                        obj = json.loads(data_s)
-                    except Exception:
+                    if resp.status_code != 200:
+                        code = resp.status_code
+                        err_snip = (resp.text or "")[:120]
+                        errors.append(f"{model_name}:HTTP{code}")
+                        if code in (403, 404) and hasattr(_gkm, "report_model_key_error"):
+                            _gkm.report_model_key_error(model_name, api_key, status_code=code, error_text=err_snip, cooldown_sec=180.0)
+                            if "api_key_invalid" in err_snip.lower():
+                                _gkm.report_key_error(api_key, status_code=code, error_text=err_snip)
+                        elif code in (401, 429):
+                            _gkm.report_key_error(api_key, status_code=code, error_text=err_snip)
+                        if code not in (429, 400, 403, 404):
+                            break
                         continue
 
-                    chunk_txt_parts: List[str] = []
-                    for cand in obj.get("candidates") or []:
-                        gm = cand.get("groundingMetadata") or {}
-                        for gc in gm.get("groundingChunks") or []:
-                            w_title = str(((gc or {}).get("web") or {}).get("title") or "").strip()
-                            if w_title and w_title not in grounding_sources:
-                                grounding_sources.append(w_title)
-                        for part in ((cand.get("content") or {}).get("parts") or []):
-                            if isinstance(part, dict) and part.get("text") and not part.get("thought"):
-                                chunk_txt_parts.append(str(part["text"]))
+                    raw_accum = ""
+                    emitted_heard = (not ctx["has_audio"] and bool(ctx["text_prompt"]))
+                    emitted_reply_len = 0
+                    got_any_text = False
 
-                    chunk_txt = "".join(chunk_txt_parts)
-                    if not chunk_txt:
-                        continue
-                    if not got_any_text:
-                        got_any_text = True
-                        llm_ttft_ms = int(round((time.monotonic() - t_req) * 1000))
-                        used_model = model_name
-                    raw_accum += chunk_txt
+                    resp.encoding = "utf-8"
+                    for raw_line in resp.iter_lines(decode_unicode=False):
+                        if not raw_line:
+                            continue
+                        line_s = (
+                            raw_line.decode("utf-8", errors="replace")
+                            if isinstance(raw_line, (bytes, bytearray))
+                            else str(raw_line)
+                        ).strip()
+                        if not line_s.startswith("data:"):
+                            continue
+                        data_s = line_s[5:].strip()
+                        if not data_s or data_s == "[DONE]":
+                            continue
+                        try:
+                            obj = json.loads(data_s)
+                        except Exception:
+                            continue
 
-                    if not emitted_heard:
-                        m_rep = re.search(r"\[\[REPLY\]\]\s*", raw_accum, flags=re.IGNORECASE)
-                        if m_rep:
-                            heard_raw = re.sub(r"^\s*\[\[HEARD\]\]\s*", "", raw_accum[:m_rep.start()], flags=re.IGNORECASE).strip()
-                            if heard_raw.upper() in ("UNCLEAR", "NONE", "EMPTY", '""'):
-                                heard_raw = ""
+                        chunk_txt_parts: List[str] = []
+                        for cand in obj.get("candidates") or []:
+                            gm = cand.get("groundingMetadata") or {}
+                            for gc in gm.get("groundingChunks") or []:
+                                w_title = str(((gc or {}).get("web") or {}).get("title") or "").strip()
+                                if w_title and w_title not in grounding_sources:
+                                    grounding_sources.append(w_title)
+                            for part in ((cand.get("content") or {}).get("parts") or []):
+                                if isinstance(part, dict) and part.get("text") and not part.get("thought"):
+                                    chunk_txt_parts.append(str(part["text"]))
+
+                        chunk_txt = "".join(chunk_txt_parts)
+                        if not chunk_txt:
+                            continue
+                        if not got_any_text:
+                            got_any_text = True
+                            llm_ttft_ms = int(round((time.monotonic() - t_req) * 1000))
+                            used_model = model_name
+                        raw_accum += chunk_txt
+
+                        if not emitted_heard:
+                            m_rep = re.search(r"\[\[REPLY\]\]\s*", raw_accum, flags=re.IGNORECASE)
+                            if m_rep:
+                                heard_raw = re.sub(r"^\s*\[\[HEARD\]\]\s*", "", raw_accum[:m_rep.start()], flags=re.IGNORECASE).strip()
+                                if heard_raw.upper() in ("UNCLEAR", "NONE", "EMPTY", '""'):
+                                    heard_raw = ""
+                                yield _sse({
+                                    "type": "heard",
+                                    "heard_khmer": unicodedata.normalize("NFC", enforce_pure_khmer(heard_raw) or ctx["text_prompt"]),
+                                    "model_used": used_model,
+                                })
+                                emitted_heard = True
+                                cur_reply_raw = raw_accum[m_rep.end():]
+                            else:
+                                continue
+                        else:
+                            if ctx["has_audio"]:
+                                m_rep = re.search(r"\[\[REPLY\]\]\s*", raw_accum, flags=re.IGNORECASE)
+                                cur_reply_raw = raw_accum[m_rep.end():] if m_rep else raw_accum
+                            else:
+                                cur_reply_raw = raw_accum
+
+                        clean_so_far = unicodedata.normalize("NFC", enforce_pure_khmer(_clean_hd_spoken_reply(cur_reply_raw)))
+                        if len(clean_so_far) > emitted_reply_len:
+                            delta = clean_so_far[emitted_reply_len:]
+                            emitted_reply_len = len(clean_so_far)
                             yield _sse({
-                                "type": "heard",
-                                "heard_khmer": enforce_pure_khmer(heard_raw) or ctx["text_prompt"],
+                                "type": "delta",
+                                "delta": delta,
+                                "reply_khmer": clean_so_far,
                                 "model_used": used_model,
                             })
-                            emitted_heard = True
-                            cur_reply_raw = raw_accum[m_rep.end():]
-                        else:
-                            continue
-                    else:
-                        if ctx["has_audio"]:
-                            m_rep = re.search(r"\[\[REPLY\]\]\s*", raw_accum, flags=re.IGNORECASE)
-                            cur_reply_raw = raw_accum[m_rep.end():] if m_rep else raw_accum
-                        else:
-                            cur_reply_raw = raw_accum
 
-                    clean_so_far = enforce_pure_khmer(_clean_hd_spoken_reply(cur_reply_raw))
-                    if len(clean_so_far) > emitted_reply_len:
-                        delta = clean_so_far[emitted_reply_len:]
-                        emitted_reply_len = len(clean_so_far)
+                    if got_any_text:
+                        streamed_ok = True
+                        llm_total_ms = int(round((time.monotonic() - t_req) * 1000))
+                        total_turn_ms = int(round((time.monotonic() - t_start) * 1000))
+                        heard_kh, reply_kh = _finalize_khmer_turn_texts(
+                            raw_accum,
+                            has_audio=ctx["has_audio"],
+                            text_prompt=ctx["text_prompt"],
+                            ordered_keys=ordered_keys,
+                        )
+                        _log_live_perf(used_model, ktype, ctx, llm_total_ms, 0, total_turn_ms, "sse_ok")
                         yield _sse({
-                            "type": "delta",
-                            "delta": delta,
-                            "reply_khmer": clean_so_far,
+                            "type": "done",
+                            "ok": True,
+                            "heard_khmer": heard_kh,
+                            "reply_khmer": reply_kh,
+                            "sources": grounding_sources[:4],
                             "model_used": used_model,
+                            "llm_ttft_ms": llm_ttft_ms,
+                            "llm_total_ms": llm_total_ms,
+                            "turn_ms": total_turn_ms,
                         })
+                        return
+                    errors.append(f"{model_name}:StreamEmpty")
+                except Exception as exc:
+                    errors.append(f"{model_name}:{type(exc).__name__}")
 
-                if got_any_text:
-                    streamed_ok = True
-                    llm_total_ms = int(round((time.monotonic() - t_req) * 1000))
-                    heard_kh, reply_kh = _finalize_khmer_turn_texts(
-                        raw_accum,
-                        has_audio=ctx["has_audio"],
-                        text_prompt=ctx["text_prompt"],
-                        ordered_keys=ordered_keys,
-                    )
-                    yield _sse({
-                        "type": "done",
-                        "ok": True,
-                        "heard_khmer": heard_kh,
-                        "reply_khmer": reply_kh,
-                        "sources": grounding_sources[:4],
-                        "model_used": used_model,
-                        "llm_ttft_ms": llm_ttft_ms,
-                        "llm_total_ms": llm_total_ms,
-                        "turn_ms": int(round((time.monotonic() - t_start) * 1000)),
-                    })
-                    return
-                errors.append(f"{model_name}:StreamEmpty")
-            except Exception as exc:
-                errors.append(f"{model_name}:{type(exc).__name__}")
+    _log_live_perf("", "", ctx, 0, 0, int(round((time.monotonic() - t_start) * 1000)), "sse_err")
 
     yield _sse({
         "type": "error",
@@ -1007,7 +1071,8 @@ def process_live_khmer_turn(req_data: Dict[str, Any]) -> Tuple[int, Dict[str, An
 
     t_start = time.monotonic()
     ctx = _prepare_live_khmer_turn_context(req_data if isinstance(req_data, dict) else {})
-    if not ctx["has_audio"] and not ctx["text_prompt"]:
+    if (not ctx["has_audio"] and not ctx["text_prompt"]) or ctx.get("silent_audio"):
+        _log_live_perf("", "", ctx, 0, 0, 0, "silent_skip")
         return 200, {
             "ok": True,
             "heard_khmer": "",
@@ -1036,6 +1101,8 @@ def process_live_khmer_turn(req_data: Dict[str, Any]) -> Tuple[int, Dict[str, An
     raw_out: Optional[str] = None
     grounding_sources: List[str] = []
     used_model = ""
+    used_ktype = ""
+    ai_ms = 0
     errors: List[str] = []
 
     for model_name in ctx["hd_models"]:
@@ -1044,59 +1111,74 @@ def process_live_khmer_turn(req_data: Dict[str, Any]) -> Tuple[int, Dict[str, An
         for api_key in ordered_keys[:2]:
             if raw_out is not None or time.monotonic() >= t_deadline - 1.5:
                 break
+            if hasattr(_gkm, "is_model_key_in_cooldown") and _gkm.is_model_key_in_cooldown(model_name, api_key):
+                errors.append(f"{model_name}:CooldownSkip")
+                continue
             payload = _build_khmer_turn_payload(model_name, ctx)
-            url = f"{GEMINI_API_BASE_V1BETA}/models/{model_name}:generateContent?key={api_key}"
             headers = {"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": api_key}
-            try:
-                rem = max(3.5, min(8.0 if ctx["depth"] == "fast" else 12.0, t_deadline - time.monotonic()))
-                resp = requests.post(url, json=payload, headers=headers, timeout=(3.5, rem))
-                for container_kind, cfg_key in (("root", "tools"), ("cfg", "thinkingConfig")):
-                    if resp.status_code != 400:
-                        break
-                    snip = (resp.text or "")[:180].lower()
-                    if "api key not valid" in snip or "api_key_invalid" in snip:
-                        break
-                    changed = False
-                    if container_kind == "root" and cfg_key in payload:
-                        payload.pop(cfg_key, None)
-                        changed = True
-                    elif container_kind == "cfg" and cfg_key in payload.get("generationConfig", {}):
-                        payload["generationConfig"].pop(cfg_key, None)
-                        changed = True
-                    if not changed:
-                        continue
-                    resp = requests.post(url, json=payload, headers=headers, timeout=(3.5, max(3.0, rem - 1.5)))
+            ktype = _gkm.get_key_type(api_key) if hasattr(_gkm, "get_key_type") else "AIza"
+            for url in _build_live_rest_urls(model_name, api_key, stream=False):
+                if raw_out is not None or time.monotonic() >= t_deadline - 1.5:
+                    break
+                t_req = time.monotonic()
+                try:
+                    rem = max(3.5, min(8.0 if ctx["depth"] == "fast" else 12.0, t_deadline - time.monotonic()))
+                    resp = requests.post(url, json=payload, headers=headers, timeout=(3.5, rem))
+                    for container_kind, cfg_key in (("root", "tools"), ("cfg", "thinkingConfig")):
+                        if resp.status_code != 400:
+                            break
+                        snip = (resp.text or "")[:180].lower()
+                        if "api key not valid" in snip or "api_key_invalid" in snip:
+                            break
+                        changed = False
+                        if container_kind == "root" and cfg_key in payload:
+                            payload.pop(cfg_key, None)
+                            changed = True
+                        elif container_kind == "cfg" and cfg_key in payload.get("generationConfig", {}):
+                            payload["generationConfig"].pop(cfg_key, None)
+                            changed = True
+                        if not changed:
+                            continue
+                        resp = requests.post(url, json=payload, headers=headers, timeout=(3.5, max(3.0, rem - 1.5)))
 
-                if resp.status_code == 200:
-                    data = resp.json() or {}
-                    text_parts: List[str] = []
-                    for cand in data.get("candidates") or []:
-                        gm = cand.get("groundingMetadata") or {}
-                        for gc in gm.get("groundingChunks") or []:
-                            w_title = str(((gc or {}).get("web") or {}).get("title") or "").strip()
-                            if w_title and w_title not in grounding_sources:
-                                grounding_sources.append(w_title)
-                        for part in ((cand.get("content") or {}).get("parts") or []):
-                            if isinstance(part, dict) and part.get("text") and not part.get("thought"):
-                                text_parts.append(str(part["text"]))
-                    cand_txt = "\n".join(text_parts).strip()
-                    if cand_txt:
-                        raw_out = cand_txt
-                        used_model = model_name
-                        break
-                    errors.append(f"{model_name}:ParseEmpty")
-                else:
-                    code = resp.status_code
-                    err_snip = (resp.text or "")[:120]
-                    errors.append(f"{model_name}:HTTP{code}")
-                    _gkm.report_key_error(api_key, status_code=code, error_text=err_snip)
-                    if code not in (429, 400, 403):
-                        break
-            except Exception as exc:
-                errors.append(f"{model_name}:{type(exc).__name__}")
+                    if resp.status_code == 200:
+                        data = resp.json() or {}
+                        text_parts: List[str] = []
+                        for cand in data.get("candidates") or []:
+                            gm = cand.get("groundingMetadata") or {}
+                            for gc in gm.get("groundingChunks") or []:
+                                w_title = str(((gc or {}).get("web") or {}).get("title") or "").strip()
+                                if w_title and w_title not in grounding_sources:
+                                    grounding_sources.append(w_title)
+                            for part in ((cand.get("content") or {}).get("parts") or []):
+                                if isinstance(part, dict) and part.get("text") and not part.get("thought"):
+                                    text_parts.append(str(part["text"]))
+                        cand_txt = "\n".join(text_parts).strip()
+                        if cand_txt:
+                            raw_out = cand_txt
+                            used_model = model_name
+                            used_ktype = ktype
+                            ai_ms = int(round((time.monotonic() - t_req) * 1000))
+                            break
+                        errors.append(f"{model_name}:ParseEmpty")
+                    else:
+                        code = resp.status_code
+                        err_snip = (resp.text or "")[:120]
+                        errors.append(f"{model_name}:HTTP{code}")
+                        if code in (403, 404) and hasattr(_gkm, "report_model_key_error"):
+                            _gkm.report_model_key_error(model_name, api_key, status_code=code, error_text=err_snip, cooldown_sec=180.0)
+                            if "api_key_invalid" in err_snip.lower():
+                                _gkm.report_key_error(api_key, status_code=code, error_text=err_snip)
+                        elif code in (401, 429):
+                            _gkm.report_key_error(api_key, status_code=code, error_text=err_snip)
+                        if code not in (429, 400, 403, 404):
+                            break
+                except Exception as exc:
+                    errors.append(f"{model_name}:{type(exc).__name__}")
 
-    turn_ms = int(round((time.monotonic() - t_start) * 1000))
     if raw_out is None:
+        turn_ms = int(round((time.monotonic() - t_start) * 1000))
+        _log_live_perf("", "", ctx, ai_ms, 0, turn_ms, "err")
         return 200, {
             "ok": False,
             "heard_khmer": ctx["text_prompt"] or "",
@@ -1116,9 +1198,15 @@ def process_live_khmer_turn(req_data: Dict[str, Any]) -> Tuple[int, Dict[str, An
         ordered_keys=ordered_keys,
     )
     tts_b64, tts_mime, tts_engine, tts_err = ("", "", "", "")
+    tts_ms = 0
     if not ctx["skip_tts"]:
+        t_tts = time.monotonic()
         voice_gender = "female" if ctx["voice"] in _HD_FEMALE_VOICES else "male"
         tts_b64, tts_mime, tts_engine, tts_err = _synthesize_hd_tts_safe(reply_kh, voice_gender)
+        tts_ms = int(round((time.monotonic() - t_tts) * 1000))
+
+    turn_ms = int(round((time.monotonic() - t_start) * 1000))
+    _log_live_perf(used_model, used_ktype, ctx, ai_ms, tts_ms, turn_ms, "ok")
 
     return 200, {
         "ok": True,
@@ -1568,6 +1656,42 @@ def get_gemini_live_html() -> str:
     }}
     .camera-box video.mirrored {{
       transform: scaleX(-1);
+    }}
+    .camera-box video.fit-contain {{
+      object-fit: contain;
+    }}
+    .cam-device-select {{
+      position: absolute;
+      bottom: 8px;
+      right: 8px;
+      max-width: 145px;
+      height: 24px;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, 0.28);
+      background: rgba(15, 23, 42, 0.84);
+      color: #e2e8f0;
+      font-family: inherit;
+      font-size: 10px;
+      padding: 0 8px;
+      z-index: 26;
+      display: none;
+    }}
+    .cam-fit-btn {{
+      position: absolute;
+      top: 8px;
+      left: 8px;
+      padding: 4px 8px;
+      height: 26px;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, 0.28);
+      background: rgba(15, 23, 42, 0.78);
+      color: #e2e8f0;
+      font-family: inherit;
+      font-size: 10px;
+      font-weight: 700;
+      cursor: pointer;
+      z-index: 25;
+      backdrop-filter: blur(8px);
     }}
     .cam-switch-btn {{
       position: absolute;
@@ -2135,6 +2259,10 @@ def get_gemini_live_html() -> str:
           <input type="checkbox" id="chk-web-search" />
           <span>🔎 Google Search (បិទលំនាំដើម)</span>
         </label>
+        <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+          <input type="checkbox" id="chk-headphones-mode" />
+          <span>🎧 កាស (Headphones)</span>
+        </label>
       </div>
       <div class="volume-bar" aria-label="កម្រិតសំឡេងបំពង">
         <span class="volume-label">🔊 កម្រិតសំឡេង</span>
@@ -2165,10 +2293,13 @@ def get_gemini_live_html() -> str:
 
     <div id="camera-box" class="camera-box">
       <video id="liveCameraVideo" autoplay playsinline webkit-playsinline muted></video>
+      <button type="button" id="btn-cam-fit" class="cam-fit-btn" title="ប្ដូរទម្រង់បង្ហាញរូប (Cover/Contain)">⤢ ពេញ</button>
       <button type="button" id="btn-switch-cam" class="cam-switch-btn" title="ប្ដូរកាមេរ៉ា (មុខ/ក្រោយ)">🔄 ប្ដូរកាមេរ៉ា (មុខ/ក្រោយ)</button>
+      <select id="cam-device-select" class="cam-device-select" title="ជ្រើសរើស Webcam"></select>
       <div class="cam-tag" id="cam-tag">🟢 AI កំពុងមើលឃើញកាមេរ៉ា</div>
     </div>
-    <canvas id="camera-canvas" width="640" height="480" style="display:none;"></canvas>
+    <input type="file" id="cam-file-fallback" accept="image/*" capture="environment" style="display:none;" />
+    <canvas id="camera-canvas" width="1280" height="720" style="display:none;"></canvas>
 
     <div class="orb-wrapper" id="live-orb">
       <div class="orb-halo" id="orb-halo"></div>
@@ -2350,8 +2481,10 @@ def get_gemini_live_html() -> str:
       const WORKLET_WATCHDOG_MS = 500;                // 500ms fallback to ScriptProcessorNode(2048)
       const WS_BACKPRESSURE_LIMIT_BYTES = 32768;      // Drop stale packets if WS buffered >= 32KB
       const CAM_WS_BACKPRESSURE_LIMIT_BYTES = 32768;  // Send camera frames ONLY when bufferedAmount < 32768
-      const CAM_MAX_DIM = 512;                        // Max 512px JPEG frame
+      const CAM_MAX_DIM = 512;                        // Max 512px JPEG frame for WS 32KB backpressure
       const CAM_JPEG_QUALITY = 0.65;
+      const HD_CAM_MAX_DIM = 1024;                    // Sharp HD max 1024-1280px JPEG frame for /api/live-khmer-turn
+      const HD_CAM_JPEG_QUALITY = 0.84;
       const CAM_WS_INTERVAL_MS = 2000;                // 2.0s interval
       const DEFAULT_PLAYBACK_GAIN = 1.0;              // 100% clean volume -> hardware AEC cancels echo 100%
       const MIN_PLAYBACK_GAIN = 1.0;
@@ -2404,6 +2537,10 @@ def get_gemini_live_html() -> str:
       const btnHdCamera = document.getElementById('btn-hd-camera');
       const lblHdCamera = document.getElementById('lbl-hd-camera');
       const btnSwitchCam = document.getElementById('btn-switch-cam');
+      const btnCamFit = document.getElementById('btn-cam-fit');
+      const camDeviceSelect = document.getElementById('cam-device-select');
+      const camFileFallback = document.getElementById('cam-file-fallback');
+      const chkHeadphonesMode = document.getElementById('chk-headphones-mode');
       const camTagEl = document.getElementById('cam-tag');
       const btnVoice = document.getElementById('btn-voice');
       const personaSelect = document.getElementById('persona-select');
@@ -2495,6 +2632,13 @@ def get_gemini_live_html() -> str:
       let isLoopbackTesting = false;
       let noiseSuppressionEnabled = true;
       let selectedMicDeviceId = '';
+      let selectedCamDeviceId = '';
+      let camFitContain = false;
+      let forceWavFallback = false;
+      let corruptMediaRecCount = 0;
+      let hdAdaptiveFloor = 0.004;
+      let hdWavPreRoll = [];
+      let hdWavPreRollSamples = 0;
       let activeMicLabel = 'Default';
       let manualMicGain = DEFAULT_MANUAL_MIC_GAIN;
       let noiseGateLevel = 'off'; // 'off' (Default Direct Clean) | 'gentle' | 'strong'
@@ -2779,7 +2923,38 @@ def get_gemini_live_html() -> str:
         return stripThaiLaoHindiJs(s).replace(/[ \\t]{{2,}}/g, ' ').trim();
       }}
 
-      function showAlert(msg, withFallbackBtn) {{
+      function buildLiveAuthHeaders(extraHeaders) {{
+        const hdrs = Object.assign({{}}, extraHeaders || {{}});
+        try {{
+          const tgInit = (window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.initData) ? String(window.Telegram.WebApp.initData) : '';
+          if (tgInit) hdrs['X-Telegram-Init-Data'] = tgInit;
+        }} catch (e) {{}}
+        try {{
+          const sp = new URLSearchParams(window.location.search || '');
+          const u = sp.get('u') || '';
+          const exp = sp.get('exp') || '';
+          const sig = sp.get('sig') || '';
+          if (u && exp && sig) {{
+            hdrs['X-Live-Auth-U'] = u;
+            hdrs['X-Live-Auth-Exp'] = exp;
+            hdrs['X-Live-Auth-Sig'] = sig;
+          }}
+        }} catch (e) {{}}
+        return hdrs;
+      }}
+
+      function openLiveInExternalBrowser() {{
+        const curUrl = window.location.href;
+        try {{
+          if (window.Telegram && window.Telegram.WebApp && typeof window.Telegram.WebApp.openLink === 'function') {{
+            window.Telegram.WebApp.openLink(curUrl);
+            return;
+          }}
+        }} catch (e) {{}}
+        try {{ window.open(curUrl, '_blank', 'noopener'); }} catch (e) {{}}
+      }}
+
+      function showAlert(msg, withFallbackBtn, withCameraFallbacks) {{
         alertBoxEl.textContent = msg;
         if (withFallbackBtn) {{
           const btnWrap = document.createElement('div');
@@ -2793,6 +2968,29 @@ def get_gemini_live_html() -> str:
           }});
           btnWrap.appendChild(fbBtn);
           alertBoxEl.appendChild(btnWrap);
+        }}
+        if (withCameraFallbacks) {{
+          const cWrap = document.createElement('div');
+          cWrap.style.marginTop = '8px';
+          cWrap.style.display = 'flex';
+          cWrap.style.gap = '6px';
+          cWrap.style.justifyContent = 'center';
+          cWrap.style.flexWrap = 'wrap';
+          const openBtn = document.createElement('button');
+          openBtn.type = 'button';
+          openBtn.className = 'alert-fallback-btn';
+          openBtn.textContent = '🌐 បើកក្នុង Browser';
+          openBtn.addEventListener('click', openLiveInExternalBrowser);
+          cWrap.appendChild(openBtn);
+          if (camFileFallback) {{
+            const snapBtn = document.createElement('button');
+            snapBtn.type = 'button';
+            snapBtn.className = 'alert-fallback-btn';
+            snapBtn.textContent = '📷 ថតរូបផ្ញើសួរ';
+            snapBtn.addEventListener('click', function() {{ camFileFallback.click(); }});
+            cWrap.appendChild(snapBtn);
+          }}
+          alertBoxEl.appendChild(cWrap);
         }}
         alertBoxEl.classList.add('visible');
       }}
@@ -4117,7 +4315,7 @@ def get_gemini_live_html() -> str:
         const fetchOpts = {{
           method: 'POST',
           cache: 'no-store',
-          headers: {{ 'Content-Type': 'application/json' }}
+          headers: buildLiveAuthHeaders({{ 'Content-Type': 'application/json' }})
         }};
         if (failedKeyHash) {{
           fetchOpts.body = JSON.stringify({{
@@ -4780,38 +4978,64 @@ def get_gemini_live_html() -> str:
         }});
       }}
 
-      async function openCameraWithFacing(facingMode, isSwitching) {{
+      async function refreshCameraDeviceList() {{
+        if (!camDeviceSelect || !navigator.mediaDevices || typeof navigator.mediaDevices.enumerateDevices !== 'function') return;
+        try {{
+          const devices = await navigator.mediaDevices.enumerateDevices();
+          const cams = devices.filter(function(d) {{ return d && d.kind === 'videoinput'; }});
+          if (cams.length <= 1) {{
+            camDeviceSelect.style.display = 'none';
+            return;
+          }}
+          const curVal = selectedCamDeviceId || camDeviceSelect.value || '';
+          while (camDeviceSelect.options.length > 0) camDeviceSelect.remove(0);
+          cams.forEach(function(dev, idx) {{
+            const opt = document.createElement('option');
+            opt.value = dev.deviceId || '';
+            opt.textContent = dev.label || ('Camera ' + (idx + 1));
+            camDeviceSelect.appendChild(opt);
+          }});
+          camDeviceSelect.value = curVal || cams[0].deviceId || '';
+          camDeviceSelect.style.display = 'block';
+        }} catch (e) {{}}
+      }}
+
+      async function openCameraWithFacing(facingMode, isSwitching, deviceIdOverride) {{
         if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {{
-          showAlert('⚠️ កម្មវិធី WebView/Browser នេះមិនគាំទ្រការបើកកាមេរ៉ាផ្ទាល់ (getUserMedia) ទេ។');
+          showAlert('⚠️ កម្មវិធី WebView/Browser នេះមិនគាំទ្រការបើកកាមេរ៉ាផ្ទាល់ (getUserMedia) ទេ។', false, true);
           return false;
         }}
 
-        // ALWAYS stop any existing video tracks first to prevent Android WebView hardware lock
+        // ALWAYS stop any existing video tracks first to prevent hardware lock on Android/PC
         stopCameraFrameLoop();
         stopCameraTracks();
         if (isSwitching) {{
           await new Promise(function(resolve) {{ setTimeout(resolve, 140); }});
         }}
 
+        const devId = (deviceIdOverride !== undefined) ? deviceIdOverride : selectedCamDeviceId;
+        const primaryVideo = devId
+          ? {{ deviceId: {{ ideal: devId }}, width: {{ ideal: 1280 }}, height: {{ ideal: 720 }}, frameRate: {{ ideal: 30, max: 30 }} }}
+          : {{ facingMode: {{ ideal: facingMode }}, width: {{ ideal: 1280 }}, height: {{ ideal: 720 }}, frameRate: {{ ideal: 30, max: 30 }} }};
+        const fallbackVideo = devId
+          ? {{ deviceId: {{ ideal: devId }}, width: {{ ideal: 640 }}, height: {{ ideal: 480 }} }}
+          : {{ facingMode: {{ ideal: facingMode }}, width: {{ ideal: 640 }}, height: {{ ideal: 480 }} }};
+
         let stream = null;
         try {{
-          stream = await navigator.mediaDevices.getUserMedia({{
-            video: {{
-              facingMode: {{ ideal: facingMode }},
-              width: {{ ideal: 640 }},
-              height: {{ ideal: 480 }}
-            }},
-            audio: false
-          }});
-        }} catch (primaryErr) {{
-          if (primaryErr && (primaryErr.name === 'NotAllowedError' || primaryErr.name === 'PermissionDeniedError')) {{
-            throw primaryErr;
+          stream = await navigator.mediaDevices.getUserMedia({{ video: primaryVideo, audio: false }});
+        }} catch (err1) {{
+          if (err1 && (err1.name === 'NotAllowedError' || err1.name === 'PermissionDeniedError')) {{
+            throw err1;
           }}
-          // Fallback constraint if ideal facingMode/640x480 is rejected on mobile device
-          stream = await navigator.mediaDevices.getUserMedia({{
-            video: true,
-            audio: false
-          }});
+          try {{
+            stream = await navigator.mediaDevices.getUserMedia({{ video: fallbackVideo, audio: false }});
+          }} catch (err2) {{
+            if (err2 && (err2.name === 'NotAllowedError' || err2.name === 'PermissionDeniedError')) {{
+              throw err2;
+            }}
+            stream = await navigator.mediaDevices.getUserMedia({{ video: true, audio: false }});
+          }}
         }}
 
         camStream = stream;
@@ -4861,6 +5085,7 @@ def get_gemini_live_html() -> str:
           camTagEl.textContent = '🟢 AI កំពុងមើលឃើញកាមេរ៉ា (' + (facingMode === 'user' ? 'មុខ' : 'ក្រោយ') + ')';
         }}
         updateCameraBadgeUI(true);
+        refreshCameraDeviceList();
 
         if (callEngineMode === 'ws') {{
           lastCamFrameSentTs = 0;
@@ -4916,7 +5141,7 @@ def get_gemini_live_html() -> str:
           await openCameraWithFacing(currentFacing, false);
         }} catch (err) {{
           turnOffCamera();
-          showAlert(formatCameraErrorKhmer(err));
+          showAlert(formatCameraErrorKhmer(err), false, true);
         }} finally {{
           isCameraBusy = false;
         }}
@@ -4927,15 +5152,16 @@ def get_gemini_live_html() -> str:
         resumeAudioContexts();
         if (isCameraBusy || !isCameraOn) return;
         isCameraBusy = true;
+        selectedCamDeviceId = '';
         const nextFacing = (currentFacing === 'environment') ? 'user' : 'environment';
         try {{
           currentFacing = nextFacing;
-          await openCameraWithFacing(currentFacing, true);
+          await openCameraWithFacing(currentFacing, true, '');
         }} catch (err) {{
           // Revert facing mode if switching failed
           currentFacing = (nextFacing === 'environment') ? 'user' : 'environment';
           turnOffCamera();
-          showAlert(formatCameraErrorKhmer(err));
+          showAlert(formatCameraErrorKhmer(err), false, true);
         }} finally {{
           isCameraBusy = false;
         }}
@@ -4944,6 +5170,45 @@ def get_gemini_live_html() -> str:
       btnCamera.addEventListener('click', toggleCamera);
       if (btnSwitchCam) {{
         btnSwitchCam.addEventListener('click', switchCameraFacing);
+      }}
+      if (btnCamFit) {{
+        btnCamFit.addEventListener('click', function() {{
+          camFitContain = !camFitContain;
+          cameraVideo.classList.toggle('fit-contain', camFitContain);
+          btnCamFit.textContent = camFitContain ? '⤢ តូច' : '⤢ ពេញ';
+        }});
+      }}
+      if (camDeviceSelect) {{
+        camDeviceSelect.addEventListener('change', async function() {{
+          selectedCamDeviceId = camDeviceSelect.value || '';
+          if (isCameraOn && !isCameraBusy) {{
+            isCameraBusy = true;
+            try {{
+              await openCameraWithFacing(currentFacing, true, selectedCamDeviceId);
+            }} catch (err) {{
+              turnOffCamera();
+              showAlert(formatCameraErrorKhmer(err), false, true);
+            }} finally {{
+              isCameraBusy = false;
+            }}
+          }}
+        }});
+      }}
+      if (camFileFallback) {{
+        camFileFallback.addEventListener('change', function() {{
+          const f = (camFileFallback.files && camFileFallback.files[0]) ? camFileFallback.files[0] : null;
+          camFileFallback.value = '';
+          if (!f) return;
+          const reader = new FileReader();
+          reader.onload = function() {{
+            const rawUrl = String(reader.result || '');
+            const b64 = rawUrl.indexOf(',') !== -1 ? rawUrl.split(',')[1] : '';
+            if (b64) {{
+              submitHdAudioBlob(null, 'image/jpeg', 'សូមពិនិត្យ និងពន្យល់រូបភាពនេះជាភាសាខ្មែរច្បាស់លាស់។', 0, 'Photo', b64);
+            }}
+          }};
+          reader.readAsDataURL(f);
+        }});
       }}
 
       // 3. AI Voice Switcher (Aoede / Kore / Puck / Charon / Fenrir)
@@ -5300,7 +5565,7 @@ def get_gemini_live_html() -> str:
           }}
           const resp = await fetch('/api/live-tts', {{
             method: 'POST',
-            headers: {{ 'Content-Type': 'application/json' }},
+            headers: buildLiveAuthHeaders({{ 'Content-Type': 'application/json' }}),
             body: JSON.stringify({{ text: chunkText, voice: voiceName || 'Aoede' }}),
             signal: ctrl ? ctrl.signal : undefined
           }});
@@ -5365,7 +5630,7 @@ def get_gemini_live_html() -> str:
         try {{ rec.stop(); }} catch (e) {{}}
       }}
 
-      async function submitHdAudioBlob(blob, mimeType, optionalText, optionalSttMs, optionalInputLabel) {{
+      async function submitHdAudioBlob(blob, mimeType, optionalText, optionalSttMs, optionalInputLabel, optionalImageB64) {{
         if (!isCallActive || isEnded || callEngineMode !== 'hd') return;
         const mySid = activeSessionId;
         const mySeq = ++hdTurnSeq;
@@ -5407,7 +5672,7 @@ def get_gemini_live_html() -> str:
         const turnStartPerf = performance.now();
         try {{
           const audioB64 = blob ? await blobToBase64(blob) : '';
-          const imageB64 = isCameraOn ? await captureCameraJpegBase64(512, 0.72) : '';
+          const imageB64 = optionalImageB64 || (isCameraOn ? await captureCameraJpegBase64(HD_CAM_MAX_DIM, HD_CAM_JPEG_QUALITY) : '');
           if (mySid !== activeSessionId || mySeq !== hdTurnSeq || !isCallActive || isEnded || callEngineMode !== 'hd') return;
 
           const cleanMime = String(mimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm';
@@ -5425,7 +5690,7 @@ def get_gemini_live_html() -> str:
             voice: selectedVoice,
             skip_tts: true,
             stream: true,
-            history: hdTurns.slice(-6)
+            history: hdTurns.slice(-8)
           }};
 
           if (optionalText) {{
@@ -5435,7 +5700,7 @@ def get_gemini_live_html() -> str:
           const reqFetchPerf = performance.now();
           const resp = await fetch('/api/live-khmer-turn', {{
             method: 'POST',
-            headers: {{ 'Content-Type': 'application/json' }},
+            headers: buildLiveAuthHeaders({{ 'Content-Type': 'application/json' }}),
             body: JSON.stringify(reqBody),
             signal: turnSignal
           }});
@@ -5706,7 +5971,14 @@ def get_gemini_live_html() -> str:
           if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {{
             throw new Error('NoMediaDevices');
           }}
-          hdMediaStream = await navigator.mediaDevices.getUserMedia(buildMicAudioConstraints());
+          try {{
+            hdMediaStream = await navigator.mediaDevices.getUserMedia(buildMicAudioConstraints());
+          }} catch (mcErr) {{
+            if (mcErr && (mcErr.name === 'NotAllowedError' || mcErr.name === 'PermissionDeniedError')) {{
+              throw mcErr;
+            }}
+            hdMediaStream = await navigator.mediaDevices.getUserMedia({{ audio: true }});
+          }}
           const aTracks = hdMediaStream.getAudioTracks();
           if (!aTracks || aTracks.length === 0 || aTracks[0].readyState !== 'live' || !aTracks[0].enabled) {{
             throw new Error('MicTrackNotLive');
@@ -5732,7 +6004,7 @@ def get_gemini_live_html() -> str:
         let chosenMime = '';
         let mediaRecorderOk = false;
         hdMediaRecorder = null;
-        if (window.MediaRecorder) {{
+        if (!forceWavFallback && window.MediaRecorder) {{
           try {{
             if (typeof MediaRecorder.isTypeSupported === 'function') {{
               const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus', 'audio/aac'];
@@ -5776,6 +6048,14 @@ def get_gemini_live_html() -> str:
             cleanupHdRecorderHardware();
             if (!isCallActive || isEnded || callEngineMode !== 'hd' || blobs.length === 0) return;
             const fullBlob = new Blob(blobs, {{ type: actualMime }});
+            if (hadSpeech && fullBlob.size < 400) {{
+              corruptMediaRecCount++;
+              if (corruptMediaRecCount >= 2) {{
+                forceWavFallback = true;
+              }}
+            }} else if (fullBlob.size >= 400) {{
+              corruptMediaRecCount = 0;
+            }}
             if (recDurMs < 350 || (!hadSpeech && maxRms < 0.008) || maxRms < 0.008 || fullBlob.size < 400) {{
               if (chkAutoListen && chkAutoListen.checked && hdSilenceSkips < 12) {{
                 hdSilenceSkips++;
@@ -5796,6 +6076,9 @@ def get_gemini_live_html() -> str:
           try {{
             hdUsingWavFallback = true;
             hdWavBuffers = [];
+            hdWavPreRoll = [];
+            hdWavPreRollSamples = 0;
+            hdAdaptiveFloor = 0.004;
             if (hdCtx.state === 'suspended') {{
               await hdCtx.resume().catch(function() {{}});
             }}
@@ -5811,6 +6094,8 @@ def get_gemini_live_html() -> str:
             silentNode.gain.value = 0.00001;
             hdWavProcessor.onaudioprocess = function(ev) {{
               if (!hdIsRecording || isEnded || !isCallActive) return;
+              // Echo Guard: ignore auto-VAD trigger while AI TTS is playing unless Headphones Mode is enabled
+              if (isFastKhTtsPlaying && !(chkHeadphonesMode && chkHeadphonesMode.checked)) return;
               const chData = ev.inputBuffer.getChannelData(0);
               let sumSq = 0;
               const copy = new Float32Array(chData.length);
@@ -5819,8 +6104,23 @@ def get_gemini_live_html() -> str:
                 copy[i] = clamped;
                 sumSq += clamped * clamped;
               }}
-              hdWavBuffers.push(copy);
               const curRms = Math.sqrt(sumSq / Math.max(1, chData.length));
+              const wavRateNow = (hdCtx && hdCtx.sampleRate) ? hdCtx.sampleRate : 48000;
+              const adaptiveThresh = Math.max(0.010, Math.min(0.032, hdAdaptiveFloor * 2.6));
+              if (!hdDetectedSpeech) {{
+                if (curRms < adaptiveThresh) {{
+                  hdAdaptiveFloor = hdAdaptiveFloor * 0.92 + curRms * 0.08;
+                }}
+                // Keep ~0.3s pre-roll ring buffer so Khmer opening syllables are never clipped
+                hdWavPreRoll.push(copy);
+                hdWavPreRollSamples += copy.length;
+                const maxPreSamples = Math.round(wavRateNow * 0.30);
+                while (hdWavPreRollSamples > maxPreSamples && hdWavPreRoll.length > 1) {{
+                  hdWavPreRollSamples -= hdWavPreRoll.shift().length;
+                }}
+              }} else {{
+                hdWavBuffers.push(copy);
+              }}
               lastHdRawRms = curRms;
               micLastRms = curRms;
               if (curRms > hdMaxRmsInTurn) hdMaxRmsInTurn = curRms;
@@ -5831,8 +6131,13 @@ def get_gemini_live_html() -> str:
                 hdRecordLastNonZeroTs = nowCb;
                 if (micSilentHintEl) micSilentHintEl.classList.remove('visible');
               }}
-              if (curRms >= 0.012) {{
-                if (!hdDetectedSpeech) hdSpeechStartTs = nowCb;
+              if (curRms >= adaptiveThresh) {{
+                if (!hdDetectedSpeech) {{
+                  hdSpeechStartTs = nowCb;
+                  hdWavBuffers = hdWavPreRoll.concat([copy]);
+                  hdWavPreRoll = [];
+                  hdWavPreRollSamples = 0;
+                }}
                 hdDetectedSpeech = true;
                 hdLastSpeechTs = nowCb;
               }}
@@ -5899,6 +6204,7 @@ def get_gemini_live_html() -> str:
                 hdLastSpeechTs = nowP;
               }}
             }}
+            if (isFastKhTtsPlaying && !(chkHeadphonesMode && chkHeadphonesMode.checked)) return;
             if ((nowP - hdRecordLastNonZeroTs) >= 4000) {{
               if (micSilentHintEl) micSilentHintEl.classList.add('visible');
             }}

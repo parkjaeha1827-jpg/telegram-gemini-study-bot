@@ -5229,6 +5229,181 @@ class TestZeroRegressionAll(unittest.TestCase):
                 self.assertIn("'0 4 * * *'", wf_src)
                 self.assertIn("'0 15 * * *'", wf_src)
 
+    def test_34_live_chat_access_gate_model_cooldown_hd_camera_and_js_sanity(self):
+        import base64
+        import contextlib
+        import hashlib
+        import hmac as _hmac
+        import subprocess
+        import urllib.parse
+        from unittest.mock import MagicMock
+        import access_control as ac
+        import gemini_key_manager as gkm
+        import live_service as ls
+        import pc_queue_adapter as pqa
+
+        bot_tok = "987654:TEST_LIVE_GATE_TOK"
+        owner_uid = "777888999"
+        approved_uid = "222333444"
+        stranger_uid = "555666777"
+
+        def _make_webapp_init_data(uid_str: str) -> str:
+            user_json = json.dumps({"id": int(uid_str), "first_name": "Tester"}, separators=(",", ":"))
+            fields = {"auth_date": str(int(time.time())), "query_id": "AAHdF6IQAAAAAN0XohDhrOrc", "user": user_json}
+            check_str = "\n".join(f"{k}={fields[k]}" for k in sorted(fields))
+            sec = _hmac.new(b"WebAppData", bot_tok.encode("utf-8"), hashlib.sha256).digest()
+            sig = _hmac.new(sec, check_str.encode("utf-8"), hashlib.sha256).hexdigest()
+            fields["hash"] = sig
+            return urllib.parse.urlencode(fields)
+
+        env_gate = {
+            "PC_QUEUE_BACKEND": "memory",
+            "PC_OWNER_TELEGRAM_ID": owner_uid,
+            "TELEGRAM_BOT_TOKEN": bot_tok,
+            "BOT_ACCESS_LOCK_ENABLED": "true",
+            "GEMINI_API_KEY": "AIzaFakeLiveKeyTest999",
+        }
+        with patch.dict(os.environ, env_gate, clear=False):
+            pqa.reset_memory_store()
+            gkm.clear_key_cooldowns(remove_disk_file=False)
+            ac.approve_user(approved_uid, full_name="Approved User")
+
+            # 1) Access Gate: unapproved/missing/forged -> 403; Owner & Approved -> 200
+            st_no, _, _ = _run_api_request("GET", "/live")
+            self.assertEqual(st_no, 403)
+            st_forged, _, _ = _run_api_request("GET", f"/live?u={owner_uid}&exp=9999999999&sig=badbeef")
+            self.assertEqual(st_forged, 403)
+
+            stranger_sig = ac.sign_live_access_params(stranger_uid, bot_token=bot_tok)
+            st_str, _, _ = _run_api_request("GET", f"/live?u={stranger_sig['u']}&exp={stranger_sig['exp']}&sig={stranger_sig['sig']}")
+            self.assertEqual(st_str, 403)
+            st_str_api, _, _ = _run_api_request(
+                "POST",
+                "/api/live-khmer-turn",
+                body=b"{}",
+                headers={"X-Telegram-Init-Data": _make_webapp_init_data(stranger_uid)},
+            )
+            self.assertEqual(st_str_api, 403)
+
+            owner_sig = ac.sign_live_access_params(owner_uid, bot_token=bot_tok)
+            st_own, _, b_own = _run_api_request("GET", f"/live?u={owner_sig['u']}&exp={owner_sig['exp']}&sig={owner_sig['sig']}")
+            self.assertEqual(st_own, 200)
+            self.assertIn(b"HD_CAM_MAX_DIM = 1024", b_own)
+
+            app_sig = ac.sign_live_access_params(approved_uid, bot_token=bot_tok)
+            st_app, _, _ = _run_api_request("GET", f"/live?u={app_sig['u']}&exp={app_sig['exp']}&sig={app_sig['sig']}")
+            self.assertEqual(st_app, 200)
+
+            st_tok_unauth, _, _ = _run_api_request("POST", "/api/live-token", body=b"{}")
+            self.assertEqual(st_tok_unauth, 403)
+
+            # 2) Silent / corrupt audio (< 64 decoded bytes) returns HD_UNCLEAR_REPLY_KH with 0 Gemini calls
+            with patch("live_service.requests.post", side_effect=AssertionError("silent audio must skip Gemini!")):
+                st_sil, res_sil = ls.process_live_khmer_turn({
+                    "audio_base64": base64.b64encode(b"\x00" * 16).decode("ascii") + "=" * 60,
+                    "mime_type": "audio/webm",
+                    "skip_tts": True,
+                })
+                self.assertEqual(st_sil, 200)
+                self.assertEqual(res_sil["reply_khmer"], ls.HD_UNCLEAR_REPLY_KH)
+
+            # 3) Per-(model, key) 403 cooldown skips bad model WITHOUT burning whole API key + thinkingBudget 400 retry + NFC + Perf log
+            seen_calls = []
+
+            def _mock_gemini_turn(url, json=None, **kw):
+                seen_calls.append((url, json or {}))
+                m_resp = MagicMock()
+                if "gemini-3-flash-preview" in url and len([u for u, _ in seen_calls if "gemini-3-flash-preview" in u]) == 1:
+                    m_resp.status_code = 403
+                    m_resp.text = "Model disabled for project"
+                    return m_resp
+                if "thinkingConfig" in ((json or {}).get("generationConfig") or {}):
+                    m_resp.status_code = 400
+                    m_resp.text = "thinkingConfig unsupported"
+                    return m_resp
+                m_resp.status_code = 200
+                m_resp.text = ""
+                m_resp.json.return_value = {
+                    "candidates": [{"content": {"parts": [{"text": "[[HEARD]]\nសួស្ដីអូន\n[[REPLY]]\nសួស្ដីបង ខ្ញុំឃើញសៀវភៅគណិតវិទ្យាច្បាស់ណាស់!"}]}}]
+                }
+                return m_resp
+
+            log_buf = io.StringIO()
+            fake_audio_b64 = base64.b64encode(b"WEBM_AUDIO_SAMPLE_" * 20).decode("ascii")
+            fake_img_b64 = base64.b64encode(b"\xff\xd8\xff\xe0JPEG_SAMPLE_" * 20).decode("ascii")
+            with contextlib.redirect_stdout(log_buf), patch("live_service.requests.post", side_effect=_mock_gemini_turn):
+                st1, res1 = ls.process_live_khmer_turn({
+                    "audio_base64": fake_audio_b64,
+                    "mime_type": "audio/mp4",
+                    "image_base64": fake_img_b64,
+                    "image_mime": "image/jpeg",
+                    "skip_tts": True,
+                })
+                self.assertEqual(st1, 200)
+                self.assertTrue(res1["ok"])
+                self.assertIn("សៀវភៅគណិតវិទ្យា", res1["reply_khmer"])
+                # Bad model cooled down, WHOLE API key STILL healthy!
+                self.assertTrue(gkm.is_model_key_in_cooldown("gemini-3-flash-preview", "AIzaFakeLiveKeyTest999"))
+                self.assertFalse(gkm.is_key_in_cooldown("AIzaFakeLiveKeyTest999"))
+
+                # Turn 2 skips cooled-down `gemini-3-flash-preview` immediately!
+                prev_cnt = len(seen_calls)
+                st2, res2 = ls.process_live_khmer_turn({
+                    "audio_base64": fake_audio_b64,
+                    "mime_type": "audio/webm",
+                    "skip_tts": True,
+                })
+                self.assertEqual(st2, 200)
+                self.assertTrue(res2["ok"])
+                new_urls = [u for u, _ in seen_calls[prev_cnt:]]
+                self.assertTrue(all("gemini-3-flash-preview" not in u for u in new_urls))
+
+            perf_logs = log_buf.getvalue()
+            self.assertIn("[LiveChatPerf] model=", perf_logs)
+            self.assertIn("key_type=AIza", perf_logs)
+            self.assertIn("mime=audio/mp4", perf_logs)
+            self.assertIn("ai_ms=", perf_logs)
+            self.assertIn("total_ms=", perf_logs)
+            self.assertNotIn("AIzaFakeLiveKeyTest999", perf_logs)
+            self.assertNotIn(bot_tok, perf_logs)
+
+        # 4) Frontend HTML/JS static sanity check + `node --check` on embedded scripts
+        html_live = ls.get_gemini_live_html()
+        for req_tok in (
+            "playsinline",
+            "autoplay",
+            "muted",
+            "echoCancellation: true",
+            "MediaRecorder.isTypeSupported",
+            "HD_CAM_MAX_DIM = 1024",
+            "HD_CAM_JPEG_QUALITY = 0.84",
+            "cam-device-select",
+            "cam-file-fallback",
+            "chk-headphones-mode",
+            "buildLiveAuthHeaders",
+            "openLink",
+            "forceWavFallback",
+            "hdWavPreRoll",
+        ):
+            self.assertIn(req_tok, html_live, f"Missing frontend token: {req_tok}")
+        self.assertNotIn("facingMode: { exact", html_live)
+        self.assertNotIn("ctx.scale(-1", html_live)
+
+        # Verify embedded JavaScript parses cleanly via `node --check` when Node is installed
+        scripts = re.findall(r"<script(?:\s+[^>]*)?>([\s\S]*?)</script>", html_live, flags=re.IGNORECASE)
+        js_combined = "\n;\n".join(s for s in scripts if s.strip())
+        self.assertGreater(len(js_combined), 1000)
+        try:
+            proc = subprocess.run(
+                ["node", "--check"],
+                input=js_combined.encode("utf-8"),
+                capture_output=True,
+                timeout=10,
+            )
+            self.assertEqual(proc.returncode, 0, f"JS syntax error: {proc.stderr.decode('utf-8', errors='replace')[:300]}")
+        except FileNotFoundError:
+            pass
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

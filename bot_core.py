@@ -2894,6 +2894,13 @@ class TelegramBot:
         for real-time Google Gemini Live voice & 1fps camera interaction.
         """
         live_url = f"{_lazy('get_public_base_url')()}/live?v=live130"
+        try:
+            import access_control as _ac_live
+            sig_params = _ac_live.sign_live_access_params(chat_id)
+            if sig_params:
+                live_url += f"&u={sig_params['u']}&exp={sig_params['exp']}&sig={sig_params['sig']}"
+        except Exception:
+            pass
         reply_markup = {
             "inline_keyboard": [
                 [{"text": "🎙️ ចាប់ផ្ដើម Gemini Live", "web_app": {"url": live_url}}]

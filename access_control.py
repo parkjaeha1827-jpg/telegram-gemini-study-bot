@@ -19,12 +19,15 @@ Security Guarantees:
 from __future__ import annotations
 
 import datetime
+import hashlib
 import hmac
 import html as _html
+import json
 import os
 import threading
 import time
-from typing import Any, Dict, List, Optional
+import urllib.parse
+from typing import Any, Dict, List, Optional, Tuple
 
 import pc_queue_adapter as _pqa
 
@@ -106,6 +109,135 @@ def _norm_uid(user_id: Any) -> str:
     if not s or s.lower() == "none":
         return ""
     return s
+
+
+def _live_signing_secret(bot_token: Optional[str] = None) -> str:
+    tok = (bot_token if bot_token is not None else os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+    return tok
+
+
+def sign_live_access_params(
+    user_id: Any,
+    bot_token: Optional[str] = None,
+    ttl_seconds: int = 86400,
+) -> Dict[str, str]:
+    """Builds HMAC-SHA256 signed query parameters (`u`, `exp`, `sig`) for `/live` Mini App URLs."""
+    uid = _norm_uid(user_id)
+    secret = _live_signing_secret(bot_token)
+    if not uid or not secret:
+        return {}
+    exp = str(int(time.time()) + max(60, int(ttl_seconds)))
+    msg = f"live:{uid}:{exp}".encode("utf-8")
+    sig = hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()[:32]
+    return {"u": uid, "exp": exp, "sig": sig}
+
+
+def verify_live_access_params(
+    user_id: Any,
+    exp: Any,
+    sig: Any,
+    bot_token: Optional[str] = None,
+) -> str:
+    """Verifies signed `/live` URL params (`u`, `exp`, `sig`) using constant-time HMAC comparison."""
+    uid = _norm_uid(user_id)
+    exp_s = str(exp or "").strip()
+    sig_s = str(sig or "").strip().lower()
+    secret = _live_signing_secret(bot_token)
+    if not uid or not exp_s or not sig_s or not secret:
+        return ""
+    try:
+        if int(exp_s) < int(time.time()):
+            return ""
+    except (TypeError, ValueError):
+        return ""
+    expected = hmac.new(secret.encode("utf-8"), f"live:{uid}:{exp_s}".encode("utf-8"), hashlib.sha256).hexdigest()[:32].lower()
+    if hmac.compare_digest(sig_s, expected):
+        return uid
+    return ""
+
+
+def verify_telegram_webapp_init_data(
+    init_data: str,
+    bot_token: Optional[str] = None,
+    max_age_sec: int = 86400,
+) -> str:
+    """Verifies Telegram WebApp `initData` via official HMAC-SHA256 (`WebAppData`) and returns `user.id`."""
+    raw = str(init_data or "").strip()
+    secret = _live_signing_secret(bot_token)
+    if not raw or not secret:
+        return ""
+    try:
+        parsed = dict(urllib.parse.parse_qsl(raw, keep_blank_values=True))
+    except Exception:
+        return ""
+    got_hash = str(parsed.pop("hash", "") or "").strip().lower()
+    if not got_hash:
+        return ""
+    try:
+        auth_date = int(str(parsed.get("auth_date") or "0").strip())
+        if auth_date <= 0 or (int(time.time()) - auth_date) > max_age_sec:
+            return ""
+    except (TypeError, ValueError):
+        return ""
+    data_check = "\n".join(f"{k}={parsed[k]}" for k in sorted(parsed.keys()))
+    secret_key = hmac.new(b"WebAppData", secret.encode("utf-8"), hashlib.sha256).digest()
+    calc_hash = hmac.new(secret_key, data_check.encode("utf-8"), hashlib.sha256).hexdigest().lower()
+    if not hmac.compare_digest(got_hash, calc_hash):
+        return ""
+    try:
+        user_obj = json.loads(parsed.get("user") or "{}")
+        return _norm_uid(user_obj.get("id"))
+    except Exception:
+        return ""
+
+
+def authorize_live_request(
+    headers: Optional[Any] = None,
+    query_params: Optional[Dict[str, List[str]]] = None,
+    bot_token: Optional[str] = None,
+) -> Tuple[bool, str, str]:
+    """
+    Fail-closed access gate for `/live` and `/api/live-*` endpoints:
+    - Allows ONLY Owner (`PC_OWNER_TELEGRAM_ID`) and Approved users (`is_user_approved`).
+    - When `BOT_ACCESS_LOCK_ENABLED=false` or `PC_OWNER_TELEGRAM_ID` is unset (unconfigured local tests),
+      returns `(True, ..., "")`.
+    """
+    if not is_access_lock_enabled():
+        return True, "lock_disabled", ""
+    if not get_owner_ids():
+        return True, "owner_unconfigured", ""
+
+    hdrs = headers or {}
+    qp = query_params or {}
+
+    def _get_hdr(name: str) -> str:
+        if hasattr(hdrs, "get"):
+            v = hdrs.get(name) or hdrs.get(name.lower())
+            if v:
+                return str(v).strip()
+        for k, v in getattr(hdrs, "items", lambda: [])():
+            if str(k).lower() == name.lower():
+                return str(v).strip()
+        return ""
+
+    def _get_qp(name: str) -> str:
+        vals = qp.get(name) or []
+        return str(vals[0]).strip() if vals else ""
+
+    init_data = _get_hdr("X-Telegram-Init-Data") or _get_qp("init_data")
+    verified_uid = verify_telegram_webapp_init_data(init_data, bot_token=bot_token) if init_data else ""
+    if not verified_uid:
+        u_val = _get_hdr("X-Live-Auth-U") or _get_qp("u")
+        exp_val = _get_hdr("X-Live-Auth-Exp") or _get_qp("exp")
+        sig_val = _get_hdr("X-Live-Auth-Sig") or _get_qp("sig")
+        if u_val and exp_val and sig_val:
+            verified_uid = verify_live_access_params(u_val, exp_val, sig_val, bot_token=bot_token)
+
+    if not verified_uid:
+        return False, "missing_or_invalid_auth", ""
+    if is_owner(verified_uid) or is_user_approved(verified_uid):
+        return True, "authorized", verified_uid
+    return False, "not_approved", verified_uid
 
 
 def is_owner(user_id: Any) -> bool:

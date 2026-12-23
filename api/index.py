@@ -300,8 +300,50 @@ class handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
 
-    def _serve_live_khmer_turn(self):
+    def _check_live_access(self, query_params=None, is_html: bool = False) -> bool:
+        """Enforces `access_control.authorize_live_request` on `/live` and `/api/live-*` endpoints."""
+        try:
+            import access_control as _ac_mod
+            ok_acc, reason, _uid = _ac_mod.authorize_live_request(self.headers, query_params or {})
+        except Exception as _ae:
+            print(f"[LiveAccess Gate Error] {type(_ae).__name__}", flush=True)
+            ok_acc, reason = False, "gate_error"
+        if ok_acc:
+            return True
+        if is_html:
+            locked_html = (
+                "<!DOCTYPE html><html lang='km'><head><meta charset='UTF-8'>"
+                "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                "<title>Live Chat Locked</title></head>"
+                "<body style='background:#060812;color:#f3f6ff;font-family:sans-serif;"
+                "display:flex;align-items:center;justify-content:center;min-height:100vh;padding:20px;text-align:center;'>"
+                "<div style='max-width:360px;background:#111833;padding:24px;border-radius:16px;border:1px solid #334155;'>"
+                "<h2 style='margin:0 0 10px;'>🔒 មុខងារ Live Chat ត្រូវបានចាក់សោ</h2>"
+                "<p style='color:#cbd5e1;font-size:14px;line-height:1.6;'>សូមវាយ <code>/unlock &lt;លេខកូដ&gt;</code> "
+                "ក្នុង Telegram Bot រួចរង់ចាំម្ចាស់ Bot យល់ព្រម ទើបអាចបើក <code>/live</code> បាន។</p>"
+                "</div></body></html>"
+            )
+            self.send_response(403)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.end_headers()
+            self.wfile.write(locked_html.encode("utf-8"))
+        else:
+            self.send_response(403)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.end_headers()
+            self.wfile.write(json.dumps({
+                "ok": False,
+                "error": "⛔ មុខងារ Live Chat ត្រូវបានចាក់សោ — សូមវាយ /unlock ក្នុង Bot រួចរង់ចាំម្ចាស់យល់ព្រម។",
+                "reason": reason,
+            }, ensure_ascii=False).encode("utf-8"))
+        return False
+
+    def _serve_live_khmer_turn(self, query_params=None):
         """Khmer HD Accurate Voice Turn endpoint (/api/live-khmer-turn)."""
+        if not self._check_live_access(query_params, is_html=False):
+            return
         try:
             content_length = int(self.headers.get("Content-Length", 0) or 0)
             body = self.rfile.read(content_length) if (0 < content_length <= 10485760) else b"{}"
@@ -388,8 +430,10 @@ class handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
 
-    def _serve_live_tts(self):
+    def _serve_live_tts(self, query_params=None):
         """Fast lightweight Khmer TTS endpoint (/api/live-tts) for 2-step async playback."""
+        if not self._check_live_access(query_params, is_html=False):
+            return
         try:
             content_length = int(self.headers.get("Content-Length", 0) or 0)
             body = self.rfile.read(content_length) if (0 < content_length <= 1048576) else b"{}"
@@ -457,15 +501,17 @@ class handler(BaseHTTPRequestHandler):
 
         # 2. Handle /api/live-token (Ephemeral Token endpoint - lazy loads live_service only)
         if self._is_route("live-token", ("/api/live-token", "/live-token")):
+            if not self._check_live_access(query_params, is_html=False):
+                return
             self._serve_live_token()
             return
 
         if self._is_route("live-khmer-turn", ("/api/live-khmer-turn", "/live-khmer-turn")):
-            self._serve_live_khmer_turn()
+            self._serve_live_khmer_turn(query_params)
             return
 
         if self._is_route("live-tts", ("/api/live-tts", "/live-tts")):
-            self._serve_live_tts()
+            self._serve_live_tts(query_params)
             return
 
         if self._is_route("pc-poll", ("/api/pc/poll", "/pc/poll")):
@@ -488,6 +534,8 @@ class handler(BaseHTTPRequestHandler):
 
         # 4. Handle /live (Google Gemini Live Mini App UI — strictly no-store so UI updates apply immediately)
         if self._is_route("live", ("/live", "/api/live")):
+            if not self._check_live_access(query_params, is_html=True):
+                return
             html_live = _lazy("get_gemini_live_html")()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -616,15 +664,17 @@ class handler(BaseHTTPRequestHandler):
             return
 
         if self._is_route("live-token", ("/api/live-token", "/live-token")):
+            if not self._check_live_access(query_params, is_html=False):
+                return
             self._serve_live_token()
             return
 
         if self._is_route("live-khmer-turn", ("/api/live-khmer-turn", "/live-khmer-turn")):
-            self._serve_live_khmer_turn()
+            self._serve_live_khmer_turn(query_params)
             return
 
         if self._is_route("live-tts", ("/api/live-tts", "/live-tts")):
-            self._serve_live_tts()
+            self._serve_live_tts(query_params)
             return
 
         if self._is_route("pc-poll", ("/api/pc/poll", "/pc/poll")):
