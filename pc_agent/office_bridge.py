@@ -45,10 +45,14 @@ COM_PROG_IDS: Dict[str, str] = {
 ALLOWED_ACTIONS = frozenset({
     "answer",
     "confirm_needed",
-    # Word
+    # Word (Rich & In-Place)
     "word_insert_at_cursor",
     "word_replace_selection",
     "word_append_paragraph",
+    "word_append_rich",
+    "word_edit_section",
+    "word_reformat_doc",
+    "word_replace_all_rich",
     "word_insert_table",
     "word_apply_khmer_font",
     # Excel
@@ -207,6 +211,98 @@ def resolve_effective_doc_mode(
 # ---------------------------------------------------------------------------
 # COM Thread Lifecycle Helper
 # ---------------------------------------------------------------------------
+
+def com_call_retry(
+    fn: Callable[[], Any],
+    retries: int = 5,
+    delay_sec: float = 0.25,
+    stop_event: Any = None,
+) -> Any:
+    """Retries transient COM busy errors (`RPC_E_CALL_REJECTED`, `RPC_E_SERVERCALL_RETRYLATER`)."""
+    last_exc: Optional[Exception] = None
+    for attempt in range(max(1, int(retries))):
+        if stop_event is not None and bool(getattr(stop_event, "is_set", lambda: False)()):
+            raise _ha.TaskAbortedError("Stopped by user")
+        try:
+            return fn()
+        except Exception as exc:
+            last_exc = exc
+            hres = getattr(exc, "hresult", None)
+            msg_low = str(exc).lower()
+            is_busy = hres in (-2147418111, -2147417846) or "call was rejected" in msg_low or "retry later" in msg_low
+            if is_busy and attempt < (retries - 1):
+                time.sleep(delay_sec)
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+    return None
+
+
+def _find_target_doc(app_obj: Any, kind: str, doc_name: str = "") -> Any:
+    """Binds explicitly to the named open document (`Document1`, `Book1`, `Presentation1`), fallback active."""
+    want = str(doc_name or "").strip().lower()
+    coll_attr = {"word": "Documents", "excel": "Workbooks", "powerpoint": "Presentations"}.get(kind, "")
+    active_attr = {"word": "ActiveDocument", "excel": "ActiveWorkbook", "powerpoint": "ActivePresentation"}.get(kind, "")
+    if want and coll_attr and hasattr(app_obj, coll_attr):
+        try:
+            coll = getattr(app_obj, coll_attr)
+            count = int(getattr(coll, "Count", 0) or 0)
+            for idx in range(1, count + 1):
+                item = coll(idx)
+                nm = str(getattr(item, "Name", "") or "").strip().lower()
+                fn = str(getattr(item, "FullName", "") or "").strip().lower()
+                if nm == want or fn == want or (want and want in nm):
+                    try:
+                        item.Activate()
+                    except Exception:
+                        pass
+                    return item
+        except Exception:
+            pass
+    return getattr(app_obj, active_attr)
+
+
+def list_open_office_docs(
+    app_kind: str = "word",
+    com_app: Any = None,
+    win32com_mod: Any = None,
+) -> List[Dict[str, str]]:
+    """Lists all currently open documents for Word/Excel/PowerPoint (`Document1`, `Document2`, ...)."""
+    norm_kind = str(app_kind or "word").strip().lower()
+    if norm_kind not in COM_PROG_IDS:
+        return []
+    coll_attr = {"word": "Documents", "excel": "Workbooks", "powerpoint": "Presentations"}[norm_kind]
+
+    def _collect(app_obj: Any) -> List[Dict[str, str]]:
+        out: List[Dict[str, str]] = []
+        if app_obj is None or not hasattr(app_obj, coll_attr):
+            return out
+        coll = getattr(app_obj, coll_attr)
+        count = int(getattr(coll, "Count", 0) or 0)
+        for idx in range(1, count + 1):
+            try:
+                it = coll(idx)
+                nm = _safe_str(getattr(it, "Name", ""))
+                fn = _safe_str(getattr(it, "FullName", ""))
+                if nm:
+                    out.append({"app": norm_kind, "name": nm, "full_name": fn})
+            except Exception:
+                continue
+        return out
+
+    if com_app is not None:
+        try:
+            return _collect(com_app)
+        except Exception:
+            return []
+    with com_session():
+        try:
+            app_obj = _get_active_com_app(norm_kind, win32com_mod=win32com_mod)
+            return _collect(app_obj)
+        except Exception:
+            return []
+
 
 @contextlib.contextmanager
 def com_session() -> Iterator[bool]:
@@ -385,10 +481,11 @@ def read_office_context(
     kind: str,
     com_app: Any = None,
     win32com_mod: Any = None,
+    doc_name: str = "",
 ) -> Dict[str, Any]:
     """
-    Reads live capped context from active Word, Excel, or PowerPoint application.
-    Safe when called inside a background thread (`com_session()` wraps COM calls).
+    Reads live capped context from active (or explicitly named `doc_name`) Word, Excel,
+    or PowerPoint document. Safe inside a background thread (`com_session()` wraps COM calls).
     """
     norm_kind = str(kind or "").strip().lower()
     if norm_kind not in COM_PROG_IDS:
@@ -396,8 +493,8 @@ def read_office_context(
 
     def _read_inner(app_obj: Any) -> Dict[str, Any]:
         if norm_kind == "word":
-            doc = app_obj.ActiveDocument
-            doc_name = _safe_str(getattr(doc, "Name", "Document"))
+            doc = com_call_retry(lambda: _find_target_doc(app_obj, "word", doc_name=doc_name))
+            resolved_name = _safe_str(getattr(doc, "Name", "Document"))
             sel = getattr(app_obj, "Selection", None)
             sel_text = _safe_str(getattr(sel, "Text", ""), MAX_WORD_SELECTION_CHARS)
             cursor_ctx = ""
@@ -413,19 +510,30 @@ def read_office_context(
                     preview = _safe_str(getattr(content_rng, "Text", ""), MAX_WORD_PREVIEW_CHARS)
             except Exception:
                 preview = ""
+            headings: List[str] = []
+            try:
+                paras = getattr(doc, "Paragraphs", None)
+                p_cnt = int(getattr(paras, "Count", 0) or 0)
+                for pi in range(1, min(p_cnt, 40) + 1):
+                    ptxt = _safe_str(getattr(paras(pi).Range, "Text", ""), 140)
+                    if ptxt and (len(ptxt) <= 90 or ptxt.startswith(("១", "២", "៣", "៤", "៥", "1.", "2.", "3."))):
+                        headings.append(f"{pi}: {ptxt}")
+            except Exception:
+                pass
             return {
                 "kind": "word",
                 "ok": True,
-                "doc_name": doc_name,
+                "doc_name": resolved_name,
                 "selected_text": sel_text,
                 "cursor_context": cursor_ctx,
                 "doc_preview": preview,
-                "badge_label": f"📘 Word: {doc_name}",
+                "headings": headings[:20],
+                "badge_label": f"📘 Word: {resolved_name}",
             }
 
         if norm_kind == "excel":
-            wb = app_obj.ActiveWorkbook
-            ws = app_obj.ActiveSheet
+            wb = com_call_retry(lambda: _find_target_doc(app_obj, "excel", doc_name=doc_name))
+            ws = getattr(wb, "ActiveSheet", None) or app_obj.ActiveSheet
             sel = getattr(app_obj, "Selection", None)
             wb_name = _safe_str(getattr(wb, "Name", "Workbook"))
             sh_name = _safe_str(getattr(ws, "Name", "Sheet1"))
@@ -472,6 +580,7 @@ def read_office_context(
             return {
                 "kind": "excel",
                 "ok": True,
+                "doc_name": wb_name,
                 "workbook_name": wb_name,
                 "sheet_name": sh_name,
                 "selection_address": sel_addr,
@@ -484,7 +593,7 @@ def read_office_context(
             }
 
         # PowerPoint
-        prs = app_obj.ActivePresentation
+        prs = com_call_retry(lambda: _find_target_doc(app_obj, "powerpoint", doc_name=doc_name))
         prs_name = _safe_str(getattr(prs, "Name", "Presentation"))
         total_slides = int(prs.Slides.Count)
         active_idx = 1
@@ -526,6 +635,7 @@ def read_office_context(
         return {
             "kind": "powerpoint",
             "ok": True,
+            "doc_name": prs_name,
             "presentation_name": prs_name,
             "active_slide_index": active_idx,
             "total_slides": total_slides,
@@ -587,8 +697,13 @@ def check_action_safety(
         if existing_txt:
             return True, True, "ស្លាយនេះមានអត្ថបទស្រាប់ — តើអ្នកយល់ព្រមឱ្យជំនួសអត្ថបទទាំងមូលលើស្លាយនេះទេ?"
 
+    if act == "word_replace_all_rich":
+        tgt_name = str(ctx.get("doc_name") or "ឯកសារនេះ")
+        return True, True, f"ជំនួសអត្ថបទទាំងអស់ក្នុង {tgt_name}?"
+
     if act == "word_replace_selection" and bool(prms.get("replace_entire_doc")):
-        return True, True, "តើអ្នកយល់ព្រមឱ្យជំនួសអត្ថបទទាំងមូលក្នុងឯកសារ Word នេះទេ?"
+        tgt_name = str(ctx.get("doc_name") or "ឯកសារនេះ")
+        return True, True, f"ជំនួសអត្ថបទទាំងអស់ក្នុង {tgt_name}?"
 
     if act in ("excel_fill_cells", "excel_create_table", "excel_write_formula"):
         non_empty = int(ctx.get("non_empty_selected_cells") or 0)
@@ -651,6 +766,7 @@ def execute_office_action(
     com_app: Any = None,
     win32com_mod: Any = None,
     image_fetcher: Optional[Callable[[str], Optional[bytes]]] = None,
+    doc_name: str = "",
 ) -> Dict[str, Any]:
     """
     Executes an allowlisted safe edit against active Word/Excel/PowerPoint document.
@@ -673,7 +789,8 @@ def execute_office_action(
     def _run_inner(app_obj: Any) -> Dict[str, Any]:
         # -------------------- WORD --------------------
         if act.startswith("word_"):
-            doc = app_obj.ActiveDocument
+            doc = com_call_retry(lambda: _find_target_doc(app_obj, "word", doc_name=doc_name), stop_event=stop_event)
+            active_doc_name = _safe_str(getattr(doc, "Name", "Document"))
             sel = app_obj.Selection
             undo_rec = None
             try:
@@ -682,27 +799,174 @@ def execute_office_action(
                     undo_rec.StartCustomRecord(f"AI Copilot: {act}")
             except Exception:
                 undo_rec = None
+
+            def _write_rich_blocks(target_doc: Any, target_sel: Any, data: Dict[str, Any]) -> int:
+                written_blocks = 0
+                t_val = str(data.get("title") or "").strip()
+                if t_val:
+                    apply_word_font(target_sel.Font, DEFAULT_KHMER_HEADING_FONT, size_pt=17.0, bold=True, color_rgb=(0x1E, 0x3A, 0x8A))
+                    _type_into_word(target_sel, t_val, norm_mode, stop_event)
+                    com_call_retry(lambda: target_sel.TypeParagraph(), stop_event=stop_event)
+                    written_blocks += 1
+                sub_val = str(data.get("subtitle") or "").strip()
+                if sub_val:
+                    apply_word_font(target_sel.Font, DEFAULT_KHMER_HEADING_FONT, size_pt=13.5, bold=True, color_rgb=(0x1D, 0x4E, 0xD8))
+                    _type_into_word(target_sel, sub_val, norm_mode, stop_event)
+                    com_call_retry(lambda: target_sel.TypeParagraph(), stop_event=stop_event)
+                    written_blocks += 1
+                for sec in list(data.get("sections") or []):
+                    if _check_stop(stop_event):
+                        raise _ha.TaskAbortedError("Stopped by user")
+                    if isinstance(sec, str) and sec.strip():
+                        apply_word_font(target_sel.Font, DEFAULT_KHMER_BODY_FONT, size_pt=11.5, bold=False, color_rgb=(0x11, 0x18, 0x27))
+                        _type_into_word(target_sel, sec.strip(), norm_mode, stop_event)
+                        com_call_retry(lambda: target_sel.TypeParagraph(), stop_event=stop_event)
+                        written_blocks += 1
+                        continue
+                    if not isinstance(sec, dict):
+                        continue
+                    hd = str(sec.get("heading") or "").strip()
+                    if hd:
+                        apply_word_font(target_sel.Font, DEFAULT_KHMER_HEADING_FONT, size_pt=13.5, bold=True, color_rgb=(0x1D, 0x4E, 0xD8))
+                        _type_into_word(target_sel, hd, norm_mode, stop_event)
+                        com_call_retry(lambda: target_sel.TypeParagraph(), stop_event=stop_event)
+                        written_blocks += 1
+                    for p_txt in list(sec.get("paragraphs") or []):
+                        ps = str(p_txt or "").strip()
+                        if ps:
+                            apply_word_font(target_sel.Font, DEFAULT_KHMER_BODY_FONT, size_pt=11.5, bold=False, color_rgb=(0x11, 0x18, 0x27))
+                            _type_into_word(target_sel, ps, norm_mode, stop_event)
+                            com_call_retry(lambda: target_sel.TypeParagraph(), stop_event=stop_event)
+                            written_blocks += 1
+                    for b_txt in list(sec.get("bullets") or []):
+                        bs = str(b_txt or "").strip()
+                        if bs:
+                            apply_word_font(target_sel.Font, DEFAULT_KHMER_BODY_FONT, size_pt=11.5, bold=False, color_rgb=(0x11, 0x18, 0x27))
+                            _type_into_word(target_sel, f"• {bs}", norm_mode, stop_event)
+                            com_call_retry(lambda: target_sel.TypeParagraph(), stop_event=stop_event)
+                            written_blocks += 1
+                for tbl_spec in list(data.get("tables") or []):
+                    if not isinstance(tbl_spec, dict):
+                        continue
+                    hdrs = [str(x) for x in (tbl_spec.get("headers") or [])]
+                    r_list = [list(r) for r in (tbl_spec.get("rows") or [])]
+                    all_r = ([hdrs] if hdrs else []) + r_list
+                    if not all_r:
+                        continue
+                    nc = max(len(r) for r in all_r)
+                    tbl = com_call_retry(lambda: target_doc.Tables.Add(target_sel.Range, len(all_r), nc), stop_event=stop_event)
+                    for r_i, rd in enumerate(all_r, start=1):
+                        for c_i in range(1, nc + 1):
+                            if _check_stop(stop_event):
+                                raise _ha.TaskAbortedError("Stopped by user")
+                            val = str(rd[c_i - 1]) if (c_i - 1) < len(rd) else ""
+                            cr = tbl.Cell(r_i, c_i).Range
+                            cr.Text = val
+                            apply_word_font(cr.Font, DEFAULT_KHMER_BODY_FONT, size_pt=11.0, bold=(bool(hdrs) and r_i == 1))
+                    written_blocks += 1
+                concl = str(data.get("conclusion") or "").strip()
+                if concl:
+                    apply_word_font(target_sel.Font, DEFAULT_KHMER_HEADING_FONT, size_pt=13.0, bold=True, color_rgb=(0x1D, 0x4E, 0xD8))
+                    _type_into_word(target_sel, "សេចក្ដីសន្និដ្ឋាន", norm_mode, stop_event)
+                    com_call_retry(lambda: target_sel.TypeParagraph(), stop_event=stop_event)
+                    apply_word_font(target_sel.Font, DEFAULT_KHMER_BODY_FONT, size_pt=11.5, bold=False, color_rgb=(0x11, 0x18, 0x27))
+                    _type_into_word(target_sel, concl, norm_mode, stop_event)
+                    written_blocks += 1
+                return written_blocks
+
             try:
                 text_val = str(prms.get("text") or "")
                 if act == "word_insert_at_cursor":
                     _type_into_word(sel, text_val, norm_mode, stop_event)
-                    return {"ok": True, "action": act, "summary": f"Inserted {len(text_val)} chars at cursor"}
+                    return {"ok": True, "action": act, "doc_name": active_doc_name, "summary": f"Inserted {len(text_val)} chars in {active_doc_name}"}
 
                 if act == "word_replace_selection":
                     if prms.get("replace_entire_doc"):
                         doc.Content.Text = ""
                         sel = app_obj.Selection
                     _type_into_word(sel, text_val, norm_mode, stop_event)
-                    return {"ok": True, "action": act, "summary": f"Replaced text ({len(text_val)} chars)"}
+                    return {"ok": True, "action": act, "doc_name": active_doc_name, "summary": f"Replaced text in {active_doc_name}"}
 
                 if act == "word_append_paragraph":
                     rng = doc.Content
                     rng.Collapse(0)  # wdCollapseEnd
                     sel.SetRange(rng.End, rng.End)
                     if text_val:
-                        sel.TypeParagraph()
+                        com_call_retry(lambda: sel.TypeParagraph(), stop_event=stop_event)
+                        apply_word_font(sel.Font, DEFAULT_KHMER_BODY_FONT, size_pt=11.5, bold=False)
                         _type_into_word(sel, text_val, norm_mode, stop_event)
-                    return {"ok": True, "action": act, "summary": f"Appended paragraph ({len(text_val)} chars)"}
+                    return {"ok": True, "action": act, "doc_name": active_doc_name, "summary": f"Appended paragraph in {active_doc_name}"}
+
+                if act == "word_append_rich":
+                    rng = doc.Content
+                    rng.Collapse(0)
+                    sel.SetRange(rng.End, rng.End)
+                    com_call_retry(lambda: sel.TypeParagraph(), stop_event=stop_event)
+                    n_blk = _write_rich_blocks(doc, sel, prms)
+                    return {"ok": True, "action": act, "doc_name": active_doc_name, "summary": f"Appended {n_blk} rich block(s) in {active_doc_name}"}
+
+                if act == "word_replace_all_rich":
+                    doc.Content.Text = ""
+                    sel = app_obj.Selection
+                    sel.SetRange(0, 0)
+                    n_blk = _write_rich_blocks(doc, sel, prms)
+                    return {"ok": True, "action": act, "doc_name": active_doc_name, "summary": f"Replaced {active_doc_name} with {n_blk} rich block(s)"}
+
+                if act == "word_edit_section":
+                    tgt_heading = str(prms.get("target_heading") or "").strip().lower()
+                    sec_idx = int(prms.get("section_index") or 0)
+                    paras = getattr(doc, "Paragraphs", None)
+                    p_cnt = int(getattr(paras, "Count", 0) or 0)
+                    matched_p = None
+                    if paras is not None and p_cnt > 0:
+                        if sec_idx >= 1 and sec_idx <= p_cnt:
+                            matched_p = paras(sec_idx)
+                        elif tgt_heading:
+                            for pi in range(1, p_cnt + 1):
+                                cand_txt = _safe_str(getattr(paras(pi).Range, "Text", "")).lower()
+                                if tgt_heading in cand_txt:
+                                    matched_p = paras(pi)
+                                    break
+                    if matched_p is not None:
+                        p_rng = matched_p.Range
+                        new_parts = []
+                        if prms.get("new_heading"):
+                            new_parts.append(str(prms["new_heading"]).strip())
+                        if prms.get("new_text"):
+                            new_parts.append(str(prms["new_text"]).strip())
+                        for p_i in list(prms.get("paragraphs") or []):
+                            if str(p_i or "").strip():
+                                new_parts.append(str(p_i).strip())
+                        for b_i in list(prms.get("bullets") or []):
+                            if str(b_i or "").strip():
+                                new_parts.append(f"• {str(b_i).strip()}")
+                        p_rng.Text = "\r".join(new_parts) + "\r"
+                        apply_word_font(p_rng.Font, DEFAULT_KHMER_BODY_FONT, size_pt=11.5, bold=False)
+                        return {"ok": True, "action": act, "doc_name": active_doc_name, "summary": f"Updated section in {active_doc_name}"}
+                    # Safe fallback: append cleanly if target heading not found
+                    rng = doc.Content
+                    rng.Collapse(0)
+                    sel.SetRange(rng.End, rng.End)
+                    com_call_retry(lambda: sel.TypeParagraph(), stop_event=stop_event)
+                    _write_rich_blocks(doc, sel, prms)
+                    return {"ok": True, "action": act, "doc_name": active_doc_name, "summary": f"Section not matched; appended to {active_doc_name}"}
+
+                if act == "word_reformat_doc":
+                    body_font = str(prms.get("body_font") or prms.get("font_name") or DEFAULT_KHMER_BODY_FONT).strip()
+                    body_size = float(prms.get("body_size_pt") or prms.get("size_pt") or 11.5)
+                    title_font = str(prms.get("title_font") or DEFAULT_KHMER_HEADING_FONT).strip()
+                    title_size = float(prms.get("title_size_pt") or 17.0)
+                    apply_word_font(doc.Content.Font, body_font, size_pt=body_size, bold=False)
+                    paras = getattr(doc, "Paragraphs", None)
+                    p_cnt = int(getattr(paras, "Count", 0) or 0)
+                    if paras is not None and p_cnt >= 1:
+                        apply_word_font(paras(1).Range.Font, title_font, size_pt=title_size, bold=True, color_rgb=(0x1E, 0x3A, 0x8A))
+                        if prms.get("bold_headings", True):
+                            for pi in range(2, min(p_cnt, 60) + 1):
+                                p_t = _safe_str(getattr(paras(pi).Range, "Text", ""))
+                                if p_t and p_t.startswith(("១", "២", "៣", "៤", "៥", "៦", "៧", "៨", "សេចក្ដី")):
+                                    apply_word_font(paras(pi).Range.Font, title_font, size_pt=13.5, bold=True, color_rgb=(0x1D, 0x4E, 0xD8))
+                    return {"ok": True, "action": act, "doc_name": active_doc_name, "summary": f"Reformatted Khmer Bi fonts in {active_doc_name}"}
 
                 if act == "word_insert_table":
                     headers = [str(x) for x in (prms.get("headers") or [])]
@@ -744,22 +1008,24 @@ def execute_office_action(
 
         # -------------------- EXCEL --------------------
         if act.startswith("excel_"):
-            ws = app_obj.ActiveSheet
+            wb = com_call_retry(lambda: _find_target_doc(app_obj, "excel", doc_name=doc_name), stop_event=stop_event)
+            active_wb_name = _safe_str(getattr(wb, "Name", "Workbook"))
+            ws = getattr(wb, "ActiveSheet", None) or app_obj.ActiveSheet
             if act == "excel_write_formula":
                 cell_addr = str(prms.get("cell") or "").strip()
                 formula = str(prms.get("formula") or prms.get("value") or "").strip()
                 if not formula:
-                    return {"ok": False, "action": act, "error": "Empty formula"}
+                    return {"ok": False, "action": act, "doc_name": active_wb_name, "error": "Empty formula"}
                 tgt = ws.Range(cell_addr) if cell_addr else app_obj.ActiveCell
                 if norm_mode == "human":
                     for i in range(1, len(formula) + 1):
                         if _check_stop(stop_event):
                             return {"ok": False, "action": act, "aborted": True, "error": "Stopped by user"}
                         _ha.sleep_interruptible(0.02, stop_event=stop_event)
-                    tgt.Formula = formula
+                    com_call_retry(lambda: setattr(tgt, "Formula", formula), stop_event=stop_event)
                 else:
-                    tgt.Formula = formula
-                return {"ok": True, "action": act, "summary": f"Wrote formula {formula}"}
+                    com_call_retry(lambda: setattr(tgt, "Formula", formula), stop_event=stop_event)
+                return {"ok": True, "action": act, "doc_name": active_wb_name, "summary": f"Wrote formula {formula} in {active_wb_name}"}
 
             if act in ("excel_fill_cells", "excel_create_table"):
                 headers = [str(x) for x in (prms.get("headers") or [])]
@@ -804,7 +1070,7 @@ def execute_office_action(
                     ws.Columns.AutoFit()
                 except Exception:
                     pass
-                return {"ok": True, "action": act, "summary": f"Filled {cur_r - r0} Excel row(s)"}
+                return {"ok": True, "action": act, "doc_name": active_wb_name, "summary": f"Filled {cur_r - r0} Excel row(s) in {active_wb_name}"}
 
             if act == "excel_create_chart":
                 rng_addr = str(prms.get("range") or "").strip()
@@ -815,7 +1081,7 @@ def execute_office_action(
                 chart.SetSourceData(src_rng)
                 chart.HasTitle = True
                 chart.ChartTitle.Text = chart_title
-                return {"ok": True, "action": act, "summary": f"Created Excel chart: {chart_title}"}
+                return {"ok": True, "action": act, "doc_name": active_wb_name, "summary": f"Created Excel chart: {chart_title}"}
 
             if act == "excel_format_range":
                 rng_addr = str(prms.get("range") or "").strip()
@@ -829,11 +1095,12 @@ def execute_office_action(
                         ws.Columns.AutoFit()
                     except Exception:
                         pass
-                return {"ok": True, "action": act, "summary": "Formatted Excel range"}
+                return {"ok": True, "action": act, "doc_name": active_wb_name, "summary": f"Formatted Excel range in {active_wb_name}"}
 
         # -------------------- POWERPOINT --------------------
         if act.startswith("ppt_"):
-            prs = app_obj.ActivePresentation
+            prs = com_call_retry(lambda: _find_target_doc(app_obj, "powerpoint", doc_name=doc_name), stop_event=stop_event)
+            active_prs_name = _safe_str(getattr(prs, "Name", "Presentation"))
             total_slides = int(prs.Slides.Count)
             if act == "ppt_add_new_slide":
                 title = str(prms.get("title") or "").strip()
@@ -876,14 +1143,14 @@ def execute_office_action(
                                     pass
                     except Exception:
                         pass
-                return {"ok": True, "action": act, "summary": f"Added slide {new_idx}: {title}"}
+                return {"ok": True, "action": act, "doc_name": active_prs_name, "summary": f"Added slide {new_idx}: {title} in {active_prs_name}"}
 
             active_sl = app_obj.ActiveWindow.View.Slide
             if act == "ppt_add_speaker_notes":
                 notes_txt = str(prms.get("notes") or prms.get("text") or "").strip()
                 notes_tr = active_sl.NotesPage.Shapes.Placeholders(2).TextFrame.TextRange
                 notes_tr.Text = notes_txt
-                return {"ok": True, "action": act, "summary": "Added speaker notes"}
+                return {"ok": True, "action": act, "doc_name": active_prs_name, "summary": f"Added speaker notes in {active_prs_name}"}
 
             if act == "ppt_edit_active_slide":
                 title = str(prms.get("title") or "").strip()
@@ -895,7 +1162,7 @@ def execute_office_action(
                         if getattr(shp, "HasTextFrame", False) and shp != getattr(active_sl.Shapes, "Title", None):
                             shp.TextFrame.TextRange.Text = "\r".join(bullets)
                             break
-                return {"ok": True, "action": act, "summary": "Updated active slide"}
+                return {"ok": True, "action": act, "doc_name": active_prs_name, "summary": f"Updated active slide in {active_prs_name}"}
 
             if act == "ppt_replace_slide_text":
                 new_text = str(prms.get("text") or "").strip()
@@ -903,7 +1170,7 @@ def execute_office_action(
                     if getattr(shp, "HasTextFrame", False):
                         shp.TextFrame.TextRange.Text = new_text
                         break
-                return {"ok": True, "action": act, "summary": "Replaced slide text"}
+                return {"ok": True, "action": act, "doc_name": active_prs_name, "summary": f"Replaced slide text in {active_prs_name}"}
 
         return {"ok": False, "action": act, "error": f"Unsupported action: {act}"}
 

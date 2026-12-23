@@ -5977,10 +5977,14 @@ class TestZeroRegressionAll(unittest.TestCase):
         # 2) Drawer packs status bar FIRST (`side="bottom"`), widens window >= 700, separates mode row cleanly
         with open(os.path.join(pc_dir, "text_composer_ui.py"), "r", encoding="utf-8") as tf:
             tcu_src = tf.read()
+        import re
         sb_idx = tcu_src.index("status_bar.pack(fill=\"x\", side=\"bottom\")")
         hdr_idx = tcu_src.index("hdr.pack(fill=\"x\", side=\"top\")")
         self.assertLess(sb_idx, hdr_idx, "Status bar must be packed FIRST so Tk never clips it!")
-        self.assertIn("root.minsize(700, 340)", tcu_src)
+        m_min = re.search(r"root\.minsize\((\d+),\s*(\d+)\)", tcu_src)
+        self.assertIsNotNone(m_min, "Drawer must declare root.minsize(...)")
+        self.assertGreaterEqual(int(m_min.group(1)), 700)
+        self.assertGreaterEqual(int(m_min.group(2)), 340)
         self.assertIn("🟡 កំពុងអានបញ្ជា...", tcu_src)
         self.assertIn("[TextCmd] plan_start", tcu_src)
         self.assertIn("[TextCmd] lock_acquired=", tcu_src)
@@ -6176,6 +6180,266 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertIn("✈️ Telegram", tcu_src)
 
         # 6) Vercel requirements.txt remains clean
+        with open(os.path.join(ROOT_DIR, "requirements.txt"), "r", encoding="utf-8") as rf:
+            req_txt = rf.read().lower()
+        for banned in ("pywin32", "comtypes", "tkinter", "pystray"):
+            self.assertNotIn(banned, req_txt)
+
+    def test_41_edit_hang_job_seq_layout_picker_and_rich_word_edits(self):
+        import re
+        import threading
+        import time
+        from unittest.mock import patch
+
+        pc_dir = os.path.join(ROOT_DIR, "pc_agent")
+        if pc_dir not in sys.path:
+            sys.path.insert(0, pc_dir)
+        import office_bridge as ob
+        import office_copilot_engine as oce
+        import pc_agent as pa
+        import text_composer_ui as tcu
+
+        # 1) com_call_retry recovers from transient RPC_E_CALL_REJECTED (-2147418111) & RPC_E_SERVERCALL_RETRYLATER (-2147417846)
+        attempts = {"n": 0}
+        class _BusyComError(Exception):
+            def __init__(self, hr):
+                super().__init__("Call was rejected by callee.")
+                self.hresult = hr
+
+        def _flaky():
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise _BusyComError(-2147418111)
+            if attempts["n"] == 2:
+                raise _BusyComError(-2147417846)
+            return "com_ok"
+
+        self.assertEqual(ob.com_call_retry(_flaky, retries=5, delay_sec=0.01), "com_ok")
+        self.assertEqual(attempts["n"], 3)
+
+        # 2) Multi-doc picker (`Document1` vs `Document2`), explicit doc_name binding, & all rich Word intents + UndoRecord
+        class _FakeFont:
+            pass
+
+        class _FakeRange:
+            def __init__(self, doc, text=""):
+                self._doc = doc
+                self.Text = text
+                self.Font = _FakeFont()
+                self.End = len(text)
+            def Collapse(self, _dir=0):
+                self.End = len(self._doc._text)
+
+        class _FakePara:
+            def __init__(self, doc, idx):
+                self._doc = doc
+                self._idx = idx
+            @property
+            def Range(self):
+                lines = self._doc._text.split("\n")
+                cur = lines[self._idx] if self._idx < len(lines) else ""
+                r = _FakeRange(self._doc, cur)
+                def _write_back(val):
+                    parts = self._doc._text.split("\n")
+                    if self._idx < len(parts):
+                        parts[self._idx] = str(val).replace("\r", "\n").strip("\n")
+                        self._doc._text = "\n".join(parts)
+                # Keep simple property proxy
+                class _RProxy:
+                    def __init__(self, fn_set, init_t, font_obj):
+                        self._fn_set = fn_set
+                        self._t = init_t
+                        self.Font = font_obj
+                    @property
+                    def Text(self): return self._t
+                    @Text.setter
+                    def Text(self, v):
+                        self._t = v
+                        self._fn_set(v)
+                return _RProxy(_write_back, cur, self._doc._para_fonts.setdefault(self._idx, _FakeFont()))
+
+        class _FakeParas:
+            def __init__(self, doc): self._doc = doc
+            @property
+            def Count(self): return len([x for x in self._doc._text.split("\n") if x != ""])
+            def __call__(self, idx): return _FakePara(self._doc, idx - 1)
+
+        class _FakeDoc:
+            def __init__(self, name, text):
+                self.Name = name
+                self.FullName = f"C:\\Temp\\{name}"
+                self._text = text
+                self._para_fonts = {}
+                self.activated = False
+                self.Paragraphs = _FakeParas(self)
+                self._content_font = _FakeFont()
+            def Activate(self):
+                self.activated = True
+            @property
+            def Content(self):
+                d = self
+                class _C:
+                    Font = d._content_font
+                    @property
+                    def Text(self): return d._text
+                    @Text.setter
+                    def Text(self, v): d._text = v
+                    @property
+                    def End(self): return len(d._text)
+                    def Collapse(self, _dir=0): pass
+                return _C()
+
+        class _FakeSel:
+            def __init__(self, app):
+                self._app = app
+                self.Font = _FakeFont()
+                self.Text = ""
+            def SetRange(self, _s, _e): pass
+            def TypeText(self, txt):
+                self._app.ActiveDocument._text += txt
+            def TypeParagraph(self):
+                self._app.ActiveDocument._text += "\n"
+
+        class _FakeUndo:
+            def __init__(self): self.events = []
+            def StartCustomRecord(self, name): self.events.append(("start", name))
+            def EndCustomRecord(self): self.events.append(("end",))
+
+        class _FakeDocsColl:
+            def __init__(self, items): self._items = items
+            @property
+            def Count(self): return len(self._items)
+            def __call__(self, idx): return self._items[idx - 1]
+
+        class _FakeWordApp:
+            def __init__(self, docs):
+                self.Documents = _FakeDocsColl(docs)
+                self.ActiveDocument = docs[-1]  # Default is Document2!
+                self.Selection = _FakeSel(self)
+                self.UndoRecord = _FakeUndo()
+                self.add_called = False
+            def Activate(self): pass
+
+        d1 = _FakeDoc("Document1", "ចំណងជើងដើម\n១. សេចក្ដីផ្ដើម\nអត្ថបទចាស់")
+        d2 = _FakeDoc("Document2", "ឯកសារទីពីរ")
+        # Override Activate to switch ActiveDocument
+        def _bind_activate(app_ref, doc_ref):
+            def _act():
+                doc_ref.activated = True
+                app_ref.ActiveDocument = doc_ref
+            doc_ref.Activate = _act
+        w_app = _FakeWordApp([d1, d2])
+        _bind_activate(w_app, d1)
+        _bind_activate(w_app, d2)
+
+        listed = ob.list_open_office_docs("word", com_app=w_app)
+        self.assertEqual([x["name"] for x in listed], ["Document1", "Document2"])
+
+        # Read explicitly bound to Document1 (NOT Document2!)
+        ctx1 = ob.read_office_context("word", com_app=w_app, doc_name="Document1")
+        self.assertTrue(ctx1["ok"])
+        self.assertEqual(ctx1["doc_name"], "Document1")
+        self.assertTrue(len(ctx1["headings"]) >= 1)
+
+        # Safety gate forces confirmation for word_replace_all_rich
+        allowed, needs_c, reason = ob.check_action_safety("word_replace_all_rich", {"title": "ថ្មី"}, context=ctx1)
+        self.assertTrue(allowed)
+        self.assertTrue(needs_c)
+        self.assertIn("Document1", reason)
+
+        # word_append_rich appends to Document1 (leaves Document2 untouched!) with Bi fonts & UndoRecord
+        r_app = ob.execute_office_action(
+            "word", "word_append_rich",
+            {"sections": [{"heading": "២. ចំណុចបន្ថែម", "bullets": ["ចំណុច A"]}]},
+            mode="fast", com_app=w_app, doc_name="Document1",
+        )
+        self.assertTrue(r_app["ok"])
+        self.assertEqual(r_app["doc_name"], "Document1")
+        self.assertIn("២. ចំណុចបន្ថែម", d1._text)
+        self.assertEqual(d2._text, "ឯកសារទីពីរ")
+        self.assertEqual(w_app.Selection.Font.NameBi, ob.DEFAULT_KHMER_BODY_FONT)
+        self.assertTrue(any(e[0] == "start" for e in w_app.UndoRecord.events))
+        self.assertTrue(any(e[0] == "end" for e in w_app.UndoRecord.events))
+
+        # word_edit_section edits matching paragraph inside Document1
+        r_sec = ob.execute_office_action(
+            "word", "word_edit_section",
+            {"target_heading": "១. សេចក្ដីផ្ដើម", "new_heading": "១. សេចក្ដីផ្ដើមថ្មី"},
+            mode="fast", com_app=w_app, doc_name="Document1",
+        )
+        self.assertTrue(r_sec["ok"])
+        self.assertIn("សេចក្ដីផ្ដើមថ្មី", d1._text)
+
+        # word_reformat_doc sets BOTH Latin & Bi font properties on Document1
+        r_fmt = ob.execute_office_action(
+            "word", "word_reformat_doc",
+            {"title_font": "Khmer OS Moul Light", "title_size_pt": 18.0, "body_font": "Khmer OS Battambang", "body_size_pt": 12.0},
+            mode="fast", com_app=w_app, doc_name="Document1",
+        )
+        self.assertTrue(r_fmt["ok"])
+        self.assertEqual(d1._content_font.NameBi, "Khmer OS Battambang")
+        self.assertEqual(d1._content_font.SizeBi, 12.0)
+
+        # word_replace_all_rich replaces Document1 cleanly when confirmed
+        r_rep = ob.execute_office_action(
+            "word", "word_replace_all_rich",
+            {"title": "ចំណងជើងថ្មី", "sections": [{"paragraphs": ["ខ្លឹមសារថ្មីទាំងអស់"]}]},
+            mode="fast", com_app=w_app, doc_name="Document1",
+        )
+        self.assertTrue(r_rep["ok"])
+        self.assertIn("ចំណងជើងថ្មី", d1._text)
+        self.assertNotIn("អត្ថបទចាស់", d1._text)
+        self.assertEqual(d2._text, "ឯកសារទីពីរ")
+
+        # 3) office_copilot_engine passes timeout_sec=(5.0, 28.0) and sets needs_confirm on word_replace_all_rich
+        seen_timeout = {}
+        def _fake_caller(**kw):
+            seen_timeout["val"] = kw.get("timeout_sec")
+            return (True, {"reply_kh": "យល់ព្រមជំនួស?", "action": "word_replace_all_rich", "params": {"title": "New"}}, "")
+        plan_rep = oce.plan_office_copilot_turn("ជំនួសអត្ថបទទាំងអស់", context=ctx1, gemini_caller=_fake_caller)
+        self.assertEqual(seen_timeout["val"], (5.0, 28.0))
+        self.assertTrue(plan_rep["needs_confirm"])
+
+        # 4) Request Generation Counter (`job_seq`) + `< 1s` `⏹` recovery + stale-worker suppression + office_confirm emit
+        drawer = tcu.StandaloneTextCommandDrawer(exec_lock=threading.Lock(), enabled=False)
+        drawer._busy = True
+        with drawer._state_lock:
+            drawer._job_seq = 5
+        t_start = time.monotonic()
+        drawer.request_stop_action()
+        elapsed = time.monotonic() - t_start
+        self.assertLess(elapsed, 0.5)
+        self.assertFalse(drawer._busy)
+        self.assertGreater(drawer._job_seq, 5)
+        # Stale worker (`job_seq=5`) MUST be silently dropped
+        self.assertFalse(drawer._emit_ui("done", (True, "stale result"), job_seq=5))
+        # Current worker (`needs_confirm=True`) MUST emit `office_confirm` instead of `err=needs_confirm`!
+        emitted = []
+        drawer._ui_queue.put = lambda item: emitted.append(item)
+        with drawer._state_lock:
+            cur_seq = drawer._job_seq
+        with patch.object(ob, "read_office_context", return_value={"ok": True, "kind": "word", "doc_name": "Document1"}), \
+             patch.object(oce, "plan_office_copilot_turn", return_value={"ok": True, "action": "word_replace_all_rich", "params": {"title": "T"}, "needs_confirm": True, "confirm_summary_kh": "ជំនួសអត្ថបទទាំងអស់ក្នុង Document1?", "reply_kh": "ok"}):
+            drawer._run_request_worker("ជំនួសទាំងអស់", "word", "edit", "human", job_seq=cur_seq, selected_doc_name="Document1")
+        self.assertTrue(any(k == "office_confirm" and p.get("doc_name") == "Document1" for k, p in emitted))
+        self.assertFalse(any(k == "done" for k, _p in emitted))
+
+        # 5) Strict Tk pack() order: `btn_row` MUST be packed `side="bottom"` BEFORE `in_wrap` (`expand=True`)!
+        with open(os.path.join(pc_dir, "text_composer_ui.py"), "r", encoding="utf-8") as tf:
+            tcu_src = tf.read()
+        sb_idx = tcu_src.index('status_bar.pack(fill="x", side="bottom")')
+        btn_idx = tcu_src.index('btn_row.pack(fill="x", side="bottom"')
+        in_idx = tcu_src.index('in_wrap.pack(fill="both", expand=True')
+        self.assertLess(sb_idx, btn_idx)
+        self.assertLess(btn_idx, in_idx, "btn_row must be packed side='bottom' BEFORE in_wrap expand=True!")
+        self.assertIn("width=14", tcu_src)
+        self.assertIn("height=2", tcu_src)
+        self.assertIn("ttk.Combobox", tcu_src)
+        self.assertIn("⏳ កំពុងធ្វើ...", tcu_src)
+
+        # 6) Keep defaults safe and Vercel requirements.txt clean
+        self.assertFalse(pa._parse_bool_env("PC_OFFICE_COPILOT_UNSET_TEST", default=False))
+        self.assertFalse(pa._parse_bool_env("PC_AUTO_SEND_TELEGRAM_UNSET_TEST", default=False))
         with open(os.path.join(ROOT_DIR, "requirements.txt"), "r", encoding="utf-8") as rf:
             req_txt = rf.read().lower()
         for banned in ("pywin32", "comtypes", "tkinter", "pystray"):

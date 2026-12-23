@@ -32,8 +32,13 @@ _SYSTEM_PROMPT = (
     '{"reply_kh": "...", "action": "answer", "params": {}, "needs_confirm": false, "confirm_summary_kh": ""}\n\n'
     "Allowed actions ONLY (never VBA/macros/shell!):\n"
     "- answer (chat/explain/translate/analyze/write code/math WITHOUT modifying the open Office file)\n"
-    "- Word: word_insert_at_cursor {text}, word_replace_selection {text, replace_entire_doc}, "
-    "word_append_paragraph {text}, word_insert_table {headers, rows}, word_apply_khmer_font {font_name, size_pt}\n"
+    "- Word (prefer rich structured actions over plain insert!):\n"
+    "  * word_append_rich {title, subtitle, sections: [{heading, paragraphs, bullets}], tables: [{headers, rows}], conclusion} (append formatted sections/tables at END without erasing existing text)\n"
+    "  * word_edit_section {target_heading, section_index, new_heading, new_text, paragraphs, bullets} (rewrite ONLY one matching section/paragraph)\n"
+    "  * word_replace_selection {text} (replace highlighted selection)\n"
+    "  * word_reformat_doc {title_font, title_size_pt, body_font, body_size_pt, bold_headings} (fix Khmer NameBi/SizeBi/BoldBi formatting without erasing text)\n"
+    "  * word_replace_all_rich {title, subtitle, sections, tables, conclusion} (ONLY when user explicitly asks to wipe/overwrite ENTIRE open document — ALWAYS set needs_confirm=true!)\n"
+    "  * word_insert_at_cursor {text}, word_append_paragraph {text}, word_insert_table {headers, rows}, word_apply_khmer_font {font_name, size_pt}\n"
     "- Excel: excel_write_formula {cell, formula}, excel_fill_cells {start_cell, headers, rows}, "
     "excel_create_table {start_cell, headers, rows}, excel_create_chart {range, title}, excel_format_range {range, bold, font_name}\n"
     "- PowerPoint: ppt_edit_active_slide {title, bullets}, ppt_add_new_slide {title, bullets, image_query}, "
@@ -107,13 +112,23 @@ def plan_office_copilot_turn(
     })
 
     caller = gemini_caller or _da._call_gemini_rest_json
-    ok, parsed, err = caller(
-        system_instruction=_SYSTEM_PROMPT,
-        user_parts=user_parts,
-        api_key=api_key,
-        max_output_tokens=2048,
-        temperature=0.2,
-    )
+    try:
+        ok, parsed, err = caller(
+            system_instruction=_SYSTEM_PROMPT,
+            user_parts=user_parts,
+            api_key=api_key,
+            max_output_tokens=2048,
+            temperature=0.2,
+            timeout_sec=(5.0, 28.0),
+        )
+    except TypeError:
+        ok, parsed, err = caller(
+            system_instruction=_SYSTEM_PROMPT,
+            user_parts=user_parts,
+            api_key=api_key,
+            max_output_tokens=2048,
+            temperature=0.2,
+        )
     if not ok or not isinstance(parsed, dict):
         return {
             "ok": False,
