@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.parse
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -732,19 +733,33 @@ def _call_gemini_stream_lines(
                         model_404 = True
                         continue
                     if resp.status_code != 200:
+                        try:
+                            resp.encoding = "utf-8"
+                        except Exception:
+                            pass
                         last_err = f"{model}:HTTP{resp.status_code}: {(resp.text or '')[:140]}"
                         if resp.status_code in (400, 401, 403, 429, 503):
                             continue
                         break
 
+                    # Force UTF-8 decoding! `requests` defaults `text/event-stream` without
+                    # `; charset=utf-8` to `ISO-8859-1`, causing Khmer `á⍰¶` (`U+00E1 U+009E U+00B6`) mojibake!
+                    try:
+                        resp.encoding = "utf-8"
+                    except Exception:
+                        pass
+
                     full_chunks: List[str] = []
                     buf = ""
                     if hasattr(resp, "iter_lines"):
-                        for raw_line in resp.iter_lines(decode_unicode=True):
+                        for raw_line in resp.iter_lines(decode_unicode=False):
                             _ha.ensure_not_aborted(stop_event, abort_check_fn)
                             if not raw_line:
                                 continue
-                            s_line = str(raw_line).strip()
+                            if isinstance(raw_line, (bytes, bytearray)):
+                                s_line = raw_line.decode("utf-8", errors="replace").strip()
+                            else:
+                                s_line = str(raw_line).strip()
                             if s_line.startswith("data:"):
                                 payload_str = s_line[5:].strip()
                                 if not payload_str or payload_str == "[DONE]":
@@ -763,7 +778,9 @@ def _call_gemini_stream_lines(
                             for cand in pkt.get("candidates") or []:
                                 for part in ((cand.get("content") or {}).get("parts") or []):
                                     if isinstance(part, dict) and part.get("text") and not part.get("thought"):
-                                        delta = str(part["text"])
+                                        delta = unicodedata.normalize("NFC", str(part["text"]))
+                                        if _ha.detect_utf8_latin1_mojibake(delta):
+                                            _ha.log_voice_encoding_warn("plan", delta)
                                         full_chunks.append(delta)
                                         buf += delta
                                         while "\n" in buf:
@@ -865,11 +882,23 @@ def _call_gemini_rest_json(
                         model_404 = True
                         continue
                     if resp.status_code != 200:
+                        try:
+                            resp.encoding = "utf-8"
+                        except Exception:
+                            pass
                         last_err = f"{model}:HTTP{resp.status_code}: {(resp.text or '')[:140]}"
                         if resp.status_code in (400, 401, 403, 429, 503):
                             continue
                         break
-                    data = resp.json() or {}
+                    try:
+                        resp.encoding = "utf-8"
+                    except Exception:
+                        pass
+                    raw_body = getattr(resp, "content", None)
+                    if isinstance(raw_body, (bytes, bytearray)) and raw_body:
+                        data = json.loads(raw_body.decode("utf-8", errors="replace")) or {}
+                    else:
+                        data = resp.json() or {}
                     parts_txt: List[str] = []
                     for cand in data.get("candidates") or []:
                         for p in ((cand.get("content") or {}).get("parts") or []):
@@ -1192,8 +1221,14 @@ def parse_audio_command_to_goal(
     if not any(k in parsed for k in ("intent_type", "goal", "heard_text", "raw_transcript")):
         return False, {}, "Gemini Audio InvalidJSON"
 
-    raw_tr = str(parsed.get("raw_transcript") or parsed.get("heard_text") or "").strip()
-    heard = str(parsed.get("heard_text") or raw_tr).strip()
+    raw_tr = unicodedata.normalize("NFC", str(parsed.get("raw_transcript") or parsed.get("heard_text") or "").strip())
+    heard = unicodedata.normalize("NFC", str(parsed.get("heard_text") or raw_tr).strip())
+    try:
+        import human_actions as _ha
+        if _ha.detect_utf8_latin1_mojibake(heard):
+            _ha.log_voice_encoding_warn("stt", heard)
+    except Exception:
+        pass
     conf = str(parsed.get("confidence") or "high").strip().lower()
     if conf not in ("high", "medium", "low"):
         conf = "medium"
@@ -1898,7 +1933,7 @@ def execute_desktop_action(
         cmd = str(prms.get("command") or prms.get("cmd") or "").strip()
         if is_destructive_command(cmd):
             return {"ok": False, "result": "Blocked destructive command", "terminal_state": ""}
-        proc = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=20)
+        proc = subprocess.run(cmd, shell=True, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
         out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[:500]
         return {"ok": proc.returncode == 0, "result": out or f"exit={proc.returncode}", "terminal_state": ""}
 

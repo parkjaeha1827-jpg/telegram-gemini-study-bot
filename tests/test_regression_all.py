@@ -6445,6 +6445,151 @@ class TestZeroRegressionAll(unittest.TestCase):
         for banned in ("pywin32", "comtypes", "tkinter", "pystray"):
             self.assertNotIn(banned, req_txt)
 
+    def test_42_voice_utf8_latin1_mojibake_root_cause_fix(self):
+        import io
+        import json
+        from unittest.mock import patch
+
+        pc_dir = os.path.join(ROOT_DIR, "pc_agent")
+        if pc_dir not in sys.path:
+            sys.path.insert(0, pc_dir)
+        import desktop_agent as da
+        import human_actions as ha
+        import live_office as lo
+        import office_bridge as ob
+        import pc_agent as pa
+
+        # 1) Diagnostic helper accurately detects UTF-8-as-Latin-1 mojibake (`á⍰¶`, `á⍰¡`) ONLY
+        kh_sample = "១. សួស្ដីពិភពលោក ការសិក្សា"
+        mojibake_sample = kh_sample.encode("utf-8").decode("latin-1")
+        self.assertTrue(ha.detect_utf8_latin1_mojibake(mojibake_sample))
+        self.assertTrue(ha.detect_utf8_latin1_mojibake("\u00e1\u009e\u00b6"))  # `á⍰¶` = `ា`
+        self.assertTrue(ha.detect_utf8_latin1_mojibake("\u00e1\u009f\u00a1"))  # `á⍰¡` = `១`
+        self.assertFalse(ha.detect_utf8_latin1_mojibake(kh_sample))
+        self.assertFalse(ha.detect_utf8_latin1_mojibake("Hello World 2026!"))
+
+        # 2) Verify UTF-16LE code units for `KEYEVENTF_UNICODE` (MUST be 0x17B6, NOT UTF-8 bytes 0xE1 0x9E 0xB6)
+        self.assertEqual(ha.text_to_utf16le_units("ា"), [0x17B6])
+        self.assertEqual(ha.text_to_utf16le_units("១"), [0x17E1])
+        self.assertNotEqual(ha.text_to_utf16le_units("ា"), [0x00E1, 0x009E, 0x00B6])
+
+        # 3) Simulated `requests` SSE response with NO `charset=utf-8` (defaults `encoding="ISO-8859-1"`)
+        #    When `decode_unicode=True` is called, it simulates real `requests` bug by returning Latin-1 mojibake!
+        sse_text = (
+            "[TITLE] អត្ថបទអំពីការសិក្សា\n"
+            "[H2] ១. សារៈសំខាន់នៃការសិក្សា\n"
+            "[P] ការសិក្សាជួយបង្កើនចំណេះដឹង និងអនាគតល្អ។\n"
+        )
+        sse_raw_bytes = (
+            "data: " + json.dumps({"candidates": [{"content": {"parts": [{"text": sse_text}]}}]}, ensure_ascii=False) + "\n\n"
+        ).encode("utf-8")
+
+        class _FakeNoCharsetSSEResp:
+            status_code = 200
+            headers = {"Content-Type": "text/event-stream"}  # NO charset=utf-8!
+            encoding = "ISO-8859-1"
+            text = ""
+            def iter_lines(self, decode_unicode=False):
+                for line in sse_raw_bytes.splitlines():
+                    if decode_unicode:
+                        # Reproduce real `requests` ISO-8859-1 mojibake bug!
+                        yield line.decode(self.encoding or "ISO-8859-1")
+                    else:
+                        yield line
+
+        emitted_lines = []
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaFakeKeyUnitMojibake1234"}, clear=False):
+            with patch("requests.post", return_value=_FakeNoCharsetSSEResp()):
+                ok_s, full_s, err_s = da._call_gemini_stream_lines(
+                    system_instruction="test",
+                    user_parts=[{"text": "study"}],
+                    on_line=emitted_lines.append,
+                )
+        self.assertTrue(ok_s, err_s)
+        self.assertIn("អត្ថបទអំពីការសិក្សា", full_s)
+        self.assertIn("១. សារៈសំខាន់នៃការសិក្សា", full_s)
+        self.assertFalse(ha.detect_utf8_latin1_mojibake(full_s))
+        self.assertNotIn("\u00e1\u009e", full_s)
+        self.assertNotIn("\u00e1\u009f", full_s)
+        self.assertTrue(any(0x1780 <= ord(c) <= 0x17FF for c in full_s))
+
+        # 4) Simulated `requests` JSON response with NO `charset=utf-8` (`encoding="ISO-8859-1"`, raw UTF-8 `content`)
+        json_raw = json.dumps({
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "text": json.dumps({
+                            "heard_text": "សរសេរអត្ថបទអំពីការសិក្សា",
+                            "intent_type": "desktop_task",
+                            "goal": "សរសេរអត្ថបទអំពីការសិក្សា",
+                            "confidence": "high",
+                        }, ensure_ascii=False)
+                    }]
+                }
+            }]
+        }, ensure_ascii=False).encode("utf-8")
+
+        class _FakeNoCharsetJSONResp:
+            status_code = 200
+            headers = {"Content-Type": "application/json"}
+            encoding = "ISO-8859-1"
+            content = json_raw
+            text = json_raw.decode("latin-1")
+            def json(self):
+                raise AssertionError("Should decode raw resp.content as UTF-8 directly!")
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaFakeKeyUnitMojibake1234"}, clear=False):
+            with patch("requests.post", return_value=_FakeNoCharsetJSONResp()):
+                ok_stt, stt_res, err_stt = da.parse_audio_command_to_goal(b"RIFFfakewav")
+        self.assertTrue(ok_stt, err_stt)
+        self.assertEqual(stt_res["heard_text"], "សរសេរអត្ថបទអំពីការសិក្សា")
+        self.assertFalse(ha.detect_utf8_latin1_mojibake(stt_res["heard_text"]))
+
+        # 5) Full F9 Voice -> `_stream_word_commands` -> Word COM `Selection.TypeText` delivers pure Khmer!
+        typed_units = []
+        class _FakeFontObj:
+            pass
+        class _FakeSelObj:
+            Font = _FakeFontObj()
+            def TypeText(self, u): typed_units.append(u)
+            def TypeParagraph(self): typed_units.append("\n")
+        class _FakeDocObj:
+            pass
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaFakeKeyUnitMojibake1234"}, clear=False):
+            with patch("requests.post", return_value=_FakeNoCharsetSSEResp()):
+                items = []
+                ok_w, title_w, err_w = lo._stream_word_commands(
+                    topic="ការសិក្សា",
+                    on_item=lambda tag, val: items.append((tag, val)),
+                )
+        self.assertTrue(ok_w, err_w)
+        self.assertEqual(title_w, "អត្ថបទអំពីការសិក្សា")
+        for tag, val in items:
+            lo._emit_word_item_com((None, None, _FakeDocObj(), _FakeSelObj()), tag, val, [], None, None, None)
+        typed_all = "".join(typed_units)
+        kh_count = sum(1 for c in typed_all if 0x1780 <= ord(c) <= 0x17FF)
+        self.assertGreater(kh_count, 20)
+        self.assertNotIn("\u00e1\u009e", typed_all)
+        self.assertNotIn("\u00e1\u009f", typed_all)
+        self.assertIn("១.", typed_all)
+        self.assertEqual(_FakeSelObj.Font.NameBi, "Khmer OS Battambang")
+
+        # 6) Diagnostic warning fires (`flush=True`) if mojibake ever slips into `type_human_unicode`
+        warn_buf = io.StringIO()
+        with patch("sys.stdout", warn_buf):
+            ha.type_human_unicode("\u00e1\u009e\u00b6", com_type_fn=lambda _u: None, char_delay=0.0, word_delay=0.0, sleep_fn=lambda _s: None)
+        self.assertIn("[VoiceEncodingWarn] stage=type", warn_buf.getvalue())
+        self.assertIn("U+00E1 U+009E U+00B6", warn_buf.getvalue())
+
+        # 7) Keep defaults safe and Vercel requirements.txt clean
+        self.assertFalse(pa._parse_bool_env("PC_OFFICE_COPILOT_UNSET_TEST", default=False))
+        self.assertFalse(pa._parse_bool_env("PC_AUTO_SEND_TELEGRAM_UNSET_TEST", default=False))
+        with open(os.path.join(ROOT_DIR, "requirements.txt"), "r", encoding="utf-8") as rf:
+            req_txt = rf.read().lower()
+        for banned in ("pywin32", "comtypes", "tkinter", "pystray"):
+            self.assertNotIn(banned, req_txt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -15,7 +15,9 @@ from __future__ import annotations
 import os
 import random
 import re
+import struct
 import time
+import unicodedata
 from typing import Any, Callable, List, Optional
 
 
@@ -318,6 +320,29 @@ def _safe_clip_copy(clip: Any, val: str, slp: Any) -> None:
             slp(0.025 * (attempt + 1))
 
 
+def detect_utf8_latin1_mojibake(text: str) -> bool:
+    """
+    Detects classic UTF-8 Khmer bytes (`0xE1 0x9E/0x9F xx`) mistakenly decoded as
+    ISO-8859-1 / Latin-1 (e.g. `á⍰¶` = `\\u00e1\\u009e\\u00b6` instead of `ា` `\\u17b6`).
+    """
+    s = str(text or "")
+    return ("\u00e1\u009e" in s) or ("\u00e1\u009f" in s)
+
+
+def log_voice_encoding_warn(stage: str, text: str) -> None:
+    """Logs diagnostic hex codepoints (`flush=True`) without silently masking bugs."""
+    s = str(text or "")
+    sample_hex = " ".join(f"U+{ord(ch):04X}" for ch in s[:6])
+    print(f"[VoiceEncodingWarn] stage={stage} len={len(s)} sample_hex={sample_hex}", flush=True)
+
+
+def text_to_utf16le_units(text: str) -> List[int]:
+    """Converts NFC-normalized text into exact UTF-16LE uint16 code units (for `KEYEVENTF_UNICODE`)."""
+    raw = unicodedata.normalize("NFC", str(text or ""))
+    data = raw.encode("utf-16-le")
+    return [val for (val,) in struct.iter_unpack("<H", data)]
+
+
 def type_human_unicode(
     text: str,
     press_enter: bool = False,
@@ -339,7 +364,9 @@ def type_human_unicode(
     direct GUI typing / safe clipboard paste (`Ctrl+V` per cluster with clipboard restore).
     """
     ensure_not_aborted(stop_event, abort_check_fn)
-    txt = str(text or "")
+    txt = unicodedata.normalize("NFC", str(text or ""))
+    if detect_utf8_latin1_mojibake(txt):
+        log_voice_encoding_warn("type", txt)
     if not txt and not press_enter:
         return True
 

@@ -381,7 +381,15 @@ def _api_request(
         else requests.post(url, headers=headers, data=raw_bytes, timeout=timeout)
     )
     try:
-        data = resp.json()
+        resp.encoding = "utf-8"
+    except Exception:
+        pass
+    try:
+        raw_body = getattr(resp, "content", None)
+        if isinstance(raw_body, (bytes, bytearray)) and raw_body:
+            data = json.loads(raw_body.decode("utf-8", errors="replace"))
+        else:
+            data = resp.json()
         return resp.status_code, (data if isinstance(data, dict) else {"raw": data})
     except Exception:
         return resp.status_code, {"ok": False, "raw": (resp.text or "")[:200]}
