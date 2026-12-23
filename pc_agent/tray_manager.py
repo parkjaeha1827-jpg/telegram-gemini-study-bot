@@ -82,6 +82,7 @@ class SystemTrayController:
         on_toggle_tts: Optional[Callable[[], bool]] = None,
         initial_tts_enabled: bool = False,
         on_toggle_office_sidebar: Optional[Callable[[], bool]] = None,
+        initial_office_sidebar_enabled: bool = False,
         on_open_text_command: Optional[Callable[[], Any]] = None,
     ) -> None:
         self.log_path = log_path
@@ -93,6 +94,7 @@ class SystemTrayController:
         self._on_toggle_live = on_toggle_live
         self._on_toggle_tts = on_toggle_tts
         self._on_toggle_office_sidebar = on_toggle_office_sidebar
+        self._office_sidebar_enabled = bool(initial_office_sidebar_enabled)
         self._on_open_text_command = on_open_text_command
         self._hands_free = bool(initial_hands_free)
         self._live_active = bool(initial_live_active)
@@ -175,7 +177,13 @@ class SystemTrayController:
             if self._on_open_text_command is not None:
                 items.append(pystray.MenuItem("Open Text Command Box", self._handle_open_text_command))
             if self._on_toggle_office_sidebar is not None:
-                items.append(pystray.MenuItem("Show/Hide Office AI Sidebar", self._handle_toggle_office_sidebar))
+                items.append(
+                    pystray.MenuItem(
+                        "Show/Hide Office AI Sidebar",
+                        self._handle_toggle_office_sidebar,
+                        checked=lambda _item: bool(self._office_sidebar_enabled),
+                    )
+                )
             if self._on_toggle_hands_free is not None:
                 items.append(pystray.MenuItem(self._hands_free_menu_label, self._handle_toggle_hands_free))
             if self._on_toggle_live is not None:
@@ -244,7 +252,12 @@ class SystemTrayController:
     def _handle_toggle_office_sidebar(self, _icon: Any = None, _item: Any = None) -> None:
         if self._on_toggle_office_sidebar is not None:
             try:
-                self._on_toggle_office_sidebar()
+                res = bool(self._on_toggle_office_sidebar())
+                with self._lock:
+                    self._office_sidebar_enabled = res
+                    icon = self._icon
+                if icon is not None:
+                    icon.update_menu()
             except Exception:
                 pass
 

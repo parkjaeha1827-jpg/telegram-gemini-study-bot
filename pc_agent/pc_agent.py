@@ -1618,7 +1618,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         except Exception as exc:
             agent_log(f"[PC Agent] Rescan Apps Error: {exc}", "warning")
 
-    office_sidebar_enabled = (not args.once and _parse_bool_env("PC_OFFICE_COPILOT", default=True))
+    office_sidebar_enabled = (not args.once and _parse_bool_env("PC_OFFICE_COPILOT", default=False))
     office_sidebar_hk = (os.environ.get("PC_OFFICE_COPILOT_HOTKEY") or "<ctrl>+<alt>+space").strip()
     try:
         office_sidebar_w = int((os.environ.get("PC_OFFICE_SIDEBAR_WIDTH") or "370").strip())
@@ -1632,6 +1632,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         initial_mode=(os.environ.get("PC_EXECUTION_MODE") or "human").strip().lower(),
         on_log=lambda m: agent_log(m, "warning"),
     )
+
+    def _on_tray_toggle_office_sidebar() -> bool:
+        if not office_sidebar._enabled:
+            office_sidebar._enabled = True
+            office_sidebar.start()
+        return bool(office_sidebar.toggle_visible_and_focus())
 
     tray = _tm.SystemTrayController(
         log_path=LOG_FILE_PATH,
@@ -1647,7 +1653,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         initial_live_active=voice_orch._live_chat_mode,
         on_toggle_tts=voice_orch.toggle_tts,
         initial_tts_enabled=voice_orch._tts_on,
-        on_toggle_office_sidebar=office_sidebar.toggle_visible_and_focus,
+        on_toggle_office_sidebar=_on_tray_toggle_office_sidebar,
+        initial_office_sidebar_enabled=office_sidebar_enabled,
         on_open_text_command=text_drawer.open_and_focus,
     )
     tray_started = tray.start()

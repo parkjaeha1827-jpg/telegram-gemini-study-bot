@@ -1,0 +1,712 @@
+"""
+pc_agent/win32_unicode_input.py - Native Win32 Unicode Khmer Text Input Control
+===============================================================================
+Fixes the Windows `tkinter.Text` bug where typing Khmer Unicode characters
+(`U+1780..U+17FF`, subjoined `្`, NiDA/Windows Khmer layout) outputs `????`.
+
+Embeds a native Win32 Unicode `RICHEDIT50W` (`Msftedit.dll`, falling back to
+standard Unicode `EDIT`) directly inside a `tkinter.Frame` container with:
+  - Strict 64-bit `ctypes` `argtypes`/`restype` declarations & strong callback refs
+  - Dark theme (`#0B1220` bg / `#F8FAFC` text), `TM_PLAINTEXT` paste safety
+  - DPI-scaled `Khmer OS Battambang` font (fallback `Leelawadee UI` / `Segoe UI`)
+  - Subclassed `WndProc` supporting:
+      * Direct Khmer Unicode `WM_CHAR` / IME input (zero `????`)
+      * `Enter` -> submit callback (`root.after(0, ...)`)
+      * `Shift+Enter` -> newline (`\\r\\n`)
+      * `Ctrl+A` / `Ctrl+C` / `Ctrl+V` / `Ctrl+X` / `Ctrl+Z`
+      * Right-click Cut / Copy / Paste / Select All Khmer menu
+      * Vertical scrollbar (`WS_VSCROLL | ES_AUTOVSCROLL`) & `<Configure>` resize
+  - Safe un-subclassing before `DestroyWindow` to prevent exit crashes
+  - Graceful fallback to `tkinter.Text` on non-Windows or headless tests
+"""
+
+from __future__ import annotations
+
+import ctypes
+import sys
+import unicodedata
+from typing import Any, Callable, Optional, Tuple
+
+
+# Win32 constants
+WS_CHILD = 0x40000000
+WS_VISIBLE = 0x10000000
+WS_TABSTOP = 0x00010000
+WS_VSCROLL = 0x00200000
+ES_MULTILINE = 0x0004
+ES_AUTOVSCROLL = 0x0040
+ES_WANTRETURN = 0x1000
+ES_LEFT = 0x0000
+
+WM_SETFONT = 0x0030
+WM_GETTEXT = 0x000D
+WM_GETTEXTLENGTH = 0x000E
+WM_SETTEXT = 0x000C
+WM_KEYDOWN = 0x0100
+WM_CHAR = 0x0102
+WM_CTLCOLOREDIT = 0x0133
+WM_RBUTTONUP = 0x0205
+WM_CONTEXTMENU = 0x007B
+WM_CUT = 0x0300
+WM_COPY = 0x0301
+WM_PASTE = 0x0302
+WM_USER = 0x0400
+
+EM_SETSEL = 0x00B1
+EM_REPLACESEL = 0x00C2
+EM_UNDO = 0x00C7
+EM_SETMARGINS = 0x00D3
+EC_LEFTMARGIN = 0x0001
+EC_RIGHTMARGIN = 0x0002
+
+EM_SETBKGNDCOLOR = WM_USER + 67
+EM_SETCHARFORMAT = WM_USER + 68
+EM_SETTEXTMODE = WM_USER + 89
+SCF_DEFAULT = 0x0000
+SCF_ALL = 0x0004
+TM_PLAINTEXT = 1
+TM_MULTILEVELUNDO = 8
+
+CFM_FACE = 0x20000000
+CFM_SIZE = 0x80000000
+CFM_COLOR = 0x40000000
+CFM_CHARSET = 0x08000000
+DEFAULT_CHARSET = 1
+
+GWLP_WNDPROC = -4
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+TRANSPARENT = 1
+
+VK_RETURN = 0x0D
+VK_SHIFT = 0x10
+VK_CONTROL = 0x11
+
+FW_NORMAL = 400
+CLEARTYPE_QUALITY = 5
+
+
+def hex_to_colorref(hex_color: str, fallback: int = 0x0020120B) -> int:
+    """Converts `#RRGGBB` to Win32 `COLORREF` (`0x00BBGGRR`)."""
+    s = str(hex_color or "").strip().lstrip("#")
+    if len(s) != 6:
+        return fallback
+    try:
+        r = int(s[0:2], 16)
+        g = int(s[2:4], 16)
+        b = int(s[4:6], 16)
+        return (b << 16) | (g << 8) | r
+    except Exception:
+        return fallback
+
+
+def normalize_win32_text(raw: str) -> str:
+    """Normalizes CRLF/CR to LF and enforces Unicode NFC."""
+    return unicodedata.normalize("NFC", str(raw or "").replace("\r\n", "\n").replace("\r", "\n"))
+
+
+def to_win32_crlf(text: str) -> str:
+    """Normalizes Unicode NFC and converts line endings to CRLF for Win32 controls."""
+    return normalize_win32_text(text).replace("\n", "\r\n")
+
+
+def decide_return_action(shift_down: bool) -> str:
+    """Returns `'newline'` when Shift is held, otherwise `'submit'`."""
+    return "newline" if bool(shift_down) else "submit"
+
+
+# ---------------------------------------------------------------------------
+# Lazy 64-bit Safe Win32 API Binding
+# ---------------------------------------------------------------------------
+
+_W32: Optional[Dict[str, Any]] = None
+_MSFTEDIT_HANDLE: Any = None
+
+
+def _load_win32_api() -> Optional[Dict[str, Any]]:
+    global _W32, _MSFTEDIT_HANDLE
+    if sys.platform != "win32":
+        return None
+    if _W32 is not None:
+        return _W32
+
+    from ctypes import wintypes
+
+    is_64 = ctypes.sizeof(ctypes.c_void_p) == 8
+    LRESULT = ctypes.c_ssize_t
+    LONG_PTR = ctypes.c_ssize_t if is_64 else ctypes.c_long
+    WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+    class CHARFORMAT2W(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.UINT),
+            ("dwMask", wintypes.DWORD),
+            ("dwEffects", wintypes.DWORD),
+            ("yHeight", wintypes.LONG),
+            ("yOffset", wintypes.LONG),
+            ("crTextColor", wintypes.COLORREF),
+            ("bCharSet", ctypes.c_ubyte),
+            ("bPitchAndFamily", ctypes.c_ubyte),
+            ("szFaceName", wintypes.WCHAR * 32),
+            ("wWeight", wintypes.WORD),
+            ("sSpacing", wintypes.SHORT),
+            ("crBackColor", wintypes.COLORREF),
+            ("lcid", wintypes.LCID),
+            ("dwReserved", wintypes.DWORD),
+            ("sStyle", wintypes.SHORT),
+            ("wKerning", wintypes.WORD),
+            ("bUnderlineType", ctypes.c_ubyte),
+            ("bAnimation", ctypes.c_ubyte),
+            ("bRevAuthor", ctypes.c_ubyte),
+            ("bUnderlineColor", ctypes.c_ubyte),
+        ]
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+
+    kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+    kernel32.LoadLibraryW.argtypes = [wintypes.LPCWSTR]
+    kernel32.LoadLibraryW.restype = wintypes.HMODULE
+
+    user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+    ]
+    user32.CreateWindowExW.restype = wintypes.HWND
+
+    user32.DestroyWindow.argtypes = [wintypes.HWND]
+    user32.DestroyWindow.restype = wintypes.BOOL
+
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND, wintypes.HWND,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.UINT,
+    ]
+    user32.SetWindowPos.restype = wintypes.BOOL
+
+    user32.SetFocus.argtypes = [wintypes.HWND]
+    user32.SetFocus.restype = wintypes.HWND
+
+    user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.SendMessageW.restype = LRESULT
+
+    user32.CallWindowProcW.argtypes = [LONG_PTR, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.CallWindowProcW.restype = LRESULT
+
+    set_ptr = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+    set_ptr.argtypes = [wintypes.HWND, ctypes.c_int, LONG_PTR]
+    set_ptr.restype = LONG_PTR
+
+    user32.GetKeyState.argtypes = [ctypes.c_int]
+    user32.GetKeyState.restype = ctypes.c_short
+
+    user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    user32.GetCursorPos.restype = wintypes.BOOL
+
+    if hasattr(user32, "GetDpiForWindow"):
+        user32.GetDpiForWindow.argtypes = [wintypes.HWND]
+        user32.GetDpiForWindow.restype = wintypes.UINT
+
+    gdi32.CreateFontW.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+        wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+        wintypes.LPCWSTR,
+    ]
+    gdi32.CreateFontW.restype = wintypes.HFONT
+
+    gdi32.CreateSolidBrush.argtypes = [wintypes.COLORREF]
+    gdi32.CreateSolidBrush.restype = wintypes.HBRUSH
+
+    gdi32.SetTextColor.argtypes = [wintypes.HDC, wintypes.COLORREF]
+    gdi32.SetTextColor.restype = wintypes.COLORREF
+
+    gdi32.SetBkColor.argtypes = [wintypes.HDC, wintypes.COLORREF]
+    gdi32.SetBkColor.restype = wintypes.COLORREF
+
+    gdi32.SetBkMode.argtypes = [wintypes.HDC, ctypes.c_int]
+    gdi32.SetBkMode.restype = ctypes.c_int
+
+    gdi32.DeleteObject.argtypes = [wintypes.HANDLE]
+    gdi32.DeleteObject.restype = wintypes.BOOL
+
+    try:
+        _MSFTEDIT_HANDLE = kernel32.LoadLibraryW("Msftedit.dll")
+    except Exception:
+        _MSFTEDIT_HANDLE = None
+
+    _W32 = {
+        "user32": user32,
+        "kernel32": kernel32,
+        "gdi32": gdi32,
+        "set_window_long_ptr": set_ptr,
+        "LONG_PTR": LONG_PTR,
+        "LRESULT": LRESULT,
+        "WNDPROC": WNDPROC,
+        "CHARFORMAT2W": CHARFORMAT2W,
+        "has_msftedit": bool(_MSFTEDIT_HANDLE),
+        "POINT": wintypes.POINT,
+    }
+    return _W32
+
+
+class Win32UnicodeTextBox:
+    """
+    Native Win32 Unicode multiline text control (`RICHEDIT50W` / `EDIT`) embedded
+    inside a `tkinter.Frame`, with automatic graceful fallback to `tkinter.Text`
+    on non-Windows platforms or headless test environments.
+    """
+
+    def __init__(
+        self,
+        parent_tk: Any,
+        on_submit: Optional[Callable[[], None]] = None,
+        font_family: str = "Khmer OS Battambang",
+        font_size_pt: int = 11,
+        bg_hex: str = "#0B1220",
+        fg_hex: str = "#F8FAFC",
+        border_hex: str = "#334155",
+        height_px: int = 92,
+        force_tk_fallback: bool = False,
+    ) -> None:
+        import tkinter as tk
+
+        self._on_submit = on_submit
+        self._font_family = str(font_family or "Khmer OS Battambang")
+        self._font_size_pt = max(8, int(font_size_pt or 11))
+        self._bg_hex = bg_hex
+        self._fg_hex = fg_hex
+        self._bg_ref = hex_to_colorref(bg_hex, 0x0020120B)
+        self._fg_ref = hex_to_colorref(fg_hex, 0x00FCFAF8)
+        self._destroyed = False
+
+        self.frame = tk.Frame(
+            parent_tk,
+            bg=bg_hex,
+            height=max(48, int(height_px)),
+            highlightbackground=border_hex,
+            highlightthickness=1,
+            bd=0,
+        )
+        self.frame.pack_propagate(False)
+
+        self._w32: Optional[Dict[str, Any]] = None
+        self._hwnd: int = 0
+        self._parent_hwnd: int = 0
+        self._class_name: str = ""
+        self._hfont: Any = None
+        self._hbrush: Any = None
+        self._orig_wndproc: int = 0
+        self._wndproc_cb: Any = None
+        self._orig_parent_wndproc: int = 0
+        self._parent_wndproc_cb: Any = None
+        self._tk_text: Any = None
+        self._ctx_menu: Any = None
+
+        self._build_context_menu()
+        if not force_tk_fallback and sys.platform == "win32":
+            if self._try_create_native():
+                return
+        self._create_tk_fallback()
+
+    @property
+    def is_native_win32(self) -> bool:
+        return bool(self._hwnd)
+
+    @property
+    def hwnd(self) -> int:
+        return int(self._hwnd)
+
+    @property
+    def control_class(self) -> str:
+        return self._class_name or "tkinter.Text"
+
+    def pack(self, **kwargs: Any) -> None:
+        self.frame.pack(**kwargs)
+        self.frame.update_idletasks()
+        self._resize_native()
+
+    def grid(self, **kwargs: Any) -> None:
+        self.frame.grid(**kwargs)
+        self.frame.update_idletasks()
+        self._resize_native()
+
+    def _build_context_menu(self) -> None:
+        import tkinter as tk
+        menu = tk.Menu(
+            self.frame,
+            tearoff=0,
+            bg="#1E293B",
+            fg="#F8FAFC",
+            activebackground="#0284C7",
+            activeforeground="#FFFFFF",
+            font=(self._font_family, 9),
+        )
+        menu.add_command(label="✂️ កាត់ (Cut)", command=lambda: self._send_edit_cmd(WM_CUT))
+        menu.add_command(label="📋 ចម្លង (Copy)", command=lambda: self._send_edit_cmd(WM_COPY))
+        menu.add_command(label="📥 បិទភ្ជាប់ (Paste)", command=lambda: self._send_edit_cmd(WM_PASTE))
+        menu.add_separator()
+        menu.add_command(label="☑️ ជ្រើសទាំងអស់ (Select All)", command=self.select_all)
+        menu.add_command(label="↩️ ត្រឡប់ក្រោយ (Undo)", command=lambda: self._send_edit_cmd(EM_UNDO))
+        self._ctx_menu = menu
+
+    def _try_create_native(self) -> bool:
+        w32 = _load_win32_api()
+        if w32 is None:
+            return False
+        user32 = w32["user32"]
+        kernel32 = w32["kernel32"]
+        gdi32 = w32["gdi32"]
+
+        try:
+            self.frame.update_idletasks()
+            parent_hwnd = int(self.frame.winfo_id())
+            if not parent_hwnd:
+                return False
+            init_w = max(80, int(self.frame.winfo_width() or 480))
+            init_h = max(48, int(self.frame.winfo_height() or 92))
+            hinst = kernel32.GetModuleHandleW(None)
+            style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | ES_LEFT
+
+            candidates = ("RICHEDIT50W", "EDIT") if w32["has_msftedit"] else ("EDIT",)
+            hwnd = 0
+            chosen_cls = ""
+            for cls_name in candidates:
+                h = user32.CreateWindowExW(
+                    0, cls_name, "", style,
+                    0, 0, init_w, init_h,
+                    parent_hwnd, None, hinst, None,
+                )
+                if h:
+                    hwnd = int(h)
+                    chosen_cls = cls_name
+                    break
+            if not hwnd:
+                return False
+
+            self._w32 = w32
+            self._hwnd = hwnd
+            self._parent_hwnd = parent_hwnd
+            self._class_name = chosen_cls
+
+            # Compute DPI-scaled font height
+            dpi = 96
+            if hasattr(user32, "GetDpiForWindow"):
+                try:
+                    d_val = int(user32.GetDpiForWindow(hwnd) or 0)
+                    if d_val >= 72:
+                        dpi = d_val
+                except Exception:
+                    pass
+            lf_height = -int(round(self._font_size_pt * dpi / 72.0))
+            self._hfont = gdi32.CreateFontW(
+                lf_height, 0, 0, 0, FW_NORMAL,
+                0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
+                self._font_family,
+            )
+            if self._hfont:
+                user32.SendMessageW(hwnd, WM_SETFONT, ctypes.cast(self._hfont, ctypes.c_void_p).value or 0, 1)
+
+            # Theme styling
+            self._hbrush = gdi32.CreateSolidBrush(self._bg_ref)
+            if chosen_cls == "RICHEDIT50W":
+                # Plain-text mode prevents pasted HTML/Word colors from ruining dark theme
+                user32.SendMessageW(hwnd, EM_SETTEXTMODE, TM_PLAINTEXT | TM_MULTILEVELUNDO, 0)
+                user32.SendMessageW(hwnd, EM_SETBKGNDCOLOR, 0, self._bg_ref)
+                cf = w32["CHARFORMAT2W"]()
+                cf.cbSize = ctypes.sizeof(cf)
+                cf.dwMask = CFM_FACE | CFM_SIZE | CFM_COLOR | CFM_CHARSET
+                cf.yHeight = self._font_size_pt * 20
+                cf.crTextColor = self._fg_ref
+                cf.bCharSet = DEFAULT_CHARSET
+                cf.szFaceName = self._font_family[:31]
+                user32.SendMessageW(hwnd, EM_SETCHARFORMAT, SCF_DEFAULT, ctypes.addressof(cf))
+                user32.SendMessageW(hwnd, EM_SETCHARFORMAT, SCF_ALL, ctypes.addressof(cf))
+            else:
+                # Subclass parent frame so standard EDIT gets dark background / light text
+                self._install_parent_color_subclass()
+
+            # Comfortable inner padding
+            margins = (8 & 0xFFFF) | ((8 & 0xFFFF) << 16)
+            user32.SendMessageW(hwnd, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, margins)
+
+            # Subclass control WndProc (keep strong reference!)
+            self._install_ctrl_subclass()
+            self.frame.bind("<Configure>", lambda _e: self._resize_native())
+            self.frame.bind("<Destroy>", lambda e: self._on_frame_destroy(e), add="+")
+            return True
+        except Exception:
+            self.destroy()
+            return False
+
+    def _install_ctrl_subclass(self) -> None:
+        w32 = self._w32
+        assert w32 is not None
+        user32 = w32["user32"]
+        set_ptr = w32["set_window_long_ptr"]
+        WNDPROC = w32["WNDPROC"]
+        LONG_PTR = w32["LONG_PTR"]
+
+        def _ctrl_proc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+            try:
+                if msg == WM_KEYDOWN:
+                    vk = wparam & 0xFF
+                    ctrl_down = bool(user32.GetKeyState(VK_CONTROL) & 0x8000)
+                    shift_down = bool(user32.GetKeyState(VK_SHIFT) & 0x8000)
+                    if vk == VK_RETURN:
+                        if decide_return_action(shift_down) == "newline":
+                            buf = ctypes.create_unicode_buffer("\r\n")
+                            user32.SendMessageW(hwnd, EM_REPLACESEL, 1, ctypes.addressof(buf))
+                            return 0
+                        if self._on_submit is not None:
+                            self.frame.after(0, self._safe_submit)
+                        return 0
+                    if ctrl_down:
+                        if vk == 0x41:  # Ctrl+A
+                            user32.SendMessageW(hwnd, EM_SETSEL, 0, -1)
+                            return 0
+                        if vk == 0x43:  # Ctrl+C
+                            user32.SendMessageW(hwnd, WM_COPY, 0, 0)
+                            return 0
+                        if vk == 0x56:  # Ctrl+V
+                            user32.SendMessageW(hwnd, WM_PASTE, 0, 0)
+                            return 0
+                        if vk == 0x58:  # Ctrl+X
+                            user32.SendMessageW(hwnd, WM_CUT, 0, 0)
+                            return 0
+                        if vk == 0x5A:  # Ctrl+Z
+                            user32.SendMessageW(hwnd, EM_UNDO, 0, 0)
+                            return 0
+                elif msg == WM_CHAR:
+                    # Drop stray CR/LF when Shift isn't held so Enter submits cleanly
+                    if wparam in (0x0D, 0x0A):
+                        shift_down = bool(user32.GetKeyState(VK_SHIFT) & 0x8000)
+                        if not shift_down:
+                            return 0
+                elif msg in (WM_RBUTTONUP, WM_CONTEXTMENU):
+                    pt = w32["POINT"]()
+                    user32.GetCursorPos(ctypes.byref(pt))
+                    self.frame.after(0, lambda x=int(pt.x), y=int(pt.y): self._show_ctx_menu(x, y))
+                    return 0
+            except Exception:
+                pass
+            return int(user32.CallWindowProcW(self._orig_wndproc, hwnd, msg, wparam, lparam))
+
+        cb = WNDPROC(_ctrl_proc)
+        self._wndproc_cb = cb
+        cb_addr = ctypes.cast(cb, ctypes.c_void_p).value or 0
+        self._orig_wndproc = int(set_ptr(self._hwnd, GWLP_WNDPROC, LONG_PTR(cb_addr)))
+
+    def _install_parent_color_subclass(self) -> None:
+        w32 = self._w32
+        assert w32 is not None
+        user32 = w32["user32"]
+        gdi32 = w32["gdi32"]
+        set_ptr = w32["set_window_long_ptr"]
+        WNDPROC = w32["WNDPROC"]
+        LONG_PTR = w32["LONG_PTR"]
+
+        def _parent_proc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+            try:
+                if msg == WM_CTLCOLOREDIT and int(lparam) == self._hwnd and self._hbrush:
+                    hdc = wparam
+                    gdi32.SetTextColor(hdc, self._fg_ref)
+                    gdi32.SetBkColor(hdc, self._bg_ref)
+                    gdi32.SetBkMode(hdc, TRANSPARENT)
+                    return int(ctypes.cast(self._hbrush, ctypes.c_void_p).value or 0)
+            except Exception:
+                pass
+            return int(user32.CallWindowProcW(self._orig_parent_wndproc, hwnd, msg, wparam, lparam))
+
+        pcb = WNDPROC(_parent_proc)
+        self._parent_wndproc_cb = pcb
+        pcb_addr = ctypes.cast(pcb, ctypes.c_void_p).value or 0
+        self._orig_parent_wndproc = int(set_ptr(self._parent_hwnd, GWLP_WNDPROC, LONG_PTR(pcb_addr)))
+
+    def _create_tk_fallback(self) -> None:
+        import tkinter as tk
+
+        txt = tk.Text(
+            self.frame,
+            wrap="word",
+            bg=self._bg_hex,
+            fg=self._fg_hex,
+            insertbackground="#38BDF8",
+            relief="flat",
+            bd=0,
+            font=(self._font_family, max(9, self._font_size_pt - 1)),
+            padx=8,
+            pady=6,
+            undo=True,
+        )
+        txt.pack(fill="both", expand=True)
+
+        def _on_ret(ev: Any) -> Optional[str]:
+            if decide_return_action(bool(ev.state & 0x0001)) == "newline":
+                return None
+            if self._on_submit is not None:
+                self._safe_submit()
+            return "break"
+
+        txt.bind("<Return>", _on_ret)
+        txt.bind("<Control-a>", lambda _e: (txt.tag_add("sel", "1.0", "end-1c"), "break")[1])
+        txt.bind("<Control-A>", lambda _e: (txt.tag_add("sel", "1.0", "end-1c"), "break")[1])
+        txt.bind("<Button-3>", lambda e: self._show_ctx_menu(e.x_root, e.y_root))
+        self._tk_text = txt
+
+    def _safe_submit(self) -> None:
+        if self._on_submit is not None:
+            try:
+                self._on_submit()
+            except Exception:
+                pass
+
+    def _show_ctx_menu(self, x_root: int, y_root: int) -> None:
+        if self._ctx_menu is None:
+            return
+        try:
+            self._ctx_menu.tk_popup(x_root, y_root)
+        finally:
+            try:
+                self._ctx_menu.grab_release()
+            except Exception:
+                pass
+
+    def _send_edit_cmd(self, msg: int) -> None:
+        if self._hwnd and self._w32 is not None:
+            self._w32["user32"].SendMessageW(self._hwnd, msg, 0, 0)
+            return
+        if self._tk_text is not None:
+            ev_map = {WM_CUT: "<<Cut>>", WM_COPY: "<<Copy>>", WM_PASTE: "<<Paste>>", EM_UNDO: "<<Undo>>"}
+            ev_name = ev_map.get(msg)
+            if ev_name:
+                try:
+                    self._tk_text.event_generate(ev_name)
+                except Exception:
+                    pass
+
+    def _resize_native(self) -> None:
+        if not self._hwnd or self._w32 is None or self._destroyed:
+            return
+        try:
+            w = max(40, int(self.frame.winfo_width()))
+            h = max(32, int(self.frame.winfo_height()))
+            self._w32["user32"].SetWindowPos(self._hwnd, None, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE)
+        except Exception:
+            pass
+
+    def _on_frame_destroy(self, ev: Any) -> None:
+        if ev.widget is self.frame:
+            self.destroy()
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+
+    def get_text(self) -> str:
+        """Reads full UTF-16 text from native Win32 control (or fallback) normalized to NFC."""
+        if self._hwnd and self._w32 is not None and not self._destroyed:
+            user32 = self._w32["user32"]
+            length = int(user32.SendMessageW(self._hwnd, WM_GETTEXTLENGTH, 0, 0))
+            if length <= 0:
+                return ""
+            buf = ctypes.create_unicode_buffer(length + 2)
+            user32.SendMessageW(self._hwnd, WM_GETTEXT, length + 2, ctypes.addressof(buf))
+            return normalize_win32_text(buf.value)
+        if self._tk_text is not None:
+            try:
+                return normalize_win32_text(self._tk_text.get("1.0", "end-1c"))
+            except Exception:
+                return ""
+        return ""
+
+    def set_text(self, text: str) -> None:
+        """Sets UTF-16 text (`WM_SETTEXT`) and places caret at the end (`EM_SETSEL`)."""
+        clean_lf = normalize_win32_text(text)
+        if self._hwnd and self._w32 is not None and not self._destroyed:
+            user32 = self._w32["user32"]
+            crlf = to_win32_crlf(clean_lf)
+            buf = ctypes.create_unicode_buffer(crlf)
+            user32.SendMessageW(self._hwnd, WM_SETTEXT, 0, ctypes.addressof(buf))
+            end_pos = len(crlf)
+            user32.SendMessageW(self._hwnd, EM_SETSEL, end_pos, end_pos)
+            return
+        if self._tk_text is not None:
+            try:
+                self._tk_text.delete("1.0", "end")
+                self._tk_text.insert("1.0", clean_lf)
+                self._tk_text.mark_set("insert", "end")
+            except Exception:
+                pass
+
+    def select_all(self) -> None:
+        if self._hwnd and self._w32 is not None and not self._destroyed:
+            self._w32["user32"].SendMessageW(self._hwnd, EM_SETSEL, 0, -1)
+        elif self._tk_text is not None:
+            try:
+                self._tk_text.tag_add("sel", "1.0", "end-1c")
+            except Exception:
+                pass
+
+    def clear(self) -> None:
+        self.set_text("")
+
+    def focus(self) -> None:
+        if self._hwnd and self._w32 is not None and not self._destroyed:
+            try:
+                self._w32["user32"].SetFocus(self._hwnd)
+            except Exception:
+                pass
+            return
+        if self._tk_text is not None:
+            try:
+                self._tk_text.focus_force()
+            except Exception:
+                pass
+
+    def destroy(self) -> None:
+        """Un-subclasses original WndProc cleanly BEFORE destroying native handles."""
+        if self._destroyed:
+            return
+        self._destroyed = True
+        w32 = self._w32
+        if w32 is not None:
+            user32 = w32["user32"]
+            gdi32 = w32["gdi32"]
+            set_ptr = w32["set_window_long_ptr"]
+            LONG_PTR = w32["LONG_PTR"]
+            if self._orig_wndproc and self._hwnd:
+                try:
+                    set_ptr(self._hwnd, GWLP_WNDPROC, LONG_PTR(self._orig_wndproc))
+                except Exception:
+                    pass
+                self._orig_wndproc = 0
+            if self._orig_parent_wndproc and self._parent_hwnd:
+                try:
+                    set_ptr(self._parent_hwnd, GWLP_WNDPROC, LONG_PTR(self._orig_parent_wndproc))
+                except Exception:
+                    pass
+                self._orig_parent_wndproc = 0
+            if self._hwnd:
+                try:
+                    user32.DestroyWindow(self._hwnd)
+                except Exception:
+                    pass
+                self._hwnd = 0
+            if self._hfont:
+                try:
+                    gdi32.DeleteObject(self._hfont)
+                except Exception:
+                    pass
+                self._hfont = None
+            if self._hbrush:
+                try:
+                    gdi32.DeleteObject(self._hbrush)
+                except Exception:
+                    pass
+                self._hbrush = None
+        self._wndproc_cb = None
+        self._parent_wndproc_cb = None

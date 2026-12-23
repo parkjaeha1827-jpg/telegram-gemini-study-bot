@@ -31,6 +31,7 @@ try:
     import office_presets as _op
     import text_composer_ui as _tcu
     import voice_listener as _vl
+    import win32_unicode_input as _wui
 except ImportError:
     from pc_agent import desktop_agent as _da  # type: ignore
     from pc_agent import live_office as _lo  # type: ignore
@@ -39,6 +40,7 @@ except ImportError:
     from pc_agent import office_presets as _op  # type: ignore
     from pc_agent import text_composer_ui as _tcu  # type: ignore
     from pc_agent import voice_listener as _vl  # type: ignore
+    from pc_agent import win32_unicode_input as _wui  # type: ignore
 
 
 QUICK_CHIPS_BY_APP: Dict[str, List[Tuple[str, str]]] = {
@@ -375,26 +377,18 @@ class OfficeCopilotSidebar:
             command=lambda: _tcu.open_folder_safe(),
         ).pack(side="left")
 
-        self._input_text = tk.Text(
+        self._in_frame = in_frame
+        self._input_text = _wui.Win32UnicodeTextBox(
             in_frame,
-            height=2,
-            wrap="word",
-            bg="#0F172A",
-            fg="#F8FAFC",
-            insertbackground="#38BDF8",
-            relief="flat",
-            font=f_body,
-            padx=6,
-            pady=4,
+            on_submit=self._on_send_click,
+            font_family=font_fam,
+            font_size_pt=10,
+            bg_hex="#0F172A",
+            fg_hex="#F8FAFC",
+            border_hex="#334155",
+            height_px=72,
         )
         self._input_text.pack(fill="x", pady=(0, 5))
-        _tcu.attach_text_edit_bindings(
-            self._input_text,
-            on_send=self._on_send_click,
-            min_lines=2,
-            max_lines=6,
-            font_family=font_fam,
-        )
 
         btn_row = tk.Frame(in_frame, bg="#1E293B")
         btn_row.pack(fill="x")
@@ -491,9 +485,8 @@ class OfficeCopilotSidebar:
 
     def _prefill_input(self, txt: str) -> None:
         try:
-            self._input_text.delete("1.0", "end")
-            self._input_text.insert("1.0", txt)
-            self._input_text.focus_force()
+            self._input_text.set_text(txt)
+            self._input_text.focus()
             self._status_var.set("📝 បានបំពេញគម្រូ — កែបន្ថែម រួចចុច «➤ ផ្ញើ»")
         except Exception:
             pass
@@ -576,10 +569,10 @@ class OfficeCopilotSidebar:
         return "break"
 
     def _on_send_click(self) -> None:
-        raw = self._input_text.get("1.0", "end").strip()
+        raw = self._input_text.get_text().strip()
         if not raw:
             return
-        self._input_text.delete("1.0", "end")
+        self._input_text.clear()
         self._submit_prompt(raw)
 
     def _on_confirm_yes(self) -> None:
@@ -746,7 +739,7 @@ class OfficeCopilotSidebar:
                         self._root.deiconify()
                         self._root.lift()
                         try:
-                            self._input_text.focus_force()
+                            self._root.after(20, self._input_text.focus)
                         except Exception:
                             pass
                     else:
@@ -777,7 +770,7 @@ class OfficeCopilotSidebar:
                             "params": plan.get("params") or {},
                         }
                         self._confirm_lbl.configure(text=f"⚠️ {plan.get('confirm_summary_kh') or reply_kh}")
-                        self._confirm_bar.pack(fill="x", side="bottom", before=self._input_text.master)
+                        self._confirm_bar.pack(fill="x", side="bottom", before=self._in_frame)
                         self._status_var.set("រង់ចាំការបញ្ជាក់...")
                     elif plan.get("ok") and plan.get("action") and plan["action"] != "answer" and kind_now:
                         self._run_action_async(kind_now, plan["action"], plan.get("params") or {})

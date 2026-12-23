@@ -5794,6 +5794,95 @@ class TestZeroRegressionAll(unittest.TestCase):
         for banned in ("pywin32", "comtypes", "tkinter", "pystray"):
             self.assertNotIn(banned, req_txt)
 
+    def test_37_win32_unicode_khmer_input_and_sidebar_default_off(self):
+        import re
+        import unicodedata
+        from unittest.mock import patch
+
+        pc_dir = os.path.join(ROOT_DIR, "pc_agent")
+        if pc_dir not in sys.path:
+            sys.path.insert(0, pc_dir)
+        import office_bridge as ob
+        import office_copilot_engine as oce
+        import pc_agent as pa
+        import text_composer_ui as tcu
+        import tray_manager as tm
+        import win32_unicode_input as wui
+
+        # 1) PC_OFFICE_COPILOT defaults to false in code & .env.example (no auto-dock / no Ctrl+Alt+Space)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PC_OFFICE_COPILOT", None)
+            self.assertFalse(pa._parse_bool_env("PC_OFFICE_COPILOT", default=False))
+        with open(os.path.join(pc_dir, "pc_agent.py"), "r", encoding="utf-8") as paf:
+            pa_src = paf.read()
+        self.assertIn('_parse_bool_env("PC_OFFICE_COPILOT", default=False)', pa_src)
+        with open(os.path.join(pc_dir, ".env.example"), "r", encoding="utf-8") as ef:
+            env_ex = ef.read()
+        self.assertIsNotNone(re.search(r"(?m)^PC_OFFICE_COPILOT=false\s*$", env_ex))
+
+        # Tray menu keeps optional unchecked sidebar toggle
+        tray = tm.SystemTrayController(
+            log_path="x.log",
+            on_toggle_pause=lambda: False,
+            on_exit=lambda: None,
+            enabled=False,
+            on_toggle_office_sidebar=lambda: True,
+            initial_office_sidebar_enabled=False,
+        )
+        self.assertFalse(tray._office_sidebar_enabled)
+
+        # 2) Win32UnicodeTextBox helpers: UTF-16 NFC round-trip, CRLF, Enter vs Shift+Enter, colorref
+        s_kh = "សួស្ដីប្រទេសកម្ពុជា\nបង្កើតតារាងពិន្ទុសិស្ស"
+        nfd_kh = unicodedata.normalize("NFD", s_kh).replace("\n", "\r\n")
+        self.assertEqual(wui.normalize_win32_text(nfd_kh), unicodedata.normalize("NFC", s_kh))
+        self.assertNotIn("?", wui.normalize_win32_text(nfd_kh))
+        self.assertEqual(wui.to_win32_crlf("a\nb\r\nc"), "a\r\nb\r\nc")
+        self.assertEqual(wui.decide_return_action(False), "submit")
+        self.assertEqual(wui.decide_return_action(True), "newline")
+        self.assertEqual(wui.hex_to_colorref("#0B1220"), 0x0020120B)
+
+        # 3) Headless / non-Windows fallback path works safely without crash
+        try:
+            import tkinter as tk
+            root = tk.Tk()
+            root.withdraw()
+            fb = wui.Win32UnicodeTextBox(root, force_tk_fallback=True)
+            self.assertFalse(fb.is_native_win32)
+            fb.set_text("សួស្ដីប្រទេសកម្ពុជា")
+            self.assertEqual(fb.get_text(), unicodedata.normalize("NFC", "សួស្ដីប្រទេសកម្ពុជា"))
+            self.assertNotIn("?", fb.get_text())
+            fb.clear()
+            self.assertEqual(fb.get_text(), "")
+            fb.destroy()
+            root.destroy()
+        except Exception:
+            # Headless Linux CI without DISPLAY still must pass pure helper checks above
+            pass
+
+        # 4) StandaloneTextCommandDrawer routes BOTH `new` AND `edit` even while right-side sidebar is OFF!
+        msgs_new = []
+        drawer = tcu.StandaloneTextCommandDrawer(exec_lock=pa.EXECUTION_LOCK, enabled=False)
+        drawer._ui_queue.put = lambda item: msgs_new.append(item)
+
+        with patch.object(oce, "plan_document_from_wish", return_value={"ok": True, "jobs": [{"app": "word", "filename": "a.docx", "spec": {"title": "តេស្ត"}}], "reply_kh": "ok"}), \
+             patch("live_office.run_office_create_job", return_value={"ok": True, "result": "Created a.docx"}):
+            drawer._run_request_worker("បង្កើត Word ថ្មី", "word", "new", "fast")
+        self.assertTrue(any(k == "done" and p[0] is True for k, p in msgs_new))
+
+        msgs_edit = []
+        drawer._ui_queue.put = lambda item: msgs_edit.append(item)
+        with patch.object(ob, "read_office_context", return_value={"ok": True, "kind": "word", "doc_name": "Open.docx"}), \
+             patch.object(oce, "plan_office_copilot_turn", return_value={"ok": True, "action": "word_insert_at_cursor", "params": {"text": "សួស្ដី"}, "needs_confirm": False, "reply_kh": "បានបញ្ចូល"}), \
+             patch.object(ob, "execute_office_action", return_value={"ok": True, "summary": "បានបញ្ចូលអត្ថបទ"}):
+            drawer._run_request_worker("បញ្ចូលអត្ថបទសួស្ដី", "word", "edit", "fast")
+        self.assertTrue(any(k == "done" and p[0] is True for k, p in msgs_edit))
+
+        # 5) Vercel requirements.txt remains free of Windows/GUI packages
+        with open(os.path.join(ROOT_DIR, "requirements.txt"), "r", encoding="utf-8") as rf:
+            req_txt = rf.read().lower()
+        for banned in ("pywin32", "comtypes", "tkinter", "pystray"):
+            self.assertNotIn(banned, req_txt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

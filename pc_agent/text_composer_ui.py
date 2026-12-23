@@ -29,12 +29,14 @@ try:
     import office_copilot_engine as _oce
     import office_presets as _op
     import voice_listener as _vl
+    import win32_unicode_input as _wui
 except ImportError:
     from pc_agent import live_office as _lo  # type: ignore
     from pc_agent import office_bridge as _ob  # type: ignore
     from pc_agent import office_copilot_engine as _oce  # type: ignore
     from pc_agent import office_presets as _op  # type: ignore
     from pc_agent import voice_listener as _vl  # type: ignore
+    from pc_agent import win32_unicode_input as _wui  # type: ignore
 
 
 FONT_CANDIDATES = ("Khmer OS Battambang", "Leelawadee UI", "Segoe UI")
@@ -369,31 +371,20 @@ class StandaloneTextCommandDrawer:
         self._presets_frame = tk.Frame(preset_wrap, bg="#0F172A")
         self._presets_frame.pack(side="left", fill="x", expand=True)
 
-        # 4. Multi-line Composer (`tkinter.Text`, auto-grow 2-6 lines)
+        # 4. Native Win32 Unicode Multi-line Composer (`RICHEDIT50W` / `EDIT` — zero `????` for Khmer!)
         in_wrap = tk.Frame(root, bg="#1E293B", padx=10, pady=8)
         in_wrap.pack(fill="x", padx=10, pady=(2, 6))
-        self._input_text = tk.Text(
+        self._input_text = _wui.Win32UnicodeTextBox(
             in_wrap,
-            height=3,
-            wrap="word",
-            bg="#0B1220",
-            fg="#F8FAFC",
-            insertbackground="#38BDF8",
-            relief="flat",
-            font=f_body,
-            padx=8,
-            pady=6,
-            highlightbackground="#334155",
-            highlightthickness=1,
+            on_submit=self._on_send_click,
+            font_family=font_fam,
+            font_size_pt=11,
+            bg_hex="#0B1220",
+            fg_hex="#F8FAFC",
+            border_hex="#334155",
+            height_px=96,
         )
         self._input_text.pack(fill="x")
-        attach_text_edit_bindings(
-            self._input_text,
-            on_send=self._on_send_click,
-            min_lines=2,
-            max_lines=6,
-            font_family=font_fam,
-        )
 
         # 5. Action Buttons Row
         btn_row = tk.Frame(root, bg="#0F172A", padx=10, pady=4)
@@ -532,9 +523,8 @@ class StandaloneTextCommandDrawer:
     def _prefill_input(self, template_text: str) -> None:
         """Pre-fills the composer WITHOUT auto-sending so user can customize first."""
         try:
-            self._input_text.delete("1.0", "end")
-            self._input_text.insert("1.0", unicodedata.normalize("NFC", template_text))
-            self._input_text.focus_force()
+            self._input_text.set_text(unicodedata.normalize("NFC", template_text))
+            self._input_text.focus()
             self._status_var.set("📝 បានបំពេញគម្រូ — កែសម្រួលបន្ថែម រួចចុច «➤ បង្កើត/ផ្ញើ»!")
         except Exception:
             pass
@@ -588,7 +578,7 @@ class StandaloneTextCommandDrawer:
         if self._busy:
             self._status_var.set("⏳ កំពុងដំណើរការ... សូមរង់ចាំ ឬចុច ⏹ បញ្ឈប់")
             return
-        raw = unicodedata.normalize("NFC", self._input_text.get("1.0", "end").strip())
+        raw = unicodedata.normalize("NFC", self._input_text.get_text().strip())
         if not raw:
             self._status_var.set("⚠️ សូមវាយបំណង ឬពាក្យបញ្ជាជាមុនសិន!")
             return
@@ -725,7 +715,7 @@ class StandaloneTextCommandDrawer:
                     self._root.lift()
                     self._root.attributes("-topmost", True)
                     try:
-                        self._input_text.focus_force()
+                        self._root.after(20, self._input_text.focus)
                     except Exception:
                         pass
                 elif kind == "hide":
@@ -739,7 +729,7 @@ class StandaloneTextCommandDrawer:
                     self._status_var.set(str(msg_d))
                     if ok_d:
                         try:
-                            self._input_text.delete("1.0", "end")
+                            self._input_text.clear()
                         except Exception:
                             pass
         except queue.Empty:
