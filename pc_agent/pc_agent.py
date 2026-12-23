@@ -60,8 +60,10 @@ DEFAULT_MAX_STEPS: int = 25
 CONTINUATION_EXTRA_STEPS: int = 15
 
 LOG_FILE_PATH: str = os.path.join(AGENT_DIR, "pc_agent.log")
+CRASH_LOG_PATH: str = os.path.join(AGENT_DIR, "crash.log")
 LOCK_FILE_PATH: str = os.path.join(AGENT_DIR, ".pc_agent.lock")
 _MUTEX_NAME: str = "Global\\DARA_PC_Agent_SingleInstance"
+_CRASH_FH: Any = None
 
 _LOGGER = logging.getLogger("dara.pc_agent")
 
@@ -96,6 +98,47 @@ class _NullSafeStreamWriter:
         if self._buf.strip():
             self._logger.log(self._level, self._buf.strip())
             self._buf = ""
+
+
+def _sanitize_log_text(text: str) -> str:
+    """Strips likely API keys/secrets from exception tracebacks before logging."""
+    import re as _re
+    s = str(text or "")
+    s = _re.sub(r"(AIza[0-9A-Za-z\-_]{10,})", "AIza***", s)
+    s = _re.sub(r"(AQ\.[0-9A-Za-z\-_\.]{10,})", "AQ.***", s)
+    s = _re.sub(r"\b\d{6,12}:[A-Za-z0-9\-_]{20,}\b", "***BOT_TOKEN***", s)
+    return s
+
+
+def install_crash_handlers(crash_log_path: Optional[str] = None) -> bool:
+    """Enables `faulthandler` -> `pc_agent/crash.log` plus `sys`/`threading` excepthooks."""
+    global _CRASH_FH
+    import faulthandler
+    import traceback as _tb
+
+    target = os.path.abspath(crash_log_path or CRASH_LOG_PATH)
+    fh_ok = False
+    try:
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        _CRASH_FH = open(target, "a", encoding="utf-8", buffering=1)
+        faulthandler.enable(file=_CRASH_FH, all_threads=True)
+        fh_ok = True
+    except Exception:
+        fh_ok = False
+
+    def _sys_hook(exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        tb_txt = "".join(_tb.format_exception(exc_type, exc_val, exc_tb, limit=12))
+        agent_log(f"[UnhandledException] {_sanitize_log_text(tb_txt)}", "error")
+
+    def _thread_hook(args: Any) -> None:
+        tname = getattr(getattr(args, "thread", None), "name", "unknown")
+        tb_txt = "".join(_tb.format_exception(args.exc_type, args.exc_value, args.exc_traceback, limit=12))
+        agent_log(f"[UnhandledThreadException thread={tname}] {_sanitize_log_text(tb_txt)}", "error")
+
+    sys.excepthook = _sys_hook
+    if hasattr(threading, "excepthook"):
+        threading.excepthook = _thread_hook
+    return fh_ok
 
 
 def setup_pc_agent_logging(log_path: Optional[str] = None) -> logging.Logger:
@@ -1542,6 +1585,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     setup_pc_agent_logging()
+    install_crash_handlers()
     load_local_env()
 
     ok_lock, lock_reason, lock_info = acquire_single_instance_lock()

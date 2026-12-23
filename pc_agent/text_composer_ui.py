@@ -376,15 +376,20 @@ class StandaloneTextCommandDrawer:
         in_wrap.pack(fill="x", padx=10, pady=(2, 6))
         self._input_text = _wui.Win32UnicodeTextBox(
             in_wrap,
-            on_submit=self._on_send_click,
+            on_submit=lambda: self._on_send_click(trigger="enter"),
             font_family=font_fam,
             font_size_pt=11,
             bg_hex="#0B1220",
             fg_hex="#F8FAFC",
             border_hex="#334155",
             height_px=96,
+            on_error=lambda m: self._log(m),
         )
         self._input_text.pack(fill="x")
+
+        # Hide only on Escape or X button (never kill pc_agent, never auto-hide on Enter!)
+        root.bind("<Escape>", lambda _e: self.hide())
+        root.report_callback_exception = self._on_tk_callback_exception
 
         # 5. Action Buttons Row
         btn_row = tk.Frame(root, bg="#0F172A", padx=10, pady=4)
@@ -401,7 +406,7 @@ class StandaloneTextCommandDrawer:
             pady=5,
             font=f_small_b,
             cursor="hand2",
-            command=self._on_send_click,
+            command=lambda: self._on_send_click(trigger="button"),
         )
         self._send_btn.pack(side="left", padx=(0, 6))
 
@@ -478,10 +483,20 @@ class StandaloneTextCommandDrawer:
         root.after(70, self._poll_ui_queue)
         try:
             root.mainloop()
-        except Exception:
-            pass
+        except Exception as exc:
+            import traceback
+            self._log(f"[TextDrawer MainLoop Error] {type(exc).__name__}: {exc}\n{traceback.format_exc(limit=6)}")
         finally:
             self._root = None
+
+    def _on_tk_callback_exception(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        import traceback
+        tb_txt = "".join(traceback.format_exception(exc_type, exc_val, exc_tb, limit=6))
+        self._log(f"[TextDrawer TkError] {tb_txt}")
+        try:
+            self._status_var.set(f"❌ កំហុស៖ {str(exc_val)[:120]}")
+        except Exception:
+            pass
 
     def _refresh_toggle_styles(self) -> None:
         for k, btn in self._app_btns.items():
@@ -574,27 +589,34 @@ class StandaloneTextCommandDrawer:
         self._rebuild_preset_chips(pick_khmer_font(self._root))
         self._prefill_input(str(item.get("text") or ""))
 
-    def _on_send_click(self) -> None:
+    def _on_send_click(self, trigger: str = "button") -> None:
+        """Handles BOTH `Enter` and `➤ បង្កើត/ផ្ញើ` WITHOUT closing or hiding the drawer."""
         if self._busy:
-            self._status_var.set("⏳ កំពុងដំណើរការ... សូមរង់ចាំ ឬចុច ⏹ បញ្ឈប់")
+            self._status_var.set("⚠️ មានការងារផ្សេងកំពុងដំណើរការ — សូមរង់ចាំ ឬចុច ⏹ បញ្ឈប់")
             return
         raw = unicodedata.normalize("NFC", self._input_text.get_text().strip())
         if not raw:
-            self._status_var.set("⚠️ សូមវាយបំណង ឬពាក្យបញ្ជាជាមុនសិន!")
+            self._status_var.set("⚠️ សូមវាយបំណងប្រាថ្នាជាមុន")
             return
+        app_sel = self._target_app
+        doc_mode = self._doc_mode
+        speed_mode = self._speed_mode
+        self._log(f"[TextCmd] trigger={trigger} text_len={len(raw)} app={app_sel} mode={doc_mode} speed={speed_mode}")
         _op.append_command_history(
             raw,
-            target_app=self._target_app,
-            doc_mode=self._doc_mode,
-            speed_mode=self._speed_mode,
+            target_app=app_sel,
+            doc_mode=doc_mode,
+            speed_mode=speed_mode,
             history_path=self._history_path,
         )
         self._busy = True
         self._action_stop.clear()
-        app_sel = self._target_app
-        doc_mode = self._doc_mode
-        speed_mode = self._speed_mode
-        self._status_var.set(f"🧠 កំពុងរៀបចំប្លង់ ({app_sel}/{doc_mode}/{speed_mode})...")
+        try:
+            self._send_btn.configure(state="disabled")
+        except Exception:
+            pass
+        # Keep typed text & keep drawer VISIBLE while working!
+        self._status_var.set("⏳ កំពុងរៀបគម្រោង...")
 
         threading.Thread(
             target=self._run_request_worker,
@@ -604,9 +626,20 @@ class StandaloneTextCommandDrawer:
         ).start()
 
     def _run_request_worker(self, prompt: str, app_sel: str, doc_mode: str, speed_mode: str) -> None:
+        com_inited = False
+        pythoncom_mod = None
+        if sys.platform == "win32":
+            try:
+                import pythoncom  # type: ignore
+                pythoncom_mod = pythoncom
+                pythoncom_mod.CoInitialize()
+                com_inited = True
+            except Exception:
+                com_inited = False
+        route_used = ""
         try:
             if doc_mode == "edit":
-                # Edit currently open Office doc safely via `office_bridge`
+                self._ui_queue.put(("status", "📘 កំពុងអានឯកសារ Office ដែលកំពុងបើក..."))
                 kind = app_sel if app_sel in ("word", "excel", "powerpoint") else ""
                 ctx = _ob.read_office_context(kind) if kind else {"ok": False, "kind": ""}
                 if not ctx.get("ok"):
@@ -617,22 +650,29 @@ class StandaloneTextCommandDrawer:
                             kind = cand
                             break
                 if not kind or not ctx.get("ok"):
-                    self._ui_queue.put(("done", (False, "⚠️ រកមិនឃើញឯកសារ Office កំពុងបើកទេ — សូមប្ដូរទៅ «📄 បង្កើតថ្មី»!")))
+                    self._log("[TextCmd] done ok=False route=edit err=no_open_office_doc")
+                    self._ui_queue.put(("done", (False, "❌ កំហុស៖ រកមិនឃើញឯកសារ Office កំពុងបើកទេ — សូមប្ដូរទៅ «📄 បង្កើតថ្មី»!")))
                     return
                 plan = _oce.plan_office_copilot_turn(user_text=prompt, context=ctx)
                 if not plan.get("ok"):
-                    self._ui_queue.put(("done", (False, plan.get("reply_kh") or "⚠️ Planning failed")))
+                    err_p = str(plan.get("reply_kh") or "Planning failed")
+                    self._log(f"[TextCmd] done ok=False route=edit err={err_p[:120]}")
+                    self._ui_queue.put(("done", (False, f"❌ កំហុស៖ {err_p}")))
                     return
                 if plan.get("action") == "answer":
-                    self._ui_queue.put(("done", (True, plan.get("reply_kh") or "✅ រួចរាល់")))
+                    self._log("[TextCmd] done ok=True route=answer err=")
+                    self._ui_queue.put(("done", (True, f"✅ {plan.get('reply_kh') or 'រួចរាល់'}")))
                     return
                 if plan.get("needs_confirm"):
-                    self._ui_queue.put(("done", (False, f"⚠️ ត្រូវការបញ្ជាក់ក្នុង Office Sidebar៖ {plan.get('confirm_summary_kh') or plan.get('reply_kh')}")))
+                    self._log("[TextCmd] done ok=False route=edit err=needs_confirm")
+                    self._ui_queue.put(("done", (False, f"⚠️ ត្រូវការបញ្ជាក់៖ {plan.get('confirm_summary_kh') or plan.get('reply_kh')}")))
                     return
-                if not self._exec_lock.acquire(timeout=2.0):
-                    self._ui_queue.put(("done", (False, "⏳ ប្រព័ន្ធកំពុងជាប់ការងារផ្សេង — សូមរង់ចាំបន្តិច!")))
+                if not self._exec_lock.acquire(timeout=1.5):
+                    self._log("[TextCmd] done ok=False route=edit err=lock_busy")
+                    self._ui_queue.put(("done", (False, "⚠️ មានការងារផ្សេងកំពុងដំណើរការ — សូមរង់ចាំ ឬចុច ⏹ បញ្ឈប់")))
                     return
                 try:
+                    self._ui_queue.put(("status", "⌨️ កំពុងវាយ/បំពេញ..."))
                     res = _ob.execute_office_action(
                         kind=kind,
                         action=plan["action"],
@@ -641,15 +681,19 @@ class StandaloneTextCommandDrawer:
                         stop_event=self._action_stop,
                     )
                     if res.get("ok"):
-                        self._ui_queue.put(("done", (True, f"✅ {res.get('summary') or plan.get('reply_kh')}")))
+                        self._log("[TextCmd] done ok=True route=edit err=")
+                        self._ui_queue.put(("done", (True, f"✅ រួចរាល់ — {res.get('summary') or plan.get('reply_kh')}")))
                     else:
-                        self._ui_queue.put(("done", (False, f"⚠️ {res.get('error') or 'Action failed'}")))
+                        err_a = str(res.get("error") or "Action failed")
+                        self._log(f"[TextCmd] done ok=False route=edit err={err_a[:120]}")
+                        self._ui_queue.put(("done", (False, f"❌ កំហុស៖ {err_a}")))
                 finally:
                     self._exec_lock.release()
                 return
 
             # Brand-new rich document(s) creation (single or multi-file `jobs[]`)
             t0 = time.monotonic()
+            self._ui_queue.put(("status", "⏳ កំពុងរៀបគម្រោង..."))
             plan = _oce.plan_document_from_wish(
                 prompt=prompt,
                 target_app=app_sel,
@@ -658,42 +702,61 @@ class StandaloneTextCommandDrawer:
             )
             plan_ms = int(round((time.monotonic() - t0) * 1000))
             if not plan.get("ok") or not plan.get("jobs"):
-                self._ui_queue.put(("done", (False, plan.get("reply_kh") or "⚠️ មិនអាចរៀបចំប្លង់បានទេ")))
+                err_pl = str(plan.get("reply_kh") or "មិនអាចរៀបចំប្លង់បានទេ")
+                self._log(f"[TextCmd] done ok=False route=plan err={err_pl[:120]}")
+                self._ui_queue.put(("done", (False, f"❌ កំហុស៖ {err_pl}")))
                 return
 
             jobs: List[Dict[str, Any]] = list(plan["jobs"])
-            if not self._exec_lock.acquire(timeout=2.5):
-                self._ui_queue.put(("done", (False, "⏳ ប្រព័ន្ធកំពុងជាប់ការងារ Telegram /pc ឬ F9 — សូមរង់ចាំបន្តិច!")))
+            if not self._exec_lock.acquire(timeout=1.5):
+                self._log("[TextCmd] done ok=False route=new err=lock_busy")
+                self._ui_queue.put(("done", (False, "⚠️ មានការងារផ្សេងកំពុងដំណើរការ — សូមរង់ចាំ ឬចុច ⏹ បញ្ឈប់")))
                 return
             try:
                 summaries: List[str] = []
                 for idx, job in enumerate(jobs, start=1):
                     if self._action_stop.is_set() or self._stop_event.is_set():
+                        self._log("[TextCmd] done ok=False route=new err=aborted")
                         self._ui_queue.put(("done", (False, "⏹ បានបញ្ឈប់តាមសំណើ")))
                         return
-                    self._ui_queue.put(("status", f"⚙️ [{idx}/{len(jobs)}] កំពុងបង្កើត {job.get('app', '').upper()}..."))
+                    app_name = str(job.get("app") or "word").capitalize()
+                    self._ui_queue.put(("status", f"📘 [{idx}/{len(jobs)}] កំពុងបើក {app_name}..."))
                     res = _lo.run_office_create_job(
                         job=job,
                         execution_mode=speed_mode,
                         doc_mode="new",
                         goal=prompt,
                         stop_event=self._action_stop,
-                        progress_fn=lambda m: self._ui_queue.put(("status", m)),
+                        progress_fn=lambda m: self._ui_queue.put(("status", f"⌨️ {m}")),
                         plan_ms=plan_ms if idx == 1 else 0,
                         log_fn=self._log,
                     )
+                    route_used = str(res.get("route") or route_used or speed_mode)
                     if res.get("aborted"):
+                        self._log(f"[TextCmd] done ok=False route={route_used} err=aborted")
                         self._ui_queue.put(("done", (False, "⏹ បានបញ្ឈប់តាមសំណើ")))
                         return
                     if not res.get("ok"):
-                        self._ui_queue.put(("done", (False, f"⚠️ {res.get('result') or 'Create failed'}")))
+                        err_r = str(res.get("result") or "Create failed")
+                        self._log(f"[TextCmd] done ok=False route={route_used} err={err_r[:120]}")
+                        self._ui_queue.put(("done", (False, f"❌ កំហុស៖ {err_r}")))
                         return
-                    summaries.append(str(res.get("result") or f"{job.get('app')} OK"))
-                self._ui_queue.put(("done", (True, "✅ " + " | ".join(summaries))))
+                    label = os.path.basename(str(res.get("filepath") or "")) or str(job.get("filename") or app_name)
+                    summaries.append(label)
+                self._log(f"[TextCmd] done ok=True route={route_used} err=")
+                self._ui_queue.put(("done", (True, "✅ រួចរាល់ — " + ", ".join(summaries))))
             finally:
                 self._exec_lock.release()
         except Exception as exc:
-            self._ui_queue.put(("done", (False, f"⚠️ Error: {str(exc)[:140]}")))
+            err_msg = f"{type(exc).__name__}: {str(exc)[:140]}"
+            self._log(f"[TextCmd] done ok=False route={route_used or 'err'} err={err_msg}")
+            self._ui_queue.put(("done", (False, f"❌ កំហុស៖ {str(exc)[:140]}")))
+        finally:
+            if com_inited and pythoncom_mod is not None:
+                try:
+                    pythoncom_mod.CoUninitialize()
+                except Exception:
+                    pass
 
     def _poll_ui_queue(self) -> None:
         if self._root is None or self._stop_event.is_set():
@@ -726,6 +789,10 @@ class StandaloneTextCommandDrawer:
                 elif kind == "done":
                     self._busy = False
                     ok_d, msg_d = payload
+                    try:
+                        self._send_btn.configure(state="normal")
+                    except Exception:
+                        pass
                     self._status_var.set(str(msg_d))
                     if ok_d:
                         try:

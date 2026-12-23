@@ -5883,6 +5883,77 @@ class TestZeroRegressionAll(unittest.TestCase):
         for banned in ("pywin32", "comtypes", "tkinter", "pystray"):
             self.assertNotIn(banned, req_txt)
 
+    def test_38_win32_queue_safe_subclass_enter_and_crash_logging(self):
+        import tempfile
+        import threading
+        from unittest.mock import patch
+
+        pc_dir = os.path.join(ROOT_DIR, "pc_agent")
+        if pc_dir not in sys.path:
+            sys.path.insert(0, pc_dir)
+        import office_copilot_engine as oce
+        import pc_agent as pa
+        import text_composer_ui as tcu
+        import win32_unicode_input as wui
+
+        # 1) Return action matrix: Enter submits, Shift+Enter newline, Ctrl+Enter/repeat ignored
+        self.assertEqual(wui.decide_return_action(shift_down=False), "submit")
+        self.assertEqual(wui.decide_return_action(shift_down=True), "newline")
+        self.assertEqual(wui.decide_return_action(shift_down=False, ctrl_down=True), "ignore")
+        self.assertEqual(wui.decide_return_action(shift_down=False, is_repeat=True), "ignore")
+
+        # 2) Queue-safe event dispatch (never calls Tk methods inside WndProc)
+        with open(os.path.join(pc_dir, "win32_unicode_input.py"), "r", encoding="utf-8") as wf:
+            wui_src = wf.read()
+        self.assertIn("SetWindowSubclass", wui_src)
+        self.assertIn("DefSubclassProc", wui_src)
+        self.assertIn("RemoveWindowSubclass", wui_src)
+        self.assertIn('self._event_queue.put_nowait(("submit", None))', wui_src)
+        # Ensure `_handle_ctrl_message` never invokes `self.frame.after` or `self._on_submit`
+        handler_body = wui_src.split("def _handle_ctrl_message", 1)[1].split("def _install_ctrl_subclass", 1)[0]
+        self.assertNotIn("self.frame.after", handler_body)
+        self.assertNotIn("self._on_submit()", handler_body)
+
+        # 3) Crash log handler & secret sanitizer work cleanly and `.gitignore` ignores crash.log
+        self.assertNotIn("AIzaSyFakeSecret1234567890", pa._sanitize_log_text("err key=AIzaSyFakeSecret1234567890"))
+        self.assertNotIn("AQ.Ab8RN6SecretToken12345", pa._sanitize_log_text("err key=AQ.Ab8RN6SecretToken12345"))
+        with open(os.path.join(ROOT_DIR, ".gitignore"), "r", encoding="utf-8") as gf:
+            self.assertIn("pc_agent/crash.log", gf.read())
+
+        # 4) Worker error keeps drawer open (no auto-hide) and emits `[TextCmd]` status logs
+        logs = []
+        ui_events = []
+        lock = threading.Lock()
+        drawer = tcu.StandaloneTextCommandDrawer(exec_lock=lock, enabled=False, on_log=logs.append)
+        drawer._visible = True
+        drawer._ui_queue.put = lambda item: ui_events.append(item)
+        with patch.object(oce, "plan_document_from_wish", return_value={"ok": False, "reply_kh": "API អស់កូតា", "jobs": []}):
+            drawer._run_request_worker("បង្កើត Word សាកល្បង", "word", "new", "human")
+        self.assertTrue(drawer.visible)
+        self.assertTrue(any(k == "done" and p[0] is False and "❌" in p[1] for k, p in ui_events))
+        self.assertTrue(any("[TextCmd] done ok=False" in ln for ln in logs))
+
+        # 5) Busy EXECUTION_LOCK reports warning cleanly without crashing or hiding drawer
+        ui_busy = []
+        drawer2 = tcu.StandaloneTextCommandDrawer(exec_lock=lock, enabled=False, on_log=logs.append)
+        drawer2._visible = True
+        drawer2._ui_queue.put = lambda item: ui_busy.append(item)
+        lock.acquire()
+        try:
+            with patch.object(oce, "plan_document_from_wish", return_value={"ok": True, "jobs": [{"app": "word", "filename": "a.docx", "spec": {}}], "reply_kh": "ok"}):
+                drawer2._run_request_worker("បង្កើត Word", "word", "new", "fast")
+        finally:
+            lock.release()
+        self.assertTrue(drawer2.visible)
+        self.assertTrue(any(k == "done" and p[0] is False and "⚠️" in p[1] for k, p in ui_busy))
+
+        # 6) PC_OFFICE_COPILOT remains default false and Vercel requirements.txt clean
+        self.assertFalse(pa._parse_bool_env("PC_OFFICE_COPILOT_UNSET_TEST", default=False))
+        with open(os.path.join(ROOT_DIR, "requirements.txt"), "r", encoding="utf-8") as rf:
+            req_txt = rf.read().lower()
+        for banned in ("pywin32", "comtypes", "tkinter", "pystray"):
+            self.assertNotIn(banned, req_txt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

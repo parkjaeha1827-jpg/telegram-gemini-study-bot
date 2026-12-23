@@ -1,31 +1,31 @@
 """
-pc_agent/win32_unicode_input.py - Native Win32 Unicode Khmer Text Input Control
-===============================================================================
-Fixes the Windows `tkinter.Text` bug where typing Khmer Unicode characters
-(`U+1780..U+17FF`, subjoined `្`, NiDA/Windows Khmer layout) outputs `????`.
+pc_agent/win32_unicode_input.py - Queue-Safe Native Win32 Unicode Khmer Input
+=============================================================================
+Embeds a native Win32 Unicode `RICHEDIT50W` (`Msftedit.dll`, fallback Unicode `EDIT`)
+inside a `tkinter.Frame` container so typing Khmer Unicode (`U+1780..U+17FF`, NiDA /
+Windows Khmer layout, subjoined `្`) works natively with ZERO `????`.
 
-Embeds a native Win32 Unicode `RICHEDIT50W` (`Msftedit.dll`, falling back to
-standard Unicode `EDIT`) directly inside a `tkinter.Frame` container with:
-  - Strict 64-bit `ctypes` `argtypes`/`restype` declarations & strong callback refs
-  - Dark theme (`#0B1220` bg / `#F8FAFC` text), `TM_PLAINTEXT` paste safety
-  - DPI-scaled `Khmer OS Battambang` font (fallback `Leelawadee UI` / `Segoe UI`)
-  - Subclassed `WndProc` supporting:
-      * Direct Khmer Unicode `WM_CHAR` / IME input (zero `????`)
-      * `Enter` -> submit callback (`root.after(0, ...)`)
-      * `Shift+Enter` -> newline (`\\r\\n`)
-      * `Ctrl+A` / `Ctrl+C` / `Ctrl+V` / `Ctrl+X` / `Ctrl+Z`
-      * Right-click Cut / Copy / Paste / Select All Khmer menu
-      * Vertical scrollbar (`WS_VSCROLL | ES_AUTOVSCROLL`) & `<Configure>` resize
-  - Safe un-subclassing before `DestroyWindow` to prevent exit crashes
-  - Graceful fallback to `tkinter.Text` on non-Windows or headless tests
+64-bit Safety & Zero Re-entrancy:
+  - Uses explicit 64-bit ctypes types (`HWND = c_void_p`, `WPARAM = c_size_t`,
+    `LPARAM = c_ssize_t`, `LRESULT = c_ssize_t`, `UINT_PTR = c_size_t`,
+    `DWORD_PTR = c_size_t`) on EVERY Win32 call.
+  - Prefers `comctl32.SetWindowSubclass` / `DefSubclassProc` / `RemoveWindowSubclass`
+    (with `SetWindowLongPtrW` fallback).
+  - NEVER calls any Tkinter method (`after`, `on_submit`, `withdraw`, `destroy`,
+    `tk_popup`) inside `WndProc` / `SUBCLASSPROC`! Events are placed into a
+    thread-safe `queue.Queue` and drained on the Tk main thread via `after(40, ...)`.
+  - Entire `SUBCLASSPROC` / `WndProc` body is guarded by `try ... except BaseException`.
+  - Graceful fallback to `tkinter.Text` on non-Windows or headless tests.
 """
 
 from __future__ import annotations
 
 import ctypes
+import queue
 import sys
+import traceback
 import unicodedata
-from typing import Any, Callable, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 
 # Win32 constants
@@ -84,6 +84,7 @@ VK_CONTROL = 0x11
 
 FW_NORMAL = 400
 CLEARTYPE_QUALITY = 5
+_POLL_INTERVAL_MS = 40
 
 
 def hex_to_colorref(hex_color: str, fallback: int = 0x0020120B) -> int:
@@ -110,9 +111,13 @@ def to_win32_crlf(text: str) -> str:
     return normalize_win32_text(text).replace("\n", "\r\n")
 
 
-def decide_return_action(shift_down: bool) -> str:
-    """Returns `'newline'` when Shift is held, otherwise `'submit'`."""
-    return "newline" if bool(shift_down) else "submit"
+def decide_return_action(shift_down: bool, ctrl_down: bool = False, is_repeat: bool = False) -> str:
+    """Determines Enter key action: `'newline'`, `'ignore'`, or `'submit'`."""
+    if shift_down:
+        return "newline"
+    if ctrl_down or is_repeat:
+        return "ignore"
+    return "submit"
 
 
 # ---------------------------------------------------------------------------
@@ -121,6 +126,13 @@ def decide_return_action(shift_down: bool) -> str:
 
 _W32: Optional[Dict[str, Any]] = None
 _MSFTEDIT_HANDLE: Any = None
+_NEXT_SUBCLASS_ID = 0xDA1A00
+
+
+def _alloc_subclass_id() -> int:
+    global _NEXT_SUBCLASS_ID
+    _NEXT_SUBCLASS_ID += 1
+    return _NEXT_SUBCLASS_ID
 
 
 def _load_win32_api() -> Optional[Dict[str, Any]]:
@@ -132,10 +144,16 @@ def _load_win32_api() -> Optional[Dict[str, Any]]:
 
     from ctypes import wintypes
 
-    is_64 = ctypes.sizeof(ctypes.c_void_p) == 8
+    HWND = ctypes.c_void_p
+    WPARAM = ctypes.c_size_t
+    LPARAM = ctypes.c_ssize_t
     LRESULT = ctypes.c_ssize_t
-    LONG_PTR = ctypes.c_ssize_t if is_64 else ctypes.c_long
-    WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+    UINT_PTR = ctypes.c_size_t
+    DWORD_PTR = ctypes.c_size_t
+    LONG_PTR = ctypes.c_ssize_t
+
+    WNDPROC = ctypes.WINFUNCTYPE(LRESULT, HWND, wintypes.UINT, WPARAM, LPARAM)
+    SUBCLASSPROC = ctypes.WINFUNCTYPE(LRESULT, HWND, wintypes.UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR)
 
     class CHARFORMAT2W(ctypes.Structure):
         _fields_ = [
@@ -166,38 +184,39 @@ def _load_win32_api() -> Optional[Dict[str, Any]]:
     gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
 
     kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
-    kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+    kernel32.GetModuleHandleW.restype = ctypes.c_void_p
     kernel32.LoadLibraryW.argtypes = [wintypes.LPCWSTR]
-    kernel32.LoadLibraryW.restype = wintypes.HMODULE
+    kernel32.LoadLibraryW.restype = ctypes.c_void_p
 
     user32.CreateWindowExW.argtypes = [
         wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
         ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-        wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+        HWND, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
     ]
-    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.CreateWindowExW.restype = HWND
 
-    user32.DestroyWindow.argtypes = [wintypes.HWND]
+    user32.IsWindow.argtypes = [HWND]
+    user32.IsWindow.restype = wintypes.BOOL
+
+    user32.DestroyWindow.argtypes = [HWND]
     user32.DestroyWindow.restype = wintypes.BOOL
 
     user32.SetWindowPos.argtypes = [
-        wintypes.HWND, wintypes.HWND,
-        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-        wintypes.UINT,
+        HWND, HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT,
     ]
     user32.SetWindowPos.restype = wintypes.BOOL
 
-    user32.SetFocus.argtypes = [wintypes.HWND]
-    user32.SetFocus.restype = wintypes.HWND
+    user32.SetFocus.argtypes = [HWND]
+    user32.SetFocus.restype = HWND
 
-    user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.SendMessageW.argtypes = [HWND, wintypes.UINT, WPARAM, LPARAM]
     user32.SendMessageW.restype = LRESULT
 
-    user32.CallWindowProcW.argtypes = [LONG_PTR, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.CallWindowProcW.argtypes = [LONG_PTR, HWND, wintypes.UINT, WPARAM, LPARAM]
     user32.CallWindowProcW.restype = LRESULT
 
     set_ptr = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
-    set_ptr.argtypes = [wintypes.HWND, ctypes.c_int, LONG_PTR]
+    set_ptr.argtypes = [HWND, ctypes.c_int, LONG_PTR]
     set_ptr.restype = LONG_PTR
 
     user32.GetKeyState.argtypes = [ctypes.c_int]
@@ -207,7 +226,7 @@ def _load_win32_api() -> Optional[Dict[str, Any]]:
     user32.GetCursorPos.restype = wintypes.BOOL
 
     if hasattr(user32, "GetDpiForWindow"):
-        user32.GetDpiForWindow.argtypes = [wintypes.HWND]
+        user32.GetDpiForWindow.argtypes = [HWND]
         user32.GetDpiForWindow.restype = wintypes.UINT
 
     gdi32.CreateFontW.argtypes = [
@@ -216,22 +235,38 @@ def _load_win32_api() -> Optional[Dict[str, Any]]:
         wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
         wintypes.LPCWSTR,
     ]
-    gdi32.CreateFontW.restype = wintypes.HFONT
+    gdi32.CreateFontW.restype = ctypes.c_void_p
 
     gdi32.CreateSolidBrush.argtypes = [wintypes.COLORREF]
-    gdi32.CreateSolidBrush.restype = wintypes.HBRUSH
+    gdi32.CreateSolidBrush.restype = ctypes.c_void_p
 
-    gdi32.SetTextColor.argtypes = [wintypes.HDC, wintypes.COLORREF]
+    gdi32.SetTextColor.argtypes = [ctypes.c_void_p, wintypes.COLORREF]
     gdi32.SetTextColor.restype = wintypes.COLORREF
 
-    gdi32.SetBkColor.argtypes = [wintypes.HDC, wintypes.COLORREF]
+    gdi32.SetBkColor.argtypes = [ctypes.c_void_p, wintypes.COLORREF]
     gdi32.SetBkColor.restype = wintypes.COLORREF
 
-    gdi32.SetBkMode.argtypes = [wintypes.HDC, ctypes.c_int]
+    gdi32.SetBkMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
     gdi32.SetBkMode.restype = ctypes.c_int
 
-    gdi32.DeleteObject.argtypes = [wintypes.HANDLE]
+    gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
     gdi32.DeleteObject.restype = wintypes.BOOL
+
+    # Optional comctl32 safe subclass API (preferred over SetWindowLongPtrW on 64-bit Windows)
+    comctl32 = None
+    has_subclass_api = False
+    try:
+        comctl32 = ctypes.WinDLL("comctl32", use_last_error=True)
+        comctl32.SetWindowSubclass.argtypes = [HWND, SUBCLASSPROC, UINT_PTR, DWORD_PTR]
+        comctl32.SetWindowSubclass.restype = wintypes.BOOL
+        comctl32.DefSubclassProc.argtypes = [HWND, wintypes.UINT, WPARAM, LPARAM]
+        comctl32.DefSubclassProc.restype = LRESULT
+        comctl32.RemoveWindowSubclass.argtypes = [HWND, SUBCLASSPROC, UINT_PTR]
+        comctl32.RemoveWindowSubclass.restype = wintypes.BOOL
+        has_subclass_api = True
+    except Exception:
+        comctl32 = None
+        has_subclass_api = False
 
     try:
         _MSFTEDIT_HANDLE = kernel32.LoadLibraryW("Msftedit.dll")
@@ -242,10 +277,18 @@ def _load_win32_api() -> Optional[Dict[str, Any]]:
         "user32": user32,
         "kernel32": kernel32,
         "gdi32": gdi32,
+        "comctl32": comctl32,
+        "has_subclass_api": has_subclass_api,
         "set_window_long_ptr": set_ptr,
-        "LONG_PTR": LONG_PTR,
+        "HWND": HWND,
+        "WPARAM": WPARAM,
+        "LPARAM": LPARAM,
         "LRESULT": LRESULT,
+        "LONG_PTR": LONG_PTR,
+        "UINT_PTR": UINT_PTR,
+        "DWORD_PTR": DWORD_PTR,
         "WNDPROC": WNDPROC,
+        "SUBCLASSPROC": SUBCLASSPROC,
         "CHARFORMAT2W": CHARFORMAT2W,
         "has_msftedit": bool(_MSFTEDIT_HANDLE),
         "POINT": wintypes.POINT,
@@ -255,9 +298,9 @@ def _load_win32_api() -> Optional[Dict[str, Any]]:
 
 class Win32UnicodeTextBox:
     """
-    Native Win32 Unicode multiline text control (`RICHEDIT50W` / `EDIT`) embedded
-    inside a `tkinter.Frame`, with automatic graceful fallback to `tkinter.Text`
-    on non-Windows platforms or headless test environments.
+    Queue-safe native Win32 Unicode multiline text control (`RICHEDIT50W` / `EDIT`)
+    embedded inside a `tkinter.Frame`, with automatic graceful fallback to `tkinter.Text`
+    on non-Windows platforms or headless unit tests.
     """
 
     def __init__(
@@ -271,10 +314,12 @@ class Win32UnicodeTextBox:
         border_hex: str = "#334155",
         height_px: int = 92,
         force_tk_fallback: bool = False,
+        on_error: Optional[Callable[[str], None]] = None,
     ) -> None:
         import tkinter as tk
 
         self._on_submit = on_submit
+        self._on_error = on_error
         self._font_family = str(font_family or "Khmer OS Battambang")
         self._font_size_pt = max(8, int(font_size_pt or 11))
         self._bg_hex = bg_hex
@@ -282,6 +327,10 @@ class Win32UnicodeTextBox:
         self._bg_ref = hex_to_colorref(bg_hex, 0x0020120B)
         self._fg_ref = hex_to_colorref(fg_hex, 0x00FCFAF8)
         self._destroyed = False
+
+        # Queue bridges Win32 SUBCLASSPROC -> Tk main thread with ZERO re-entrancy!
+        self._event_queue: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
+        self._poll_after_id: Any = None
 
         self.frame = tk.Frame(
             parent_tk,
@@ -299,18 +348,26 @@ class Win32UnicodeTextBox:
         self._class_name: str = ""
         self._hfont: Any = None
         self._hbrush: Any = None
+
+        # Subclass bookkeeping (keep strong refs so GC never frees callbacks!)
+        self._subclass_mode: str = ""  # "comctl32" | "gwlp" | ""
+        self._ctrl_subclass_id: int = 0
+        self._parent_subclass_id: int = 0
         self._orig_wndproc: int = 0
-        self._wndproc_cb: Any = None
         self._orig_parent_wndproc: int = 0
+        self._wndproc_cb: Any = None
         self._parent_wndproc_cb: Any = None
+
         self._tk_text: Any = None
         self._ctx_menu: Any = None
 
         self._build_context_menu()
         if not force_tk_fallback and sys.platform == "win32":
             if self._try_create_native():
+                self._schedule_event_poll()
                 return
         self._create_tk_fallback()
+        self._schedule_event_poll()
 
     @property
     def is_native_win32(self) -> bool:
@@ -323,6 +380,18 @@ class Win32UnicodeTextBox:
     @property
     def control_class(self) -> str:
         return self._class_name or "tkinter.Text"
+
+    @property
+    def subclass_mode(self) -> str:
+        return self._subclass_mode
+
+    def _report_error(self, context: str, exc: BaseException) -> None:
+        msg = f"[Win32UnicodeTextBox] {context}: {type(exc).__name__}: {exc}\n{traceback.format_exc(limit=4)}"
+        if self._on_error is not None:
+            try:
+                self._on_error(msg)
+            except Exception:
+                pass
 
     def pack(self, **kwargs: Any) -> None:
         self.frame.pack(**kwargs)
@@ -352,6 +421,40 @@ class Win32UnicodeTextBox:
         menu.add_command(label="☑️ ជ្រើសទាំងអស់ (Select All)", command=self.select_all)
         menu.add_command(label="↩️ ត្រឡប់ក្រោយ (Undo)", command=lambda: self._send_edit_cmd(EM_UNDO))
         self._ctx_menu = menu
+
+    def _schedule_event_poll(self) -> None:
+        if self._destroyed:
+            return
+        try:
+            self._poll_after_id = self.frame.after(_POLL_INTERVAL_MS, self._poll_input_events)
+        except Exception:
+            self._poll_after_id = None
+
+    def poll_pending_events_now(self) -> int:
+        """Drains queued Win32 input events safely on the Tk main thread."""
+        handled = 0
+        try:
+            while True:
+                evt, payload = self._event_queue.get_nowait()
+                handled += 1
+                if evt == "submit":
+                    self._safe_submit()
+                elif evt == "ctx_menu":
+                    x, y = payload
+                    self._show_ctx_menu(int(x), int(y))
+        except queue.Empty:
+            pass
+        return handled
+
+    def _poll_input_events(self) -> None:
+        self._poll_after_id = None
+        if self._destroyed:
+            return
+        try:
+            self.poll_pending_events_now()
+        except Exception as exc:
+            self._report_error("poll_input_events", exc)
+        self._schedule_event_poll()
 
     def _try_create_native(self) -> bool:
         w32 = _load_win32_api()
@@ -392,7 +495,6 @@ class Win32UnicodeTextBox:
             self._parent_hwnd = parent_hwnd
             self._class_name = chosen_cls
 
-            # Compute DPI-scaled font height
             dpi = 96
             if hasattr(user32, "GetDpiForWindow"):
                 try:
@@ -408,12 +510,10 @@ class Win32UnicodeTextBox:
                 self._font_family,
             )
             if self._hfont:
-                user32.SendMessageW(hwnd, WM_SETFONT, ctypes.cast(self._hfont, ctypes.c_void_p).value or 0, 1)
+                user32.SendMessageW(hwnd, WM_SETFONT, int(self._hfont), 1)
 
-            # Theme styling
             self._hbrush = gdi32.CreateSolidBrush(self._bg_ref)
             if chosen_cls == "RICHEDIT50W":
-                # Plain-text mode prevents pasted HTML/Word colors from ruining dark theme
                 user32.SendMessageW(hwnd, EM_SETTEXTMODE, TM_PLAINTEXT | TM_MULTILEVELUNDO, 0)
                 user32.SendMessageW(hwnd, EM_SETBKGNDCOLOR, 0, self._bg_ref)
                 cf = w32["CHARFORMAT2W"]()
@@ -426,105 +526,178 @@ class Win32UnicodeTextBox:
                 user32.SendMessageW(hwnd, EM_SETCHARFORMAT, SCF_DEFAULT, ctypes.addressof(cf))
                 user32.SendMessageW(hwnd, EM_SETCHARFORMAT, SCF_ALL, ctypes.addressof(cf))
             else:
-                # Subclass parent frame so standard EDIT gets dark background / light text
                 self._install_parent_color_subclass()
 
-            # Comfortable inner padding
             margins = (8 & 0xFFFF) | ((8 & 0xFFFF) << 16)
             user32.SendMessageW(hwnd, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, margins)
 
-            # Subclass control WndProc (keep strong reference!)
             self._install_ctrl_subclass()
             self.frame.bind("<Configure>", lambda _e: self._resize_native())
-            self.frame.bind("<Destroy>", lambda e: self._on_frame_destroy(e), add="+")
+            self.frame.bind("<Destroy>", self._on_frame_destroy, add="+")
             return True
-        except Exception:
+        except Exception as exc:
+            self._report_error("_try_create_native", exc)
             self.destroy()
             return False
+
+    def _handle_ctrl_message(self, hwnd: Any, msg: int, wparam: int, lparam: int) -> Tuple[bool, int]:
+        """
+        Pure Win32 message handler with ZERO Tkinter calls!
+        Returns `(handled, lresult)`.
+        """
+        w32 = self._w32
+        if w32 is None:
+            return False, 0
+        user32 = w32["user32"]
+
+        if msg == WM_KEYDOWN:
+            vk = int(wparam) & 0xFF
+            ctrl_down = bool(user32.GetKeyState(VK_CONTROL) & 0x8000)
+            shift_down = bool(user32.GetKeyState(VK_SHIFT) & 0x8000)
+            is_repeat = bool(int(lparam) & (1 << 30))
+            if vk == VK_RETURN:
+                action = decide_return_action(shift_down, ctrl_down, is_repeat)
+                if action == "newline":
+                    buf = ctypes.create_unicode_buffer("\r\n")
+                    user32.SendMessageW(hwnd, EM_REPLACESEL, 1, ctypes.addressof(buf))
+                    return True, 0
+                if action == "submit":
+                    self._event_queue.put_nowait(("submit", None))
+                    return True, 0
+                return True, 0
+            if ctrl_down:
+                if vk == 0x41:  # Ctrl+A
+                    user32.SendMessageW(hwnd, EM_SETSEL, 0, -1)
+                    return True, 0
+                if vk == 0x43:  # Ctrl+C
+                    user32.SendMessageW(hwnd, WM_COPY, 0, 0)
+                    return True, 0
+                if vk == 0x56:  # Ctrl+V
+                    user32.SendMessageW(hwnd, WM_PASTE, 0, 0)
+                    return True, 0
+                if vk == 0x58:  # Ctrl+X
+                    user32.SendMessageW(hwnd, WM_CUT, 0, 0)
+                    return True, 0
+                if vk == 0x5A:  # Ctrl+Z
+                    user32.SendMessageW(hwnd, EM_UNDO, 0, 0)
+                    return True, 0
+        elif msg == WM_CHAR:
+            if int(wparam) in (0x0D, 0x0A):
+                shift_down = bool(user32.GetKeyState(VK_SHIFT) & 0x8000)
+                if not shift_down:
+                    return True, 0
+        elif msg in (WM_RBUTTONUP, WM_CONTEXTMENU):
+            pt = w32["POINT"]()
+            user32.GetCursorPos(ctypes.byref(pt))
+            self._event_queue.put_nowait(("ctx_menu", (int(pt.x), int(pt.y))))
+            return True, 0
+        return False, 0
 
     def _install_ctrl_subclass(self) -> None:
         w32 = self._w32
         assert w32 is not None
         user32 = w32["user32"]
+
+        if w32["has_subclass_api"] and w32["comctl32"] is not None:
+            comctl32 = w32["comctl32"]
+            SUBCLASSPROC = w32["SUBCLASSPROC"]
+            sub_id = _alloc_subclass_id()
+
+            def _sub_proc(hwnd: Any, msg: int, wparam: int, lparam: int, _u_id: int, _ref: int) -> int:
+                try:
+                    handled, lres = self._handle_ctrl_message(hwnd, msg, wparam, lparam)
+                    if handled:
+                        return int(lres)
+                except BaseException as exc:
+                    self._report_error("sub_proc", exc)
+                try:
+                    return int(comctl32.DefSubclassProc(hwnd, msg, wparam, lparam))
+                except Exception:
+                    return 0
+
+            cb = SUBCLASSPROC(_sub_proc)
+            if comctl32.SetWindowSubclass(self._hwnd, cb, sub_id, 0):
+                self._wndproc_cb = cb
+                self._ctrl_subclass_id = sub_id
+                self._subclass_mode = "comctl32"
+                return
+
+        # Fallback: SetWindowLongPtrW (strict 64-bit pointer types)
         set_ptr = w32["set_window_long_ptr"]
         WNDPROC = w32["WNDPROC"]
         LONG_PTR = w32["LONG_PTR"]
 
-        def _ctrl_proc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+        def _ctrl_proc(hwnd: Any, msg: int, wparam: int, lparam: int) -> int:
             try:
-                if msg == WM_KEYDOWN:
-                    vk = wparam & 0xFF
-                    ctrl_down = bool(user32.GetKeyState(VK_CONTROL) & 0x8000)
-                    shift_down = bool(user32.GetKeyState(VK_SHIFT) & 0x8000)
-                    if vk == VK_RETURN:
-                        if decide_return_action(shift_down) == "newline":
-                            buf = ctypes.create_unicode_buffer("\r\n")
-                            user32.SendMessageW(hwnd, EM_REPLACESEL, 1, ctypes.addressof(buf))
-                            return 0
-                        if self._on_submit is not None:
-                            self.frame.after(0, self._safe_submit)
-                        return 0
-                    if ctrl_down:
-                        if vk == 0x41:  # Ctrl+A
-                            user32.SendMessageW(hwnd, EM_SETSEL, 0, -1)
-                            return 0
-                        if vk == 0x43:  # Ctrl+C
-                            user32.SendMessageW(hwnd, WM_COPY, 0, 0)
-                            return 0
-                        if vk == 0x56:  # Ctrl+V
-                            user32.SendMessageW(hwnd, WM_PASTE, 0, 0)
-                            return 0
-                        if vk == 0x58:  # Ctrl+X
-                            user32.SendMessageW(hwnd, WM_CUT, 0, 0)
-                            return 0
-                        if vk == 0x5A:  # Ctrl+Z
-                            user32.SendMessageW(hwnd, EM_UNDO, 0, 0)
-                            return 0
-                elif msg == WM_CHAR:
-                    # Drop stray CR/LF when Shift isn't held so Enter submits cleanly
-                    if wparam in (0x0D, 0x0A):
-                        shift_down = bool(user32.GetKeyState(VK_SHIFT) & 0x8000)
-                        if not shift_down:
-                            return 0
-                elif msg in (WM_RBUTTONUP, WM_CONTEXTMENU):
-                    pt = w32["POINT"]()
-                    user32.GetCursorPos(ctypes.byref(pt))
-                    self.frame.after(0, lambda x=int(pt.x), y=int(pt.y): self._show_ctx_menu(x, y))
-                    return 0
+                handled, lres = self._handle_ctrl_message(hwnd, msg, wparam, lparam)
+                if handled:
+                    return int(lres)
+            except BaseException as exc:
+                self._report_error("ctrl_proc", exc)
+            try:
+                return int(user32.CallWindowProcW(self._orig_wndproc, hwnd, msg, wparam, lparam))
             except Exception:
-                pass
-            return int(user32.CallWindowProcW(self._orig_wndproc, hwnd, msg, wparam, lparam))
+                return 0
 
         cb = WNDPROC(_ctrl_proc)
         self._wndproc_cb = cb
         cb_addr = ctypes.cast(cb, ctypes.c_void_p).value or 0
-        self._orig_wndproc = int(set_ptr(self._hwnd, GWLP_WNDPROC, LONG_PTR(cb_addr)))
+        self._orig_wndproc = int(set_ptr(self._hwnd, GWLP_WNDPROC, LONG_PTR(cb_addr)) or 0)
+        self._subclass_mode = "gwlp"
 
     def _install_parent_color_subclass(self) -> None:
         w32 = self._w32
         assert w32 is not None
         user32 = w32["user32"]
         gdi32 = w32["gdi32"]
+
+        if w32["has_subclass_api"] and w32["comctl32"] is not None:
+            comctl32 = w32["comctl32"]
+            SUBCLASSPROC = w32["SUBCLASSPROC"]
+            sub_id = _alloc_subclass_id()
+
+            def _p_sub_proc(hwnd: Any, msg: int, wparam: int, lparam: int, _u_id: int, _ref: int) -> int:
+                try:
+                    if msg == WM_CTLCOLOREDIT and int(lparam) == self._hwnd and self._hbrush:
+                        gdi32.SetTextColor(ctypes.c_void_p(int(wparam)), self._fg_ref)
+                        gdi32.SetBkColor(ctypes.c_void_p(int(wparam)), self._bg_ref)
+                        gdi32.SetBkMode(ctypes.c_void_p(int(wparam)), TRANSPARENT)
+                        return int(self._hbrush)
+                except BaseException:
+                    pass
+                try:
+                    return int(comctl32.DefSubclassProc(hwnd, msg, wparam, lparam))
+                except Exception:
+                    return 0
+
+            pcb = SUBCLASSPROC(_p_sub_proc)
+            if comctl32.SetWindowSubclass(self._parent_hwnd, pcb, sub_id, 0):
+                self._parent_wndproc_cb = pcb
+                self._parent_subclass_id = sub_id
+                return
+
         set_ptr = w32["set_window_long_ptr"]
         WNDPROC = w32["WNDPROC"]
         LONG_PTR = w32["LONG_PTR"]
 
-        def _parent_proc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+        def _parent_proc(hwnd: Any, msg: int, wparam: int, lparam: int) -> int:
             try:
                 if msg == WM_CTLCOLOREDIT and int(lparam) == self._hwnd and self._hbrush:
-                    hdc = wparam
-                    gdi32.SetTextColor(hdc, self._fg_ref)
-                    gdi32.SetBkColor(hdc, self._bg_ref)
-                    gdi32.SetBkMode(hdc, TRANSPARENT)
-                    return int(ctypes.cast(self._hbrush, ctypes.c_void_p).value or 0)
-            except Exception:
+                    gdi32.SetTextColor(ctypes.c_void_p(int(wparam)), self._fg_ref)
+                    gdi32.SetBkColor(ctypes.c_void_p(int(wparam)), self._bg_ref)
+                    gdi32.SetBkMode(ctypes.c_void_p(int(wparam)), TRANSPARENT)
+                    return int(self._hbrush)
+            except BaseException:
                 pass
-            return int(user32.CallWindowProcW(self._orig_parent_wndproc, hwnd, msg, wparam, lparam))
+            try:
+                return int(user32.CallWindowProcW(self._orig_parent_wndproc, hwnd, msg, wparam, lparam))
+            except Exception:
+                return 0
 
         pcb = WNDPROC(_parent_proc)
         self._parent_wndproc_cb = pcb
         pcb_addr = ctypes.cast(pcb, ctypes.c_void_p).value or 0
-        self._orig_parent_wndproc = int(set_ptr(self._parent_hwnd, GWLP_WNDPROC, LONG_PTR(pcb_addr)))
+        self._orig_parent_wndproc = int(set_ptr(self._parent_hwnd, GWLP_WNDPROC, LONG_PTR(pcb_addr)) or 0)
 
     def _create_tk_fallback(self) -> None:
         import tkinter as tk
@@ -545,10 +718,10 @@ class Win32UnicodeTextBox:
         txt.pack(fill="both", expand=True)
 
         def _on_ret(ev: Any) -> Optional[str]:
-            if decide_return_action(bool(ev.state & 0x0001)) == "newline":
+            if decide_return_action(bool(ev.state & 0x0001), bool(ev.state & 0x0004)) == "newline":
                 return None
             if self._on_submit is not None:
-                self._safe_submit()
+                self._event_queue.put_nowait(("submit", None))
             return "break"
 
         txt.bind("<Return>", _on_ret)
@@ -561,8 +734,8 @@ class Win32UnicodeTextBox:
         if self._on_submit is not None:
             try:
                 self._on_submit()
-            except Exception:
-                pass
+            except Exception as exc:
+                self._report_error("on_submit", exc)
 
     def _show_ctx_menu(self, x_root: int, y_root: int) -> None:
         if self._ctx_menu is None:
@@ -576,8 +749,10 @@ class Win32UnicodeTextBox:
                 pass
 
     def _send_edit_cmd(self, msg: int) -> None:
-        if self._hwnd and self._w32 is not None:
-            self._w32["user32"].SendMessageW(self._hwnd, msg, 0, 0)
+        if self._hwnd and self._w32 is not None and not self._destroyed:
+            user32 = self._w32["user32"]
+            if user32.IsWindow(self._hwnd):
+                user32.SendMessageW(self._hwnd, msg, 0, 0)
             return
         if self._tk_text is not None:
             ev_map = {WM_CUT: "<<Cut>>", WM_COPY: "<<Copy>>", WM_PASTE: "<<Paste>>", EM_UNDO: "<<Undo>>"}
@@ -592,9 +767,12 @@ class Win32UnicodeTextBox:
         if not self._hwnd or self._w32 is None or self._destroyed:
             return
         try:
+            user32 = self._w32["user32"]
+            if not user32.IsWindow(self._hwnd):
+                return
             w = max(40, int(self.frame.winfo_width()))
             h = max(32, int(self.frame.winfo_height()))
-            self._w32["user32"].SetWindowPos(self._hwnd, None, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE)
+            user32.SetWindowPos(self._hwnd, None, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE)
         except Exception:
             pass
 
@@ -610,6 +788,8 @@ class Win32UnicodeTextBox:
         """Reads full UTF-16 text from native Win32 control (or fallback) normalized to NFC."""
         if self._hwnd and self._w32 is not None and not self._destroyed:
             user32 = self._w32["user32"]
+            if not user32.IsWindow(self._hwnd):
+                return ""
             length = int(user32.SendMessageW(self._hwnd, WM_GETTEXTLENGTH, 0, 0))
             if length <= 0:
                 return ""
@@ -628,6 +808,8 @@ class Win32UnicodeTextBox:
         clean_lf = normalize_win32_text(text)
         if self._hwnd and self._w32 is not None and not self._destroyed:
             user32 = self._w32["user32"]
+            if not user32.IsWindow(self._hwnd):
+                return
             crlf = to_win32_crlf(clean_lf)
             buf = ctypes.create_unicode_buffer(crlf)
             user32.SendMessageW(self._hwnd, WM_SETTEXT, 0, ctypes.addressof(buf))
@@ -644,7 +826,9 @@ class Win32UnicodeTextBox:
 
     def select_all(self) -> None:
         if self._hwnd and self._w32 is not None and not self._destroyed:
-            self._w32["user32"].SendMessageW(self._hwnd, EM_SETSEL, 0, -1)
+            user32 = self._w32["user32"]
+            if user32.IsWindow(self._hwnd):
+                user32.SendMessageW(self._hwnd, EM_SETSEL, 0, -1)
         elif self._tk_text is not None:
             try:
                 self._tk_text.tag_add("sel", "1.0", "end-1c")
@@ -657,7 +841,9 @@ class Win32UnicodeTextBox:
     def focus(self) -> None:
         if self._hwnd and self._w32 is not None and not self._destroyed:
             try:
-                self._w32["user32"].SetFocus(self._hwnd)
+                user32 = self._w32["user32"]
+                if user32.IsWindow(self._hwnd):
+                    user32.SetFocus(self._hwnd)
             except Exception:
                 pass
             return
@@ -668,34 +854,64 @@ class Win32UnicodeTextBox:
                 pass
 
     def destroy(self) -> None:
-        """Un-subclasses original WndProc cleanly BEFORE destroying native handles."""
+        """Un-subclasses ONCE cleanly outside WndProc before destroying native handles."""
         if self._destroyed:
             return
         self._destroyed = True
+
+        if self._poll_after_id is not None:
+            try:
+                self.frame.after_cancel(self._poll_after_id)
+            except Exception:
+                pass
+            self._poll_after_id = None
+
         w32 = self._w32
         if w32 is not None:
             user32 = w32["user32"]
             gdi32 = w32["gdi32"]
+            comctl32 = w32.get("comctl32")
             set_ptr = w32["set_window_long_ptr"]
             LONG_PTR = w32["LONG_PTR"]
-            if self._orig_wndproc and self._hwnd:
-                try:
-                    set_ptr(self._hwnd, GWLP_WNDPROC, LONG_PTR(self._orig_wndproc))
-                except Exception:
-                    pass
-                self._orig_wndproc = 0
-            if self._orig_parent_wndproc and self._parent_hwnd:
-                try:
-                    set_ptr(self._parent_hwnd, GWLP_WNDPROC, LONG_PTR(self._orig_parent_wndproc))
-                except Exception:
-                    pass
-                self._orig_parent_wndproc = 0
-            if self._hwnd:
+
+            hwnd_alive = bool(self._hwnd and user32.IsWindow(self._hwnd))
+            parent_alive = bool(self._parent_hwnd and user32.IsWindow(self._parent_hwnd))
+
+            if self._subclass_mode == "comctl32" and comctl32 is not None:
+                if hwnd_alive and self._wndproc_cb is not None and self._ctrl_subclass_id:
+                    try:
+                        comctl32.RemoveWindowSubclass(self._hwnd, self._wndproc_cb, self._ctrl_subclass_id)
+                    except Exception:
+                        pass
+                if parent_alive and self._parent_wndproc_cb is not None and self._parent_subclass_id:
+                    try:
+                        comctl32.RemoveWindowSubclass(self._parent_hwnd, self._parent_wndproc_cb, self._parent_subclass_id)
+                    except Exception:
+                        pass
+            else:
+                if hwnd_alive and self._orig_wndproc:
+                    try:
+                        set_ptr(self._hwnd, GWLP_WNDPROC, LONG_PTR(self._orig_wndproc))
+                    except Exception:
+                        pass
+                if parent_alive and self._orig_parent_wndproc:
+                    try:
+                        set_ptr(self._parent_hwnd, GWLP_WNDPROC, LONG_PTR(self._orig_parent_wndproc))
+                    except Exception:
+                        pass
+
+            self._orig_wndproc = 0
+            self._orig_parent_wndproc = 0
+            self._ctrl_subclass_id = 0
+            self._parent_subclass_id = 0
+
+            if hwnd_alive:
                 try:
                     user32.DestroyWindow(self._hwnd)
                 except Exception:
                     pass
-                self._hwnd = 0
+            self._hwnd = 0
+
             if self._hfont:
                 try:
                     gdi32.DeleteObject(self._hfont)
@@ -708,5 +924,6 @@ class Win32UnicodeTextBox:
                 except Exception:
                     pass
                 self._hbrush = None
+
         self._wndproc_cb = None
         self._parent_wndproc_cb = None

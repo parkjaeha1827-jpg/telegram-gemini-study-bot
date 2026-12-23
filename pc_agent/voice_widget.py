@@ -288,6 +288,14 @@ class VoiceOverlayWidget:
             return
 
         self._root = root
+        def _tk_err_hook(exc_t: Any, exc_v: Any, exc_tb: Any) -> None:
+            import traceback
+            self.last_error = f"{getattr(exc_t, '__name__', 'Error')}: {exc_v}"
+            try:
+                print(f"[VoiceWidget TkError] {''.join(traceback.format_exception(exc_t, exc_v, exc_tb, limit=6))}", flush=True)
+            except Exception:
+                pass
+        root.report_callback_exception = _tk_err_hook
         try:
             root.title("DARA Voice")
             root.overrideredirect(True)

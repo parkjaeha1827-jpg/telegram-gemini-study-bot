@@ -194,6 +194,10 @@ class OfficeCopilotSidebar:
 
         root = tk.Tk()
         self._root = root
+        def _tk_err_hook(exc_t: Any, exc_v: Any, exc_tb: Any) -> None:
+            import traceback
+            self._log(f"[OfficeSidebar TkError] {''.join(traceback.format_exception(exc_t, exc_v, exc_tb, limit=6))}")
+        root.report_callback_exception = _tk_err_hook
         root.title("DARA Office AI Copilot")
         root.overrideredirect(True)
         root.attributes("-topmost", True)
