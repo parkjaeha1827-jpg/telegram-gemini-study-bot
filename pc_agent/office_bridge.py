@@ -70,8 +70,8 @@ ALLOWED_ACTIONS = frozenset({
 
 _BLOCKED_ACTION_KEYWORDS = ("vba", "macro", "shell", "powershell", "cmd", "exec", "eval", "script", "registry")
 
-MAX_WORD_SELECTION_CHARS = 6000
-MAX_WORD_PREVIEW_CHARS = 8000
+MAX_WORD_SELECTION_CHARS = 3500
+MAX_WORD_PREVIEW_CHARS = 3200
 MAX_EXCEL_ROWS = 150
 MAX_EXCEL_COLS = 20
 
@@ -507,7 +507,12 @@ def read_office_context(
             try:
                 content_rng = getattr(doc, "Content", None)
                 if content_rng is not None:
-                    preview = _safe_str(getattr(content_rng, "Text", ""), MAX_WORD_PREVIEW_CHARS)
+                    full_txt = _safe_str(getattr(content_rng, "Text", ""))
+                    if len(full_txt) <= MAX_WORD_PREVIEW_CHARS:
+                        preview = full_txt
+                    else:
+                        head_n = MAX_WORD_PREVIEW_CHARS - 1200
+                        preview = full_txt[:head_n] + "\n...\n" + full_txt[-1200:]
             except Exception:
                 preview = ""
             headings: List[str] = []
@@ -738,7 +743,7 @@ def _check_stop(stop_event: Any) -> bool:
 
 
 def _type_into_word(sel: Any, text: str, mode: str, stop_event: Any) -> bool:
-    """Types Khmer/English into Word Selection (`human` = unit-by-unit, `fast` = direct TypeText)."""
+    """Types Khmer/English into Word Selection (`human` = snappy cluster-safe chunks, `fast` = direct TypeText)."""
     clean = str(text or "")
     if not clean:
         return True
@@ -751,10 +756,33 @@ def _type_into_word(sel: Any, text: str, mode: str, stop_event: Any) -> bool:
         clean,
         stop_event=stop_event,
         com_type_fn=lambda unit: sel.TypeText(unit),
-        char_delay=0.015,
-        word_delay=0.03,
+        chunk_mode=(len(clean) > 6),
     )
     return True
+
+
+@contextlib.contextmanager
+def _suspend_screen_updating(app_obj: Any, suspend: bool = True) -> Iterator[None]:
+    """Suspends COM `ScreenUpdating` during `fast` batch writes and ALWAYS restores `True` in `finally`."""
+    if not suspend or app_obj is None:
+        yield
+        return
+    prev_val = None
+    had_attr = False
+    try:
+        prev_val = getattr(app_obj, "ScreenUpdating")
+        had_attr = True
+        setattr(app_obj, "ScreenUpdating", False)
+    except Exception:
+        had_attr = False
+    try:
+        yield
+    finally:
+        if had_attr:
+            try:
+                setattr(app_obj, "ScreenUpdating", True if prev_val is None else bool(prev_val))
+            except Exception:
+                pass
 
 
 def execute_office_action(
@@ -1035,36 +1063,62 @@ def execute_office_action(
                 r0 = int(getattr(anchor, "Row", 1))
                 c0 = int(getattr(anchor, "Column", 1))
                 cur_r = r0
-                if headers:
-                    for j, h_val in enumerate(headers):
-                        if _check_stop(stop_event):
-                            return {"ok": False, "action": act, "aborted": True, "error": "Stopped by user"}
-                        c_obj = ws.Cells(cur_r, c0 + j)
-                        c_obj.Value = h_val
+                n_c = max(len(headers), max((len(r) for r in rows), default=1))
+                if norm_mode == "fast" and rows and hasattr(ws, "Range") and hasattr(ws, "Cells"):
+                    # Batch 2D array write in 1 COM round-trip for Fast mode!
+                    if headers:
+                        hdr_padded = [str(headers[j]) if j < len(headers) else "" for j in range(n_c)]
+                        hdr_rng = ws.Range(ws.Cells(cur_r, c0), ws.Cells(cur_r, c0 + n_c - 1))
+                        hdr_rng.Value = (tuple(hdr_padded),)
                         try:
-                            c_obj.Font.Bold = True
-                            c_obj.Font.Name = DEFAULT_KHMER_BODY_FONT
-                            c_obj.Interior.Color = _rgb_to_excel_bgr("#1E3A8A")
-                            c_obj.Font.Color = _rgb_to_excel_bgr("#FFFFFF")
+                            hdr_rng.Font.Bold = True
+                            hdr_rng.Font.Name = DEFAULT_KHMER_BODY_FONT
+                            hdr_rng.Interior.Color = _rgb_to_excel_bgr("#1E3A8A")
+                            hdr_rng.Font.Color = _rgb_to_excel_bgr("#FFFFFF")
                         except Exception:
                             pass
-                        if norm_mode == "human":
-                            _ha.sleep_interruptible(0.06, stop_event=stop_event)
-                    cur_r += 1
-                for r_data in rows:
-                    for j, val in enumerate(r_data):
-                        if _check_stop(stop_event):
-                            return {"ok": False, "action": act, "aborted": True, "error": "Stopped by user"}
-                        c_obj = ws.Cells(cur_r, c0 + j)
-                        if isinstance(val, str) and val.startswith("="):
-                            c_obj.Formula = val
-                        else:
-                            c_obj.Value = val
-                        if norm_mode == "human":
-                            _ha.sleep_interruptible(0.05, stop_event=stop_event)
-                    cur_r += 1
+                        cur_r += 1
+                    has_formulas = any(isinstance(v, str) and v.startswith("=") for r in rows for v in r)
+                    matrix = tuple(
+                        tuple(r[j] if j < len(r) else "" for j in range(n_c))
+                        for r in rows
+                    )
+                    data_rng = ws.Range(ws.Cells(cur_r, c0), ws.Cells(cur_r + len(rows) - 1, c0 + n_c - 1))
+                    if has_formulas:
+                        data_rng.Formula = matrix
+                    else:
+                        data_rng.Value = matrix
+                    cur_r += len(rows)
+                else:
+                    if headers:
+                        for j, h_val in enumerate(headers):
+                            if _check_stop(stop_event):
+                                return {"ok": False, "action": act, "aborted": True, "error": "Stopped by user"}
+                            c_obj = ws.Cells(cur_r, c0 + j)
+                            c_obj.Value = h_val
+                            try:
+                                c_obj.Font.Bold = True
+                                c_obj.Font.Name = DEFAULT_KHMER_BODY_FONT
+                                c_obj.Interior.Color = _rgb_to_excel_bgr("#1E3A8A")
+                                c_obj.Font.Color = _rgb_to_excel_bgr("#FFFFFF")
+                            except Exception:
+                                pass
+                            if norm_mode == "human":
+                                _ha.sleep_interruptible(_ha.get_human_chunk_delay(), stop_event=stop_event)
+                        cur_r += 1
+                    for r_data in rows:
+                        for j, val in enumerate(r_data):
+                            if _check_stop(stop_event):
+                                return {"ok": False, "action": act, "aborted": True, "error": "Stopped by user"}
+                            c_obj = ws.Cells(cur_r, c0 + j)
+                            if isinstance(val, str) and val.startswith("="):
+                                c_obj.Formula = val
+                            else:
+                                c_obj.Value = val
+                            if norm_mode == "human":
+                                _ha.sleep_interruptible(_ha.get_human_chunk_delay(), stop_event=stop_event)
+                        cur_r += 1
                 try:
-                    n_c = max(len(headers), max((len(r) for r in rows), default=1))
                     full_rng = ws.Range(ws.Cells(r0, c0), ws.Cells(max(r0, cur_r - 1), c0 + max(1, n_c) - 1))
                     full_rng.Borders.LineStyle = 1
                     ws.Columns.AutoFit()
@@ -1176,7 +1230,8 @@ def execute_office_action(
 
     if com_app is not None:
         try:
-            return _run_inner(com_app)
+            with _suspend_screen_updating(com_app, suspend=(norm_mode == "fast")):
+                return _run_inner(com_app)
         except _ha.TaskAbortedError:
             return {"ok": False, "action": act, "aborted": True, "error": "Stopped by user"}
         except Exception as exc:
@@ -1187,7 +1242,8 @@ def execute_office_action(
             app_obj = _get_active_com_app(norm_kind, win32com_mod=win32com_mod)
             if app_obj is None:
                 return {"ok": False, "action": act, "error": "Office application is not open"}
-            return _run_inner(app_obj)
+            with _suspend_screen_updating(app_obj, suspend=(norm_mode == "fast")):
+                return _run_inner(app_obj)
         except _ha.TaskAbortedError:
             return {"ok": False, "action": act, "aborted": True, "error": "Stopped by user"}
         except Exception as exc:

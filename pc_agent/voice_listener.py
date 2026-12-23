@@ -89,6 +89,60 @@ def encode_pcm16_wav(
     return buf.getvalue()
 
 
+def trim_wav_silence(
+    wav_bytes: bytes,
+    rms_threshold: float = 180.0,
+    pad_ms: int = 120,
+    frame_ms: int = 40,
+) -> bytes:
+    """
+    Trims leading and trailing dead silence from a 16-bit PCM mono WAV buffer while
+    preserving `pad_ms` natural padding so initial/final Khmer consonants are never clipped.
+    Falls back cleanly to original `wav_bytes` if input is empty, invalid, or all-silence.
+    """
+    raw_wav = bytes(wav_bytes or b"")
+    if len(raw_wav) < 44:
+        return raw_wav
+    try:
+        with wave.open(io.BytesIO(raw_wav), "rb") as wf:
+            n_ch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            sr = wf.getframerate()
+            pcm = wf.readframes(wf.getnframes())
+        if n_ch != 1 or sw != 2 or sr <= 0 or len(pcm) < 4:
+            return raw_wav
+        bytes_per_frame = max(2, int(round(sr * (frame_ms / 1000.0))) * 2)
+        total_bytes = len(pcm) - (len(pcm) % 2)
+        if total_bytes <= bytes_per_frame * 2:
+            return raw_wav
+
+        first_active = -1
+        last_active = -1
+        pos = 0
+        while pos < total_bytes:
+            chunk = pcm[pos:min(total_bytes, pos + bytes_per_frame)]
+            if compute_pcm16_rms(chunk) >= rms_threshold:
+                if first_active < 0:
+                    first_active = pos
+                last_active = min(total_bytes, pos + bytes_per_frame)
+            pos += bytes_per_frame
+
+        if first_active < 0 or last_active <= first_active:
+            return raw_wav
+
+        pad_bytes = max(0, int(round(sr * (pad_ms / 1000.0))) * 2)
+        start_b = max(0, first_active - pad_bytes)
+        end_b = min(total_bytes, last_active + pad_bytes)
+        start_b -= start_b % 2
+        end_b -= end_b % 2
+        trimmed = pcm[start_b:end_b]
+        if len(trimmed) >= total_bytes:
+            return raw_wav
+        return encode_pcm16_wav(trimmed, sample_rate=sr, channels=1)
+    except Exception:
+        return raw_wav
+
+
 def preprocess_pcm16_audio(
     pcm_bytes: bytes,
     sample_rate: int = DEFAULT_SAMPLE_RATE,

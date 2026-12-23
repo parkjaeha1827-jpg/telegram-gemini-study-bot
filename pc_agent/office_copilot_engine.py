@@ -44,6 +44,7 @@ _SYSTEM_PROMPT = (
     "- PowerPoint: ppt_edit_active_slide {title, bullets}, ppt_add_new_slide {title, bullets, image_query}, "
     "ppt_add_speaker_notes {notes}, ppt_replace_slide_text {text}\n\n"
     "Rules:\n"
+    "- Match response length proportionally to the request (1 short paragraph if asked for 1 short paragraph — never bloat!).\n"
     "- If the user asks a question ('ពន្យល់', 'តើ...ម៉េច?', 'explain', 'analyze', 'code', 'solve'), use action='answer'.\n"
     "- If the user asks to edit/insert/create inside the active Office file, use the matching action and give a short Khmer reply_kh.\n"
     "- Set needs_confirm=true for destructive overwrites (full replace, deleting, overwriting populated Excel cells)."
@@ -59,7 +60,7 @@ def _format_context_summary(context: Optional[Dict[str, Any]]) -> str:
         compact["values"] = compact["values"][:40]
         compact["formulas"] = (compact.get("formulas") or [])[:40]
     try:
-        return json.dumps(compact, ensure_ascii=False)[:10000]
+        return json.dumps(compact, ensure_ascii=False)[:4200]
     except Exception:
         return f"Active Office: {kind}"
 
@@ -117,18 +118,29 @@ def plan_office_copilot_turn(
             system_instruction=_SYSTEM_PROMPT,
             user_parts=user_parts,
             api_key=api_key,
-            max_output_tokens=2048,
+            max_output_tokens=1600,
             temperature=0.2,
-            timeout_sec=(5.0, 28.0),
+            timeout_sec=(4.0, 15.0),
+            thinking_budget=0,
         )
     except TypeError:
-        ok, parsed, err = caller(
-            system_instruction=_SYSTEM_PROMPT,
-            user_parts=user_parts,
-            api_key=api_key,
-            max_output_tokens=2048,
-            temperature=0.2,
-        )
+        try:
+            ok, parsed, err = caller(
+                system_instruction=_SYSTEM_PROMPT,
+                user_parts=user_parts,
+                api_key=api_key,
+                max_output_tokens=1600,
+                temperature=0.2,
+                timeout_sec=(4.0, 15.0),
+            )
+        except TypeError:
+            ok, parsed, err = caller(
+                system_instruction=_SYSTEM_PROMPT,
+                user_parts=user_parts,
+                api_key=api_key,
+                max_output_tokens=1600,
+                temperature=0.2,
+            )
     if not ok or not isinstance(parsed, dict):
         return {
             "ok": False,
@@ -510,13 +522,24 @@ def plan_document_from_wish(
     }]
 
     caller = gemini_caller or _da._call_gemini_rest_json
-    ok, parsed, err = caller(
-        system_instruction=_RICH_BLUEPRINT_SYSTEM_PROMPT,
-        user_parts=user_parts,
-        api_key=api_key,
-        max_output_tokens=4096,
-        temperature=0.2,
-    )
+    try:
+        ok, parsed, err = caller(
+            system_instruction=_RICH_BLUEPRINT_SYSTEM_PROMPT,
+            user_parts=user_parts,
+            api_key=api_key,
+            max_output_tokens=4096,
+            temperature=0.2,
+            timeout_sec=(4.0, 22.0),
+            thinking_budget=512,
+        )
+    except TypeError:
+        ok, parsed, err = caller(
+            system_instruction=_RICH_BLUEPRINT_SYSTEM_PROMPT,
+            user_parts=user_parts,
+            api_key=api_key,
+            max_output_tokens=4096,
+            temperature=0.2,
+        )
     if not ok or not isinstance(parsed, dict):
         return {
             "ok": False,

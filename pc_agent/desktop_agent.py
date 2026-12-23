@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import hashlib
 import io
 import json
 import os
@@ -17,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import unicodedata
 import urllib.parse
@@ -29,17 +31,84 @@ VISION_FALLBACK_MODELS: Tuple[str, ...] = (
     "gemini-3.5-flash",
     "gemini-3.6-flash",
     "gemini-3.7-flash",
-    "gemini-3.1-flash-lite",
     "gemini-2.5-flash",
+    "gemini-3.1-flash-lite",
 )
 DEFAULT_AUDIO_MODEL = "gemini-3-flash-preview"
 AUDIO_FALLBACK_MODELS: Tuple[str, ...] = (
     "gemini-3-flash-preview",
-    "gemini-3.1-flash-lite",
     "gemini-3.5-flash",
     "gemini-3.6-flash",
     "gemini-2.5-flash",
+    "gemini-3.1-flash-lite",
 )
+
+# Thread-local HTTP session for TLS Keep-Alive + `(model, key_index)` cooldown cache
+_TLS_HTTP = threading.local()
+_COOLDOWN_LOCK = threading.Lock()
+_MODEL_KEY_COOLDOWN: Dict[Tuple[str, str], float] = {}
+_DEFAULT_COOLDOWN_SEC = 300.0
+_LAST_USED_MODEL: str = ""
+try:
+    import requests as _requests_init_mod
+    _ORIG_REQUESTS_POST: Any = _requests_init_mod.post
+except Exception:
+    _ORIG_REQUESTS_POST = None
+
+
+def _key_fp(api_key: str) -> str:
+    return hashlib.sha256(str(api_key or "").encode("utf-8")).hexdigest()[:8]
+
+
+def clear_model_cooldowns() -> None:
+    """Clears in-memory `(model, key_fp)` cooldown cache (used in tests/recovery)."""
+    with _COOLDOWN_LOCK:
+        _MODEL_KEY_COOLDOWN.clear()
+
+
+def _is_pair_on_cooldown(model: str, api_key_or_idx: Any) -> bool:
+    now = time.monotonic()
+    k_id = _key_fp(api_key_or_idx) if isinstance(api_key_or_idx, str) else str(api_key_or_idx)
+    key = (str(model or ""), k_id)
+    with _COOLDOWN_LOCK:
+        exp = _MODEL_KEY_COOLDOWN.get(key, 0.0)
+        if exp <= 0.0:
+            return False
+        if now >= exp:
+            _MODEL_KEY_COOLDOWN.pop(key, None)
+            return False
+        return True
+
+
+def _mark_pair_cooldown(model: str, api_key_or_idx: Any, ttl_sec: float = _DEFAULT_COOLDOWN_SEC) -> None:
+    k_id = _key_fp(api_key_or_idx) if isinstance(api_key_or_idx, str) else str(api_key_or_idx)
+    key = (str(model or ""), k_id)
+    with _COOLDOWN_LOCK:
+        _MODEL_KEY_COOLDOWN[key] = time.monotonic() + max(5.0, float(ttl_sec))
+
+
+def get_last_used_model() -> str:
+    return _LAST_USED_MODEL
+
+
+def _get_http_session() -> Any:
+    import requests
+    sess = getattr(_TLS_HTTP, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        _TLS_HTTP.session = sess
+    return sess
+
+
+def _http_post(url: str, **kwargs: Any) -> Any:
+    """
+    Uses thread-local `requests.Session` for TLS Keep-Alive (~300-800ms saved/call),
+    while seamlessly delegating to `requests.post` when unit tests mock it.
+    """
+    import requests
+    if _ORIG_REQUESTS_POST is not None and getattr(requests, "post", None) is not _ORIG_REQUESTS_POST:
+        return requests.post(url, **kwargs)
+    return _get_http_session().post(url, **kwargs)
 _PLACEHOLDER_KEY_TOKENS: Tuple[str, ...] = (
     "your-",
     "replace",
@@ -670,17 +739,17 @@ def _call_gemini_stream_lines(
     vision_model: Optional[str] = None,
     max_output_tokens: int = 3200,
     temperature: float = 0.25,
-    timeout_sec: Tuple[float, float] = (5.0, 26.0),
+    timeout_sec: Tuple[float, float] = (4.0, 15.0),
     stop_event: Any = None,
     abort_check_fn: Optional[Any] = None,
 ) -> Tuple[bool, str, str]:
     """
     Streams lines in real time from Gemini `streamGenerateContent?alt=sse` (supporting `AQ.` + `AIza`
-    rotation + `thinkingConfig: {"thinkingBudget": 0}` with HTTP 400 fallback) so the first
-    line arrives and begins typing on screen within ~1-2 seconds.
+    rotation + `requests.Session` TLS keep-alive + `(model, key_index)` cooldown + `thinkingBudget: 0`
+    with HTTP 400 fallback) so the first line arrives within ~1-2s.
     Returns `(ok, full_text, err_msg)`.
     """
-    import requests
+    global _LAST_USED_MODEL
     import human_actions as _ha
 
     keys = _gather_pc_gemini_keys(api_key)
@@ -695,24 +764,28 @@ def _call_gemini_stream_lines(
     contents_block = [{"role": "user", "parts": user_parts}]
 
     last_err = ""
+    candidates_tried = 0
     for model in model_chain:
         gen_cfg = dict(base_gen_cfg)
         if not _is_lite_model(model):
             gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
 
         model_404 = False
-        for k in keys:
+        for k_idx, k in enumerate(keys):
             if model_404:
                 break
+            if _is_pair_on_cooldown(model, k):
+                continue
             for url in _gemini_stream_urls(model, k):
                 _ha.ensure_not_aborted(stop_event, abort_check_fn)
+                candidates_tried += 1
                 try:
                     cur_payload: Dict[str, Any] = {
                         "systemInstruction": {"parts": [{"text": system_instruction}]},
                         "contents": contents_block,
                         "generationConfig": dict(gen_cfg),
                     }
-                    resp = requests.post(
+                    resp = _http_post(
                         url,
                         headers={"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": k},
                         json=cur_payload,
@@ -721,7 +794,7 @@ def _call_gemini_stream_lines(
                     )
                     if resp.status_code == 400 and "thinkingConfig" in cur_payload.get("generationConfig", {}):
                         cur_payload["generationConfig"].pop("thinkingConfig", None)
-                        resp = requests.post(
+                        resp = _http_post(
                             url,
                             headers={"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": k},
                             json=cur_payload,
@@ -730,6 +803,7 @@ def _call_gemini_stream_lines(
                         )
                     if resp.status_code == 404:
                         last_err = f"{model}:HTTP404"
+                        _mark_pair_cooldown(model, k)
                         model_404 = True
                         continue
                     if resp.status_code != 200:
@@ -737,6 +811,8 @@ def _call_gemini_stream_lines(
                             resp.encoding = "utf-8"
                         except Exception:
                             pass
+                        if resp.status_code in (401, 403, 429):
+                            _mark_pair_cooldown(model, k)
                         last_err = f"{model}:HTTP{resp.status_code}: {(resp.text or '')[:140]}"
                         if resp.status_code in (400, 401, 403, 429, 503):
                             continue
@@ -792,12 +868,17 @@ def _call_gemini_stream_lines(
                         on_line(buf.strip())
                     combined = "".join(full_chunks).strip()
                     if combined:
+                        _LAST_USED_MODEL = model
                         return True, combined, ""
                     last_err = f"{model}:EmptyStream"
                 except InterruptedError:
                     raise
                 except Exception as exc:
+                    if "Timeout" in type(exc).__name__:
+                        _mark_pair_cooldown(model, k, ttl_sec=180.0)
                     last_err = f"{model}:{type(exc).__name__}: {str(exc)[:100]}"
+    if candidates_tried == 0:
+        last_err = "All (model, key) endpoints on temporary cooldown"
     return False, "", last_err or "Gemini Stream កំពុងរវល់"
 
 
@@ -828,11 +909,12 @@ def _call_gemini_rest_json(
     vision_model: Optional[str] = None,
     max_output_tokens: int = 3072,
     temperature: float = 0.2,
-    timeout_sec: Tuple[float, float] = (5.0, 22.0),
+    timeout_sec: Tuple[float, float] = (4.0, 15.0),
     model_chain_override: Optional[Sequence[str]] = None,
+    thinking_budget: Optional[int] = 0,
 ) -> Tuple[bool, Dict[str, Any], str]:
-    """Shared Gemini REST JSON call with `AQ.`/`AIza` multi-key & model fallback."""
-    import requests
+    """Shared Gemini REST JSON call with TLS Keep-Alive, `(model, key_index)` cooldown, & `AQ.`/`AIza` fallback."""
+    global _LAST_USED_MODEL
 
     keys = _gather_pc_gemini_keys(api_key)
     if not keys:
@@ -847,23 +929,27 @@ def _call_gemini_rest_json(
     contents_block = [{"role": "user", "parts": user_parts}]
 
     last_err = ""
+    candidates_tried = 0
     for model in model_chain:
         gen_cfg = dict(base_gen_cfg)
-        if not _is_lite_model(model):
-            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        if not _is_lite_model(model) and thinking_budget is not None:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": int(thinking_budget)}
 
         model_404 = False
-        for k in keys:
+        for k_idx, k in enumerate(keys):
             if model_404:
                 break
+            if _is_pair_on_cooldown(model, k):
+                continue
             for url in _gemini_generate_urls(model, k):
+                candidates_tried += 1
                 try:
                     cur_payload: Dict[str, Any] = {
                         "systemInstruction": {"parts": [{"text": system_instruction}]},
                         "contents": contents_block,
                         "generationConfig": dict(gen_cfg),
                     }
-                    resp = requests.post(
+                    resp = _http_post(
                         url,
                         headers={"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": k},
                         json=cur_payload,
@@ -871,7 +957,7 @@ def _call_gemini_rest_json(
                     )
                     if resp.status_code == 400 and "thinkingConfig" in cur_payload.get("generationConfig", {}):
                         cur_payload["generationConfig"].pop("thinkingConfig", None)
-                        resp = requests.post(
+                        resp = _http_post(
                             url,
                             headers={"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": k},
                             json=cur_payload,
@@ -879,6 +965,7 @@ def _call_gemini_rest_json(
                         )
                     if resp.status_code == 404:
                         last_err = f"{model}:HTTP404"
+                        _mark_pair_cooldown(model, k)
                         model_404 = True
                         continue
                     if resp.status_code != 200:
@@ -886,6 +973,8 @@ def _call_gemini_rest_json(
                             resp.encoding = "utf-8"
                         except Exception:
                             pass
+                        if resp.status_code in (401, 403, 429):
+                            _mark_pair_cooldown(model, k)
                         last_err = f"{model}:HTTP{resp.status_code}: {(resp.text or '')[:140]}"
                         if resp.status_code in (400, 401, 403, 429, 503):
                             continue
@@ -906,11 +995,114 @@ def _call_gemini_rest_json(
                                 parts_txt.append(str(p["text"]))
                     parsed = _extract_json_obj("\n".join(parts_txt))
                     if parsed and (not required_key or parsed.get(required_key)):
+                        _LAST_USED_MODEL = model
                         return True, parsed, ""
                     last_err = f"{model}:InvalidJSON"
                 except Exception as exc:
+                    if "Timeout" in type(exc).__name__:
+                        _mark_pair_cooldown(model, k, ttl_sec=180.0)
                     last_err = f"{model}:{type(exc).__name__}: {str(exc)[:100]}"
+    if candidates_tried == 0:
+        last_err = "All (model, key) endpoints on temporary cooldown"
     return False, {}, last_err or "Gemini API កំពុងរវល់"
+
+
+def parse_audio_and_plan_office_single_pass(
+    wav_bytes: bytes,
+    office_context: Dict[str, Any],
+    session_state: Optional[Dict[str, Any]] = None,
+    api_key: Optional[str] = None,
+    vision_model: Optional[str] = None,
+    timeout_sec: Tuple[float, float] = (4.0, 15.0),
+) -> Tuple[bool, Dict[str, Any], str]:
+    """
+    Single-Pass Audio-to-Action for open Word/Excel/PowerPoint documents (1 Gemini call instead of 2!).
+    Transcribed strictly in Cambodian Khmer (`km-KH` + technical English words, NO Thai/Lao).
+    Returns `(ok, result_dict, err_msg)`.
+    """
+    if not wav_bytes or len(wav_bytes) < 44:
+        return False, {}, "empty_audio"
+    kind = str((office_context or {}).get("kind") or "").strip().lower()
+    if kind not in ("word", "excel", "powerpoint"):
+        return False, {}, "not_office_context"
+
+    compact_ctx = {k: v for k, v in (office_context or {}).items() if k != "badge_label"}
+    if kind == "word" and isinstance(compact_ctx.get("doc_preview"), str):
+        compact_ctx["doc_preview"] = compact_ctx["doc_preview"][:2400]
+    if kind == "excel" and isinstance(compact_ctx.get("values"), list):
+        compact_ctx["values"] = compact_ctx["values"][:25]
+        compact_ctx["formulas"] = (compact_ctx.get("formulas") or [])[:25]
+    try:
+        ctx_str = json.dumps(compact_ctx, ensure_ascii=False)[:4200]
+    except Exception:
+        ctx_str = f"Active Office: {kind}"
+
+    sys_prompt = (
+        "You are DARA Single-Pass Voice-to-Office AI Assistant.\n"
+        "Listen to the user's Khmer/English voice command AND inspect the active Office context.\n"
+        "Transcribe ONLY in pure Cambodian Khmer (`km-KH` Unicode + technical English words like Word/Excel/PowerPoint/SUM; NEVER Thai/Lao!).\n"
+        "Match output length proportionally to the request (1 short paragraph if user asks for 1 paragraph!).\n"
+        "Return STRICT JSON ONLY:\n"
+        '{"transcript_kh": "...", "reply_kh": "...", "intent_type": "office_edit|answer|stop|noise|clarify|fallback_gui", '
+        '"action": "answer", "params": {}, "needs_confirm": false, "confirm_summary_kh": "", "confidence": "high|medium|low"}\n\n'
+        "Allowed actions for open Office docs (NO VBA/macros/shell!):\n"
+        "- answer (Q&A/explanation without editing)\n"
+        "- Word: word_append_rich {title, subtitle, sections:[{heading,paragraphs,bullets}], tables:[{headers,rows}], conclusion}, "
+        "word_edit_section {target_heading, section_index, new_heading, new_text, paragraphs, bullets}, "
+        "word_replace_selection {text}, word_append_paragraph {text}, word_insert_at_cursor {text}, "
+        "word_reformat_doc {title_font, title_size_pt, body_font, body_size_pt, bold_headings}, "
+        "word_replace_all_rich {title, subtitle, sections, tables, conclusion} (ALWAYS needs_confirm=true)\n"
+        "- Excel: excel_write_formula {cell, formula}, excel_fill_cells {start_cell, headers, rows}, "
+        "excel_create_table {start_cell, headers, rows}, excel_create_chart {range, title}, excel_format_range {range, bold, font_name}\n"
+        "- PowerPoint: ppt_edit_active_slide {title, bullets}, ppt_add_new_slide {title, bullets, image_query}, "
+        "ppt_add_speaker_notes {notes}, ppt_replace_slide_text {text}\n\n"
+        "If the user wants to OPEN/CLOSE another app, send Telegram, create a BRAND-NEW file, or control general GUI, set intent_type='fallback_gui'."
+    )
+
+    audio_b64 = base64.b64encode(wav_bytes).decode("ascii")
+    user_parts: List[Dict[str, Any]] = [
+        {"inlineData": {"mimeType": "audio/wav", "data": audio_b64}},
+        {"text": f"[Active Office Context]\n{ctx_str}"},
+    ]
+    model_chain = _get_audio_model_chain(vision_model)
+    ok, parsed, err = _call_gemini_rest_json(
+        system_instruction=sys_prompt,
+        user_parts=user_parts,
+        api_key=api_key,
+        max_output_tokens=1600,
+        temperature=0.0,
+        timeout_sec=timeout_sec,
+        model_chain_override=model_chain,
+        thinking_budget=0,
+    )
+    if not ok or not isinstance(parsed, dict):
+        return False, {}, err or "single_pass_failed"
+
+    transcript = unicodedata.normalize("NFC", str(parsed.get("transcript_kh") or "").strip())
+    reply_kh = unicodedata.normalize("NFC", str(parsed.get("reply_kh") or "").strip())
+    try:
+        import human_actions as _ha
+        if _ha.detect_utf8_latin1_mojibake(transcript):
+            _ha.log_voice_encoding_warn("stt", transcript)
+        if _ha.detect_utf8_latin1_mojibake(reply_kh):
+            _ha.log_voice_encoding_warn("plan", reply_kh)
+    except Exception:
+        pass
+
+    intent_type = str(parsed.get("intent_type") or "office_edit").strip().lower()
+    action = str(parsed.get("action") or "answer").strip().lower()
+    params = parsed.get("params") if isinstance(parsed.get("params"), dict) else {}
+    return True, {
+        "transcript_kh": transcript,
+        "reply_kh": reply_kh,
+        "intent_type": intent_type,
+        "action": action,
+        "params": params,
+        "needs_confirm": bool(parsed.get("needs_confirm", False)),
+        "confirm_summary_kh": unicodedata.normalize("NFC", str(parsed.get("confirm_summary_kh") or "").strip()),
+        "confidence": str(parsed.get("confidence") or "high").strip().lower(),
+        "model": _LAST_USED_MODEL,
+    }, ""
 
 
 def plan_next_step(

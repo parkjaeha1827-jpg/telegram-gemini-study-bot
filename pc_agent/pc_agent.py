@@ -40,6 +40,7 @@ import desktop_agent as _da  # noqa: E402
 import human_actions as _ha  # noqa: E402
 import live_office as _lo  # noqa: E402
 import live_voice_chat as _lvc  # noqa: E402
+import office_bridge as _ob  # noqa: E402
 import office_copilot_ui as _ocu  # noqa: E402
 import text_composer_ui as _tcu  # noqa: E402
 import tray_manager as _tm  # noqa: E402
@@ -1440,9 +1441,106 @@ class LocalVoiceOrchestrator:
             if not from_hands_free:
                 self.widget.set_status("working", "🟡 កំពុងវិភាគសំឡេង...", auto_hide=False)
 
+            # Trim dead leading/trailing silence before uploading WAV (cuts payload & STT latency!)
+            trimmed_wav = _vl.trim_wav_silence(wav_bytes)
             sess = session_state if session_state is not None else _da.load_session_state()
+
+            # FAST-PATH: Single-Pass Audio-to-Action when an Office window is actively open (1 Gemini call!)
+            if not from_hands_free and not self.dry_run:
+                t_com0 = time.monotonic()
+                office_ctx: Dict[str, Any] = {"ok": False}
+                try:
+                    tracker = _ob.OfficeWindowTracker()
+                    win_info = tracker.poll()
+                    fg_kind = str(win_info.get("kind") or "")
+                    if fg_kind in ("word", "excel", "powerpoint") and win_info.get("focused"):
+                        office_ctx = _ob.read_office_context(fg_kind)
+                except Exception:
+                    office_ctx = {"ok": False}
+                com_ms_sp = int(round((time.monotonic() - t_com0) * 1000))
+                if office_ctx.get("ok"):
+                    t_sp0 = time.monotonic()
+                    ok_sp, sp_res, _sp_err = _da.parse_audio_and_plan_office_single_pass(
+                        trimmed_wav,
+                        office_context=office_ctx,
+                        session_state=sess,
+                    )
+                    sp_ms = int(round((time.monotonic() - t_sp0) * 1000))
+                    if ok_sp and isinstance(sp_res, dict):
+                        sp_intent = str(sp_res.get("intent_type") or "").strip().lower()
+                        sp_action = str(sp_res.get("action") or "answer").strip().lower()
+                        sp_tr = str(sp_res.get("transcript_kh") or "").strip()
+                        sp_reply = str(sp_res.get("reply_kh") or "").strip()
+                        sp_model = str(sp_res.get("model") or _da.get_last_used_model() or "")
+                        sp_kind = str(office_ctx.get("kind") or "word")
+                        if sp_intent == "stop":
+                            self._task_abort_event.set()
+                            _vl.play_sound_chime("stop", enabled=self._sounds_on)
+                            self.widget.set_chat_subtitle("muted", user_text=sp_tr, ai_text="⏹ បានបញ្ឈប់តាមសំឡេង", auto_hide=True)
+                            return "aborted", "stopped"
+                        if sp_intent == "noise":
+                            self.widget.set_status("ready", "ស្ដាប់មិនច្បាស់ — សូមសាកម្ដងទៀត", auto_hide=True)
+                            return "ignored", "noise"
+                        if sp_intent == "answer" or sp_action == "answer":
+                            if sp_intent != "fallback_gui":
+                                tot_ms = int(round((time.monotonic() - t_cmd0) * 1000))
+                                agent_log(
+                                    f"[Perf] trigger=voice app={sp_kind} mode=edit speed={self._execution_mode} "
+                                    f"model={sp_model} stt_ms=0 plan_ms={sp_ms} com_ms={com_ms_sp} exec_ms=0 total_ms={tot_ms} calls=1 ok=true"
+                                )
+                                _vl.play_sound_chime("done", enabled=self._sounds_on)
+                                self.widget.set_chat_subtitle("ready", user_text=sp_tr, ai_text=f"✅ {sp_reply[:190] or 'រួចរាល់'}", auto_hide=True)
+                                return "done", sp_reply or "រួចរាល់"
+                        elif sp_intent == "office_edit" and sp_action in _ob.ALLOWED_ACTIONS:
+                            allowed, guard_confirm, guard_reason = _ob.check_action_safety(sp_action, sp_res.get("params") or {}, context=office_ctx)
+                            if allowed:
+                                need_cfm = bool(sp_res.get("needs_confirm")) or guard_confirm
+                                if need_cfm:
+                                    cfm_txt = guard_reason or str(sp_res.get("confirm_summary_kh") or sp_reply or "យល់ព្រមអនុវត្ត?")
+                                    if not self._on_local_confirm(sp_action, cfm_txt):
+                                        self.widget.set_chat_subtitle("ready", user_text=sp_tr, ai_text="✋ បានបោះបង់", auto_hide=True)
+                                        return "aborted", "cancelled"
+                                self._task_abort_event.clear()
+                                self.widget.set_chat_subtitle("working", user_text=sp_tr, ai_text=f"⌨️ កំពុងអនុវត្តក្នុង {office_ctx.get('doc_name') or sp_kind}...", auto_hide=False)
+                                t_ex0 = time.monotonic()
+                                if EXECUTION_LOCK.acquire(timeout=1.5):
+                                    try:
+                                        exec_r = _ob.execute_office_action(
+                                            kind=sp_kind,
+                                            action=sp_action,
+                                            params=sp_res.get("params") or {},
+                                            mode=self._execution_mode,
+                                            stop_event=self._task_abort_event,
+                                            doc_name=str(office_ctx.get("doc_name") or ""),
+                                        )
+                                    finally:
+                                        EXECUTION_LOCK.release()
+                                    ex_ms = int(round((time.monotonic() - t_ex0) * 1000))
+                                    tot_ms = int(round((time.monotonic() - t_cmd0) * 1000))
+                                    ok_ex = bool(exec_r.get("ok"))
+                                    agent_log(
+                                        f"[Perf] trigger=voice app={sp_kind} mode=edit speed={self._execution_mode} "
+                                        f"model={sp_model} stt_ms=0 plan_ms={sp_ms} com_ms={com_ms_sp} exec_ms={ex_ms} "
+                                        f"total_ms={tot_ms} calls=1 ok={str(ok_ex).lower()}"
+                                    )
+                                    print(
+                                        f"[Perf] trigger=voice app={sp_kind} mode=edit speed={self._execution_mode} "
+                                        f"model={sp_model} stt_ms=0 plan_ms={sp_ms} com_ms={com_ms_sp} exec_ms={ex_ms} "
+                                        f"total_ms={tot_ms} calls=1 ok={str(ok_ex).lower()}",
+                                        flush=True,
+                                    )
+                                    if ok_ex:
+                                        done_msg = sp_reply or str(exec_r.get("summary") or "រួចរាល់")
+                                        _vl.play_sound_chime("done", enabled=self._sounds_on)
+                                        self.widget.set_chat_subtitle("ready", user_text=sp_tr, ai_text=f"✅ {done_msg[:190]}", auto_hide=True)
+                                        return "done", done_msg
+                                    err_ex = str(exec_r.get("error") or "Office edit failed")
+                                    _vl.play_sound_chime("error", enabled=self._sounds_on)
+                                    self.widget.set_chat_subtitle("ready", user_text=sp_tr, ai_text=f"⚠️ {err_ex[:180]}", auto_hide=True)
+                                    return "failed", err_ex
+
             t_stt0 = time.monotonic()
-            ok_parse, parsed, err_parse = _da.parse_audio_command_to_goal(wav_bytes, session_state=sess)
+            ok_parse, parsed, err_parse = _da.parse_audio_command_to_goal(trimmed_wav, session_state=sess)
             stt_ms = int(round((time.monotonic() - t_stt0) * 1000))
             if not ok_parse:
                 if not from_hands_free:
@@ -1545,12 +1643,19 @@ class LocalVoiceOrchestrator:
             total_ms = int(round((time.monotonic() - t_cmd0) * 1000))
             fa_ms = perf_meta.get("first_action_ms")
             fc_ms = perf_meta.get("first_char_ms")
-            agent_log(
-                f"[Perf] mode={self._execution_mode} route={perf_meta.get('route', 'gui')} "
+            perf_calls = 1 if intent_type == "quick_action" else 2
+            perf_line = (
+                f"[Perf] trigger=voice app={perf_meta.get('route', 'gui')} mode={self._execution_mode} "
+                f"speed={self._execution_mode} model={_da.get_last_used_model()} "
                 f"fallback_used={str(bool(perf_meta.get('fallback_used', False))).lower()} "
-                f"stt_ms={stt_ms} first_action_ms={fa_ms if fa_ms is not None else -1} "
-                f"first_char_ms={fc_ms if fc_ms is not None else -1} total_ms={total_ms}"
+                f"stt_ms={stt_ms} plan_ms={max(0, (fc_ms or 0) - stt_ms) if fc_ms else 0} "
+                f"com_ms={fa_ms if fa_ms is not None else 0} exec_ms={max(0, total_ms - stt_ms)} "
+                f"first_action_ms={fa_ms if fa_ms is not None else -1} "
+                f"first_char_ms={fc_ms if fc_ms is not None else -1} "
+                f"total_ms={total_ms} calls={perf_calls} ok={str(status == 'done').lower()}"
             )
+            agent_log(perf_line)
+            print(perf_line, flush=True)
 
             clean_sum = str(summary or "").replace("<b>", "").replace("</b>", "").replace("<code>", "").replace("</code>", "")
             if status == "done":

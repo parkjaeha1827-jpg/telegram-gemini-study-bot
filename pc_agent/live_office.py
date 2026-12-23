@@ -216,6 +216,7 @@ def _emit_word_item_com(
         abort_check_fn=abort_check_fn,
         com_type_fn=_com_type,
         on_first_char=on_first_char,
+        chunk_mode=True,
     )
 
 
@@ -263,6 +264,7 @@ def _flush_word_table_com(
                     abort_check_fn=abort_check_fn,
                     com_type_fn=lambda u: sel.TypeText(u),
                     on_first_char=on_first_char,
+                    chunk_mode=True,
                 )
             _ha.interruptible_sleep(cell_delay, stop_event, abort_check_fn)
 

@@ -1142,6 +1142,7 @@ class StandaloneTextCommandDrawer:
             )
 
             if effective_mode == "edit":
+                t_edit0 = time.monotonic()
                 self._emit_ui("status", "📘 កំពុងអានឯកសារ Office ដែលកំពុងបើក...", job_seq)
                 ctx = active_doc_ctx
                 kind = str(ctx.get("kind") or "")
@@ -1151,7 +1152,9 @@ class StandaloneTextCommandDrawer:
                     self._emit_ui("done", (False, "❌ កំហុស៖ រកមិនឃើញឯកសារ Office កំពុងបើកទេ — សូមប្ដូរទៅ «📄 បង្កើតថ្មី»!"), job_seq)
                     return
                 self._emit_ui("status", f"⏳ កំពុងវិភាគបញ្ជាសម្រាប់ {dname}...", job_seq)
+                t_pl0 = time.monotonic()
                 plan = _oce.plan_office_copilot_turn(user_text=prompt, context=ctx)
+                plan_ms_ed = int(round((time.monotonic() - t_pl0) * 1000))
                 if not plan.get("ok"):
                     err_p = str(plan.get("reply_kh") or "Planning failed")
                     self._log(f"[TextCmd] exec_done ok=False route=edit err={err_p[:120]}")
@@ -1180,6 +1183,7 @@ class StandaloneTextCommandDrawer:
                     return
                 try:
                     self._emit_ui("status", f"⌨️ កំពុងកែក្នុង {dname}...", job_seq)
+                    t_ex0 = time.monotonic()
                     try:
                         res = _ob.execute_office_action(
                             kind=kind,
@@ -1197,7 +1201,15 @@ class StandaloneTextCommandDrawer:
                             mode=speed_mode,
                             stop_event=self._action_stop,
                         )
-                    if res.get("ok"):
+                    ex_ms_ed = int(round((time.monotonic() - t_ex0) * 1000))
+                    tot_ms_ed = int(round((time.monotonic() - t_edit0) * 1000))
+                    ok_ed = bool(res.get("ok"))
+                    self._log(
+                        f"[Perf] trigger=drawer app={kind} mode=edit speed={speed_mode} "
+                        f"stt_ms=0 plan_ms={plan_ms_ed} com_ms=0 exec_ms={ex_ms_ed} "
+                        f"total_ms={tot_ms_ed} calls=1 ok={str(ok_ed).lower()}"
+                    )
+                    if ok_ed:
                         resolved_name = str(res.get("doc_name") or dname)
                         self._log(f"[TextCmd] exec_done ok=True route=edit saved={resolved_name} err=")
                         self._emit_ui("sticky_doc", (kind, resolved_name), job_seq)

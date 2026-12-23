@@ -6397,7 +6397,7 @@ class TestZeroRegressionAll(unittest.TestCase):
             seen_timeout["val"] = kw.get("timeout_sec")
             return (True, {"reply_kh": "យល់ព្រមជំនួស?", "action": "word_replace_all_rich", "params": {"title": "New"}}, "")
         plan_rep = oce.plan_office_copilot_turn("ជំនួសអត្ថបទទាំងអស់", context=ctx1, gemini_caller=_fake_caller)
-        self.assertEqual(seen_timeout["val"], (5.0, 28.0))
+        self.assertEqual(seen_timeout["val"], (4.0, 15.0))
         self.assertTrue(plan_rep["needs_confirm"])
 
         # 4) Request Generation Counter (`job_seq`) + `< 1s` `⏹` recovery + stale-worker suppression + office_confirm emit
@@ -6585,6 +6585,209 @@ class TestZeroRegressionAll(unittest.TestCase):
         # 7) Keep defaults safe and Vercel requirements.txt clean
         self.assertFalse(pa._parse_bool_env("PC_OFFICE_COPILOT_UNSET_TEST", default=False))
         self.assertFalse(pa._parse_bool_env("PC_AUTO_SEND_TELEGRAM_UNSET_TEST", default=False))
+        with open(os.path.join(ROOT_DIR, "requirements.txt"), "r", encoding="utf-8") as rf:
+            req_txt = rf.read().lower()
+        for banned in ("pywin32", "comtypes", "tkinter", "pystray"):
+            self.assertNotIn(banned, req_txt)
+
+    def test_43_voice_and_office_speed_optimizations(self):
+        import array
+        import json
+        import re
+        from unittest.mock import patch
+
+        pc_dir = os.path.join(ROOT_DIR, "pc_agent")
+        if pc_dir not in sys.path:
+            sys.path.insert(0, pc_dir)
+        import desktop_agent as da
+        import human_actions as ha
+        import office_bridge as ob
+        import office_copilot_engine as oce
+        import pc_agent as pa
+        import voice_listener as vl
+
+        # 1) Silence trimming cuts leading/trailing dead silence while preserving speech + ~120ms padding
+        quiet = array.array("h", [0] * 1600).tobytes()     # 100ms silence @ 16kHz
+        loud = array.array("h", [3200] * 1600).tobytes()   # 100ms speech @ 16kHz
+        padded_wav = vl.encode_pcm16_wav((quiet * 8) + (loud * 4) + (quiet * 8), sample_rate=16000, channels=1)
+        trimmed_wav = vl.trim_wav_silence(padded_wav, rms_threshold=180.0, pad_ms=120)
+        self.assertLess(len(trimmed_wav), len(padded_wav))
+        self.assertGreater(len(trimmed_wav), len(loud * 4))
+        # Invalid / tiny wav passes through safely
+        self.assertEqual(vl.trim_wav_silence(b"short"), b"short")
+
+        # 2) Bad (model, key_index) cooldown skips HTTP 403 endpoint immediately on 2nd call!
+        da.clear_model_cooldowns()
+        seen_calls = []
+        class _FakeResp:
+            def __init__(self, status, body_bytes=b"", text=""):
+                self.status_code = status
+                self.content = body_bytes
+                self.text = text
+                self.encoding = "ISO-8859-1"  # Simulate missing charset=utf-8 header!
+                self.headers = {"Content-Type": "application/json"}
+            def json(self):
+                return json.loads(self.content.decode("utf-8"))
+
+        ok_json_bytes = json.dumps({
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "text": json.dumps({
+                            "transcript_kh": "បន្ថែមចំណុចទី២",
+                            "reply_kh": "បានបន្ថែមរួចរាល់",
+                            "intent_type": "office_edit",
+                            "action": "word_append_paragraph",
+                            "params": {"text": "ចំណុចទី២៖ ការសិក្សា"},
+                            "needs_confirm": False,
+                            "confidence": "high",
+                        }, ensure_ascii=False)
+                    }]
+                }
+            }]
+        }, ensure_ascii=False).encode("utf-8")
+
+        def _fake_cooldown_post(url, json=None, **kw):
+            import copy
+            seen_calls.append((url, copy.deepcopy(json or {})))
+            if "gemini-3-flash-preview" in url:
+                return _FakeResp(403, text="Forbidden")
+            # Simulate HTTP 400 on thinkingConfig for 3.5-flash once, then succeed without it!
+            if "gemini-3.5-flash" in url and "thinkingConfig" in ((json or {}).get("generationConfig") or {}):
+                return _FakeResp(400, text="thinkingConfig unsupported")
+            return _FakeResp(200, body_bytes=ok_json_bytes)
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaFakeSpeedKey1234567"}, clear=False):
+            with patch("requests.post", side_effect=_fake_cooldown_post):
+                # Call #1: hits 403 on 3-flash-preview -> marks cooldown -> 400 strip thinkingConfig -> 200 on 3.5-flash
+                ok1, sp1, err1 = da.parse_audio_and_plan_office_single_pass(trimmed_wav, {"kind": "word", "doc_name": "Document1"})
+                self.assertTrue(ok1, err1)
+                self.assertEqual(sp1["transcript_kh"], "បន្ថែមចំណុចទី២")
+                self.assertFalse(ha.detect_utf8_latin1_mojibake(sp1["params"]["text"]))
+                self.assertEqual(sum(1 for u, _p in seen_calls if "gemini-3-flash-preview" in u), 1)
+                # Confirm thinkingBudget=0 was sent initially!
+                self.assertEqual(seen_calls[1][1]["generationConfig"]["thinkingConfig"]["thinkingBudget"], 0)
+
+                # Call #2: MUST skip 3-flash-preview completely (cooldown cache!)
+                seen_calls.clear()
+                ok2, sp2, err2 = da.parse_audio_and_plan_office_single_pass(trimmed_wav, {"kind": "word", "doc_name": "Document1"})
+                self.assertTrue(ok2, err2)
+                self.assertEqual(sum(1 for u, _p in seen_calls if "gemini-3-flash-preview" in u), 0)
+        da.clear_model_cooldowns()
+
+        # 3) F9 Single-Pass Office voice command executes in 1 Gemini call (`calls=1`) & logs [Perf]
+        import threading
+        stop_ev = threading.Event()
+        orch = pa.LocalVoiceOrchestrator(
+            base_url="https://example.invalid",
+            bot_token="",
+            owner_chat_id=777888999,
+            stop_event=stop_ev,
+            local_state={"paused": False},
+            dry_run=False,
+            enable_widget=False,
+            enable_hotkey=False,
+        )
+        perf_logs = []
+        with patch.object(ob.OfficeWindowTracker, "poll", return_value={"kind": "word", "focused": True}), \
+             patch.object(ob, "read_office_context", return_value={"ok": True, "kind": "word", "doc_name": "Document1"}), \
+             patch.object(da, "parse_audio_and_plan_office_single_pass", return_value=(True, {
+                 "transcript_kh": "បន្ថែមកថាខណ្ឌ", "reply_kh": "បានបន្ថែម", "intent_type": "office_edit",
+                 "action": "word_append_paragraph", "params": {"text": "សួស្ដី"}, "needs_confirm": False, "model": "gemini-3.5-flash"
+             }, "")) as mock_sp, \
+             patch.object(da, "parse_audio_command_to_goal", side_effect=AssertionError("Must NOT run 2nd STT call on Single-Pass hit!")), \
+             patch.object(ob, "execute_office_action", return_value={"ok": True, "doc_name": "Document1", "summary": "done"}) as mock_exec, \
+             patch.object(pa, "agent_log", side_effect=lambda m, *a, **k: perf_logs.append(str(m))):
+            st, _sum = orch.process_wav_command(padded_wav, from_hands_free=False)
+        self.assertEqual(st, "done")
+        self.assertEqual(mock_sp.call_count, 1)
+        self.assertEqual(mock_exec.call_count, 1)
+        self.assertTrue(any("[Perf] trigger=voice app=word mode=edit" in ln and "calls=1 ok=true" in ln for ln in perf_logs))
+
+        # 4) Fast mode disables `ScreenUpdating` and ALWAYS restores `True` in `finally` even on exception!
+        class _FakeExcelRange:
+            def __init__(self, store, addr):
+                self._store = store
+                self._addr = addr
+                self.Font = type("_F", (), {})()
+                self.Interior = type("_I", (), {})()
+                self.Borders = type("_B", (), {})()
+            @property
+            def Value(self): return self._store.get(self._addr)
+            @Value.setter
+            def Value(self, v): self._store[self._addr] = v
+
+        class _FakeExcelSheet:
+            def __init__(self):
+                self.Name = "Sheet1"
+                self.store = {}
+                self.Columns = type("_Cols", (), {"AutoFit": lambda s: None})()
+            def Cells(self, r, c):
+                return _FakeExcelRange(self.store, f"C{r}_{c}")
+            def Range(self, a, b=None):
+                key = f"{a}:{b}" if b is not None else str(a)
+                return _FakeExcelRange(self.store, key)
+
+        class _FakeWorkbook:
+            def __init__(self):
+                self.Name = "Book1"
+                self.ActiveSheet = _FakeExcelSheet()
+
+        class _FakeExcelApp:
+            def __init__(self):
+                self.ScreenUpdating = True
+                self.su_history = []
+                self.ActiveWorkbook = _FakeWorkbook()
+                self.ActiveSheet = self.ActiveWorkbook.ActiveSheet
+                self.ActiveCell = type("_AC", (), {"Row": 1, "Column": 1})()
+            def __setattr__(self, k, v):
+                if k == "ScreenUpdating" and "su_history" in self.__dict__:
+                    self.__dict__["su_history"].append(v)
+                self.__dict__[k] = v
+
+        ex_app = _FakeExcelApp()
+        res_batch = ob.execute_office_action(
+            "excel", "excel_fill_cells",
+            {"headers": ["ឈ្មោះ", "ពិន្ទុ"], "rows": [["សុខា", 95], ["តារា", 88]]},
+            mode="fast", com_app=ex_app,
+        )
+        self.assertTrue(res_batch["ok"])
+        self.assertEqual(ex_app.su_history, [False, True])
+        self.assertTrue(ex_app.ScreenUpdating)
+        # Confirm 2D tuple batch write occurred in `store`!
+        self.assertTrue(any(isinstance(v, tuple) and len(v) == 2 for v in ex_app.ActiveSheet.store.values()))
+
+        # Restore ScreenUpdating=True even if inner COM call raises!
+        ex_err_app = _FakeExcelApp()
+        ex_err_app.ActiveSheet.Range = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("COM boom"))
+        with ob._suspend_screen_updating(ex_err_app, suspend=True):
+            try:
+                ex_err_app.ActiveSheet.Range("A1")
+            except RuntimeError:
+                pass
+        self.assertTrue(ex_err_app.ScreenUpdating)
+
+        # 5) Human mode word/chunk splitter preserves Khmer coeng (`\u17d2`) & combining marks safely
+        kh_phrase = "សួស្ដីពិភពលោក ការសិក្សា និងវិទ្យាសាស្ត្រខ្មែរ"
+        clusters = ha.split_khmer_human_units(kh_phrase)
+        chunks = ha.split_khmer_fast_chunks(kh_phrase, target_len=8)
+        self.assertEqual("".join(chunks), kh_phrase)
+        self.assertLess(len(chunks), len(clusters))
+        for ch in chunks:
+            self.assertFalse(ch.startswith("\u17d2"), f"Chunk tore coeng: {ch!r}")
+        self.assertAlmostEqual(ha.get_human_chunk_delay(10.0), 0.010, places=4)
+
+        # 6) Check .env.example & zero-regression defaults & clean Vercel requirements.txt
+        with open(os.path.join(pc_dir, ".env.example"), "r", encoding="utf-8") as ef:
+            ex_txt = ef.read()
+        self.assertIsNotNone(re.search(r"(?m)^PC_HUMAN_CHUNK_DELAY_MS=10\s*$", ex_txt))
+        self.assertIsNotNone(re.search(r"(?m)^PC_OFFICE_COPILOT=false\s*$", ex_txt))
+        self.assertIsNotNone(re.search(r"(?m)^PC_AUTO_SEND_TELEGRAM=false\s*$", ex_txt))
+        # Verify smart thinking budget: edit=0, new blueprint=512
+        seen_tb = []
+        oce.plan_office_copilot_turn("បន្ថែម", context={"ok": True, "kind": "word"}, gemini_caller=lambda **kw: (seen_tb.append(kw.get("thinking_budget")), (True, {"reply_kh": "ok", "action": "answer"}, ""))[1])
+        oce.plan_document_from_wish("របាយការណ៍", target_app="word", gemini_caller=lambda **kw: (seen_tb.append(kw.get("thinking_budget")), (True, {"reply_kh": "ok", "jobs": [{"app": "word", "filename": "r.docx", "spec": {"title": "T"}}]}, ""))[1])
+        self.assertEqual(seen_tb, [0, 512])
         with open(os.path.join(ROOT_DIR, "requirements.txt"), "r", encoding="utf-8") as rf:
             req_txt = rf.read().lower()
         for banned in ("pywin32", "comtypes", "tkinter", "pystray"):

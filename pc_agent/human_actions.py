@@ -24,6 +24,7 @@ from typing import Any, Callable, List, Optional
 DEFAULT_EXECUTION_MODE = "human"
 DEFAULT_CHAR_DELAY_SEC = 0.035
 DEFAULT_WORD_DELAY_SEC = 0.075
+DEFAULT_HUMAN_CHUNK_DELAY_MS = 10.0
 DEFAULT_CELL_DELAY_SEC = 0.18
 DEFAULT_MOUSE_DURATION_SEC = 0.30
 DEFAULT_STEP_DELAY_SEC = 0.25
@@ -81,6 +82,48 @@ def get_word_delay(explicit_delay: Optional[float] = None) -> float:
     if explicit_delay is not None:
         return max(0.0, min(1.5, float(explicit_delay)))
     return _read_float_env("PC_TYPING_WORD_DELAY", DEFAULT_WORD_DELAY_SEC, 0.0, 1.5)
+
+
+def get_human_chunk_delay(explicit_delay_ms: Optional[float] = None) -> float:
+    """Reads `PC_HUMAN_CHUNK_DELAY_MS` (default 10ms) and returns seconds."""
+    if explicit_delay_ms is not None:
+        return max(0.0, min(0.5, float(explicit_delay_ms) / 1000.0))
+    ms = _read_float_env("PC_HUMAN_CHUNK_DELAY_MS", DEFAULT_HUMAN_CHUNK_DELAY_MS, 0.0, 500.0)
+    return ms / 1000.0
+
+
+def split_khmer_fast_chunks(text: str, target_len: int = 8) -> List[str]:
+    """
+    Groups Khmer grapheme clusters safely into snappy readable word/phrase chunks
+    (~4-12 chars) while NEVER splitting `\\u17d2` coengs or dependent vowels.
+    Cuts COM round-trips by 5x-10x while keeping live typing smooth and interruptible.
+    """
+    clusters = split_khmer_human_units(text)
+    if not clusters:
+        return []
+    cap = max(2, int(target_len or 8))
+    chunks: List[str] = []
+    buf = ""
+    for u in clusters:
+        if u in ("\n", "\t"):
+            if buf:
+                chunks.append(buf)
+                buf = ""
+            chunks.append(u)
+            continue
+        if buf and (len(buf) + len(u) > cap or u in (" ", "។", "៕")):
+            if u == " ":
+                buf += u
+                chunks.append(buf)
+                buf = ""
+            else:
+                chunks.append(buf)
+                buf = u
+            continue
+        buf += u
+    if buf:
+        chunks.append(buf)
+    return chunks
 
 
 def get_cell_delay(explicit_delay: Optional[float] = None) -> float:
@@ -357,11 +400,14 @@ def type_human_unicode(
     pyperclip_mod: Any = None,
     pyautogui_mod: Any = None,
     sleep_fn: Optional[Callable[[float], None]] = None,
+    chunk_mode: bool = False,
+    chunk_target_len: int = 8,
 ) -> bool:
     """
     Types text visibly unit-by-unit (character-by-character for English/numbers/formulas,
-    syllable-cluster-by-cluster for Khmer) via COM `Selection.TypeText` (`com_type_fn`) OR
-    direct GUI typing / safe clipboard paste (`Ctrl+V` per cluster with clipboard restore).
+    syllable-cluster-by-cluster for Khmer; or snappy `~4-12` char cluster-safe chunks when
+    `chunk_mode=True`) via COM `Selection.TypeText` (`com_type_fn`) OR direct GUI typing /
+    safe clipboard paste (`Ctrl+V` per chunk with clipboard restore).
     """
     ensure_not_aborted(stop_event, abort_check_fn)
     txt = unicodedata.normalize("NFC", str(text or ""))
@@ -370,10 +416,16 @@ def type_human_unicode(
     if not txt and not press_enter:
         return True
 
-    c_delay = get_char_delay(char_delay if char_delay is not None else chunk_delay)
-    w_delay = get_word_delay(word_delay if word_delay is not None else chunk_delay)
+    if chunk_mode:
+        cd_def = get_human_chunk_delay()
+        c_delay = get_char_delay(char_delay if char_delay is not None else cd_def)
+        w_delay = get_word_delay(word_delay if word_delay is not None else cd_def)
+        units = split_khmer_fast_chunks(txt, target_len=chunk_target_len)
+    else:
+        c_delay = get_char_delay(char_delay if char_delay is not None else chunk_delay)
+        w_delay = get_word_delay(word_delay if word_delay is not None else chunk_delay)
+        units = split_khmer_human_units(txt)
     slp = sleep_fn or time.sleep
-    units = split_khmer_human_units(txt)
     fired_first = False
 
     if com_type_fn is not None:
