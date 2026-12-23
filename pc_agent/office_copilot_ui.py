@@ -25,13 +25,19 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:
     import desktop_agent as _da
+    import live_office as _lo
     import office_bridge as _ob
     import office_copilot_engine as _oce
+    import office_presets as _op
+    import text_composer_ui as _tcu
     import voice_listener as _vl
 except ImportError:
     from pc_agent import desktop_agent as _da  # type: ignore
+    from pc_agent import live_office as _lo  # type: ignore
     from pc_agent import office_bridge as _ob  # type: ignore
     from pc_agent import office_copilot_engine as _oce  # type: ignore
+    from pc_agent import office_presets as _op  # type: ignore
+    from pc_agent import text_composer_ui as _tcu  # type: ignore
     from pc_agent import voice_listener as _vl  # type: ignore
 
 
@@ -113,6 +119,7 @@ class OfficeCopilotSidebar:
         self._collapsed = False
         self._force_visible = False
         self._include_screenshot_once = False
+        self._doc_mode = "edit"  # Default inside Office Sidebar = edit active document
         self._busy = False
         self._listening = False
 
@@ -190,7 +197,8 @@ class OfficeCopilotSidebar:
         root.attributes("-topmost", True)
         root.configure(bg="#0F172A")
 
-        font_fam = _pick_khmer_tk_font()
+        font_fam = _tcu.pick_khmer_font(root)
+        self._font_fam = font_fam
         f_title = (font_fam, 9, "bold")
         f_body = (font_fam, 9)
         f_small = (font_fam, 8)
@@ -309,12 +317,67 @@ class OfficeCopilotSidebar:
             font=f_small, command=self._on_confirm_no, cursor="hand2", padx=10,
         ).pack(side="left")
 
-        # 5. Bottom Input Bar
+        # 5. Bottom Input Bar (Multi-line auto-grow 2-6 lines + Right-Click + Ctrl+V/C/X/A)
         in_frame = tk.Frame(self._main_frame, bg="#1E293B", padx=6, pady=6)
         in_frame.pack(fill="x", side="bottom")
+
+        mode_row = tk.Frame(in_frame, bg="#1E293B")
+        mode_row.pack(fill="x", pady=(0, 4))
+        self._btn_doc_mode = tk.Button(
+            mode_row,
+            text="✏️ កែឯកសារនេះ",
+            bg="#78350F",
+            fg="#FDE68A",
+            relief="flat",
+            font=(font_fam, 7, "bold"),
+            padx=6,
+            pady=2,
+            cursor="hand2",
+            command=self._toggle_doc_mode,
+        )
+        self._btn_doc_mode.pack(side="left", padx=(0, 3))
+        self._btn_presets = tk.Button(
+            mode_row,
+            text="📋 គម្រូ",
+            bg="#334155",
+            fg="#BAE6FD",
+            relief="flat",
+            font=(font_fam, 7),
+            padx=5,
+            pady=2,
+            cursor="hand2",
+            command=self._show_presets_menu,
+        )
+        self._btn_presets.pack(side="left", padx=(0, 3))
+        self._btn_hist = tk.Button(
+            mode_row,
+            text="🕒",
+            bg="#334155",
+            fg="#E2E8F0",
+            relief="flat",
+            font=f_small,
+            padx=5,
+            pady=1,
+            cursor="hand2",
+            command=self._show_history_menu,
+        )
+        self._btn_hist.pack(side="left", padx=(0, 3))
+        tk.Button(
+            mode_row,
+            text="📂",
+            bg="#334155",
+            fg="#E2E8F0",
+            relief="flat",
+            font=f_small,
+            padx=5,
+            pady=1,
+            cursor="hand2",
+            command=lambda: _tcu.open_folder_safe(),
+        ).pack(side="left")
+
         self._input_text = tk.Text(
             in_frame,
-            height=3,
+            height=2,
             wrap="word",
             bg="#0F172A",
             fg="#F8FAFC",
@@ -325,7 +388,13 @@ class OfficeCopilotSidebar:
             pady=4,
         )
         self._input_text.pack(fill="x", pady=(0, 5))
-        self._input_text.bind("<Return>", self._on_enter_key)
+        _tcu.attach_text_edit_bindings(
+            self._input_text,
+            on_send=self._on_send_click,
+            min_lines=2,
+            max_lines=6,
+            font_family=font_fam,
+        )
 
         btn_row = tk.Frame(in_frame, bg="#1E293B")
         btn_row.pack(fill="x")
@@ -410,6 +479,59 @@ class OfficeCopilotSidebar:
         self._mode = "fast" if self._mode == "human" else "human"
         self._btn_mode.configure(text="⚡" if self._mode == "fast" else "🚶")
         self._status_var.set("⚡ Fast Mode" if self._mode == "fast" else "🚶 Human Live Mode")
+
+    def _toggle_doc_mode(self) -> None:
+        self._doc_mode = "new" if self._doc_mode == "edit" else "edit"
+        if self._doc_mode == "new":
+            self._btn_doc_mode.configure(text="📄 បង្កើតថ្មី", bg="#14532D", fg="#BBF7D0")
+            self._status_var.set("📄 របៀបបង្កើតឯកសារថ្មី (មិនកែឯកសារចាស់)")
+        else:
+            self._btn_doc_mode.configure(text="✏️ កែឯកសារនេះ", bg="#78350F", fg="#FDE68A")
+            self._status_var.set("✏️ របៀបកែឯកសារកំពុងបើក")
+
+    def _prefill_input(self, txt: str) -> None:
+        try:
+            self._input_text.delete("1.0", "end")
+            self._input_text.insert("1.0", txt)
+            self._input_text.focus_force()
+            self._status_var.set("📝 បានបំពេញគម្រូ — កែបន្ថែម រួចចុច «➤ ផ្ញើ»")
+        except Exception:
+            pass
+
+    def _show_presets_menu(self) -> None:
+        import tkinter as tk
+        kind_now = self._active_kind or "word"
+        menu = tk.Menu(self._root, tearoff=0, bg="#1E293B", fg="#F8FAFC", activebackground="#0284C7", font=(self._font_fam, 8))
+        for lbl, tpl in _op.get_presets_for_app(kind_now):
+            menu.add_command(label=lbl, command=lambda t=tpl: self._prefill_input(t))
+        try:
+            menu.tk_popup(self._btn_presets.winfo_rootx(), self._btn_presets.winfo_rooty() - 80)
+        finally:
+            try:
+                menu.grab_release()
+            except Exception:
+                pass
+
+    def _show_history_menu(self) -> None:
+        import tkinter as tk
+        hist = _op.load_command_history()
+        menu = tk.Menu(self._root, tearoff=0, bg="#1E293B", fg="#F8FAFC", activebackground="#0284C7", font=(self._font_fam, 8))
+        if not hist:
+            menu.add_command(label="(មិនទាន់មានប្រវត្តិ)", state="disabled")
+        else:
+            for item in hist[:20]:
+                t_str = str(item.get("text") or "")
+                menu.add_command(
+                    label=f"[{item.get('target_app', 'auto')}] {t_str[:42]}",
+                    command=lambda s=t_str: self._prefill_input(s),
+                )
+        try:
+            menu.tk_popup(self._btn_hist.winfo_rootx(), self._btn_hist.winfo_rooty() - 120)
+        finally:
+            try:
+                menu.grab_release()
+            except Exception:
+                pass
 
     def _hide_manual(self) -> None:
         self._force_visible = False
@@ -507,7 +629,56 @@ class OfficeCopilotSidebar:
         self._status_var.set("🧠 កំពុងគិត & អានឯកសារ...")
 
         kind_now = self._active_kind or (self._tracker.get_last_connected().get("kind") or "")
+        doc_mode_now = self._doc_mode
+        speed_mode_now = self._mode
+        _op.append_command_history(user_text, target_app=kind_now or "auto", doc_mode=doc_mode_now, speed_mode=speed_mode_now)
         hist_copy = list(self._history[-6:])
+
+        if doc_mode_now == "new":
+            def _create_worker() -> None:
+                t0 = time.monotonic()
+                try:
+                    plan = _oce.plan_document_from_wish(
+                        prompt=user_text,
+                        target_app=kind_now or "auto",
+                        doc_mode="new",
+                        preferences={"speed_mode": speed_mode_now},
+                    )
+                    plan_ms = int(round((time.monotonic() - t0) * 1000))
+                    if not plan.get("ok") or not plan.get("jobs"):
+                        self._ui_queue.put(("exec_done", {"ok": False, "error": plan.get("reply_kh") or "Planning failed"}))
+                        return
+                    if not self._exec_lock.acquire(timeout=2.5):
+                        self._ui_queue.put(("exec_done", {"ok": False, "error": "⏳ ប្រព័ន្ធកំពុងជាប់ការងារផ្សេង — សូមរង់ចាំបន្តិច!"}))
+                        return
+                    try:
+                        msgs: List[str] = []
+                        for idx, job in enumerate(plan["jobs"], start=1):
+                            res = _lo.run_office_create_job(
+                                job=job,
+                                execution_mode=speed_mode_now,
+                                doc_mode="new",
+                                goal=user_text,
+                                stop_event=self._action_stop,
+                                progress_fn=lambda m: self._ui_queue.put(("status", m)),
+                                plan_ms=plan_ms if idx == 1 else 0,
+                                log_fn=self._log,
+                            )
+                            if res.get("aborted"):
+                                self._ui_queue.put(("exec_done", {"ok": False, "aborted": True}))
+                                return
+                            if not res.get("ok"):
+                                self._ui_queue.put(("exec_done", {"ok": False, "error": res.get("result") or "Create failed"}))
+                                return
+                            msgs.append(str(res.get("result") or "OK"))
+                        self._ui_queue.put(("exec_done", {"ok": True, "summary": " | ".join(msgs)}))
+                    finally:
+                        self._exec_lock.release()
+                except Exception as exc:
+                    self._ui_queue.put(("exec_done", {"ok": False, "error": str(exc)[:140]}))
+
+            threading.Thread(target=_create_worker, name="dara_sidebar_create", daemon=True).start()
+            return
 
         def _plan_worker() -> None:
             try:

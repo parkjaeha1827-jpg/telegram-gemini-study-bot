@@ -103,6 +103,7 @@ class VoiceOverlayWidget:
         initial_live_active: bool = False,
         initial_exec_mode: str = "human",
         initial_tts_enabled: bool = False,
+        on_open_text_command: Optional[Callable[[], None]] = None,
     ) -> None:
         self._on_toggle_listen = on_toggle_listen
         self._on_stop_task = on_stop_task
@@ -110,6 +111,7 @@ class VoiceOverlayWidget:
         self._on_toggle_live = on_toggle_live
         self._on_toggle_mode = on_toggle_mode
         self._on_toggle_tts = on_toggle_tts
+        self._on_open_text_command = on_open_text_command
         self._hands_free = bool(initial_hands_free)
         self._live_active = bool(initial_live_active)
         self._exec_mode = "fast" if str(initial_exec_mode or "").lower() == "fast" else "human"
@@ -370,6 +372,24 @@ class VoiceOverlayWidget:
             listen_btn.pack(side="left", padx=2, pady=5)
             self._listen_btn = listen_btn
 
+            type_btn = tk.Button(
+                outer,
+                text="⌨️ វាយបញ្ជា",
+                command=self._handle_text_command_click,
+                bg="#0F766E",
+                fg="#F8FAFC",
+                activebackground="#0D9488",
+                activeforeground="#FFFFFF",
+                relief="flat",
+                bd=0,
+                padx=7,
+                pady=4,
+                font=("Khmer OS Battambang", 8, "bold"),
+                cursor="hand2",
+            )
+            type_btn.pack(side="left", padx=2, pady=5)
+            self._type_btn = type_btn
+
             mode_btn = tk.Button(
                 outer,
                 text="⚡ Fast" if self._exec_mode == "fast" else "🚶 Human",
@@ -565,6 +585,10 @@ class VoiceOverlayWidget:
     def _handle_listen_click(self) -> None:
         if self._on_toggle_listen is not None:
             threading.Thread(target=self._on_toggle_listen, name="dara_widget_listen", daemon=True).start()
+
+    def _handle_text_command_click(self) -> None:
+        if self._on_open_text_command is not None:
+            threading.Thread(target=self._on_open_text_command, name="dara_widget_text_cmd", daemon=True).start()
 
     def _handle_mode_click(self) -> None:
         if self._on_toggle_mode is not None:

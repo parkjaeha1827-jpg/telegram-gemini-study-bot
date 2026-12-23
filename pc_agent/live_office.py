@@ -987,6 +987,301 @@ def execute_live_office_spec(
         return {"ok": False, "aborted": True, "filepath": "", "result": str(exc) or "បានបញ្ឈប់តាមសំណើ", "perf": timing}
 
 
+def _record_created_file_in_session(
+    filepath: str,
+    goal: str,
+    app_kind: str,
+    session_state_path: Optional[str] = None,
+) -> None:
+    if not filepath:
+        return
+    try:
+        import desktop_agent as _da
+        prev = _da.load_session_state(state_path=session_state_path) or {}
+        files = list(prev.get("last_created_files") or [])
+        if filepath not in files:
+            files.append(filepath)
+        _da.save_session_state(
+            {
+                "last_task_id": prev.get("last_task_id") or f"create_{int(time.time())}",
+                "last_goal": goal or prev.get("last_goal") or "",
+                "last_steps_summary": list(prev.get("last_steps_summary") or []) + [f"Created {app_kind}: {os.path.basename(filepath)}"],
+                "last_created_files": files[-10:],
+                "last_active_app": app_kind,
+                "last_status": "done",
+            },
+            state_path=session_state_path,
+        )
+    except Exception:
+        pass
+
+
+def _execute_rich_com_new(
+    app_kind: str,
+    spec: Dict[str, Any],
+    com_app: Any,
+    stop_event: Any,
+    abort_check_fn: Optional[Callable[[], bool]],
+    progress_fn: Optional[Callable[[str], None]],
+) -> Dict[str, Any]:
+    """Creates a BRAND-NEW document (`Add()`) over visible COM and populates it step-by-step."""
+    target = str(app_kind or "").strip().lower()
+    if target == "word":
+        try:
+            com_app.Visible = True
+        except Exception:
+            pass
+        doc = com_app.Documents.Add()
+        sel = com_app.Selection
+        pending_tbl: List[List[str]] = []
+        com_ctx = (None, com_app, doc, sel)
+
+        title = str(spec.get("title") or "ឯកសារថ្មី").strip()
+        _emit(progress_fn, f"Word: កំពុងវាយចំណងជើង «{title[:35]}»...")
+        _emit_word_item_com(com_ctx, "TITLE", title, pending_tbl, stop_event, abort_check_fn, None)
+        if spec.get("subtitle"):
+            _emit_word_item_com(com_ctx, "SUBTITLE", str(spec["subtitle"]).strip(), pending_tbl, stop_event, abort_check_fn, None)
+        if spec.get("introduction"):
+            _emit_word_item_com(com_ctx, "INTRO", str(spec["introduction"]).strip(), pending_tbl, stop_event, abort_check_fn, None)
+        for sec in spec.get("sections") or []:
+            if not isinstance(sec, dict):
+                continue
+            if sec.get("heading"):
+                _emit_word_item_com(com_ctx, "H2", str(sec["heading"]).strip(), pending_tbl, stop_event, abort_check_fn, None)
+            for p in sec.get("paragraphs") or []:
+                if str(p or "").strip():
+                    _emit_word_item_com(com_ctx, "P", str(p).strip(), pending_tbl, stop_event, abort_check_fn, None)
+            for b in sec.get("bullets") or []:
+                if str(b or "").strip():
+                    _emit_word_item_com(com_ctx, "B", str(b).strip(), pending_tbl, stop_event, abort_check_fn, None)
+        for tbl in spec.get("tables") or []:
+            if not isinstance(tbl, dict):
+                continue
+            hdrs = [str(h) for h in (tbl.get("headers") or [])]
+            if hdrs:
+                _emit_word_item_com(com_ctx, "TH", " | ".join(hdrs), pending_tbl, stop_event, abort_check_fn, None)
+            for row in tbl.get("rows") or []:
+                _emit_word_item_com(com_ctx, "TR", " | ".join(str(c) for c in row), pending_tbl, stop_event, abort_check_fn, None)
+        if pending_tbl:
+            _flush_word_table_com(doc, sel, pending_tbl, stop_event, abort_check_fn, None)
+        if spec.get("conclusion"):
+            _emit_word_item_com(com_ctx, "CONCLUSION", str(spec["conclusion"]).strip(), pending_tbl, stop_event, abort_check_fn, None)
+        return {"ok": True, "filepath": "", "result": f"បានបង្កើត Word ថ្មី «{title}» តាមជំហានរួចរាល់"}
+
+    if target == "excel":
+        try:
+            com_app.Visible = True
+        except Exception:
+            pass
+        wb = com_app.Workbooks.Add()
+        ws = wb.ActiveSheet
+        headers = [str(h) for h in (spec.get("headers") or [])]
+        rows = spec.get("rows") if isinstance(spec.get("rows"), list) else []
+        formulas = spec.get("formulas") if isinstance(spec.get("formulas"), dict) else {}
+        sum_row = spec.get("summary_row") if isinstance(spec.get("summary_row"), dict) else {}
+        sum_formulas = sum_row.get("formulas") if isinstance(sum_row.get("formulas"), dict) else {}
+        cell_delay = _ha.get_cell_delay()
+
+        def _type_cell(r_i: int, c_i: int, val: Any, bold: bool = False) -> None:
+            _ha.ensure_not_aborted(stop_event, abort_check_fn)
+            cell = ws.Cells(r_i, c_i)
+            s_val = str(val or "")
+            is_f = s_val.startswith("=")
+            acc = {"t": ""}
+            def _step(u: str) -> None:
+                acc["t"] += u
+                cell.Value = ("'" + acc["t"]) if is_f else acc["t"]
+            if s_val:
+                _ha.type_human_unicode(s_val, press_enter=False, stop_event=stop_event, abort_check_fn=abort_check_fn, com_type_fn=_step)
+            if is_f:
+                cell.Formula = s_val
+            if bold:
+                try:
+                    cell.Font.Bold = True
+                except Exception:
+                    pass
+            _ha.interruptible_sleep(cell_delay, stop_event, abort_check_fn)
+
+        cur_r = 1
+        if spec.get("title"):
+            _type_cell(cur_r, 1, str(spec["title"]), bold=True)
+            cur_r += 1
+        if spec.get("subtitle"):
+            _type_cell(cur_r, 1, str(spec["subtitle"]), bold=False)
+            cur_r += 1
+        if headers:
+            for ci, h in enumerate(headers, start=1):
+                _type_cell(cur_r, ci, h, bold=True)
+            cur_r += 1
+        for r_off, row in enumerate(rows):
+            if not isinstance(row, (list, tuple)):
+                continue
+            _emit(progress_fn, f"Excel: កំពុងបំពេញជួរទី {r_off + 1}/{len(rows)}...")
+            for ci, v in enumerate(row, start=1):
+                _type_cell(cur_r + r_off, ci, v, bold=False)
+        for ref, expr in {**formulas, **sum_formulas}.items():
+            _ha.ensure_not_aborted(stop_event, abort_check_fn)
+            rng = ws.Range(str(ref))
+            _type_cell(int(rng.Row), int(rng.Column), str(expr), bold=True)
+        try:
+            ws.Columns.AutoFit()
+        except Exception:
+            pass
+        return {"ok": True, "filepath": "", "result": f"បានបង្កើត Excel ថ្មី ({len(rows)} ជួរ) តាមជំហានរួចរាល់"}
+
+    if target == "powerpoint":
+        try:
+            com_app.Visible = True
+        except Exception:
+            pass
+        prs = com_app.Presentations.Add()
+        try:
+            prs.PageSetup.SlideWidth = 960
+            prs.PageSetup.SlideHeight = 540
+        except Exception:
+            pass
+        slides = [s for s in (spec.get("slides") or []) if isinstance(s, dict)]
+        for idx, s_data in enumerate(slides, start=1):
+            _ha.ensure_not_aborted(stop_event, abort_check_fn)
+            s_title = str(s_data.get("title") or f"ស្លាយទី {idx}").strip()
+            bullets = [str(b).strip() for b in (s_data.get("bullets") or []) if str(b).strip()]
+            _emit(progress_fn, f"PowerPoint: កំពុងរៀបស្លាយទី {idx}/{len(slides)}...")
+            sl_obj = prs.Slides.Add(idx, 1 if idx == 1 else 2)
+            if sl_obj.Shapes.Count >= 1:
+                tr_t = sl_obj.Shapes(1).TextFrame.TextRange
+                t_acc = {"t": ""}
+                def _st(u: str) -> None:
+                    t_acc["t"] += u
+                    tr_t.Text = t_acc["t"]
+                _ha.type_human_unicode(s_title, press_enter=False, stop_event=stop_event, abort_check_fn=abort_check_fn, com_type_fn=_st)
+            if bullets and sl_obj.Shapes.Count >= 2:
+                tr_b = sl_obj.Shapes(2).TextFrame.TextRange
+                b_acc = {"t": ""}
+                def _sb(u: str) -> None:
+                    b_acc["t"] += u
+                    tr_b.Text = b_acc["t"]
+                _ha.type_human_unicode("\n".join(f"• {b}" for b in bullets), press_enter=False, stop_event=stop_event, abort_check_fn=abort_check_fn, com_type_fn=_sb)
+            notes_txt = str(s_data.get("notes") or "").strip()
+            if notes_txt:
+                try:
+                    sl_obj.NotesPage.Shapes.Placeholders(2).TextFrame.TextRange.Text = notes_txt
+                except Exception:
+                    pass
+        return {"ok": True, "filepath": "", "result": f"បានបង្កើត PowerPoint ថ្មី ({len(slides)} ស្លាយ) តាមជំហានរួចរាល់"}
+
+    return {"ok": False, "filepath": "", "result": f"Unsupported app: {app_kind}"}
+
+
+def execute_rich_live_document(
+    app_kind: str,
+    spec: Dict[str, Any],
+    doc_mode: str = "new",
+    stop_event: Any = None,
+    abort_check_fn: Optional[Callable[[], bool]] = None,
+    progress_fn: Optional[Callable[[str], None]] = None,
+    pyautogui_mod: Any = None,
+    pyperclip_mod: Any = None,
+    sleep_fn: Optional[Callable[[float], None]] = None,
+    com_app_override: Any = None,
+) -> Dict[str, Any]:
+    """
+    Strict `human` mode document creation — NEVER falls back silently to `office_tools.py`.
+    Always creates a brand-new empty document (`Add()`) when `doc_mode == 'new'`.
+    """
+    _ha.ensure_not_aborted(stop_event, abort_check_fn)
+    if com_app_override is not None:
+        try:
+            res = _execute_rich_com_new(app_kind, spec, com_app_override, stop_event, abort_check_fn, progress_fn)
+            res["perf"] = {"route": "com", "fallback_used": False}
+            return res
+        except InterruptedError as exc:
+            return {"ok": False, "aborted": True, "filepath": "", "result": str(exc) or "បានបញ្ឈប់តាមសំណើ", "perf": {"route": "com"}}
+    return execute_live_office_spec(
+        kind=app_kind,
+        spec=spec,
+        stop_event=stop_event,
+        abort_check_fn=abort_check_fn,
+        progress_fn=progress_fn,
+        pyautogui_mod=pyautogui_mod,
+        pyperclip_mod=pyperclip_mod,
+        sleep_fn=sleep_fn,
+    )
+
+
+def run_office_create_job(
+    job: Dict[str, Any],
+    execution_mode: str = "human",
+    doc_mode: str = "new",
+    goal: str = "",
+    stop_event: Any = None,
+    abort_check_fn: Optional[Callable[[], bool]] = None,
+    progress_fn: Optional[Callable[[str], None]] = None,
+    allowed_dirs: Optional[Sequence[str]] = None,
+    plan_ms: int = 0,
+    session_state_path: Optional[str] = None,
+    log_fn: Optional[Callable[[str], None]] = None,
+    com_app_override: Any = None,
+    image_fetcher: Optional[Callable[[str], Optional[bytes]]] = None,
+    open_after: bool = True,
+) -> Dict[str, Any]:
+    """
+    Unified runner for a single job from `office_copilot_engine.plan_document_from_wish`:
+      - `execution_mode == 'human'`: strict visible live COM/GUI step-by-step (NO silent `office_tools.py` fallback!)
+      - `execution_mode == 'fast'`: builds rich `.docx`/`.xlsx`/`.pptx` via `office_tools.py`, then opens it
+      - Records created file in `session_state.json` for follow-up edits
+      - Emits `[OfficeCreate] app=... mode=... action=... route=... plan_ms=... total_ms=... saved=...`
+    """
+    t0 = time.monotonic()
+    app_kind = str(job.get("app") or "word").strip().lower()
+    mode = "fast" if str(execution_mode or "human").strip().lower() == "fast" else "human"
+    action = "edit" if str(doc_mode or "new").strip().lower() == "edit" else "new"
+    filename = str(job.get("filename") or "").strip()
+    spec = job.get("spec") if isinstance(job.get("spec"), dict) else {}
+
+    if mode == "fast":
+        import office_tools as _ot
+        _emit(progress_fn, f"⚡ កំពុងបង្កើត {app_kind.upper()} ({filename or 'ថ្មី'})...")
+        res = _ot.create_rich_office_document(
+            app_kind=app_kind,
+            spec=spec,
+            filename=filename,
+            open_after=open_after,
+            allowed_dirs=allowed_dirs,
+            image_fetcher=image_fetcher,
+        )
+        route = "fast"
+    else:
+        res = execute_rich_live_document(
+            app_kind=app_kind,
+            spec=spec,
+            doc_mode=action,
+            stop_event=stop_event,
+            abort_check_fn=abort_check_fn,
+            progress_fn=progress_fn,
+            com_app_override=com_app_override,
+        )
+        route = str(((res.get("perf") or {}).get("route")) or "gui")
+
+    saved_path = str(res.get("filepath") or "").strip()
+    if saved_path:
+        _record_created_file_in_session(saved_path, goal=goal, app_kind=app_kind, session_state_path=session_state_path)
+
+    total_ms = int(round((time.monotonic() - t0) * 1000)) + max(0, int(plan_ms or 0))
+    log_line = (
+        f"[OfficeCreate] app={app_kind} mode={mode} action={action} "
+        f"route={route} plan_ms={int(plan_ms or 0)} total_ms={total_ms} saved={saved_path or 'live_unsaved'}"
+    )
+    print(log_line, flush=True)
+    if log_fn is not None:
+        try:
+            log_fn(log_line)
+        except Exception:
+            pass
+    res["route"] = route
+    res["total_ms"] = total_ms
+    return res
+
+
 def execute_live_notepad_task(
     text_or_topic: str,
     stop_event: Any = None,

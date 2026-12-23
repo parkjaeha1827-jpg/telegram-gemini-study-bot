@@ -42,3 +42,4 @@ pc_agent/debug_screens/
 pc_agent/installed_apps.json
 pc_agent/last_voice.wav
 pc_agent/widget_pos.json
+pc_agent/command_history.json

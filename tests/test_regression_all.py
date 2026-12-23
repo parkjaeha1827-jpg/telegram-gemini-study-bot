@@ -5579,6 +5579,221 @@ class TestZeroRegressionAll(unittest.TestCase):
         for banned in ("pywin32", "comtypes", "tkinter", "pystray"):
             self.assertNotIn(banned, req_txt)
 
+    def test_36_text_composer_presets_history_rich_blueprints_and_lock(self):
+        import tempfile
+        import threading
+        import unicodedata
+        from unittest.mock import patch
+
+        pc_dir = os.path.join(ROOT_DIR, "pc_agent")
+        if pc_dir not in sys.path:
+            sys.path.insert(0, pc_dir)
+        import desktop_agent as da
+        import live_office as lo
+        import office_copilot_engine as oce
+        import office_presets as op
+        import office_tools as ot
+        import pc_agent as pa
+        import text_composer_ui as tcu
+        import tray_manager as tm
+        import voice_widget as vw
+
+        # 1) Target app routing & multi-file order
+        self.assertEqual(oce.infer_target_app("បង្កើតតារាងពិន្ទុសិស្ស", "auto"), ["excel"])
+        self.assertEqual(oce.infer_target_app("បង្កើតស្លាយ PowerPoint មេរៀន", "auto"), ["powerpoint"])
+        self.assertEqual(oce.infer_target_app("បង្កើតរបាយការណ៍ Word និងស្លាយ PowerPoint", "auto"), ["word", "powerpoint"])
+        self.assertEqual(oce.infer_target_app("បង្កើតតារាងពិន្ទុ", "word"), ["word"])
+
+        # 2) Quick Khmer presets + resilient command_history.json capped at 20
+        self.assertEqual(len(op.get_presets_for_app("word")), 4)
+        self.assertEqual(len(op.get_presets_for_app("excel")), 3)
+        self.assertEqual(len(op.get_presets_for_app("powerpoint")), 3)
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            hist_path = os.path.join(tmpd, "command_history.json")
+            self.assertEqual(op.load_command_history(hist_path), [])
+            # Corrupt JSON never crashes
+            with open(hist_path, "w", encoding="utf-8") as cf:
+                cf.write("{not valid json")
+            self.assertEqual(op.load_command_history(hist_path), [])
+            os.remove(hist_path)
+
+            for i in range(25):
+                op.append_command_history(f"បញ្ជាទី {i}", target_app="word", doc_mode="new", speed_mode="human", history_path=hist_path)
+            loaded = op.load_command_history(hist_path)
+            self.assertEqual(len(loaded), 20)
+            self.assertEqual(loaded[0]["text"], "បញ្ជាទី 24")
+
+            # 3) Filename sanitization & non-overwriting guard
+            bad_name = op.sanitize_office_filename('របាយការណ៍:*/?"<>|២០២៦', default_stem="doc", ext=".docx")
+            for ch in '\\/:*?"<>|':
+                self.assertNotIn(ch, bad_name)
+            self.assertTrue(bad_name.endswith(".docx"))
+
+            existing_fp = os.path.join(tmpd, "dup.docx")
+            with open(existing_fp, "wb") as ef:
+                ef.write(b"old")
+            uniq_fp = op.ensure_unique_path(existing_fp)
+            self.assertNotEqual(os.path.abspath(uniq_fp), os.path.abspath(existing_fp))
+
+            # 4) Rich blueprint planner: NFC normalization, Excel dynamic formula enforcement, multi-file jobs[]
+            nfd_title = unicodedata.normalize("NFD", "របាយការណ៍ប្រចាំខែ")
+            def _fake_multi_caller(**kw):
+                return True, {
+                    "reply_kh": "បានរៀបចំ ២ ឯកសារ",
+                    "jobs": [
+                        {
+                            "app": "word",
+                            "action": "word_create_rich",
+                            "filename": "report:bad?.docx",
+                            "spec": {
+                                "title": nfd_title,
+                                "subtitle": "សាកល្បង",
+                                "doc_type": "report",
+                                "introduction": "សេចក្ដីផ្ដើម",
+                                "sections": [{"heading": "១. លទ្ធផល", "paragraphs": ["ល្អ"], "bullets": ["ចំណុច ១"]}],
+                                "tables": [{"headers": ["ធាតុ", "តម្លៃ"], "rows": [["A", "10"]]}],
+                                "conclusion": "សន្និដ្ឋាន",
+                            },
+                        },
+                        {
+                            "app": "excel",
+                            "action": "excel_create_rich",
+                            "filename": "scores.xlsx",
+                            "spec": {
+                                "title": "តារាងពិន្ទុ",
+                                "headers": ["ល.រ", "ឈ្មោះ", "គណិត", "ខ្មែរ", "សរុប"],
+                                "rows": [[1, "សុខ", 80, 90, "SUM(C4:D4)"], [2, "ដារ៉ា", 70, 85, "SUM(C5:D5)"]],
+                                "formulas": {"E4": "SUM(C4:D4)", "E5": 155, "E6": "AVERAGE(E4:E5)"},
+                            },
+                        },
+                    ],
+                }, ""
+
+            plan = oce.plan_document_from_wish("បង្កើតរបាយការណ៍ Word និងតារាង Excel", target_app="auto", doc_mode="new", gemini_caller=_fake_multi_caller)
+            self.assertTrue(plan["ok"])
+            self.assertEqual([j["app"] for j in plan["jobs"]], ["word", "excel"])
+            self.assertNotIn(":", plan["jobs"][0]["filename"])
+            self.assertTrue(unicodedata.is_normalized("NFC", plan["jobs"][0]["spec"]["title"]))
+            ex_spec = plan["jobs"][1]["spec"]
+            self.assertEqual(ex_spec["formulas"]["E4"], "=SUM(C4:D4)")
+            self.assertNotIn("E5", ex_spec["formulas"])  # Hardcoded numeric total stripped!
+            self.assertEqual(ex_spec["formulas"]["E6"], "=AVERAGE(E4:E5)")
+            self.assertTrue(ex_spec["summary_row"]["formulas"])  # Auto-generated =SUM summary row
+            self.assertTrue(all(str(v).startswith("=") for v in ex_spec["summary_row"]["formulas"].values()))
+
+            # 5) `_call_gemini_rest_json` retries HTTP 400 without `thinkingConfig`
+            import copy as _copy
+            posted_payloads = []
+            class _FakeResp:
+                def __init__(self, code, body):
+                    self.status_code = code
+                    self._body = body
+                    self.text = json.dumps(body)
+                def json(self):
+                    return self._body
+
+            def _fake_post(url, headers=None, json=None, timeout=None):
+                posted_payloads.append(_copy.deepcopy(json or {}))
+                if len(posted_payloads) == 1:
+                    return _FakeResp(400, {"error": "thinkingConfig unsupported"})
+                return _FakeResp(200, {"candidates": [{"content": {"parts": [{"text": '{"ok": true}'}]}}]})
+
+            with patch("requests.post", side_effect=_fake_post):
+                ok_g, res_g, _err_g = da._call_gemini_rest_json(
+                    system_instruction="sys",
+                    user_parts=[{"text": "hi"}],
+                    api_key="AIzaFakeKeyTestOnly1234567890",
+                    model_chain_override=["gemini-2.5-flash"],
+                )
+            self.assertTrue(ok_g)
+            self.assertTrue(res_g.get("ok"))
+            self.assertGreaterEqual(len(posted_payloads), 2)
+            self.assertIn("thinkingConfig", posted_payloads[0].get("generationConfig", {}))
+            self.assertNotIn("thinkingConfig", posted_payloads[1].get("generationConfig", {}))
+
+            # 6) Fast-mode rich builders produce valid .docx, .xlsx (dynamic formulas + chart), .pptx (with speaker notes)
+            w_res = ot.create_rich_word_document(plan["jobs"][0]["spec"], filename="rich_test.docx", open_after=False, allowed_dirs=[tmpd])
+            self.assertTrue(w_res["ok"])
+            self.assertTrue(os.path.isfile(w_res["filepath"]))
+
+            # Second save with same name MUST NOT overwrite first
+            w_res2 = ot.create_rich_word_document(plan["jobs"][0]["spec"], filename="rich_test.docx", open_after=False, allowed_dirs=[tmpd])
+            self.assertTrue(w_res2["ok"])
+            self.assertNotEqual(w_res["filepath"], w_res2["filepath"])
+
+            e_res = ot.create_rich_excel_workbook(ex_spec, filename="rich_scores.xlsx", open_after=False, allowed_dirs=[tmpd])
+            self.assertTrue(e_res["ok"])
+            self.assertTrue(os.path.isfile(e_res["filepath"]))
+            import openpyxl
+            wb = openpyxl.load_workbook(e_res["filepath"])
+            ws = wb.active
+            self.assertTrue(str(ws["E4"].value).startswith("="))
+            self.assertGreaterEqual(len(ws._charts), 1)
+
+            ppt_spec = {
+                "deck_title": "គម្រោងសាកល្បង",
+                "palette": {"primary": "#0F172A", "accent": "#0284C7", "bg": "#F8FAFC"},
+                "slides": [
+                    {"layout": "cover", "title": "គម្រោងសាកល្បង", "subtitle": "២០២៦", "notes": "ស្វាគមន៍"},
+                    {"layout": "agenda", "title": "មាតិកា", "bullets": ["ទិដ្ឋភាពទូទៅ", "ផែនការ"], "notes": "បង្ហាញមាតិកា"},
+                    {"layout": "comparison", "title": "ប្រៀបធៀប", "left_column": {"heading": "មុន", "bullets": ["យឺត"]}, "right_column": {"heading": "ក្រោយ", "bullets": ["លឿន"]}},
+                ],
+            }
+            p_res = ot.render_rich_powerpoint_with_images(ppt_spec, filename="rich_deck.pptx", open_after=False, allowed_dirs=[tmpd], image_fetcher=lambda _q: None, avoid_overwrite=True)
+            self.assertTrue(p_res["ok"])
+            from pptx import Presentation
+            prs = Presentation(p_res["filepath"])
+            self.assertEqual(len(prs.slides), 3)
+            self.assertEqual(prs.slides[0].notes_slide.notes_text_frame.text.strip(), "ស្វាគមន៍")
+
+            # 7) Strict human mode uses Documents.Add() and NEVER calls office_tools!
+            added_docs = []
+            logs_seen = []
+            class _FakeSel:
+                class Font:
+                    Bold = False; Size = 12; Name = ""; NameAscii = ""
+                def TypeText(self, s): pass
+                def TypeParagraph(self): pass
+            class _FakeDocs:
+                def Add(self):
+                    d = object()
+                    added_docs.append(d)
+                    return d
+            class _FakeWordCom:
+                Visible = False
+                Documents = _FakeDocs()
+                Selection = _FakeSel()
+
+            with patch.object(ot, "create_rich_office_document", side_effect=AssertionError("human mode must NEVER fallback to office_tools!")):
+                h_res = lo.run_office_create_job(
+                    job={"app": "word", "filename": "live.docx", "spec": {"title": "សួស្ដី"}},
+                    execution_mode="human",
+                    doc_mode="new",
+                    goal="test live word",
+                    com_app_override=_FakeWordCom(),
+                    log_fn=logs_seen.append,
+                )
+            self.assertTrue(h_res["ok"])
+            self.assertEqual(len(added_docs), 1)
+            self.assertEqual(h_res["route"], "com")
+            self.assertTrue(any("[OfficeCreate] app=word mode=human action=new route=com" in ln for ln in logs_seen))
+
+        # 8) Shared EXECUTION_LOCK, Widget/Tray API, .gitignore, and clean Vercel requirements.txt
+        drawer = tcu.StandaloneTextCommandDrawer(exec_lock=pa.EXECUTION_LOCK, enabled=False)
+        self.assertIs(drawer._exec_lock, pa.EXECUTION_LOCK)
+        w = vw.VoiceOverlayWidget(enabled=False, on_open_text_command=lambda: None)
+        self.assertIsNotNone(w._on_open_text_command)
+        t = tm.SystemTrayController(log_path="x.log", on_toggle_pause=lambda: False, on_exit=lambda: None, enabled=False, on_open_text_command=lambda: None)
+        self.assertIsNotNone(t._on_open_text_command)
+
+        with open(os.path.join(ROOT_DIR, ".gitignore"), "r", encoding="utf-8") as gf:
+            self.assertIn("pc_agent/command_history.json", gf.read())
+        with open(os.path.join(ROOT_DIR, "requirements.txt"), "r", encoding="utf-8") as rf:
+            req_txt = rf.read().lower()
+        for banned in ("pywin32", "comtypes", "tkinter", "pystray"):
+            self.assertNotIn(banned, req_txt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

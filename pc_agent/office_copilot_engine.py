@@ -11,15 +11,18 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import unicodedata
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 try:
     import desktop_agent as _da
     import office_bridge as _ob
+    import office_presets as _op
 except ImportError:
     from pc_agent import desktop_agent as _da  # type: ignore
     from pc_agent import office_bridge as _ob  # type: ignore
+    from pc_agent import office_presets as _op  # type: ignore
 
 
 _SYSTEM_PROMPT = (
@@ -152,5 +155,404 @@ def plan_office_copilot_turn(
         "params": params,
         "needs_confirm": needs_confirm,
         "confirm_summary_kh": confirm_summary if needs_confirm else "",
+        "error": "",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Rich Document Blueprint Planner (`word_create_rich` / `excel_create_rich` / `ppt_create_rich`)
+# ---------------------------------------------------------------------------
+
+_EXCEL_FUNC_START_RE = re.compile(
+    r"^(SUM|SUMIF|SUMIFS|AVERAGE|AVERAGEIF|COUNT|COUNTA|COUNTIF|COUNTIFS|"
+    r"IF|IFS|MIN|MAX|RANK|ROUND|MEDIAN|VLOOKUP|XLOOKUP|INDEX|MATCH|PERCENTRANK|STDEV|PRODUCT)\s*\(",
+    re.IGNORECASE,
+)
+
+_APP_EXT_MAP: Dict[str, str] = {
+    "word": ".docx",
+    "excel": ".xlsx",
+    "powerpoint": ".pptx",
+}
+
+_APP_ACTION_MAP: Dict[str, str] = {
+    "word": "word_create_rich",
+    "excel": "excel_create_rich",
+    "powerpoint": "ppt_create_rich",
+}
+
+_RICH_BLUEPRINT_SYSTEM_PROMPT = (
+    "You are DARA Rich Office Architect creating publication-quality Microsoft Word, Excel, "
+    "and PowerPoint documents from a user's Khmer or English wish.\n"
+    "Respond in natural, accurate Cambodian Khmer (Unicode NFC), unless the user explicitly asks for English.\n"
+    "Return STRICT JSON ONLY with this exact schema:\n"
+    "{\n"
+    '  "reply_kh": "សង្ខេបខ្លីៗអំពីឯកសារដែលនឹងបង្កើត",\n'
+    '  "jobs": [\n'
+    "    {\n"
+    '      "app": "word" | "excel" | "powerpoint",\n'
+    '      "action": "word_create_rich" | "excel_create_rich" | "ppt_create_rich",\n'
+    '      "filename": "clean_name_without_invalid_chars",\n'
+    '      "spec": { ... }\n'
+    "    }\n"
+    "  ]\n"
+    "}\n\n"
+    "If the user asks for multiple files (e.g. a Word report AND a PowerPoint deck), include multiple jobs in sequential order!\n\n"
+    "Spec schemas by app:\n"
+    "1) word (`word_create_rich`):\n"
+    '  {"title": "...", "subtitle": "...", "header_text": "...", "footer_text": "...", '
+    '"doc_type": "report|lesson_plan|formal_letter|research", '
+    '"introduction": "...", '
+    '"sections": [{"heading": "១. ...", "paragraphs": ["..."], "bullets": ["..."]}], '
+    '"tables": [{"caption": "...", "headers": ["..."], "rows": [["..."]]}], '
+    '"conclusion": "...", '
+    '"signature_block": {"place_date": "រាជធានីភ្នំពេញ, ថ្ងៃទី... ខែ... ឆ្នាំ...", "left_role": "អ្នករៀបចំ", "left_name": "...", "right_role": "ប្រធាន", "right_name": "..."}}\n\n'
+    "2) excel (`excel_create_rich`):\n"
+    '  {"sheet_name": "ទិន្នន័យ", "title": "...", "subtitle": "...", '
+    '"headers": ["ល.រ", "ឈ្មោះ", ...], '
+    '"rows": [[1, "ឈ្មោះ", 85, ...]], '
+    '"column_formats": {"C": "#,##0", "D": "0.0%", "E": "$#,##0.00"}, '
+    '"formulas": {"F4": "=SUM(C4:E4)", "G4": "=AVERAGE(C4:E4)"}, '
+    '"summary_row": {"label": "សរុប / មធ្យម", "formulas": {"C14": "=SUM(C4:C13)"}}, '
+    '"kpi_cards": [{"label": "សរុប", "formula": "=SUM(C4:C13)"}], '
+    '"chart": {"type": "bar", "title": "...", "label_col": 2, "data_cols": [3, 4]}}\n'
+    "  CRITICAL EXCEL RULE: NEVER hardcode totals/averages/ranks/pass-fail! ALWAYS write dynamic Excel formulas starting with '=' (=SUM, =AVERAGE, =IF, =COUNTIF, =RANK).\n"
+    "  Note: Row 1 is the title banner, Row 2 is the subtitle, Row 3 is the styled header row, and data rows start at Row 4!\n\n"
+    "3) powerpoint (`ppt_create_rich`):\n"
+    '  {"deck_title": "...", "palette": {"primary": "#0F172A", "accent": "#0284C7", "bg": "#F8FAFC"}, '
+    '"slides": [\n'
+    '    {"layout": "cover", "title": "...", "subtitle": "...", "image_query": "short english photo query", "notes": "Speaker notes in Khmer"},\n'
+    '    {"layout": "agenda|image_right|image_left|two_column|comparison|summary|conclusion", '
+    '"title": "...", "subtitle": "...", "bullets": ["..."], '
+    '"left_column": {"heading": "...", "bullets": ["..."]}, '
+    '"right_column": {"heading": "...", "bullets": ["..."]}, '
+    '"image_query": "short english wikipedia photo query", "notes": "Speaker notes in Khmer"}\n'
+    "  ]}\n"
+    "  Use 6-9 varied slides with concise bullets, helpful English `image_query` phrases for real photos, and Khmer speaker notes."
+)
+
+
+def _normalize_nfc_deep(val: Any) -> Any:
+    """Recursively applies Unicode NFC normalization to all strings inside JSON structures."""
+    if isinstance(val, str):
+        return unicodedata.normalize("NFC", val)
+    if isinstance(val, list):
+        return [_normalize_nfc_deep(x) for x in val]
+    if isinstance(val, tuple):
+        return [_normalize_nfc_deep(x) for x in val]
+    if isinstance(val, dict):
+        return {unicodedata.normalize("NFC", str(k)): _normalize_nfc_deep(v) for k, v in val.items()}
+    return val
+
+
+def normalize_office_app_name(raw_app: str) -> str:
+    s = str(raw_app or "auto").strip().lower()
+    if s in ("word", "doc", "docx", "writer"):
+        return "word"
+    if s in ("excel", "xls", "xlsx", "sheet", "calc"):
+        return "excel"
+    if s in ("powerpoint", "ppt", "pptx", "slide", "slides", "deck"):
+        return "powerpoint"
+    return "auto"
+
+
+def infer_target_app(prompt: str, target_app: str = "auto") -> List[str]:
+    """Determines target Office app(s) from explicit pill selection or prompt keywords."""
+    explicit = normalize_office_app_name(target_app)
+    if explicit in ("word", "excel", "powerpoint"):
+        return [explicit]
+
+    low = unicodedata.normalize("NFC", str(prompt or "")).lower()
+    matched: List[Tuple[int, str]] = []
+
+    word_kw = ("word", "docx", "របាយការណ៍", "កិច្ចតែងការ", "លិខិត", "សំណេរ", "អត្ថបទ", "ស្រាវជ្រាវ", "lesson plan", "report", "letter", "essay")
+    excel_kw = ("excel", "xlsx", "តារាង", "ពិន្ទុ", "ចំណូល", "ចំណាយ", "វត្តមាន", "រូបមន្ត", "spreadsheet", "budget", "attendance", "formula", "gradebook", "score")
+    ppt_kw = ("powerpoint", "pptx", "ppt", "ស្លាយ", "បទបង្ហាញ", "slides", "presentation", "deck")
+
+    def _first_pos(keywords: Sequence[str]) -> Optional[int]:
+        positions = [low.find(kw) for kw in keywords if kw in low]
+        return min(positions) if positions else None
+
+    for app_name, kws in (("word", word_kw), ("excel", excel_kw), ("powerpoint", ppt_kw)):
+        pos = _first_pos(kws)
+        if pos is not None:
+            matched.append((pos, app_name))
+
+    if not matched:
+        return ["word"]
+    matched.sort(key=lambda item: item[0])
+    # Deduplicate preserving prompt mention order
+    seen: List[str] = []
+    for _p, a in matched:
+        if a not in seen:
+            seen.append(a)
+    return seen
+
+
+def _coerce_formula_str(raw: Any) -> Optional[str]:
+    """Returns normalized dynamic formula starting with `=`, or `None` if hardcoded/invalid."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        return None
+    s = unicodedata.normalize("NFC", str(raw).strip())
+    if not s:
+        return None
+    if s.startswith("="):
+        return s
+    if _EXCEL_FUNC_START_RE.match(s):
+        return f"={s}"
+    return None
+
+
+def _col_letter_from_index(col_idx_1based: int) -> str:
+    n = max(1, int(col_idx_1based))
+    out = ""
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        out = chr(65 + rem) + out
+    return out
+
+
+def enforce_excel_dynamic_formulas(spec: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Ensures Excel blueprint specs use dynamic `=` formulas rather than hardcoded totals:
+      - Prepends `=` to bare formula calls (`SUM(...)` -> `=SUM(...)`)
+      - Drops hardcoded numeric constants mistakenly placed in `formulas`
+      - Normalizes inline formula cells inside `rows`
+      - Auto-adds `summary_row` `=SUM(...)` / `=AVERAGE(...)` for numeric columns when absent
+    """
+    clean = _normalize_nfc_deep(spec if isinstance(spec, dict) else {})
+    headers = list(clean.get("headers") or [])
+    rows = [list(r) for r in (clean.get("rows") or []) if isinstance(r, (list, tuple))]
+    clean["headers"] = headers
+    clean["rows"] = rows
+
+    # Normalize inline formulas inside rows
+    for r_idx, row in enumerate(rows):
+        for c_idx, val in enumerate(row):
+            if isinstance(val, str) and _EXCEL_FUNC_START_RE.match(val.strip()):
+                rows[r_idx][c_idx] = f"={val.strip()}"
+
+    # Clean `formulas` dict or list
+    raw_f = clean.get("formulas")
+    clean_formulas: Dict[str, str] = {}
+    if isinstance(raw_f, dict):
+        for coord, expr in raw_f.items():
+            f_str = _coerce_formula_str(expr)
+            if coord and f_str:
+                clean_formulas[str(coord).strip().upper()] = f_str
+    elif isinstance(raw_f, list):
+        for item in raw_f:
+            if not isinstance(item, dict):
+                continue
+            coord = str(item.get("cell") or "").strip().upper()
+            f_str = _coerce_formula_str(item.get("formula"))
+            if coord and f_str:
+                clean_formulas[coord] = f_str
+    clean["formulas"] = clean_formulas
+
+    # Clean `summary_row` formulas
+    sum_row = clean.get("summary_row") if isinstance(clean.get("summary_row"), dict) else {}
+    sum_formulas_raw = sum_row.get("formulas") if isinstance(sum_row.get("formulas"), dict) else {}
+    sum_formulas: Dict[str, str] = {}
+    for coord, expr in sum_formulas_raw.items():
+        f_str = _coerce_formula_str(expr)
+        if coord and f_str:
+            sum_formulas[str(coord).strip().upper()] = f_str
+
+    # Auto-add dynamic summary row formulas if numeric data exists and no summary/formulas provided
+    data_start_row = 4 if (clean.get("title") or clean.get("subtitle")) else 2
+    if rows and not sum_formulas:
+        data_end_row = data_start_row + len(rows) - 1
+        num_cols = max((len(r) for r in rows), default=len(headers))
+        for c_idx in range(1, num_cols + 1):
+            hdr_low = str(headers[c_idx - 1]).lower() if (c_idx - 1) < len(headers) else ""
+            if any(skip in hdr_low for skip in ("ល.រ", "no", "id", "លេខរៀង", "year", "ឆ្នាំ")):
+                continue
+            numeric_cnt = 0
+            for r in rows:
+                if (c_idx - 1) < len(r):
+                    v = r[c_idx - 1]
+                    if isinstance(v, (int, float)) and not isinstance(v, bool):
+                        numeric_cnt += 1
+            if numeric_cnt >= max(1, len(rows) // 2):
+                col_let = _col_letter_from_index(c_idx)
+                agg_fn = "AVERAGE" if any(k in hdr_low for k in ("មធ្យម", "avg", "average", "ភាគរយ", "%")) else "SUM"
+                sum_formulas[f"{col_let}{data_end_row + 1}"] = f"={agg_fn}({col_let}{data_start_row}:{col_let}{data_end_row})"
+
+    if sum_formulas:
+        clean["summary_row"] = {
+            "label": str(sum_row.get("label") or "សរុប").strip(),
+            "formulas": sum_formulas,
+        }
+
+    # Clean `kpi_cards` formulas
+    kpis_out: List[Dict[str, str]] = []
+    for kpi in list(clean.get("kpi_cards") or []):
+        if not isinstance(kpi, dict):
+            continue
+        f_str = _coerce_formula_str(kpi.get("formula"))
+        lbl = str(kpi.get("label") or "").strip()
+        if lbl and f_str:
+            kpis_out.append({"label": lbl, "formula": f_str})
+    clean["kpi_cards"] = kpis_out
+    return clean
+
+
+def _normalize_job_dict(raw_job: Dict[str, Any], fallback_app: str, prompt: str) -> Optional[Dict[str, Any]]:
+    raw_app = normalize_office_app_name(str(raw_job.get("app") or fallback_app))
+    if raw_app == "auto":
+        raw_action = str(raw_job.get("action") or "").lower()
+        if "excel" in raw_action:
+            raw_app = "excel"
+        elif "ppt" in raw_action or "powerpoint" in raw_action:
+            raw_app = "powerpoint"
+        elif "word" in raw_action:
+            raw_app = "word"
+        else:
+            raw_app = fallback_app if fallback_app in _APP_ACTION_MAP else infer_target_app(prompt)[0]
+
+    action = _APP_ACTION_MAP[raw_app]
+    ext = _APP_EXT_MAP[raw_app]
+    spec = _normalize_nfc_deep(raw_job.get("spec") if isinstance(raw_job.get("spec"), dict) else {})
+    if not spec:
+        # Allow flat spec fields if AI omitted nested `spec`
+        spec = _normalize_nfc_deep({k: v for k, v in raw_job.items() if k not in ("app", "action", "filename")})
+
+    if raw_app == "excel":
+        spec = enforce_excel_dynamic_formulas(spec)
+    elif raw_app == "powerpoint":
+        if not isinstance(spec.get("slides"), list):
+            spec["slides"] = []
+        for idx, sl in enumerate(spec["slides"]):
+            if isinstance(sl, dict):
+                sl.setdefault("layout", "cover" if idx == 0 else ("image_right" if idx % 2 == 1 else "image_left"))
+                sl.setdefault("notes", "")
+
+    stem_hint = str(
+        raw_job.get("filename")
+        or spec.get("title")
+        or spec.get("deck_title")
+        or spec.get("sheet_name")
+        or f"{raw_app}_document"
+    )
+    safe_name = _op.sanitize_office_filename(stem_hint, default_stem=raw_app, ext=ext)
+    return {
+        "app": raw_app,
+        "action": action,
+        "filename": safe_name,
+        "spec": spec,
+    }
+
+
+def plan_document_from_wish(
+    prompt: str,
+    target_app: str = "auto",
+    doc_mode: str = "new",
+    preferences: Optional[Dict[str, Any]] = None,
+    history: Optional[Sequence[Dict[str, str]]] = None,
+    context: Optional[Dict[str, Any]] = None,
+    api_key: Optional[str] = None,
+    gemini_caller: Any = None,
+) -> Dict[str, Any]:
+    """
+    Single-pass Gemini REST JSON planner turning a free-form Khmer/English wish
+    into one or more rich document jobs (`word_create_rich`, `excel_create_rich`,
+    `ppt_create_rich`). Applies Unicode NFC normalization, filename sanitization,
+    and dynamic Excel formula enforcement.
+    """
+    clean_prompt = unicodedata.normalize("NFC", str(prompt or "").strip())
+    if not clean_prompt:
+        return {
+            "ok": False,
+            "reply_kh": "សូមវាយបំណង ឬពាក្យបញ្ជាជាមុនសិន។",
+            "jobs": [],
+            "error": "empty_prompt",
+        }
+
+    norm_app = normalize_office_app_name(target_app)
+    inferred_apps = infer_target_app(clean_prompt, target_app=norm_app)
+    norm_mode = "edit" if str(doc_mode or "new").strip().lower() == "edit" else "new"
+    prefs = preferences if isinstance(preferences, dict) else {}
+
+    user_meta = {
+        "target_app": norm_app,
+        "suggested_apps": inferred_apps,
+        "doc_mode": norm_mode,
+        "preferences": prefs,
+    }
+    ctx_block = _format_context_summary(context) if norm_mode == "edit" else "Active Office: (creating brand-new document)"
+
+    user_parts = [{
+        "text": (
+            f"[Composer Options]\n{json.dumps(user_meta, ensure_ascii=False)}\n\n"
+            f"[Context]\n{ctx_block}\n\n"
+            f"[User Wish]\n{clean_prompt}"
+        )
+    }]
+
+    caller = gemini_caller or _da._call_gemini_rest_json
+    ok, parsed, err = caller(
+        system_instruction=_RICH_BLUEPRINT_SYSTEM_PROMPT,
+        user_parts=user_parts,
+        api_key=api_key,
+        max_output_tokens=4096,
+        temperature=0.2,
+    )
+    if not ok or not isinstance(parsed, dict):
+        return {
+            "ok": False,
+            "reply_kh": f"⚠️ មិនអាចរៀបចំប្លង់ឯកសារបានទេ៖ {str(err)[:160]}",
+            "jobs": [],
+            "error": str(err or "gemini_failed"),
+        }
+
+    parsed_nfc = _normalize_nfc_deep(parsed)
+    raw_jobs = parsed_nfc.get("jobs")
+    jobs_out: List[Dict[str, Any]] = []
+    if isinstance(raw_jobs, list) and raw_jobs:
+        for idx, rj in enumerate(raw_jobs):
+            if not isinstance(rj, dict):
+                continue
+            fb_app = inferred_apps[idx] if idx < len(inferred_apps) else inferred_apps[0]
+            norm_j = _normalize_job_dict(rj, fallback_app=fb_app, prompt=clean_prompt)
+            if norm_j is not None:
+                # Respect explicit app pill selection when user picked a single app
+                if norm_app in ("word", "excel", "powerpoint") and norm_j["app"] != norm_app:
+                    continue
+                jobs_out.append(norm_j)
+    elif isinstance(parsed_nfc.get("spec"), dict) or parsed_nfc.get("title") or parsed_nfc.get("slides") or parsed_nfc.get("headers"):
+        single_j = _normalize_job_dict(parsed_nfc, fallback_app=inferred_apps[0], prompt=clean_prompt)
+        if single_j is not None:
+            jobs_out.append(single_j)
+
+    if not jobs_out and isinstance(raw_jobs, list) and raw_jobs:
+        # Fallback if explicit filter dropped every job: re-bind first job to chosen app
+        for rj in raw_jobs[:1]:
+            if isinstance(rj, dict):
+                forced = dict(rj)
+                forced["app"] = inferred_apps[0]
+                norm_j = _normalize_job_dict(forced, fallback_app=inferred_apps[0], prompt=clean_prompt)
+                if norm_j is not None:
+                    jobs_out.append(norm_j)
+
+    if not jobs_out:
+        return {
+            "ok": False,
+            "reply_kh": "⚠️ AI មិនបានផ្ដល់ប្លង់ឯកសារត្រឹមត្រូវទេ — សូមសាកល្បងម្ដងទៀត។",
+            "jobs": [],
+            "error": "empty_jobs",
+        }
+
+    reply_kh = str(parsed_nfc.get("reply_kh") or "").strip()
+    if not reply_kh:
+        labels = ", ".join(j["filename"] for j in jobs_out)
+        reply_kh = f"បានរៀបចំប្លង់ឯកសាររួចរាល់៖ {labels}"
+
+    return {
+        "ok": True,
+        "reply_kh": reply_kh,
+        "jobs": jobs_out,
         "error": "",
     }

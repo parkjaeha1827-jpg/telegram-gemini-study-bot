@@ -41,6 +41,7 @@ import human_actions as _ha  # noqa: E402
 import live_office as _lo  # noqa: E402
 import live_voice_chat as _lvc  # noqa: E402
 import office_copilot_ui as _ocu  # noqa: E402
+import text_composer_ui as _tcu  # noqa: E402
 import tray_manager as _tm  # noqa: E402
 import voice_listener as _vl  # noqa: E402
 import voice_speaker as _vs  # noqa: E402
@@ -1059,6 +1060,7 @@ class LocalVoiceOrchestrator:
         enable_widget: Optional[bool] = None,
         enable_hotkey: bool = True,
         recorder: Optional[_vl.LocalMicrophoneRecorder] = None,
+        on_open_text_command: Optional[Callable[[], Any]] = None,
     ) -> None:
         self.base_url = base_url
         self.bot_token = bot_token
@@ -1102,6 +1104,7 @@ class LocalVoiceOrchestrator:
             initial_live_active=False,
             initial_exec_mode=self._execution_mode,
             initial_tts_enabled=self._tts_on,
+            on_open_text_command=on_open_text_command,
         )
         self.live_chat = _lvc.LiveVoiceChatSession(
             recorder=self.recorder,
@@ -1573,6 +1576,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     stop_event = threading.Event()
     local_state: Dict[str, Any] = {"paused": False, "auto_send_telegram": None}
 
+    text_cmd_hk = (os.environ.get("PC_TEXT_COMMAND_HOTKEY") or "<ctrl>+<alt>+k").strip()
+    text_drawer = _tcu.StandaloneTextCommandDrawer(
+        exec_lock=EXECUTION_LOCK,
+        enabled=(not args.once),
+        hotkey_spec=text_cmd_hk,
+        initial_speed_mode=(os.environ.get("PC_EXECUTION_MODE") or "human").strip().lower(),
+        on_log=lambda m: agent_log(m, "info"),
+    )
+
     voice_orch = LocalVoiceOrchestrator(
         base_url=base_url,
         bot_token=bot_token,
@@ -1583,6 +1595,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         max_steps=max_steps,
         enable_widget=(not args.once and not args.no_widget and _parse_bool_env("PC_VOICE_WIDGET", default=True)),
         enable_hotkey=(not args.once),
+        on_open_text_command=text_drawer.open_and_focus,
     )
 
     def _on_tray_toggle_pause() -> bool:
@@ -1635,10 +1648,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         on_toggle_tts=voice_orch.toggle_tts,
         initial_tts_enabled=voice_orch._tts_on,
         on_toggle_office_sidebar=office_sidebar.toggle_visible_and_focus,
+        on_open_text_command=text_drawer.open_and_focus,
     )
     tray_started = tray.start()
     voice_orch.bind_tray(tray)
     voice_info = voice_orch.start() if not args.once else {"widget": False, "hotkey": False, "hands_free": False}
+    text_drawer_info = text_drawer.start() if not args.once else {"ui": False, "hotkey": False, "hotkey_spec": text_cmd_hk}
     office_info = office_sidebar.start() if office_sidebar_enabled else {"ui": False, "hotkey": False, "hotkey_spec": office_sidebar_hk}
 
     if not args.once:
@@ -1661,6 +1676,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     agent_log(
         f"[PC Agent] Started host={socket.gethostname()} dry_run={args.dry_run} tray={tray_started} "
         f"voice_widget={voice_info.get('widget')} hotkey={voice_info.get('hotkey')}({voice_info.get('hotkey_spec', '')}) "
+        f"text_drawer={text_drawer_info.get('ui')}({text_drawer_info.get('hotkey_spec', '')}) "
+        f"office_sidebar={office_info.get('ui')}({office_info.get('hotkey_spec', '')}) "
         f"hands_free={voice_info.get('hands_free')} keep_awake={keep_awake} max_steps={max_steps} "
         f"poll_idle={IDLE_POLL_INTERVAL_SEC}s poll_active={ACTIVE_POLL_INTERVAL_SEC}s"
     )
@@ -1727,6 +1744,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             sleep_sec = compute_next_poll_interval(has_task, last_task_activity_ts)
             stop_event.wait(timeout=sleep_sec)
     finally:
+        text_drawer.stop()
         office_sidebar.stop()
         voice_orch.stop()
         tray.stop()

@@ -1028,12 +1028,14 @@ def render_rich_powerpoint_with_images(
     allowed_dirs: Optional[Sequence[str]] = None,
     image_fetcher: Optional[Callable[[str], Optional[bytes]]] = None,
     timeout_sec: float = 5.0,
+    avoid_overwrite: bool = False,
 ) -> Dict[str, Any]:
     """
     Renders a modern 16:9 illustrated PowerPoint presentation with parallel photo download,
-    `cover` / `image_right` / `image_left` / `two_column` / `summary` layouts, clean framing,
-    Khmer Fonts (`Khmer OS Moul Light` + `Khmer OS Battambang`), slide numbers, and fallback
-    to balanced text layouts if an image fails to fetch.
+    `cover` / `agenda` / `image_right` / `image_left` / `two_column` / `comparison` /
+    `summary` / `conclusion` layouts, cohesive 2-3 color palette, speaker notes,
+    Khmer Fonts (`Khmer OS Moul Light` + `Khmer OS Battambang`), slide numbers, and clean
+    vector accent fallback if an image fails to fetch.
     """
     from pptx import Presentation
     from pptx.dml.color import RGBColor
@@ -1044,6 +1046,26 @@ def render_rich_powerpoint_with_images(
     spec = deck_spec if isinstance(deck_spec, dict) else {}
     target_name = str(filename or spec.get("filename") or "").strip()
     filepath = resolve_safe_office_path(target_name, "presentation_illustrated", ".pptx", allowed_dirs=allowed_dirs)
+    if avoid_overwrite:
+        try:
+            import office_presets as _op
+        except ImportError:
+            from pc_agent import office_presets as _op  # type: ignore
+        filepath = _op.ensure_unique_path(filepath)
+
+    def _hex_rgb(val: Any, fallback: Tuple[int, int, int]) -> RGBColor:
+        s = str(val or "").strip().lstrip("#")
+        if len(s) == 6:
+            try:
+                return RGBColor(int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+            except Exception:
+                pass
+        return RGBColor(*fallback)
+
+    palette = spec.get("palette") if isinstance(spec.get("palette"), dict) else {}
+    pal_primary = _hex_rgb(palette.get("primary"), (0x0F, 0x17, 0x2A))
+    pal_accent = _hex_rgb(palette.get("accent"), (0x1D, 0x4E, 0xD8))
+    pal_bg = _hex_rgb(palette.get("bg"), (0xF8, 0xFA, 0xFC))
 
     raw_slides = [s for s in list(spec.get("slides") or []) if isinstance(s, dict)]
     if not raw_slides:
@@ -1067,7 +1089,15 @@ def render_rich_powerpoint_with_images(
         title_txt = str(s_spec.get("title") or f"ស្លាយទី {idx + 1}").strip()
         subtitle_txt = str(s_spec.get("subtitle") or "").strip()
         bullets = [str(b).strip() for b in (s_spec.get("bullets") or []) if str(b).strip()]
+        notes_txt = str(s_spec.get("notes") or s_spec.get("speaker_notes") or "").strip()
         img_bytes = fetched_images[idx] if idx < len(fetched_images) else None
+
+        if notes_txt:
+            try:
+                notes_slide = slide.notes_slide
+                notes_slide.notes_text_frame.text = notes_txt
+            except Exception:
+                pass
 
         # Slide Background
         bg = slide.background
@@ -1075,11 +1105,11 @@ def render_rich_powerpoint_with_images(
         fill.solid()
 
         if idx == 0 or layout == "cover":
-            fill.fore_color.rgb = RGBColor(0x0F, 0x17, 0x2A)
+            fill.fore_color.rgb = pal_primary
             # Left Accent Strip
             strip = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), Inches(0.28), Inches(7.5))
             strip.fill.solid()
-            strip.fill.fore_color.rgb = RGBColor(0x38, 0xBD, 0xF8)
+            strip.fill.fore_color.rgb = pal_accent
             strip.line.fill.background()
 
             text_w = 7.4 if img_bytes else 11.4
@@ -1108,15 +1138,21 @@ def render_rich_powerpoint_with_images(
 
             if img_bytes:
                 _add_fitted_picture_card(slide, img_bytes, box_left=8.55, box_top=1.35, box_w=4.15, box_h=4.8)
+            else:
+                # Subtle vector geometric accent circle on cover when no photo fetched
+                deco = slide.shapes.add_shape(MSO_SHAPE.OVAL, Inches(9.5), Inches(1.9), Inches(2.8), Inches(2.8))
+                deco.fill.solid()
+                deco.fill.fore_color.rgb = pal_accent
+                deco.line.fill.background()
             continue
 
         # Standard Light Modern Content Slide
-        fill.fore_color.rgb = RGBColor(0xF8, 0xFA, 0xFC)
+        fill.fore_color.rgb = pal_bg
 
         # Header Accent Bar
         top_bar = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), Inches(13.333), Inches(0.16))
         top_bar.fill.solid()
-        top_bar.fill.fore_color.rgb = RGBColor(0x1D, 0x4E, 0xD8)
+        top_bar.fill.fore_color.rgb = pal_accent
         top_bar.line.fill.background()
 
         # Header Title
@@ -1128,7 +1164,7 @@ def render_rich_powerpoint_with_images(
         r_hdr.font.name = KHMER_TITLE_FONT
         r_hdr.font.size = Pt(25)
         r_hdr.font.bold = True
-        r_hdr.font.color.rgb = RGBColor(0x0F, 0x17, 0x2A)
+        r_hdr.font.color.rgb = pal_primary
 
         # Subtle Divider Line under title
         div = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0.65), Inches(1.32), Inches(12.0), Inches(0.03))
@@ -1136,7 +1172,7 @@ def render_rich_powerpoint_with_images(
         div.fill.fore_color.rgb = RGBColor(0x93, 0xC5, 0xFD)
         div.line.fill.background()
 
-        # Choose layout (downgrade image_right/image_left cleanly if image_bytes missing)
+        # Choose layout (downgrade image_right/image_left cleanly with vector accent if image_bytes missing)
         effective_layout = layout
         if effective_layout in ("image_right", "image_left") and not img_bytes:
             effective_layout = "summary"
@@ -1147,7 +1183,7 @@ def render_rich_powerpoint_with_images(
         elif effective_layout == "image_left" and img_bytes:
             _add_fitted_picture_card(slide, img_bytes, box_left=0.65, box_top=1.65, box_w=5.1, box_h=4.95)
             _write_ppt_bullets_box(slide, left=6.05, top=1.65, width=6.6, height=5.1, bullets=bullets, font_size=17)
-        elif effective_layout == "two_column":
+        elif effective_layout in ("two_column", "comparison"):
             left_col = s_spec.get("left_column") if isinstance(s_spec.get("left_column"), dict) else {}
             right_col = s_spec.get("right_column") if isinstance(s_spec.get("right_column"), dict) else {}
             mid = max(1, len(bullets) // 2)
@@ -1166,19 +1202,48 @@ def render_rich_powerpoint_with_images(
                     r_ch.font.name = KHMER_BODY_FONT
                     r_ch.font.size = Pt(18)
                     r_ch.font.bold = True
-                    r_ch.font.color.rgb = RGBColor(0x1D, 0x4E, 0xD8)
+                    r_ch.font.color.rgb = pal_accent
                 _write_ppt_bullets_box(slide, left=col_x + 0.25, top=2.35 if col_hdr else 1.85, width=5.3, height=4.1, bullets=col_bullets, font_size=16)
+        elif effective_layout == "agenda":
+            for b_i, b_txt in enumerate(bullets[:5]):
+                row_y = 1.75 + (b_i * 0.96)
+                badge = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(0.75), Inches(row_y), Inches(0.65), Inches(0.65))
+                badge.fill.solid()
+                badge.fill.fore_color.rgb = pal_accent
+                badge.line.fill.background()
+                r_num = badge.text_frame.paragraphs[0].add_run()
+                r_num.text = str(b_i + 1)
+                r_num.font.name = KHMER_BODY_FONT
+                r_num.font.size = Pt(18)
+                r_num.font.bold = True
+                r_num.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
+                badge.text_frame.paragraphs[0].alignment = PP_ALIGN.CENTER
+
+                row_card = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(1.55), Inches(row_y), Inches(11.0), Inches(0.68))
+                row_card.fill.solid()
+                row_card.fill.fore_color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
+                row_card.line.color.rgb = RGBColor(0xCB, 0xD5, 0xE1)
+                tb_row = slide.shapes.add_textbox(Inches(1.8), Inches(row_y + 0.12), Inches(10.5), Inches(0.45))
+                r_row = tb_row.text_frame.paragraphs[0].add_run()
+                r_row.text = b_txt
+                r_row.font.name = KHMER_BODY_FONT
+                r_row.font.size = Pt(18)
+                r_row.font.color.rgb = pal_primary
         else:
-            # Summary or balanced full-width content slide (clean card + optional banner image)
+            # Summary / conclusion / balanced content card + vector accent strip
             card = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(0.65), Inches(1.65), Inches(12.0), Inches(4.95))
             card.fill.solid()
             card.fill.fore_color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
             card.line.color.rgb = RGBColor(0xCB, 0xD5, 0xE1)
+            accent_bar = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0.65), Inches(1.65), Inches(0.14), Inches(4.95))
+            accent_bar.fill.solid()
+            accent_bar.fill.fore_color.rgb = pal_accent
+            accent_bar.line.fill.background()
             if img_bytes:
-                _write_ppt_bullets_box(slide, left=0.95, top=1.9, width=7.2, height=4.5, bullets=bullets, font_size=17)
+                _write_ppt_bullets_box(slide, left=1.0, top=1.9, width=7.1, height=4.5, bullets=bullets, font_size=17)
                 _add_fitted_picture_card(slide, img_bytes, box_left=8.35, box_top=1.85, box_w=4.05, box_h=4.55)
             else:
-                _write_ppt_bullets_box(slide, left=0.95, top=1.95, width=11.4, height=4.5, bullets=bullets, font_size=18)
+                _write_ppt_bullets_box(slide, left=1.05, top=1.95, width=11.3, height=4.5, bullets=bullets, font_size=18)
 
         # Slide Page Footer Badge
         tb_pg = slide.shapes.add_textbox(Inches(11.4), Inches(6.95), Inches(1.3), Inches(0.35))
@@ -1228,3 +1293,422 @@ def create_rich_powerpoint_with_images(
         allowed_dirs=allowed_dirs,
         image_fetcher=image_fetcher,
     )
+
+
+# ---------------------------------------------------------------------------
+# Publication-Quality Rich Builders (`word_create_rich`, `excel_create_rich`, Dispatcher)
+# ---------------------------------------------------------------------------
+
+def _add_word_page_number_field(paragraph: Any, font_name: str = KHMER_BODY_FONT) -> None:
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    r_pre = paragraph.add_run("ទំព័រ ")
+    _set_docx_run_font(r_pre, font_name, size_pt=9)
+    for fld_name in ("PAGE", "NUMPAGES"):
+        r_fld = paragraph.add_run()
+        _set_docx_run_font(r_fld, font_name, size_pt=9)
+        fld_begin = OxmlElement("w:fldChar")
+        fld_begin.set(qn("w:fldCharType"), "begin")
+        instr = OxmlElement("w:instrText")
+        instr.set(qn("xml:space"), "preserve")
+        instr.text = f" {fld_name} "
+        fld_sep = OxmlElement("w:fldChar")
+        fld_sep.set(qn("w:fldCharType"), "separate")
+        fld_end = OxmlElement("w:fldChar")
+        fld_end.set(qn("w:fldCharType"), "end")
+        r_fld._r.append(fld_begin)
+        r_fld._r.append(instr)
+        r_fld._r.append(fld_sep)
+        r_fld._r.append(fld_end)
+        if fld_name == "PAGE":
+            r_sep = paragraph.add_run(" / ")
+            _set_docx_run_font(r_sep, font_name, size_pt=9)
+
+
+def create_rich_word_document(
+    spec: Dict[str, Any],
+    filename: str = "",
+    open_after: bool = True,
+    allowed_dirs: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """
+    Creates a publication-grade A4 `.docx` document with:
+      - A4 page setup & clean margins
+      - Title + Subtitle (`Khmer OS Moul Light` + `Khmer OS Battambang`)
+      - Heading hierarchy + paragraphs + bullets + styled tables
+      - Header / Footer with dynamic page numbering (`PAGE / NUMPAGES`)
+      - Optional signature/date block (auto-included for reports & formal letters)
+      - Guaranteed non-overwriting file path inside `PC_ALLOWED_DIRS`
+    """
+    from docx import Document
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.shared import Cm, Pt, RGBColor
+
+    try:
+        import office_presets as _op
+    except ImportError:
+        from pc_agent import office_presets as _op  # type: ignore
+
+    data = spec if isinstance(spec, dict) else {}
+    target_name = str(filename or data.get("filename") or data.get("title") or "").strip()
+    filepath = resolve_safe_office_path(target_name, "word_report", ".docx", allowed_dirs=allowed_dirs)
+    filepath = _op.ensure_unique_path(filepath)
+
+    doc = Document()
+    sec0 = doc.sections[0]
+    sec0.page_width = Cm(21.0)
+    sec0.page_height = Cm(29.7)
+    sec0.top_margin = Cm(2.0)
+    sec0.bottom_margin = Cm(2.0)
+    sec0.left_margin = Cm(2.2)
+    sec0.right_margin = Cm(2.0)
+
+    normal_style = doc.styles["Normal"]
+    normal_style.font.name = KHMER_BODY_FONT
+    normal_style.font.size = Pt(11)
+
+    title = str(data.get("title") or "ឯកសារ Word ថ្មី").strip()
+    subtitle = str(data.get("subtitle") or "").strip()
+    header_txt = str(data.get("header_text") or "").strip()
+    footer_txt = str(data.get("footer_text") or "").strip()
+
+    if header_txt:
+        hp = sec0.header.paragraphs[0]
+        hp.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        hr = hp.add_run(header_txt)
+        _set_docx_run_font(hr, KHMER_BODY_FONT, size_pt=9)
+        hr.font.color.rgb = RGBColor(0x64, 0x74, 0x8B)
+
+    fp = sec0.footer.paragraphs[0]
+    fp.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    if footer_txt:
+        fr = fp.add_run(f"{footer_txt}  |  ")
+        _set_docx_run_font(fr, KHMER_BODY_FONT, size_pt=9)
+        fr.font.color.rgb = RGBColor(0x64, 0x74, 0x8B)
+    _add_word_page_number_field(fp)
+
+    # Title + Subtitle
+    p_title = doc.add_paragraph()
+    p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p_title.paragraph_format.space_after = Pt(4)
+    r_title = p_title.add_run(title)
+    _set_docx_run_font(r_title, KHMER_TITLE_FONT, size_pt=17, bold=True)
+    r_title.font.color.rgb = RGBColor(0x1E, 0x3A, 0x8A)
+
+    if subtitle:
+        p_sub = doc.add_paragraph()
+        p_sub.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        p_sub.paragraph_format.space_after = Pt(10)
+        r_sub = p_sub.add_run(subtitle)
+        _set_docx_run_font(r_sub, KHMER_BODY_FONT, size_pt=11)
+        r_sub.font.color.rgb = RGBColor(0x47, 0x55, 0x69)
+
+    def _add_h2(txt: str) -> None:
+        ph = doc.add_paragraph()
+        ph.paragraph_format.space_before = Pt(10)
+        ph.paragraph_format.space_after = Pt(4)
+        rh = ph.add_run(txt.strip())
+        _set_docx_run_font(rh, KHMER_BODY_FONT, size_pt=13, bold=True)
+        rh.font.color.rgb = RGBColor(0x1D, 0x4E, 0xD8)
+
+    intro = str(data.get("introduction") or "").strip()
+    if intro:
+        _add_h2("សេចក្ដីផ្ដើម")
+        p_i = doc.add_paragraph()
+        p_i.paragraph_format.space_after = Pt(6)
+        _set_docx_run_font(p_i.add_run(intro), KHMER_BODY_FONT, size_pt=11)
+
+    for sec in list(data.get("sections") or []):
+        if isinstance(sec, str) and sec.strip():
+            p = doc.add_paragraph()
+            _set_docx_run_font(p.add_run(sec.strip()), KHMER_BODY_FONT, size_pt=11)
+            continue
+        if not isinstance(sec, dict):
+            continue
+        heading = str(sec.get("heading") or sec.get("title") or "").strip()
+        if heading:
+            _add_h2(heading)
+        body_txt = str(sec.get("text") or sec.get("content") or "").strip()
+        if body_txt:
+            pb = doc.add_paragraph()
+            pb.paragraph_format.space_after = Pt(4)
+            _set_docx_run_font(pb.add_run(body_txt), KHMER_BODY_FONT, size_pt=11)
+        for para in list(sec.get("paragraphs") or []):
+            if str(para or "").strip():
+                pp = doc.add_paragraph()
+                pp.paragraph_format.space_after = Pt(4)
+                _set_docx_run_font(pp.add_run(str(para).strip()), KHMER_BODY_FONT, size_pt=11)
+        for bul in list(sec.get("bullets") or []):
+            cb = str(bul or "").strip()
+            if not cb:
+                continue
+            try:
+                p_b = doc.add_paragraph(style="List Bullet")
+            except Exception:
+                p_b = doc.add_paragraph()
+                cb = f"• {cb}"
+            p_b.paragraph_format.space_after = Pt(2)
+            _set_docx_run_font(p_b.add_run(cb), KHMER_BODY_FONT, size_pt=11)
+
+    tables = list(data.get("tables") or [])
+    if tables:
+        _append_word_sections_and_tables(doc, sections=None, tables=tables)
+
+    conclusion = str(data.get("conclusion") or "").strip()
+    if conclusion:
+        _add_h2("សេចក្ដីសន្និដ្ឋាន")
+        pc = doc.add_paragraph()
+        pc.paragraph_format.space_after = Pt(8)
+        _set_docx_run_font(pc.add_run(conclusion), KHMER_BODY_FONT, size_pt=11)
+
+    sig = data.get("signature_block") if isinstance(data.get("signature_block"), dict) else None
+    doc_type = str(data.get("doc_type") or "").lower()
+    if sig or doc_type in ("report", "formal_letter"):
+        sig_d = sig or {}
+        place_date = str(sig_d.get("place_date") or f"ថ្ងៃទី {time.strftime('%d')} ខែ {time.strftime('%m')} ឆ្នាំ {time.strftime('%Y')}").strip()
+        p_dt = doc.add_paragraph()
+        p_dt.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        p_dt.paragraph_format.space_before = Pt(14)
+        _set_docx_run_font(p_dt.add_run(place_date), KHMER_BODY_FONT, size_pt=11)
+
+        s_tbl = doc.add_table(rows=2, cols=2)
+        left_role = str(sig_d.get("left_role") or "បានឃើញ និងឯកភាព").strip()
+        right_role = str(sig_d.get("right_role") or "អ្នករៀបចំ").strip()
+        left_name = str(sig_d.get("left_name") or "................................").strip()
+        right_name = str(sig_d.get("right_name") or "................................").strip()
+        for ci, txt in ((0, left_role), (1, right_role)):
+            cp = s_tbl.cell(0, ci).paragraphs[0]
+            cp.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            _set_docx_run_font(cp.add_run(txt), KHMER_BODY_FONT, size_pt=11, bold=True)
+        for ci, txt in ((0, f"\n\n{left_name}"), (1, f"\n\n{right_name}")):
+            cp = s_tbl.cell(1, ci).paragraphs[0]
+            cp.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            _set_docx_run_font(cp.add_run(txt), KHMER_BODY_FONT, size_pt=11)
+
+    saved_path = _save_with_lock_fallback(doc.save, filepath)
+    _open_office_file_safe(saved_path, open_after=open_after, wait_sec=1.0)
+    return {"ok": True, "filepath": saved_path, "title": title, "result": f"បានបង្កើតឯកសារ Word៖ {saved_path}"}
+
+
+def create_rich_excel_workbook(
+    spec: Dict[str, Any],
+    filename: str = "",
+    open_after: bool = True,
+    allowed_dirs: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """
+    Creates a styled `.xlsx` workbook with:
+      - Title banner (Row 1) + Subtitle (Row 2) + Styled Header Row (Row 3)
+      - Zebra-striped data rows starting at Row 4 with borders & number/percent/currency formats
+      - Dynamic Excel formulas (`=` prefix enforced — NEVER hardcoded totals)
+      - Summary / KPI row & optional native Excel `BarChart`
+      - Auto-fit column widths & unique non-overwriting path inside `PC_ALLOWED_DIRS`
+    """
+    import openpyxl
+    from openpyxl.chart import BarChart, Reference
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+
+    try:
+        import office_presets as _op
+        import office_copilot_engine as _oce
+    except ImportError:
+        from pc_agent import office_presets as _op  # type: ignore
+        from pc_agent import office_copilot_engine as _oce  # type: ignore
+
+    data = _oce.enforce_excel_dynamic_formulas(spec if isinstance(spec, dict) else {})
+    target_name = str(filename or data.get("filename") or data.get("title") or data.get("sheet_name") or "").strip()
+    filepath = resolve_safe_office_path(target_name, "excel_workbook", ".xlsx", allowed_dirs=allowed_dirs)
+    filepath = _op.ensure_unique_path(filepath)
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    clean_sheet = re.sub(r'[:\\/?*\[\]]+', "_", str(data.get("sheet_name") or "ទិន្នន័យ")).strip()[:31] or "Sheet1"
+    ws.title = clean_sheet
+
+    headers = [str(h) for h in (data.get("headers") or [])]
+    rows = [list(r) for r in (data.get("rows") or []) if isinstance(r, (list, tuple))]
+    num_cols = max(len(headers), max((len(r) for r in rows), default=1), 1)
+
+    thin = Side(style="thin", color="94A3B8")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    banner_fill = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
+    sub_fill = PatternFill(start_color="E2E8F0", end_color="E2E8F0", fill_type="solid")
+    hdr_fill = PatternFill(start_color="1E3A8A", end_color="1E3A8A", fill_type="solid")
+    zebra_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+    sum_fill = PatternFill(start_color="DBEAFE", end_color="DBEAFE", fill_type="solid")
+
+    title_txt = str(data.get("title") or "តារាងទិន្នន័យ Excel").strip()
+    sub_txt = str(data.get("subtitle") or f"បង្កើតនៅថ្ងៃទី {time.strftime('%Y-%m-%d %H:%M')}").strip()
+
+    # Row 1: Title Banner
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=num_cols)
+    c_t = ws.cell(row=1, column=1, value=title_txt)
+    c_t.font = Font(name=KHMER_TITLE_FONT, size=14, bold=True, color="FFFFFF")
+    c_t.fill = banner_fill
+    c_t.alignment = Alignment(horizontal="center", vertical="center")
+    ws.row_dimensions[1].height = 30
+
+    # Row 2: Subtitle
+    ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=num_cols)
+    c_s = ws.cell(row=2, column=1, value=sub_txt)
+    c_s.font = Font(name=KHMER_BODY_FONT, size=10, italic=True, color="334155")
+    c_s.fill = sub_fill
+    c_s.alignment = Alignment(horizontal="center", vertical="center")
+    ws.row_dimensions[2].height = 20
+
+    # Row 3: Header Row
+    for ci in range(1, num_cols + 1):
+        val = headers[ci - 1] if (ci - 1) < len(headers) else ""
+        ch = ws.cell(row=3, column=ci, value=val)
+        ch.font = Font(name=KHMER_BODY_FONT, size=11, bold=True, color="FFFFFF")
+        ch.fill = hdr_fill
+        ch.border = border
+        ch.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    ws.row_dimensions[3].height = 24
+
+    # Rows 4+: Data
+    col_fmts = data.get("column_formats") if isinstance(data.get("column_formats"), dict) else {}
+    data_start = 4
+    for r_off, r_vals in enumerate(rows):
+        rr = data_start + r_off
+        use_zebra = (r_off % 2 == 1)
+        for ci in range(1, num_cols + 1):
+            v = r_vals[ci - 1] if (ci - 1) < len(r_vals) else None
+            cell = ws.cell(row=rr, column=ci, value=v)
+            cell.font = Font(name=KHMER_BODY_FONT, size=11)
+            cell.border = border
+            cell.alignment = Alignment(vertical="center")
+            if use_zebra:
+                cell.fill = zebra_fill
+            col_let = get_column_letter(ci)
+            if col_let in col_fmts:
+                cell.number_format = str(col_fmts[col_let])
+            elif isinstance(v, float):
+                cell.number_format = "#,##0.00"
+            elif isinstance(v, int) and not isinstance(v, bool) and ci > 1:
+                cell.number_format = "#,##0"
+
+    # Extra cell formulas (row-level =SUM / =AVERAGE / =IF / =RANK ...)
+    formulas = data.get("formulas") if isinstance(data.get("formulas"), dict) else {}
+    for coord, expr in formulas.items():
+        if coord and str(expr).startswith("="):
+            fc = ws[str(coord).strip().upper()]
+            fc.value = str(expr)
+            fc.font = Font(name=KHMER_BODY_FONT, size=11, bold=True)
+            fc.border = border
+
+    # Summary / KPI row
+    sum_row_spec = data.get("summary_row") if isinstance(data.get("summary_row"), dict) else {}
+    sum_formulas = sum_row_spec.get("formulas") if isinstance(sum_row_spec.get("formulas"), dict) else {}
+    data_end = data_start + len(rows) - 1 if rows else data_start
+    if sum_formulas:
+        sr = data_end + 1
+        lbl_cell = ws.cell(row=sr, column=1, value=str(sum_row_spec.get("label") or "សរុប"))
+        lbl_cell.font = Font(name=KHMER_BODY_FONT, size=11, bold=True, color="1E3A8A")
+        lbl_cell.fill = sum_fill
+        lbl_cell.border = border
+        for ci in range(2, num_cols + 1):
+            sc = ws.cell(row=sr, column=ci)
+            sc.fill = sum_fill
+            sc.border = border
+            sc.font = Font(name=KHMER_BODY_FONT, size=11, bold=True, color="1E3A8A")
+        for coord, expr in sum_formulas.items():
+            if coord and str(expr).startswith("="):
+                sc = ws[str(coord).strip().upper()]
+                sc.value = str(expr)
+                sc.font = Font(name=KHMER_BODY_FONT, size=11, bold=True, color="1E3A8A")
+                sc.fill = sum_fill
+                sc.border = border
+
+    # KPI mini-table if provided
+    kpis = list(data.get("kpi_cards") or [])
+    kpi_start_row = (data_end + 3) if sum_formulas else (data_end + 2)
+    if kpis:
+        for k_idx, kpi in enumerate(kpis[:6]):
+            kr = kpi_start_row + k_idx
+            kl = ws.cell(row=kr, column=1, value=str(kpi.get("label") or ""))
+            kl.font = Font(name=KHMER_BODY_FONT, size=10, bold=True, color="0F172A")
+            kl.fill = sub_fill
+            kl.border = border
+            kv = ws.cell(row=kr, column=2, value=str(kpi.get("formula") or ""))
+            kv.font = Font(name=KHMER_BODY_FONT, size=10, bold=True, color="1D4ED8")
+            kv.fill = sum_fill
+            kv.border = border
+
+    # Auto-fit columns cleanly
+    for ci in range(1, num_cols + 1):
+        col_let = get_column_letter(ci)
+        max_len = 12
+        for r_i in range(3, ws.max_row + 1):
+            v = ws.cell(row=r_i, column=ci).value
+            s = str(v or "")
+            est = 14 if s.startswith("=") else (len(s) + 5)
+            if est > max_len:
+                max_len = est
+        ws.column_dimensions[col_let].width = min(44, max(12, max_len))
+
+    # Optional native Excel BarChart when comparative numeric rows exist
+    chart_spec = data.get("chart") if isinstance(data.get("chart"), dict) else {}
+    if len(rows) >= 2 and num_cols >= 3:
+        label_col = int(chart_spec.get("label_col") or 2)
+        if label_col < 1 or label_col > num_cols:
+            label_col = 1
+        raw_data_cols = chart_spec.get("data_cols")
+        if isinstance(raw_data_cols, list) and raw_data_cols:
+            data_cols = [int(c) for c in raw_data_cols if isinstance(c, (int, float)) and 1 <= int(c) <= num_cols]
+        else:
+            data_cols = []
+            for ci in range(1, num_cols + 1):
+                if ci == label_col:
+                    continue
+                vals_sample = [ws.cell(row=rr, column=ci).value for rr in range(data_start, data_end + 1)]
+                if any(isinstance(x, (int, float)) and not isinstance(x, bool) for x in vals_sample):
+                    data_cols.append(ci)
+        if data_cols:
+            try:
+                chart = BarChart()
+                chart.type = "col"
+                chart.title = str(chart_spec.get("title") or title_txt)
+                cats = Reference(ws, min_col=label_col, min_row=data_start, max_row=data_end)
+                for dc in data_cols[:3]:
+                    vals_ref = Reference(ws, min_col=dc, min_row=3, max_row=data_end)
+                    chart.add_data(vals_ref, titles_from_data=True)
+                chart.set_categories(cats)
+                chart.height = 10
+                chart.width = 18
+                anchor_col = get_column_letter(min(num_cols + 2, 16))
+                ws.add_chart(chart, f"{anchor_col}3")
+            except Exception:
+                pass
+
+    saved_path = _save_with_lock_fallback(wb.save, filepath)
+    _open_office_file_safe(saved_path, open_after=open_after, wait_sec=1.0)
+    return {"ok": True, "filepath": saved_path, "result": f"បានបង្កើតតារាង Excel៖ {saved_path}"}
+
+
+def create_rich_office_document(
+    app_kind: str,
+    spec: Dict[str, Any],
+    filename: str = "",
+    open_after: bool = True,
+    allowed_dirs: Optional[Sequence[str]] = None,
+    image_fetcher: Optional[Callable[[str], Optional[bytes]]] = None,
+) -> Dict[str, Any]:
+    """Unified Fast-mode dispatcher for `word`, `excel`, and `powerpoint` rich documents."""
+    norm = str(app_kind or "").strip().lower()
+    if norm == "word":
+        return create_rich_word_document(spec, filename=filename, open_after=open_after, allowed_dirs=allowed_dirs)
+    if norm == "excel":
+        return create_rich_excel_workbook(spec, filename=filename, open_after=open_after, allowed_dirs=allowed_dirs)
+    if norm in ("powerpoint", "ppt", "pptx"):
+        return render_rich_powerpoint_with_images(
+            spec,
+            filename=filename,
+            open_after=open_after,
+            allowed_dirs=allowed_dirs,
+            image_fetcher=image_fetcher,
+            avoid_overwrite=True,
+        )
+    return {"ok": False, "filepath": "", "result": f"Unsupported rich Office app: {app_kind}"}

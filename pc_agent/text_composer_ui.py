@@ -1,0 +1,748 @@
+"""
+pc_agent/text_composer_ui.py - Reusable Multi-Line Khmer Composer & Quick Drawer
+================================================================================
+Provides:
+  - `pick_khmer_font(root)`: prefers `Khmer OS Battambang`, fallback `Leelawadee UI` -> `Segoe UI`
+  - `attach_text_edit_bindings(widget, on_send, min_lines=2, max_lines=6)`:
+      auto-grow 2-6 lines, `Ctrl+V/C/X/A`, right-click Cut/Copy/Paste menu,
+      `Enter` sends, `Shift+Enter` newline
+  - `open_folder_safe(folder_path)`: opens output folder inside `PC_ALLOWED_DIRS`
+  - `StandaloneTextCommandDrawer`: Always-on-Top standalone Quick Text Command Drawer
+    usable even when Microsoft Office is closed, sharing `EXECUTION_LOCK` with Telegram
+    `/pc`, `F9` Voice Widget, and Office AI Copilot Sidebar.
+"""
+
+from __future__ import annotations
+
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+try:
+    import live_office as _lo
+    import office_bridge as _ob
+    import office_copilot_engine as _oce
+    import office_presets as _op
+    import voice_listener as _vl
+except ImportError:
+    from pc_agent import live_office as _lo  # type: ignore
+    from pc_agent import office_bridge as _ob  # type: ignore
+    from pc_agent import office_copilot_engine as _oce  # type: ignore
+    from pc_agent import office_presets as _op  # type: ignore
+    from pc_agent import voice_listener as _vl  # type: ignore
+
+
+FONT_CANDIDATES = ("Khmer OS Battambang", "Leelawadee UI", "Segoe UI")
+
+
+def pick_khmer_font(root: Any = None) -> str:
+    """Picks `Khmer OS Battambang` if available, falling back to `Leelawadee UI` / `Segoe UI`."""
+    if root is not None:
+        try:
+            import tkinter.font as tkfont
+            fams = {f.lower() for f in tkfont.families(root)}
+            for cand in FONT_CANDIDATES:
+                if cand.lower() in fams:
+                    return cand
+        except Exception:
+            pass
+    return FONT_CANDIDATES[0]
+
+
+def open_folder_safe(folder_path: Optional[str] = None) -> bool:
+    """Opens the configured output folder cleanly in Windows Explorer."""
+    target = os.path.abspath(folder_path or _op.get_default_output_folder())
+    try:
+        os.makedirs(target, exist_ok=True)
+        if hasattr(os, "startfile"):
+            os.startfile(target)  # type: ignore[attr-defined]
+            return True
+        if sys.platform == "win32":
+            subprocess.Popen(["explorer.exe", target])
+            return True
+    except Exception:
+        return False
+    return False
+
+
+def attach_text_edit_bindings(
+    text_widget: Any,
+    on_send: Optional[Callable[[], None]] = None,
+    min_lines: int = 2,
+    max_lines: int = 6,
+    font_family: str = "Khmer OS Battambang",
+) -> None:
+    """
+    Enhances a `tkinter.Text` widget with:
+      - Auto-grow height between `min_lines` and `max_lines`
+      - Explicit `Ctrl+V / C / X / A` (handles lower/upper keysyms)
+      - Right-click context menu (Cut / Copy / Paste / Select All)
+      - `Enter` to send, `Shift+Enter` for newline
+    """
+    import tkinter as tk
+
+    def _resize_height(_ev: Any = None) -> None:
+        try:
+            raw = text_widget.get("1.0", "end-1c")
+            explicit_lines = raw.count("\n") + 1
+            wrapped_est = sum(max(1, (len(line) // 42) + 1) for line in raw.split("\n"))
+            desired = max(min_lines, min(max_lines, max(explicit_lines, wrapped_est)))
+            text_widget.configure(height=desired)
+        except Exception:
+            pass
+
+    def _do_select_all(_ev: Any = None) -> str:
+        try:
+            text_widget.tag_add("sel", "1.0", "end-1c")
+            text_widget.mark_set("insert", "end-1c")
+        except Exception:
+            pass
+        return "break"
+
+    def _do_cut(_ev: Any = None) -> str:
+        try:
+            text_widget.event_generate("<<Cut>>")
+            text_widget.after(10, _resize_height)
+        except Exception:
+            pass
+        return "break"
+
+    def _do_copy(_ev: Any = None) -> str:
+        try:
+            text_widget.event_generate("<<Copy>>")
+        except Exception:
+            pass
+        return "break"
+
+    def _do_paste(_ev: Any = None) -> str:
+        try:
+            text_widget.event_generate("<<Paste>>")
+            text_widget.after(15, _resize_height)
+        except Exception:
+            pass
+        return "break"
+
+    def _on_return(ev: Any) -> Optional[str]:
+        if ev.state & 0x0001:  # Shift+Enter inserts newline
+            text_widget.after(10, _resize_height)
+            return None
+        if on_send is not None:
+            on_send()
+            text_widget.after(10, _resize_height)
+            return "break"
+        return None
+
+    menu = tk.Menu(text_widget, tearoff=0, bg="#1E293B", fg="#F8FAFC", activebackground="#0284C7", font=(font_family, 9))
+    menu.add_command(label="✂️ កាត់ (Cut)", command=_do_cut)
+    menu.add_command(label="📋 ចម្លង (Copy)", command=_do_copy)
+    menu.add_command(label="📥 បិទភ្ជាប់ (Paste)", command=_do_paste)
+    menu.add_separator()
+    menu.add_command(label="☑️ ជ្រើសទាំងអស់ (Select All)", command=_do_select_all)
+
+    def _popup(ev: Any) -> None:
+        try:
+            menu.tk_popup(ev.x_root, ev.y_root)
+        finally:
+            try:
+                menu.grab_release()
+            except Exception:
+                pass
+
+    text_widget.bind("<Return>", _on_return)
+    text_widget.bind("<KeyRelease>", _resize_height)
+    text_widget.bind("<<Paste>>", lambda _e: text_widget.after(15, _resize_height), add="+")
+    text_widget.bind("<Control-a>", _do_select_all)
+    text_widget.bind("<Control-A>", _do_select_all)
+    text_widget.bind("<Control-c>", _do_copy)
+    text_widget.bind("<Control-C>", _do_copy)
+    text_widget.bind("<Control-x>", _do_cut)
+    text_widget.bind("<Control-X>", _do_cut)
+    text_widget.bind("<Control-v>", _do_paste)
+    text_widget.bind("<Control-V>", _do_paste)
+    text_widget.bind("<Button-3>", _popup)
+    _resize_height()
+
+
+class StandaloneTextCommandDrawer:
+    """
+    Standalone Always-on-Top Quick Text Command Drawer usable even when NO Microsoft
+    Office window is open. Supports:
+      - Target App Pills: `🤖 Auto` | `📘 Word` | `📗 Excel` | `📙 PowerPoint`
+      - Action Mode Toggle: `📄 បង្កើតថ្មី` (`new`) | `✏️ កែឯកសារកំពុងបើក` (`edit`)
+      - Execution Speed: `🚶 Human` | `⚡ Fast`
+      - Quick Khmer Presets (click pre-fills composer WITHOUT auto-sending)
+      - Persistent last-20 command history (`pc_agent/command_history.json`)
+      - Multi-file sequential execution under shared `EXECUTION_LOCK`
+      - Global hotkey (`PC_TEXT_COMMAND_HOTKEY`, default `<ctrl>+<alt>+k`)
+    """
+
+    def __init__(
+        self,
+        exec_lock: Optional[threading.Lock] = None,
+        enabled: bool = True,
+        hotkey_spec: str = "<ctrl>+<alt>+k",
+        initial_speed_mode: str = "human",
+        history_path: Optional[str] = None,
+        on_log: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        self._exec_lock = exec_lock or threading.Lock()
+        self._enabled = bool(enabled)
+        self._hotkey_spec = (hotkey_spec or "<ctrl>+<alt>+k").strip()
+        self._speed_mode = "fast" if str(initial_speed_mode or "human").lower() == "fast" else "human"
+        self._history_path = history_path
+        self._on_log = on_log
+
+        self._target_app = "auto"
+        self._doc_mode = "new"  # default `new` from Floating Widget / standalone drawer
+        self._busy = False
+        self._visible = False
+
+        self._stop_event = threading.Event()
+        self._action_stop = threading.Event()
+        self._ui_queue: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
+        self._thread: Optional[threading.Thread] = None
+        self._hotkey_mgr: Any = None
+        self._root: Any = None
+
+    @property
+    def visible(self) -> bool:
+        return self._visible
+
+    def _log(self, msg: str) -> None:
+        if self._on_log is not None:
+            try:
+                self._on_log(msg)
+            except Exception:
+                pass
+
+    def start(self) -> Dict[str, Any]:
+        if not self._enabled or sys.platform != "win32":
+            return {"ui": False, "hotkey": False, "hotkey_spec": self._hotkey_spec}
+        if self._thread is not None and self._thread.is_alive():
+            return {"ui": True, "hotkey": self._hotkey_mgr is not None, "hotkey_spec": self._hotkey_spec}
+
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._run_tk_loop, name="dara_text_drawer", daemon=True)
+        self._thread.start()
+
+        hk_ok = False
+        try:
+            self._hotkey_mgr = _vl.GlobalHotkeyManager(
+                hotkey_spec=self._hotkey_spec,
+                on_trigger=self.open_and_focus,
+            )
+            hk_ok, hk_info = self._hotkey_mgr.start()
+            if not hk_ok:
+                self._log(f"[TextDrawer Hotkey Warning] {hk_info}")
+        except Exception as exc:
+            self._log(f"[TextDrawer Hotkey Warning] {exc}")
+            hk_ok = False
+
+        return {"ui": True, "hotkey": hk_ok, "hotkey_spec": self._hotkey_spec}
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._action_stop.set()
+        if self._hotkey_mgr is not None:
+            try:
+                self._hotkey_mgr.stop()
+            except Exception:
+                pass
+            self._hotkey_mgr = None
+        self._ui_queue.put(("quit", None))
+
+    def open_and_focus(self) -> bool:
+        self._visible = True
+        self._ui_queue.put(("show_focus", None))
+        return True
+
+    def hide(self) -> None:
+        self._visible = False
+        self._ui_queue.put(("hide", None))
+
+    def toggle(self) -> bool:
+        if self._visible:
+            self.hide()
+            return False
+        return self.open_and_focus()
+
+    def request_stop_action(self) -> None:
+        self._action_stop.set()
+        self._ui_queue.put(("status", "⏹ កំពុងបញ្ឈប់..."))
+
+    def _run_tk_loop(self) -> None:
+        try:
+            import tkinter as tk
+        except Exception as exc:
+            self._log(f"[TextDrawer UI Unavailable] {exc}")
+            return
+
+        root = tk.Tk()
+        self._root = root
+        font_fam = pick_khmer_font(root)
+        f_title = (font_fam, 10, "bold")
+        f_body = (font_fam, 10)
+        f_small = (font_fam, 8)
+        f_small_b = (font_fam, 8, "bold")
+
+        root.title("DARA — វាយបញ្ជាបង្កើតឯកសារ (Word / Excel / PowerPoint)")
+        root.attributes("-topmost", True)
+        root.configure(bg="#0F172A")
+        root.resizable(True, False)
+        sw = root.winfo_screenwidth()
+        sh = root.winfo_screenheight()
+        w, h = 620, 325
+        root.geometry(f"{w}x{h}+{max(20, (sw - w) // 2)}+{max(40, (sh - h) // 3)}")
+        root.protocol("WM_DELETE_WINDOW", self.hide)
+
+        # 1. Header
+        hdr = tk.Frame(root, bg="#1E293B", padx=10, pady=6)
+        hdr.pack(fill="x")
+        tk.Label(
+            hdr,
+            text="⌨️ សរសេរបំណង ឬពាក្យបញ្ជា (បង្កើត Word / Excel / PowerPoint)",
+            bg="#1E293B",
+            fg="#F8FAFC",
+            font=f_title,
+            anchor="w",
+        ).pack(side="left", fill="x", expand=True)
+        tk.Label(hdr, text=self._hotkey_spec, bg="#0F172A", fg="#94A3B8", font=("Consolas", 8), padx=6, pady=2).pack(side="right", padx=(6, 0))
+
+        # 2. Top Selector Bar: Target App Pills + Mode Toggle + Speed Toggle
+        sel_bar = tk.Frame(root, bg="#0F172A", padx=10, pady=7)
+        sel_bar.pack(fill="x")
+
+        self._app_btns: Dict[str, Any] = {}
+        app_defs = [
+            ("auto", "🤖 Auto"),
+            ("word", "📘 Word"),
+            ("excel", "📗 Excel"),
+            ("powerpoint", "📙 PowerPoint"),
+        ]
+        for app_key, app_lbl in app_defs:
+            btn = tk.Button(
+                sel_bar,
+                text=app_lbl,
+                relief="flat",
+                padx=8,
+                pady=3,
+                font=f_small_b,
+                cursor="hand2",
+                command=lambda k=app_key: self._set_target_app(k),
+            )
+            btn.pack(side="left", padx=(0, 4))
+            self._app_btns[app_key] = btn
+
+        self._speed_btn = tk.Button(
+            sel_bar,
+            text="⚡ Fast" if self._speed_mode == "fast" else "🚶 Human",
+            relief="flat",
+            padx=8,
+            pady=3,
+            font=f_small_b,
+            cursor="hand2",
+            command=self._toggle_speed_mode,
+        )
+        self._speed_btn.pack(side="right", padx=(4, 0))
+
+        self._mode_btn = tk.Button(
+            sel_bar,
+            text="📄 បង្កើតថ្មី",
+            relief="flat",
+            padx=8,
+            pady=3,
+            font=f_small_b,
+            cursor="hand2",
+            command=self._toggle_doc_mode,
+        )
+        self._mode_btn.pack(side="right", padx=(6, 0))
+
+        # 3. Quick Khmer Presets Bar (click pre-fills ONLY, never auto-sends!)
+        preset_wrap = tk.Frame(root, bg="#0F172A", padx=10)
+        preset_wrap.pack(fill="x", pady=(0, 4))
+        tk.Label(preset_wrap, text="គម្រូ៖", bg="#0F172A", fg="#94A3B8", font=f_small).pack(side="left", padx=(0, 4))
+        self._presets_frame = tk.Frame(preset_wrap, bg="#0F172A")
+        self._presets_frame.pack(side="left", fill="x", expand=True)
+
+        # 4. Multi-line Composer (`tkinter.Text`, auto-grow 2-6 lines)
+        in_wrap = tk.Frame(root, bg="#1E293B", padx=10, pady=8)
+        in_wrap.pack(fill="x", padx=10, pady=(2, 6))
+        self._input_text = tk.Text(
+            in_wrap,
+            height=3,
+            wrap="word",
+            bg="#0B1220",
+            fg="#F8FAFC",
+            insertbackground="#38BDF8",
+            relief="flat",
+            font=f_body,
+            padx=8,
+            pady=6,
+            highlightbackground="#334155",
+            highlightthickness=1,
+        )
+        self._input_text.pack(fill="x")
+        attach_text_edit_bindings(
+            self._input_text,
+            on_send=self._on_send_click,
+            min_lines=2,
+            max_lines=6,
+            font_family=font_fam,
+        )
+
+        # 5. Action Buttons Row
+        btn_row = tk.Frame(root, bg="#0F172A", padx=10, pady=4)
+        btn_row.pack(fill="x")
+
+        self._send_btn = tk.Button(
+            btn_row,
+            text="➤ បង្កើត/ផ្ញើ",
+            bg="#0284C7",
+            fg="#FFFFFF",
+            activebackground="#0369A1",
+            relief="flat",
+            padx=14,
+            pady=5,
+            font=f_small_b,
+            cursor="hand2",
+            command=self._on_send_click,
+        )
+        self._send_btn.pack(side="left", padx=(0, 6))
+
+        self._stop_btn = tk.Button(
+            btn_row,
+            text="⏹ បញ្ឈប់",
+            bg="#7F1D1D",
+            fg="#FECACA",
+            activebackground="#991B1B",
+            relief="flat",
+            padx=10,
+            pady=5,
+            font=f_small_b,
+            cursor="hand2",
+            command=self.request_stop_action,
+        )
+        self._stop_btn.pack(side="left", padx=(0, 6))
+
+        self._hist_btn = tk.Button(
+            btn_row,
+            text="🕒 ប្រវត្តិ",
+            bg="#1E293B",
+            fg="#E2E8F0",
+            activebackground="#334155",
+            relief="flat",
+            padx=10,
+            pady=5,
+            font=f_small,
+            cursor="hand2",
+            command=self._show_history_menu,
+        )
+        self._hist_btn.pack(side="left", padx=(0, 6))
+
+        tk.Button(
+            btn_row,
+            text="📂 បើក Folder",
+            bg="#1E293B",
+            fg="#E2E8F0",
+            activebackground="#334155",
+            relief="flat",
+            padx=10,
+            pady=5,
+            font=f_small,
+            cursor="hand2",
+            command=lambda: open_folder_safe(),
+        ).pack(side="left")
+
+        tk.Label(
+            btn_row,
+            text="Enter = ផ្ញើ | Shift+Enter = បន្ទាត់ថ្មី",
+            bg="#0F172A",
+            fg="#64748B",
+            font=(font_fam, 7),
+        ).pack(side="right")
+
+        # 6. Live Status Bar
+        self._status_var = tk.StringVar(value="🟢 រួចរាល់ — ជ្រើសកម្មវិធី ឬវាយបំណងដើម្បីបង្កើតឯកសារ!")
+        status_bar = tk.Frame(root, bg="#1E293B", padx=10, pady=6)
+        status_bar.pack(fill="x", side="bottom")
+        tk.Label(
+            status_bar,
+            textvariable=self._status_var,
+            bg="#1E293B",
+            fg="#86EFAC",
+            font=f_small,
+            anchor="w",
+            wraplength=590,
+            justify="left",
+        ).pack(fill="x")
+
+        self._refresh_toggle_styles()
+        self._rebuild_preset_chips(font_fam)
+        root.withdraw()
+        root.after(70, self._poll_ui_queue)
+        try:
+            root.mainloop()
+        except Exception:
+            pass
+        finally:
+            self._root = None
+
+    def _refresh_toggle_styles(self) -> None:
+        for k, btn in self._app_btns.items():
+            active = (k == self._target_app)
+            btn.configure(
+                bg="#0284C7" if active else "#1E293B",
+                fg="#FFFFFF" if active else "#CBD5E1",
+            )
+        if self._doc_mode == "new":
+            self._mode_btn.configure(text="📄 បង្កើតថ្មី", bg="#14532D", fg="#BBF7D0")
+        else:
+            self._mode_btn.configure(text="✏️ កែឯកសារកំពុងបើក", bg="#78350F", fg="#FDE68A")
+        if self._speed_mode == "fast":
+            self._speed_btn.configure(text="⚡ Fast", bg="#334155", fg="#FACC15")
+        else:
+            self._speed_btn.configure(text="🚶 Human", bg="#334155", fg="#38BDF8")
+
+    def _rebuild_preset_chips(self, font_fam: str) -> None:
+        import tkinter as tk
+        for w in self._presets_frame.winfo_children():
+            w.destroy()
+        for lbl, tpl_text in _op.get_presets_for_app(self._target_app):
+            short_lbl = lbl[:24] + ("…" if len(lbl) > 24 else "")
+            tk.Button(
+                self._presets_frame,
+                text=short_lbl,
+                bg="#1E293B",
+                fg="#BAE6FD",
+                activebackground="#0284C7",
+                activeforeground="#FFFFFF",
+                relief="flat",
+                font=(font_fam, 7),
+                padx=6,
+                pady=2,
+                cursor="hand2",
+                command=lambda t=tpl_text: self._prefill_input(t),
+            ).pack(side="left", padx=(0, 4))
+
+    def _prefill_input(self, template_text: str) -> None:
+        """Pre-fills the composer WITHOUT auto-sending so user can customize first."""
+        try:
+            self._input_text.delete("1.0", "end")
+            self._input_text.insert("1.0", unicodedata.normalize("NFC", template_text))
+            self._input_text.focus_force()
+            self._status_var.set("📝 បានបំពេញគម្រូ — កែសម្រួលបន្ថែម រួចចុច «➤ បង្កើត/ផ្ញើ»!")
+        except Exception:
+            pass
+
+    def _set_target_app(self, app_key: str) -> None:
+        self._target_app = app_key
+        self._refresh_toggle_styles()
+        self._rebuild_preset_chips(pick_khmer_font(self._root))
+
+    def _toggle_doc_mode(self) -> None:
+        self._doc_mode = "edit" if self._doc_mode == "new" else "new"
+        self._refresh_toggle_styles()
+
+    def _toggle_speed_mode(self) -> None:
+        self._speed_mode = "fast" if self._speed_mode == "human" else "human"
+        self._refresh_toggle_styles()
+
+    def _show_history_menu(self) -> None:
+        import tkinter as tk
+        hist = _op.load_command_history(history_path=self._history_path)
+        menu = tk.Menu(self._root, tearoff=0, bg="#1E293B", fg="#F8FAFC", activebackground="#0284C7", font=(pick_khmer_font(self._root), 8))
+        if not hist:
+            menu.add_command(label="(មិនទាន់មានប្រវត្តិ)", state="disabled")
+        else:
+            for item in hist[:20]:
+                txt = str(item.get("text") or "")
+                preview = f"[{item.get('target_app', 'auto')}/{item.get('doc_mode', 'new')}] {txt[:48]}" + ("…" if len(txt) > 48 else "")
+                menu.add_command(
+                    label=preview,
+                    command=lambda it=item: self._restore_history_item(it),
+                )
+        try:
+            x = self._hist_btn.winfo_rootx()
+            y = self._hist_btn.winfo_rooty() + self._hist_btn.winfo_height()
+            menu.tk_popup(x, y)
+        finally:
+            try:
+                menu.grab_release()
+            except Exception:
+                pass
+
+    def _restore_history_item(self, item: Dict[str, Any]) -> None:
+        self._target_app = str(item.get("target_app") or "auto")
+        self._doc_mode = "edit" if item.get("doc_mode") == "edit" else "new"
+        self._speed_mode = "fast" if item.get("speed_mode") == "fast" else "human"
+        self._refresh_toggle_styles()
+        self._rebuild_preset_chips(pick_khmer_font(self._root))
+        self._prefill_input(str(item.get("text") or ""))
+
+    def _on_send_click(self) -> None:
+        if self._busy:
+            self._status_var.set("⏳ កំពុងដំណើរការ... សូមរង់ចាំ ឬចុច ⏹ បញ្ឈប់")
+            return
+        raw = unicodedata.normalize("NFC", self._input_text.get("1.0", "end").strip())
+        if not raw:
+            self._status_var.set("⚠️ សូមវាយបំណង ឬពាក្យបញ្ជាជាមុនសិន!")
+            return
+        _op.append_command_history(
+            raw,
+            target_app=self._target_app,
+            doc_mode=self._doc_mode,
+            speed_mode=self._speed_mode,
+            history_path=self._history_path,
+        )
+        self._busy = True
+        self._action_stop.clear()
+        app_sel = self._target_app
+        doc_mode = self._doc_mode
+        speed_mode = self._speed_mode
+        self._status_var.set(f"🧠 កំពុងរៀបចំប្លង់ ({app_sel}/{doc_mode}/{speed_mode})...")
+
+        threading.Thread(
+            target=self._run_request_worker,
+            args=(raw, app_sel, doc_mode, speed_mode),
+            name="dara_text_drawer_worker",
+            daemon=True,
+        ).start()
+
+    def _run_request_worker(self, prompt: str, app_sel: str, doc_mode: str, speed_mode: str) -> None:
+        try:
+            if doc_mode == "edit":
+                # Edit currently open Office doc safely via `office_bridge`
+                kind = app_sel if app_sel in ("word", "excel", "powerpoint") else ""
+                ctx = _ob.read_office_context(kind) if kind else {"ok": False, "kind": ""}
+                if not ctx.get("ok"):
+                    for cand in ("word", "excel", "powerpoint"):
+                        c_try = _ob.read_office_context(cand)
+                        if c_try.get("ok"):
+                            ctx = c_try
+                            kind = cand
+                            break
+                if not kind or not ctx.get("ok"):
+                    self._ui_queue.put(("done", (False, "⚠️ រកមិនឃើញឯកសារ Office កំពុងបើកទេ — សូមប្ដូរទៅ «📄 បង្កើតថ្មី»!")))
+                    return
+                plan = _oce.plan_office_copilot_turn(user_text=prompt, context=ctx)
+                if not plan.get("ok"):
+                    self._ui_queue.put(("done", (False, plan.get("reply_kh") or "⚠️ Planning failed")))
+                    return
+                if plan.get("action") == "answer":
+                    self._ui_queue.put(("done", (True, plan.get("reply_kh") or "✅ រួចរាល់")))
+                    return
+                if plan.get("needs_confirm"):
+                    self._ui_queue.put(("done", (False, f"⚠️ ត្រូវការបញ្ជាក់ក្នុង Office Sidebar៖ {plan.get('confirm_summary_kh') or plan.get('reply_kh')}")))
+                    return
+                if not self._exec_lock.acquire(timeout=2.0):
+                    self._ui_queue.put(("done", (False, "⏳ ប្រព័ន្ធកំពុងជាប់ការងារផ្សេង — សូមរង់ចាំបន្តិច!")))
+                    return
+                try:
+                    res = _ob.execute_office_action(
+                        kind=kind,
+                        action=plan["action"],
+                        params=plan.get("params") or {},
+                        mode=speed_mode,
+                        stop_event=self._action_stop,
+                    )
+                    if res.get("ok"):
+                        self._ui_queue.put(("done", (True, f"✅ {res.get('summary') or plan.get('reply_kh')}")))
+                    else:
+                        self._ui_queue.put(("done", (False, f"⚠️ {res.get('error') or 'Action failed'}")))
+                finally:
+                    self._exec_lock.release()
+                return
+
+            # Brand-new rich document(s) creation (single or multi-file `jobs[]`)
+            t0 = time.monotonic()
+            plan = _oce.plan_document_from_wish(
+                prompt=prompt,
+                target_app=app_sel,
+                doc_mode="new",
+                preferences={"speed_mode": speed_mode},
+            )
+            plan_ms = int(round((time.monotonic() - t0) * 1000))
+            if not plan.get("ok") or not plan.get("jobs"):
+                self._ui_queue.put(("done", (False, plan.get("reply_kh") or "⚠️ មិនអាចរៀបចំប្លង់បានទេ")))
+                return
+
+            jobs: List[Dict[str, Any]] = list(plan["jobs"])
+            if not self._exec_lock.acquire(timeout=2.5):
+                self._ui_queue.put(("done", (False, "⏳ ប្រព័ន្ធកំពុងជាប់ការងារ Telegram /pc ឬ F9 — សូមរង់ចាំបន្តិច!")))
+                return
+            try:
+                summaries: List[str] = []
+                for idx, job in enumerate(jobs, start=1):
+                    if self._action_stop.is_set() or self._stop_event.is_set():
+                        self._ui_queue.put(("done", (False, "⏹ បានបញ្ឈប់តាមសំណើ")))
+                        return
+                    self._ui_queue.put(("status", f"⚙️ [{idx}/{len(jobs)}] កំពុងបង្កើត {job.get('app', '').upper()}..."))
+                    res = _lo.run_office_create_job(
+                        job=job,
+                        execution_mode=speed_mode,
+                        doc_mode="new",
+                        goal=prompt,
+                        stop_event=self._action_stop,
+                        progress_fn=lambda m: self._ui_queue.put(("status", m)),
+                        plan_ms=plan_ms if idx == 1 else 0,
+                        log_fn=self._log,
+                    )
+                    if res.get("aborted"):
+                        self._ui_queue.put(("done", (False, "⏹ បានបញ្ឈប់តាមសំណើ")))
+                        return
+                    if not res.get("ok"):
+                        self._ui_queue.put(("done", (False, f"⚠️ {res.get('result') or 'Create failed'}")))
+                        return
+                    summaries.append(str(res.get("result") or f"{job.get('app')} OK"))
+                self._ui_queue.put(("done", (True, "✅ " + " | ".join(summaries))))
+            finally:
+                self._exec_lock.release()
+        except Exception as exc:
+            self._ui_queue.put(("done", (False, f"⚠️ Error: {str(exc)[:140]}")))
+
+    def _poll_ui_queue(self) -> None:
+        if self._root is None or self._stop_event.is_set():
+            if self._root is not None:
+                try:
+                    self._root.destroy()
+                except Exception:
+                    pass
+            return
+        try:
+            while True:
+                kind, payload = self._ui_queue.get_nowait()
+                if kind == "quit":
+                    self._root.destroy()
+                    return
+                if kind == "show_focus":
+                    self._visible = True
+                    self._root.deiconify()
+                    self._root.lift()
+                    self._root.attributes("-topmost", True)
+                    try:
+                        self._input_text.focus_force()
+                    except Exception:
+                        pass
+                elif kind == "hide":
+                    self._visible = False
+                    self._root.withdraw()
+                elif kind == "status":
+                    self._status_var.set(str(payload))
+                elif kind == "done":
+                    self._busy = False
+                    ok_d, msg_d = payload
+                    self._status_var.set(str(msg_d))
+                    if ok_d:
+                        try:
+                            self._input_text.delete("1.0", "end")
+                        except Exception:
+                            pass
+        except queue.Empty:
+            pass
+        if self._root is not None:
+            self._root.after(70, self._poll_ui_queue)
