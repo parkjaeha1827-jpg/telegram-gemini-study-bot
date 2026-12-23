@@ -2980,9 +2980,9 @@ class TelegramBot:
             "💌 <b>មុខងារឆាតសួរសុខទុក្ខស្វ័យប្រវត្តិ (/autochat • Daily Care)</b>\n\n"
             f"📌 <b>ស្ថានភាពបច្ចុប្បន្ន៖</b> <code>{state_str}</code>\n\n"
             "⏰ <b>ម៉ោងផ្ញើសារស្វ័យប្រវត្តិ (ម៉ោងកម្ពុជា UTC+7)៖</b>\n"
-            "• 🌅 <b>០៧:០០ ព្រឹក:</b> ដាស់ភ្ញាក់ពីគេង (Good morning ❤️)\n"
+            "• 🌅 <b>០៧:០០ ព្រឹក:</b> អរុណសួស្ដី ដាស់ភ្ញាក់ពីគេង (❤️)\n"
             "• 🍱 <b>១១:០០ ព្រឹក:</b> សួររឿងហូបបាយ និងការងារ/រៀនសូត្រ\n"
-            "• 🌙 <b>១០:០០ យប់:</b> ជូនពរគេងលក់ស្រួល (Good night 💤)\n\n"
+            "• 🌙 <b>១០:០០ យប់:</b> រាត្រីសួស្ដី ជូនពរគេងលក់ស្រួល (💤)\n\n"
             "👇 <i>ចុចប៊ូតុងខាងក្រោមដើម្បីបើក ឬបិទមុខងារនេះ៖</i>"
         )
 
@@ -3280,8 +3280,12 @@ class TelegramBot:
             ("night", "🌙 <b>តេស្តវេនយប់ (១០:០០ យប់)</b>"),
         ]
         gen_fn = _lazy("generate_caring_proactive_message")
+        try:
+            user_lang = self.autochat_store.get_language_pref(chat_id)
+        except Exception:
+            user_lang = "km"
         for idx, (slot_key, label_html) in enumerate(slots):
-            msg_text = gen_fn(slot_key, language="km", polish_with_ai=True)
+            msg_text = gen_fn(slot_key, language=user_lang, polish_with_ai=True)
             full_msg = f"{label_html}\n{html.escape(msg_text)}"
             if idx == len(slots) - 1:
                 full_msg += (

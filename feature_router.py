@@ -675,6 +675,22 @@ def dispatch_slash_command(
             _safe_send_err(bot, chat_id, message_id, "⚠️ មុខងារបំពេញសន្លឹកចម្លើយ (/mark) កំពុងរវល់បណ្ដោះអាសន្ន។")
         return True
 
+    # 16. Language Preference Command (`/lang`, `/language`)
+    if cmd in ("/lang", "/language"):
+        try:
+            ps_mod = importlib.import_module("proactive_service")
+            ps_mod.handle_lang_command(
+                bot,
+                chat_id=chat_id,
+                message_id=message_id,
+                raw_text=text,
+                user_id=user_id,
+            )
+        except Exception as e:
+            print(f"[Language Command Error] {e}")
+            _safe_send_err(bot, chat_id, message_id, "⚠️ មិនអាចប្ដូរការកំណត់ភាសាបានទេ។")
+        return True
+
     return False
 
 

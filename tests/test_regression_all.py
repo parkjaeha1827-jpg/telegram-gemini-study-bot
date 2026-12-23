@@ -5068,6 +5068,167 @@ class TestZeroRegressionAll(unittest.TestCase):
                 })
                 self.assertIsNone(sm.get_sheet_job(777888999))
 
+    def test_33_proactive_greetings_khmer_language_precedence_and_lang_cmd(self):
+        import contextlib
+        import tempfile
+        import proactive_service as prs
+
+        owner_id = 777888999
+        khmer_re = re.compile(r"[\u1780-\u17FF]")
+
+        with tempfile.TemporaryDirectory() as td:
+            env_cfg = {
+                "TELEGRAM_BOT_TOKEN": "123456:TEST_GREET_TOKEN",
+                "PC_OWNER_TELEGRAM_ID": str(owner_id),
+                "OWNER_CHAT_ID": str(owner_id),
+                "GEMINI_API_KEY": "AIzaFakeKeyGreet999",
+                "KV_REST_API_URL": "",
+                "KV_REST_API_TOKEN": "",
+                "FIREBASE_PROJECT_ID": "",
+                "FIREBASE_DATABASE_URL": "",
+            }
+            with patch.dict(os.environ, env_cfg, clear=False):
+                prs.clear_autochat_cache()
+                store = prs.AutoChatStore(storage_path=os.path.join(td, "ac_lang.json"))
+
+                # Simulate stale `"en"` left in DB/Redis for Owner from earlier English messages/commands
+                store._save_record(owner_id, {
+                    "chat_id": str(owner_id),
+                    "first_name": "Owner",
+                    "proactive_enabled": True,
+                    "last_language": "en",
+                    "lang_override": "",
+                    "last_sent": {},
+                })
+                # Even if Owner sends plain English text & Telegram UI language_code == "en",
+                # Owner MUST stay on Khmer ("km") and auto-heal stale `"en"`.
+                reg_rec = store.register_active_chat(
+                    owner_id,
+                    first_name="Owner",
+                    sample_text="open Chrome please",
+                )
+                self.assertEqual(reg_rec["last_language"], "km")
+                self.assertEqual(
+                    prs.resolve_user_greeting_language(owner_id, {"last_language": "en"}, tg_language_code="en"),
+                    "km",
+                )
+
+                # All 3 fallback slots MUST be pure Khmer with NO "Wake up sleepyhead" / "Good morning" / "Good night"
+                for slot_in in ("morning", "noon", "afternoon", "lunch", "night"):
+                    txt_fb, src_fb = prs.generate_caring_proactive_message_with_meta(
+                        slot_in, language="km", polish_with_ai=False
+                    )
+                    self.assertEqual(src_fb, "fallback")
+                    self.assertRegex(txt_fb, khmer_re)
+                    self.assertNotIn("Wake up sleepyhead", txt_fb)
+                    self.assertNotIn("still in bed", txt_fb)
+                    self.assertNotIn("Good morning", txt_fb)
+                    self.assertNotIn("Good night", txt_fb)
+
+                # AI path returning valid Khmer succeeds with source="ai" & omits thinkingConfig on *-lite
+                sent_gen_cfgs = []
+
+                class _FakeRespOkKm:
+                    status_code = 200
+                    encoding = "utf-8"
+                    text = ""
+                    def json(self):
+                        return {"candidates": [{"content": {"parts": [{"text": "អរុណសួស្ដី ❤️ ក្រោកឡើងណា៎ មេឃភ្លឺហើយ ញ៉ាំអាហារពេលព្រឹកផង!"}]}}]}
+
+                def _mock_post_ai(url, **kw):
+                    sent_gen_cfgs.append((url, (kw.get("json") or {}).get("generationConfig") or {}))
+                    return _FakeRespOkKm()
+
+                with patch("requests.post", side_effect=_mock_post_ai):
+                    txt_ai, src_ai = prs.generate_caring_proactive_message_with_meta(
+                        "morning", language="km", polish_with_ai=True, force_ai=True
+                    )
+                self.assertEqual(src_ai, "ai")
+                self.assertRegex(txt_ai, khmer_re)
+                self.assertNotIn("Good morning", txt_ai)
+                for req_url, gcfg in sent_gen_cfgs:
+                    if "lite" in req_url.lower():
+                        self.assertNotIn("thinkingConfig", gcfg)
+
+                # AI path leaking English ("Good morning Wake up sleepyhead") MUST be rejected -> Khmer fallback
+                class _FakeRespLeakEn:
+                    status_code = 200
+                    encoding = "utf-8"
+                    text = ""
+                    def json(self):
+                        return {"candidates": [{"content": {"parts": [{"text": "Good morning ❤️ Wake up sleepyhead! It's bright already, why are you still in bed?"}]}}]}
+
+                with patch("requests.post", return_value=_FakeRespLeakEn()):
+                    txt_guard, src_guard = prs.generate_caring_proactive_message_with_meta(
+                        "morning", language="km", polish_with_ai=True, force_ai=True
+                    )
+                self.assertEqual(src_guard, "fallback")
+                self.assertRegex(txt_guard, khmer_re)
+                self.assertNotIn("Wake up sleepyhead", txt_guard)
+                self.assertNotIn("Good morning", txt_guard)
+
+                # Broadcast across all 3 slots emits Khmer + logs `[GreetingJob] ... target_is_owner=true`
+                tg_delivered = []
+                def _mock_tg_send(url, **kw):
+                    if "/sendMessage" in str(url):
+                        tg_delivered.append(kw.get("json") or {})
+                    r = MagicMock(status_code=200, text='{"ok": true}')
+                    r.json.return_value = {"ok": True}
+                    return r
+
+                class _FakeMem:
+                    def add_proactive_model_message(self, *a, **k):
+                        pass
+
+                log_buf = io.StringIO()
+                with contextlib.redirect_stdout(log_buf), \
+                     patch("proactive_service.http_post", side_effect=_mock_tg_send):
+                    for s_name in ("morning", "noon", "night"):
+                        prs.run_proactive_broadcast(
+                            slot=s_name,
+                            target_chat_ids=[owner_id],
+                            force=True,
+                            bot_token="123456:TEST_GREET_TOKEN",
+                            store=store,
+                            memory=_FakeMem(),
+                            polish_with_ai=False,
+                        )
+                self.assertEqual(len(tg_delivered), 3)
+                for item in tg_delivered:
+                    self.assertRegex(item["text"], khmer_re)
+                    self.assertNotIn("Wake up sleepyhead", item["text"])
+                    self.assertNotIn("Good morning", item["text"])
+                log_str = log_buf.getvalue()
+                self.assertIn("[GreetingJob] slot=morning lang=km source=fallback target_is_owner=true", log_str)
+                self.assertIn("[GreetingJob] slot=lunch lang=km source=fallback target_is_owner=true", log_str)
+                self.assertIn("[GreetingJob] slot=night lang=km source=fallback target_is_owner=true", log_str)
+                self.assertNotIn("TEST_GREET_TOKEN", log_str)
+                self.assertNotIn("AIzaFakeKeyGreet999", log_str)
+
+                # Explicit `/lang en` switches to English; `/lang km` switches back to Khmer
+                bot, sent_msgs, _ed, _ans, _kx = _make_mock_bot()
+                bot.autochat_store = store
+                bot.handle_update({
+                    "update_id": 999301,
+                    "message": {"chat": {"id": owner_id}, "from": {"id": owner_id, "language_code": "en"}, "message_id": 10, "text": "/lang en"},
+                })
+                self.assertEqual(store.get_language_pref(owner_id), "en")
+                bot.handle_update({
+                    "update_id": 999302,
+                    "message": {"chat": {"id": owner_id}, "from": {"id": owner_id, "language_code": "en"}, "message_id": 11, "text": "/lang km"},
+                })
+                self.assertEqual(store.get_language_pref(owner_id), "km")
+
+                # Verify NO duplicate `crons` in `vercel.json` (GitHub Actions `daily-care.yml` is the single UTC+7 scheduler)
+                with open(os.path.join(ROOT_DIR, "vercel.json"), "r", encoding="utf-8") as vf:
+                    vj = json.load(vf)
+                self.assertNotIn("crons", vj)
+                with open(os.path.join(ROOT_DIR, ".github", "workflows", "daily-care.yml"), "r", encoding="utf-8") as wf:
+                    wf_src = wf.read()
+                self.assertIn("'0 0 * * *'", wf_src)
+                self.assertIn("'0 4 * * *'", wf_src)
+                self.assertIn("'0 15 * * *'", wf_src)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

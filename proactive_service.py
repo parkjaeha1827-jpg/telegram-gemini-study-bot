@@ -20,6 +20,7 @@ import re
 import json
 import time
 import datetime
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 import requests
 from typing import Dict, Any, List, Optional, Tuple
@@ -29,18 +30,18 @@ TELEGRAM_API_BASE = "https://api.telegram.org"
 _JSON_UTF8_HEADERS = {"Content-Type": "application/json; charset=utf-8"}
 
 PROACTIVE_MESSAGES: Dict[str, str] = {
-    "morning": "Good morning ❤️ ក្រោកឡើង ភ្លឺហើយនៅដេកដល់ណាហ្នឹង?",
+    "morning": "អរុណសួស្ដី ❤️ ក្រោកឡើងណា៎ មេឃភ្លឺហើយ នៅគេងដល់ណាទៀតហ្នឹង? តើគេងលក់ស្រួលទេយប់មិញ?",
     "lunch": (
-        "ហូបបាយហើយឬនៅ? បានម្ហូបអីហូបបាយដែរ? ថ្ងៃហ្នឹងម៉េចដែរ ហត់ទេការងារឬរៀនសូត្រ? "
-        "ធ្វើដំណើរទៅណាមកណាដោយសុវត្ថិភាពណា ❤️"
+        "សួស្ដីថ្ងៃត្រង់ ❤️ ហូបបាយហើយឬនៅ? បានម្ហូបអីហូបបាយដែរ? ថ្ងៃហ្នឹងម៉េចដែរ ហត់ទេការងារឬរៀនសូត្រ? "
+        "ធ្វើដំណើរទៅណាមកណាដោយសុវត្ថិភាពណា!"
     ),
-    "night": "Good night ❤️ ឆាប់គេងណា សុបិនល្អ កុំនៅយប់ជ្រៅពេកមិនល្អចំពោះសុខភាពទេ 💤",
+    "night": "រាត្រីសួស្ដី ❤️ ឆាប់គេងណា សុបិនល្អ កុំនៅយប់ជ្រៅពេកមិនល្អចំពោះសុខភាពទេ 💤",
 }
 
 PROACTIVE_MESSAGES_BY_LANG: Dict[str, Dict[str, str]] = {
     "km": PROACTIVE_MESSAGES,
     "en": {
-        "morning": "Good morning ❤️ Wake up sleepyhead! It's bright already, why are you still in bed?",
+        "morning": "Good morning ❤️ Time to wake up! It's bright already — hope you slept well last night.",
         "lunch": (
             "Have you eaten lunch yet? What did you eat today? How's work or studying going — are you tired? "
             "Please stay safe wherever you go ❤️"
@@ -48,6 +49,67 @@ PROACTIVE_MESSAGES_BY_LANG: Dict[str, Dict[str, str]] = {
         "night": "Good night ❤️ Go to sleep early now, sweet dreams, staying up too late isn't good for your health 💤",
     },
 }
+
+_FORBIDDEN_KM_ENGLISH_GREETINGS_RE = re.compile(
+    r"\b(?:good\s+morning|good\s+afternoon|good\s+evening|good\s+night|wake\s+up\s+sleepyhead|still\s+in\s+bed)\b",
+    re.IGNORECASE,
+)
+
+BOT_CAPABILITIES = [
+    {
+        "category": "system",
+        "command": "/lang",
+        "aliases": ["/language"],
+        "short_desc": "កំណត់ភាសាសារស្វ័យប្រវត្តិ (ព្រឹក/ថ្ងៃ/យប់) និងភាសាលំនាំដើម (km / en)",
+        "usage": "/lang [km|en]",
+        "example": "/lang km",
+        "menu_visible": True,
+        "priority": 45,
+    }
+]
+
+
+def _get_owner_ids_set() -> set:
+    """Returns normalized string IDs from `OWNER_CHAT_ID`, `PC_OWNER_TELEGRAM_ID`, and default owner."""
+    ids = {DEFAULT_OWNER_CHAT_ID}
+    for env_name in ("OWNER_CHAT_ID", "PC_OWNER_TELEGRAM_ID"):
+        raw = (os.getenv(env_name) or "").strip()
+        for part in raw.split(","):
+            val = part.strip()
+            if val:
+                ids.add(val)
+    return ids
+
+
+def _is_owner_id(chat_id: Any) -> bool:
+    return str(chat_id or "").strip() in _get_owner_ids_set()
+
+
+def resolve_user_greeting_language(
+    chat_id: Any = None,
+    rec: Optional[Dict[str, Any]] = None,
+    tg_language_code: str = "",
+) -> str:
+    """
+    Deterministic language precedence for scheduled morning/noon/night greetings (and `/lang`):
+    1) Explicit user setting via `/lang km|en` (`rec["lang_override"]`)
+    2) For Bot Owner (`OWNER_CHAT_ID` / `PC_OWNER_TELEGRAM_ID`): `OWNER_LANG` env if `km|en`
+    3) Bot config `DEFAULT_LANG` env if `km|en`, else `"km"` (Khmer default)
+    Never uses Telegram UI `from.language_code` or auto-flipped stale `last_language="en"`.
+    """
+    _ = tg_language_code  # Intentionally ignored: Bot/Config setting always wins over Telegram UI locale.
+    d = rec if isinstance(rec, dict) else {}
+    override = str(d.get("lang_override") or "").strip().lower()
+    if override in ("km", "en"):
+        return override
+    if chat_id is not None and _is_owner_id(chat_id):
+        owner_env_lang = (os.getenv("OWNER_LANG") or "").strip().lower()
+        if owner_env_lang in ("km", "en"):
+            return owner_env_lang
+    default_env_lang = (os.getenv("DEFAULT_LANG") or "").strip().lower()
+    if default_env_lang in ("km", "en"):
+        return default_env_lang
+    return "km"
 
 VALID_PROACTIVE_SLOTS = ("morning", "lunch", "night")
 DEFAULT_OWNER_CHAT_ID = "7490981151"
@@ -288,6 +350,9 @@ class AutoChatStore:
         lang = str(d.get("last_language") or "km").strip().lower()
         if lang not in ("km", "en"):
             lang = "km"
+        lang_override = str(d.get("lang_override") or "").strip().lower()
+        if lang_override not in ("km", "en"):
+            lang_override = ""
         last_sent = d.get("last_sent") if isinstance(d.get("last_sent"), dict) else {}
         return {
             "chat_id": str(chat_id),
@@ -296,6 +361,7 @@ class AutoChatStore:
             "proactive_enabled": bool(enabled),
             "enabled": bool(enabled),
             "last_language": lang,
+            "lang_override": lang_override,
             "last_sent": dict(last_sent),
             "updated_at": d.get("updated_at") or _get_cambodia_now().isoformat(),
         }
@@ -430,6 +496,7 @@ class AutoChatStore:
             "username": fields.get("username", {}).get("stringValue") or "",
             "proactive_enabled": enabled,
             "last_language": fields.get("last_language", {}).get("stringValue") or "km",
+            "lang_override": fields.get("lang_override", {}).get("stringValue") or "",
             "updated_at": fields.get("updated_at", {}).get("stringValue") or "",
             "last_sent": last_sent if isinstance(last_sent, dict) else {},
         })
@@ -459,6 +526,7 @@ class AutoChatStore:
                     "proactive_enabled": {"booleanValue": enabled},
                     "enabled": {"booleanValue": enabled},
                     "last_language": {"stringValue": str(rec.get("last_language") or "km")},
+                    "lang_override": {"stringValue": str(rec.get("lang_override") or "")},
                     "updated_at": {"stringValue": str(rec.get("updated_at") or _get_cambodia_now().isoformat())},
                     "last_sent_json": {"stringValue": json.dumps(rec.get("last_sent") or {}, ensure_ascii=False)},
                 }
@@ -514,6 +582,7 @@ class AutoChatStore:
             "username": str(rec.get("username") or "").lstrip("@").strip(),
             "proactive_enabled": bool(rec.get("proactive_enabled", rec.get("enabled", True))),
             "last_language": str(rec.get("last_language") or "km").strip() or "km",
+            "lang_override": str(rec.get("lang_override") or "").strip(),
             "updated_at": str(rec.get("updated_at") or _get_cambodia_now().isoformat()),
         }
         try:
@@ -631,6 +700,21 @@ class AutoChatStore:
         saved = self._save_record(chat_id, rec)
         return bool(saved.get("proactive_enabled"))
 
+    def set_language_pref(self, chat_id: int, lang: str) -> str:
+        """Persists explicit `/lang km|en` override for both greetings and chat preference."""
+        norm = str(lang or "").strip().lower()
+        if norm not in ("km", "en"):
+            norm = "km"
+        rec = self.get_record(chat_id) or {"chat_id": str(chat_id), "proactive_enabled": True, "last_sent": {}}
+        rec["lang_override"] = norm
+        rec["last_language"] = norm
+        saved = self._save_record(chat_id, rec)
+        return str(saved.get("lang_override") or norm)
+
+    def get_language_pref(self, chat_id: int) -> str:
+        rec = self.get_record(chat_id) or {}
+        return resolve_user_greeting_language(chat_id=chat_id, rec=rec)
+
     def register_active_chat(
         self,
         chat_id: int,
@@ -651,8 +735,8 @@ class AutoChatStore:
         raw_text = (sample_text or "").strip()
         is_command = raw_text.startswith("/")
 
-        if is_command:
-            # Never overwrite last_language when user sends a slash command
+        if is_command or _is_owner_id(chat_id):
+            # Commands & Owner's plain English tests/commands must NEVER flip last_language to "en"
             effective_lang_update: Optional[str] = None
         elif last_language in ("km", "en"):
             effective_lang_update = last_language
@@ -674,12 +758,14 @@ class AutoChatStore:
 
         existing = self.get_record(chat_id)
         if existing is None:
+            default_lang = resolve_user_greeting_language(chat_id=chat_id, rec=None)
             rec = self._save_record(chat_id, {
                 "chat_id": str(chat_id),
                 "first_name": clean_name,
                 "username": clean_uname,
                 "proactive_enabled": True,
-                "last_language": effective_lang_update or "km",
+                "last_language": effective_lang_update or default_lang,
+                "lang_override": "",
                 "last_sent": {},
             })
         else:
@@ -688,13 +774,23 @@ class AutoChatStore:
             if updated.get("last_language") not in ("km", "en"):
                 updated["last_language"] = "km"
                 needs_update = True
+            if _is_owner_id(chat_id) and not updated.get("lang_override"):
+                # Auto-heal stale `"en"` left from earlier English commands/tests for Owner
+                desired_owner_lang = resolve_user_greeting_language(chat_id=chat_id, rec=updated)
+                if updated.get("last_language") != desired_owner_lang:
+                    updated["last_language"] = desired_owner_lang
+                    needs_update = True
             if clean_name and clean_name != updated.get("first_name"):
                 updated["first_name"] = clean_name
                 needs_update = True
             if clean_uname and clean_uname != updated.get("username"):
                 updated["username"] = clean_uname
                 needs_update = True
-            if effective_lang_update is not None and effective_lang_update != updated.get("last_language"):
+            if (
+                not updated.get("lang_override")
+                and effective_lang_update is not None
+                and effective_lang_update != updated.get("last_language")
+            ):
                 updated["last_language"] = effective_lang_update
                 needs_update = True
             # Refresh Redis Set/Hash on cold container (!prev_seen) or whenever profile changed
@@ -916,37 +1012,55 @@ class AutoChatStore:
         return dict(cached) if isinstance(cached, dict) else None
 
 
-def generate_caring_proactive_message(
+def generate_caring_proactive_message_with_meta(
     slot: str,
     language: str = "km",
     api_key: Optional[str] = None,
     polish_with_ai: bool = True,
-    force_ai: bool = False
-) -> str:
+    force_ai: bool = False,
+) -> Tuple[str, str]:
     """
-    Produces a warm, caring Khmer or English partner check-in message ONCE per `(slot, language)`
-    using Gemini 2.5 Flash (`thinkingBudget: 0`), built around the exact core meanings.
-    Falls back cleanly to `PROACTIVE_MESSAGES_BY_LANG[lang][slot]`.
+    Produces `(message_text, source)` where `source` is `"ai"` or `"fallback"`.
+    Uses shared `gemini_key_manager` (supports `AQ.` Vertex Express & `AIza` rotation/cooldown)
+    and `model_config` (never sends `thinkingConfig` to `*-lite` models).
+    Always applies `unicodedata.normalize("NFC", ...)` and enforces pure Khmer in `"km"` mode.
     """
     resolved = determine_proactive_slot(slot)
     lang = language if language in PROACTIVE_MESSAGES_BY_LANG else "km"
-    base_msg = PROACTIVE_MESSAGES_BY_LANG[lang][resolved]
+    base_msg = unicodedata.normalize("NFC", PROACTIVE_MESSAGES_BY_LANG[lang][resolved])
 
     if not polish_with_ai:
-        return base_msg
+        return base_msg, "fallback"
     if hasattr(requests.post, "call_args") and not force_ai:
-        return base_msg
+        return base_msg, "fallback"
 
     try:
-        from gemini_solver import get_next_gemini_api_key, clean_unwanted_thai, FLASH_MODEL
-        key = api_key or get_next_gemini_api_key()
+        from gemini_solver import clean_unwanted_thai
     except Exception:
-        key = api_key or (os.environ.get("GEMINI_API_KEY") or "").strip()
-        FLASH_MODEL = "gemini-2.5-flash"
         clean_unwanted_thai = lambda t, allow_thai=False: t
 
-    if not key:
-        return base_msg
+    keys: List[str] = []
+    if api_key and str(api_key).strip():
+        keys = [str(api_key).strip()]
+    else:
+        try:
+            import gemini_key_manager as _gkm
+            all_keys = _gkm.get_all_gemini_keys()
+            keys = _gkm.filter_healthy_keys(all_keys, advance_rotation=True) if all_keys else []
+        except Exception:
+            env_k = (os.environ.get("GEMINI_API_KEY") or "").strip()
+            keys = [env_k] if env_k else []
+
+    if not keys:
+        return base_msg, "fallback"
+
+    try:
+        import model_config as _mc
+        candidates = list(_mc.get_fast_models())
+        supports_thinking = _mc.supports_thinking_config
+    except Exception:
+        candidates = ["gemini-3.1-flash-lite", "gemini-2.5-flash"]
+        supports_thinking = lambda m: "lite" not in str(m or "").lower()
 
     if lang == "en":
         prompt = (
@@ -957,48 +1071,90 @@ def generate_caring_proactive_message(
         )
     else:
         slot_time_hint = {
-            "morning": "ម៉ោង ០៧:០០ ព្រឹក (ដាស់ក្រោកពីគេង)",
-            "lunch": "ម៉ោង ១១:០០ ព្រឹក (សួររឿងហូបបាយ ការងារ/រៀនសូត្រ និងការធ្វើដំណើរ)",
-            "night": "ម៉ោង ១០:០០ យប់ (ជូនពរគេងលក់ស្រួល ហាមនៅយប់ជ្រៅ)",
+            "morning": "ម៉ោង ០៧:០០ ព្រឹក (អរុណសួស្ដី ដាស់ក្រោកពីគេង)",
+            "lunch": "ម៉ោង ១១:០០ ព្រឹក (សួស្ដីថ្ងៃត្រង់ សួររឿងហូបបាយ ការងារ/រៀនសូត្រ និងការធ្វើដំណើរ)",
+            "night": "ម៉ោង ១០:០០ យប់ (រាត្រីសួស្ដី ជូនពរគេងលក់ស្រួល ហាមនៅយប់ជ្រៅ)",
         }[resolved]
         prompt = (
             f"អ្នកគឺជាសង្សារដ៏គួរឱ្យស្រឡាញ់ យកចិត្តទុកដាក់ កក់ក្ដៅ បារម្ភ និងចេះឌឺដងគួរឱ្យក្នាញ់។\n"
             f"សូមកែសម្រួលសារមើលថែវេន {slot_time_hint} ខាងក្រោមឱ្យកាន់តែរស់រវើក ផ្អែមល្ហែម ធម្មជាតិ ដូចមនុស្សពិតៗកំពុងឆាតរកសង្សារ "
-            f"(អាចបន្ថែមពាក្យផ្អែមល្ហែម ឬញ៉ោះតិចៗបែបក្មេងងរគួរឱ្យស្រឡាញ់ ១-២ ប្រយោគខ្លី) "
-            f"ប៉ុន្តែត្រូវ **រក្សាខ្លឹមសារគោល និងសំណួរទាំងអស់ខាងក្រោមឱ្យបានពេញលេញ ១០០% (ហាមលុបចំណុចណាមួយដាច់ខាត)**៖\n"
+            f"(ត្រឹម ១-៣ ប្រយោគខ្លី) ដោយរក្សាខ្លឹមសារគោល និងសំណួរទាំងអស់ឱ្យបានពេញលេញ៖\n"
             f"\"{base_msg}\"\n\n"
-            "ច្បាប់ដាច់ខាត៖ ប្រើភាសាខ្មែរធម្មជាតិ (រក្សា Good morning ❤️ ឬ Good night ❤️ បើមានក្នុងគំរូដើម), "
-            "ហាមលាយអក្សរថៃដាច់ខាត, កុំសរសេរវែងពេក (ត្រឹម ១-៣ ប្រយោគ), និងផ្ញើតែអត្ថបទសារចុងក្រោយប៉ុណ្ណោះ។"
+            "ច្បាប់ដាច់ខាត៖ ត្រូវសរសេរជាភាសាខ្មែរធម្មជាតិសុទ្ធ ១០០% — ហាមប្រើ ឬលាយប្រយោគភាសាអង់គ្លេស (ដូចជា Good morning, Good night, Wake up sleepyhead) ដាច់ខាត, "
+            "ហាមលាយអក្សរថៃដាច់ខាត, និងផ្ញើតែអត្ថបទសារចុងក្រោយប៉ុណ្ណោះ។"
         )
 
-    try:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{FLASH_MODEL}:generateContent?key={key}"
-        resp = requests.post(
-            url,
-            headers={"Content-Type": "application/json", "x-goog-api-key": key},
-            json={
-                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                "generationConfig": {
-                    "temperature": 0.95,
-                    "maxOutputTokens": 240,
-                    "thinkingConfig": {"thinkingBudget": 0},
-                },
-            },
-            timeout=6.0,
-        )
-        if resp.status_code == 200:
-            resp.encoding = "utf-8"
-            cands = resp.json().get("candidates") or []
-            if cands:
-                parts = cands[0].get("content", {}).get("parts") or []
-                polished = "".join(p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text") and not p.get("thought")).strip()
-                polished = clean_unwanted_thai(polished, allow_thai=False).strip().strip('"“”')
-                if len(polished) >= 18:
-                    return polished
-    except Exception as e:
-        print(f"[Proactive Flash Polish Fallback] {e}")
+    for model_name in candidates[:3]:
+        clean_m = model_name[len("models/"):] if model_name.startswith("models/") else model_name
+        gen_cfg: Dict[str, Any] = {"temperature": 0.9, "maxOutputTokens": 240}
+        if supports_thinking(clean_m):
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        for key in keys[:3]:
+            clean_k = key.strip()
+            urls = [f"https://generativelanguage.googleapis.com/v1beta/models/{clean_m}:generateContent?key={clean_k}"]
+            if clean_k.startswith("AQ."):
+                urls.append(f"https://aiplatform.googleapis.com/v1/publishers/google/models/{clean_m}:generateContent?key={clean_k}")
+            for url in urls:
+                try:
+                    resp = requests.post(
+                        url,
+                        headers={"Content-Type": "application/json", "x-goog-api-key": clean_k},
+                        json={
+                            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                            "generationConfig": dict(gen_cfg),
+                        },
+                        timeout=6.0,
+                    )
+                    if resp.status_code == 200:
+                        resp.encoding = "utf-8"
+                        cands = (resp.json() or {}).get("candidates") or []
+                        if cands:
+                            parts = cands[0].get("content", {}).get("parts") or []
+                            polished = "".join(
+                                p.get("text", "")
+                                for p in parts
+                                if isinstance(p, dict) and p.get("text") and not p.get("thought")
+                            ).strip()
+                            polished = clean_unwanted_thai(polished, allow_thai=False).strip().strip('"“”')
+                            polished = unicodedata.normalize("NFC", polished)
+                            if len(polished) >= 16:
+                                if lang == "km":
+                                    has_khmer = bool(re.search(r"[\u1780-\u17FF]", polished))
+                                    has_en_greet = bool(_FORBIDDEN_KM_ENGLISH_GREETINGS_RE.search(polished))
+                                    if not has_khmer or has_en_greet:
+                                        print("[GreetingJob] Rejected non-Khmer AI greeting -> fallback", flush=True)
+                                        return base_msg, "fallback"
+                                return polished, "ai"
+                    elif resp.status_code in (401, 403, 429, 503):
+                        try:
+                            import gemini_key_manager as _gkm
+                            _gkm.report_key_error(clean_k, status_code=resp.status_code, error_text=(resp.text or "")[:120])
+                        except Exception:
+                            pass
+                        if resp.status_code == 429:
+                            break
+                except Exception as e:
+                    print(f"[Proactive Flash Polish Fallback] {type(e).__name__}", flush=True)
 
-    return base_msg
+    return base_msg, "fallback"
+
+
+def generate_caring_proactive_message(
+    slot: str,
+    language: str = "km",
+    api_key: Optional[str] = None,
+    polish_with_ai: bool = True,
+    force_ai: bool = False
+) -> str:
+    """Backward-compatible wrapper returning only the final caring message text."""
+    msg_text, _src = generate_caring_proactive_message_with_meta(
+        slot=slot,
+        language=language,
+        api_key=api_key,
+        polish_with_ai=polish_with_ai,
+        force_ai=force_ai,
+    )
+    return msg_text
 
 
 def _is_permanent_telegram_delivery_error(status_code: int, resp_text: str) -> bool:
@@ -1093,8 +1249,9 @@ def run_proactive_broadcast(
             if ac_store.is_enabled(cid):
                 rec = ac_store.get_record(cid) or {}
                 recipients.append({
+                    **rec,
                     "chat_id_int": cid,
-                    "last_language": rec.get("last_language", "km"),
+                    "last_language": resolve_user_greeting_language(cid, rec),
                 })
     else:
         recipients = ac_store.get_enabled_users()
@@ -1107,22 +1264,28 @@ def run_proactive_broadcast(
         if not force and ac_store.was_slot_sent_today(cid, resolved_slot, today_ict):
             skipped_ids.append(cid)
         else:
-            to_send.append(u)
+            u_copy = dict(u)
+            u_copy["resolved_language"] = resolve_user_greeting_language(cid, u)
+            to_send.append(u_copy)
 
     # Generate ONE caring partner message per language needed (saves AI calls & latency!)
     messages_by_lang: Dict[str, str] = {}
+    sources_by_lang: Dict[str, str] = {}
     if not to_send:
         messages_by_lang["km"] = PROACTIVE_MESSAGES[resolved_slot]
+        sources_by_lang["km"] = "fallback"
     else:
-        unique_langs = list(dict.fromkeys((u.get("last_language") or "km") for u in to_send))
+        unique_langs = list(dict.fromkeys((u.get("resolved_language") or "km") for u in to_send))
         for lang in unique_langs:
             norm_lang = lang if lang in PROACTIVE_MESSAGES_BY_LANG else "km"
             if norm_lang not in messages_by_lang:
-                messages_by_lang[norm_lang] = generate_caring_proactive_message(
+                txt_out, src_tag = generate_caring_proactive_message_with_meta(
                     resolved_slot,
                     language=norm_lang,
                     polish_with_ai=polish_with_ai,
                 )
+                messages_by_lang[norm_lang] = txt_out
+                sources_by_lang[norm_lang] = src_tag
 
     send_url = f"{TELEGRAM_API_BASE}/bot{token}/sendMessage"
     sent_ids: List[int] = []
@@ -1131,10 +1294,15 @@ def run_proactive_broadcast(
 
     def _deliver_one(user: Dict[str, Any]) -> Tuple[str, int, str, Optional[str]]:
         cid = int(user["chat_id_int"])
-        u_lang = user.get("last_language") if user.get("last_language") in messages_by_lang else "km"
+        u_lang = user.get("resolved_language") if user.get("resolved_language") in messages_by_lang else "km"
         if u_lang not in messages_by_lang:
             u_lang = next(iter(messages_by_lang))
         msg_text = messages_by_lang[u_lang]
+        msg_src = sources_by_lang.get(u_lang, "fallback")
+        print(
+            f"[GreetingJob] slot={resolved_slot} lang={u_lang} source={msg_src} target_is_owner={'true' if _is_owner_id(cid) else 'false'}",
+            flush=True,
+        )
         try:
             resp = http_post(
                 send_url,
@@ -1267,3 +1435,61 @@ def reset_proactive_slot(
         "cleared_count": len(cleared_ids),
         "cleared_chat_ids": cleared_ids,
     }
+
+
+def handle_lang_command(
+    bot: Any,
+    chat_id: int,
+    message_id: Optional[int],
+    raw_text: str = "",
+    user_id: Any = None,
+) -> bool:
+    """
+    Handles `/lang [km|en]` so the Owner (or user) can inspect or explicitly set language preference
+    for BOTH chat replies and scheduled morning/lunch/night greetings (overriding any stale state).
+    """
+    store = getattr(bot, "autochat_store", None) or AutoChatStore()
+    parts = (raw_text or "").strip().split()
+    arg = parts[1].strip().lower() if len(parts) >= 2 else ""
+
+    if arg in ("km", "kh", "khmer", "ខ្មែរ"):
+        saved = store.set_language_pref(chat_id, "km")
+        if user_id is not None and str(user_id) != str(chat_id):
+            store.set_language_pref(int(user_id), "km")
+        bot.send_message(
+            chat_id,
+            "✅ <b>បានកំណត់ភាសាលំនាំដើមជាភាសាខ្មែរ (km)</b>\n"
+            "សារស្វ័យប្រវត្តិព្រឹក/ថ្ងៃ/យប់ និងការកំណត់ភាសាត្រូវបានធ្វើបច្ចុប្បន្នភាពរួចរាល់ហើយ!",
+            reply_to_message_id=message_id,
+            parse_mode="HTML",
+        )
+        print(f"[GreetingJob] lang_cmd set={saved} target_is_owner={'true' if _is_owner_id(chat_id) else 'false'}", flush=True)
+        return True
+
+    if arg in ("en", "eng", "english"):
+        saved = store.set_language_pref(chat_id, "en")
+        if user_id is not None and str(user_id) != str(chat_id):
+            store.set_language_pref(int(user_id), "en")
+        bot.send_message(
+            chat_id,
+            "✅ <b>Default language set to English (en)</b>\n"
+            "Scheduled morning/lunch/night greetings and preferences are now updated to English.",
+            reply_to_message_id=message_id,
+            parse_mode="HTML",
+        )
+        print(f"[GreetingJob] lang_cmd set={saved} target_is_owner={'true' if _is_owner_id(chat_id) else 'false'}", flush=True)
+        return True
+
+    cur_lang = store.get_language_pref(chat_id)
+    label = "ភាសាខ្មែរ (km)" if cur_lang == "km" else "English (en)"
+    bot.send_message(
+        chat_id,
+        (
+            f"🌐 <b>ភាសាបច្ចុប្បន្ន៖</b> <code>{label}</code>\n\n"
+            "• វាយ <code>/lang km</code> ដើម្បីប្រើ <b>ភាសាខ្មែរ</b> (លំនាំដើម)\n"
+            "• វាយ <code>/lang en</code> ដើម្បីប្ដូរទៅ <b>English</b>"
+        ),
+        reply_to_message_id=message_id,
+        parse_mode="HTML",
+    )
+    return True
