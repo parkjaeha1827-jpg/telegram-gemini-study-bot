@@ -6793,6 +6793,179 @@ class TestZeroRegressionAll(unittest.TestCase):
         for banned in ("pywin32", "comtypes", "tkinter", "pystray"):
             self.assertNotIn(banned, req_txt)
 
+    def test_44_task_aborted_excel_row_align_and_universal_pc_controller(self):
+        import tempfile
+        import threading
+        from unittest.mock import patch
+
+        pc_dir = os.path.join(ROOT_DIR, "pc_agent")
+        if pc_dir not in sys.path:
+            sys.path.insert(0, pc_dir)
+        import human_actions as ha
+        from human_actions import TaskAbortedError
+        import office_bridge as ob
+        import office_presets as op
+        import pc_agent as pa
+        import pc_universal_controller as puc
+        import voice_widget as vw
+
+        # 1) human_actions.TaskAbortedError exists, is InterruptedError, and aborts cleanly (zero AttributeError!)
+        self.assertIs(TaskAbortedError, ha.TaskAbortedError)
+        self.assertTrue(issubclass(TaskAbortedError, InterruptedError))
+        ev_stop = threading.Event()
+        ev_stop.set()
+        with self.assertRaises(TaskAbortedError):
+            ha.ensure_not_aborted(stop_event=ev_stop)
+        with self.assertRaises(TaskAbortedError):
+            ob.com_call_retry(lambda: "ok", stop_event=ev_stop)
+
+        # 2) Excel formula row alignment fixes exact Book1 +2 row shift (`=C4*D4` -> `=C2*D2`, etc.)
+        shifted_rows = [
+            ["ប៊ិច", 10, 5, "=C4*D4"],
+            ["សៀវភៅ", 2, 50, "=C5*D5"],
+            ["ខ្មៅដៃ", 5, 15, "=C6*D6"],
+            ["កាបូប", 1, 120, "=C7*D7"],
+        ]
+        aligned = ob.align_excel_row_formulas(shifted_rows, first_data_row=2)
+        self.assertEqual([r[3] for r in aligned], ["=C2*D2", "=C3*D3", "=C4*D4", "=C5*D5"])
+
+        # Supports {r} placeholder & preserves absolute `$` refs & multi-row SUM ranges!
+        tpl_rows = [
+            ["A", 10, 5, "=C{r}*D{r}*$F$1"],
+            ["B", 2, 50, "=SUM(C2:C3)"],
+        ]
+        aligned_tpl = ob.align_excel_row_formulas(tpl_rows, first_data_row=2)
+        self.assertEqual(aligned_tpl[0][3], "=C2*D2*$F$1")
+        self.assertEqual(aligned_tpl[1][3], "=SUM(C2:C3)")
+
+        # Append under existing used rows (`last_used_row=5` -> writes starting row 6!)
+        class _FakeRng:
+            def __init__(self, store, key):
+                self._store = store; self._key = key
+                self.Font = type("_F", (), {})()
+                self.Interior = type("_I", (), {})()
+                self.Borders = type("_B", (), {})()
+            @property
+            def Value(self): return self._store.get(self._key)
+            @Value.setter
+            def Value(self, v): self._store[self._key] = v
+            @property
+            def Formula(self): return self._store.get(self._key)
+            @Formula.setter
+            def Formula(self, v): self._store[self._key] = v
+
+        class _FakeWS:
+            def __init__(self):
+                self.Name = "Sheet1"
+                self.store = {}
+                self.UsedRange = type("_UR", (), {"Row": 1, "Rows": type("_Rs", (), {"Count": 5})(), "Value": "data"})()
+                self.Columns = type("_Cols", (), {"AutoFit": lambda s: None})()
+            def Cells(self, r, c): return _FakeRng(self.store, f"R{r}C{c}")
+            def Range(self, a, b=None): return _FakeRng(self.store, f"{a}:{b}" if b else str(a))
+
+        ws_app = _FakeWS()
+        wb_app = type("_WB", (), {"Name": "Book1", "ActiveSheet": ws_app})()
+        ex_app = type("_EX", (), {"ActiveWorkbook": wb_app, "ActiveSheet": ws_app, "ActiveCell": type("_AC", (), {"Row": 1, "Column": 1})(), "ScreenUpdating": True})()
+        r_ex = ob.execute_office_action(
+            "excel", "excel_fill_cells",
+            {"append": True, "rows": [["ជ័រលុប", 3, 10, "=C{r}*D{r}"]]},
+            mode="human", com_app=ex_app,
+        )
+        self.assertTrue(r_ex["ok"])
+        self.assertEqual(r_ex["first_data_row"], 6)
+        self.assertEqual(ws_app.store["R6C4"], "=C6*D6")
+
+        # 3) Universal PC & All-Apps Controller: Discovery cache, Tier 2 safety, Shell blacklist, Confirm gate
+        puc.clear_app_cache()
+        scan_cnt = {"n": 0}
+        def _fake_scan():
+            scan_cnt["n"] += 1
+            return [{"name": "Google Chrome", "path": "chrome.exe", "source": "shortcut"}, {"name": "CapCut", "path": "capcut.exe", "source": "shortcut"}]
+        apps1 = puc.discover_windows_apps(scanner_override=_fake_scan)
+        apps2 = puc.discover_windows_apps(scanner_override=_fake_scan)
+        self.assertEqual(scan_cnt["n"], 1)  # RAM cache hit!
+        self.assertEqual(len(apps1), 2)
+        self.assertEqual(puc.find_best_app_match("chrome", apps=apps2)["name"], "Google Chrome")
+        puc.clear_app_cache()
+
+        # Hard-blocked dangerous shell commands
+        for bad_cmd in ("format C:", "diskpart", "reg delete HKLM\\Software", "Remove-Item C:\\Windows -Recurse -Force", "mimikatz"):
+            res_b = puc.run_pc_command(f"powershell: {bad_cmd}", confirmed=True)
+            self.assertFalse(res_b["ok"])
+            self.assertTrue(res_b.get("blocked"))
+
+        # Safe shell requires confirmation BEFORE running!
+        res_need_c = puc.run_pc_command("powershell: Get-Date", confirmed=False)
+        self.assertFalse(res_need_c["ok"])
+        self.assertTrue(res_need_c.get("needs_confirm"))
+        res_sh_ok = puc.run_pc_command("powershell: Get-Date", confirmed=True, shell_runner=lambda *a, **k: type("_P", (), {"returncode": 0, "stdout": "2026-12-23", "stderr": ""})())
+        self.assertTrue(res_sh_ok["ok"])
+        self.assertIn("2026-12-23", res_sh_ok["summary"])
+
+        # URL, System info, and Allowed-Dir file guard
+        opened_urls = []
+        r_url = puc.run_pc_command("បើកវេបសាយ https://example.com", url_opener=opened_urls.append)
+        self.assertTrue(r_url["ok"])
+        self.assertEqual(opened_urls, ["https://example.com"])
+        self.assertTrue(puc.run_pc_command("ព័ត៌មានម៉ាស៊ីន")["ok"])
+
+        with tempfile.TemporaryDirectory() as td:
+            r_dir = puc.run_pc_command("បង្កើតថត TestFolder", allowed_dirs=[td])
+            self.assertTrue(r_dir["ok"])
+            self.assertTrue(os.path.isdir(os.path.join(td, "TestFolder")))
+            # Delete requires confirmation first!
+            r_del_nc = puc.run_pc_command("លុបឯកសារ TestFolder", confirmed=False, allowed_dirs=[td])
+            self.assertTrue(r_del_nc.get("needs_confirm"))
+            self.assertTrue(os.path.isdir(os.path.join(td, "TestFolder")))
+            # Block outside allowed_dirs!
+            r_out = puc.execute_tier2_action("create_folder", {"name": r"C:\Windows\BadDir"}, allowed_dirs=[td])
+            self.assertFalse(r_out["ok"])
+
+        # 4) Tier 3 Vision Loop: max_steps, TaskAbortedError, sensitive screen ask_user, Khmer-safe typing
+        r_sens = puc.run_tier3_vision_loop(
+            "login banking",
+            capture_fn=lambda: (b"\xff\xd8\xff\xd9", 1000, 800),
+            gemini_caller=lambda **kw: (True, {"action": "ask_user", "sensitive_screen": True, "reason_kh": "សូមបញ្ចូល Password ដោយខ្លួនឯង"}, ""),
+        )
+        self.assertTrue(r_sens.get("ask_user"))
+
+        ev_v_stop = threading.Event(); ev_v_stop.set()
+        r_abort = puc.run_tier3_vision_loop("click something", stop_event=ev_v_stop)
+        self.assertTrue(r_abort.get("aborted"))
+
+        step_calls = {"n": 0}
+        def _loop_caller(**kw):
+            step_calls["n"] += 1
+            return (True, {"action": "wait", "reason_kh": "រង់ចាំ"}, "")
+        r_max = puc.run_tier3_vision_loop(
+            "wait forever",
+            max_steps=3,
+            capture_fn=lambda: (b"\xff\xd8\xff\xd9", 1000, 800),
+            gemini_caller=_loop_caller,
+        )
+        self.assertEqual(step_calls["n"], 3)
+        self.assertFalse(r_max["ok"])
+
+        # 5) PC_PRESETS (5 items), Drawer `🖥️ PC` pill, Toast suppression, & zero-regression defaults
+        self.assertEqual(len(op.get_presets_for_app("pc")), 5)
+        with open(os.path.join(pc_dir, "text_composer_ui.py"), "r", encoding="utf-8") as tf:
+            tcu_src = tf.read()
+        self.assertIn("🖥️ PC", tcu_src)
+        self.assertIn("on_visibility_change", tcu_src)
+
+        w_noop = vw.VoiceOverlayWidget(enabled=False)
+        w_noop.set_drawer_visible(True)
+        self.assertTrue(w_noop._drawer_visible)
+        w_noop.set_drawer_visible(False)
+        self.assertFalse(w_noop._drawer_visible)
+
+        self.assertFalse(pa._parse_bool_env("PC_OFFICE_COPILOT_UNSET_TEST", default=False))
+        self.assertFalse(pa._parse_bool_env("PC_AUTO_SEND_TELEGRAM_UNSET_TEST", default=False))
+        with open(os.path.join(ROOT_DIR, "requirements.txt"), "r", encoding="utf-8") as rf:
+            req_txt = rf.read().lower()
+        for banned in ("pywin32", "comtypes", "tkinter", "pystray"):
+            self.assertNotIn(banned, req_txt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

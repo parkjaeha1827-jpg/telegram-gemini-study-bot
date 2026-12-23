@@ -125,6 +125,7 @@ class VoiceOverlayWidget:
         self._thread: Optional[threading.Thread] = None
         self._active = False
         self._visible = False
+        self._drawer_visible = False
         self._status = "ready"
         self.last_error = ""
 
@@ -224,6 +225,12 @@ class VoiceOverlayWidget:
         self._visible = False
         if self._active:
             self._queue.put(("hide", None))
+
+    def set_drawer_visible(self, visible: bool) -> None:
+        """Suppresses floating bottom-right toast while `Ctrl+Alt+K` Drawer is open (prevents overlap)."""
+        self._drawer_visible = bool(visible)
+        if self._drawer_visible and self._active:
+            self._queue.put(("hide_sub", None))
 
     def toggle_visible(self) -> bool:
         if self._visible:
@@ -655,7 +662,7 @@ class VoiceOverlayWidget:
             self._cancel_auto_hide()
             has_user = bool(user_text and str(user_text).strip())
             has_ai = bool(subtitle is not None and str(subtitle).strip())
-            if (has_user or has_ai) and self._visible:
+            if (has_user or has_ai) and self._visible and not self._drawer_visible:
                 self._sub_title_lbl.configure(text=lbl_txt, fg=color)
                 if has_user:
                     self._sub_user_lbl.configure(text=f"អ្នក៖ {str(user_text).strip()[:160]}")
@@ -853,6 +860,8 @@ class VoiceOverlayWidget:
                     self._visible = False
                     self._hide_subtitle()
                     self._root.withdraw()
+                elif kind == "hide_sub":
+                    self._hide_subtitle()
                 elif kind == "confirm":
                     self._show_confirm_dialog(payload)
         except queue.Empty:

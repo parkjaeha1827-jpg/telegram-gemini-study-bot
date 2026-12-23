@@ -110,12 +110,36 @@ TELEGRAM_PRESETS: List[Tuple[str, str]] = [
     ),
 ]
 
+PC_PRESETS: List[Tuple[str, str]] = [
+    (
+        "បើកកម្មវិធី",
+        "បើកកម្មវិធី [ឈ្មោះកម្មវិធី ឧ. Chrome / Notepad / Calculator / VS Code]",
+    ),
+    (
+        "បើកវេបសាយ",
+        "បើកវេបសាយ https://www.google.com ឬស្វែងរក «[ពាក្យគន្លឹះ]» លើ Chrome",
+    ),
+    (
+        "រៀបចំ Window",
+        "រៀបចំបង្អួចកំពុងបើកទៅខាងឆ្វេង (Snap Left / Maximize / Minimize)",
+    ),
+    (
+        "សម្អាត/រៀប File",
+        "រាយបញ្ជី ឬបង្កើតថតថ្មីឈ្មោះ «[ឈ្មោះថត]» នៅលើ Desktop",
+    ),
+    (
+        "ព័ត៌មានម៉ាស៊ីន",
+        "បង្ហាញស្ថានភាពកុំព្យូទ័រ (CPU, RAM, Disk, ថ្ម)",
+    ),
+]
+
 PRESETS_BY_APP: Dict[str, List[Tuple[str, str]]] = {
     "word": WORD_PRESETS,
     "excel": EXCEL_PRESETS,
     "powerpoint": PPT_PRESETS,
     "telegram": TELEGRAM_PRESETS,
-    "auto": [WORD_PRESETS[0], EXCEL_PRESETS[0], PPT_PRESETS[0], TELEGRAM_PRESETS[0]],
+    "pc": PC_PRESETS,
+    "auto": [WORD_PRESETS[0], EXCEL_PRESETS[0], PPT_PRESETS[0], PC_PRESETS[0]],
 }
 
 

@@ -570,14 +570,40 @@ def _execute_excel_live(
                     _type_excel_cell_com(1, ci, hdr, is_header=True)
 
             start_r = 2 if headers else 1
-            for r_off, row in enumerate(rows):
+            aligned_rows = _ob.align_excel_row_formulas(rows, first_data_row=start_r)
+            for r_off, row in enumerate(aligned_rows):
                 if not isinstance(row, (list, tuple)):
                     continue
-                _emit(progress_fn, f"កំពុងបំពេញជួរទី {r_off + 1}/{len(rows)} ក្នុង Excel...")
+                _emit(progress_fn, f"កំពុងបំពេញជួរទី {r_off + 1}/{len(aligned_rows)} ក្នុង Excel...")
                 for ci, val in enumerate(row, start=1):
                     _type_excel_cell_com(start_r + r_off, ci, val, is_header=False)
 
-            for cell_ref, formula_str in formulas.items():
+            # Re-align shifted formula refs (e.g. AI wrote E4..E7 assuming Row 4 while headers sit on Row 1!)
+            formula_items: List[Tuple[str, str]] = [(str(k), str(v)) for k, v in formulas.items()]
+            if headers and formula_items and aligned_rows:
+                parsed_f = []
+                for ref_s, f_s in formula_items:
+                    m_ref = re.fullmatch(r"([A-Za-z]{1,3})(\d+)", ref_s.strip().replace("$", ""))
+                    if m_ref:
+                        parsed_f.append((m_ref.group(1).upper(), int(m_ref.group(2)), f_s))
+                min_fr = min((x[1] for x in parsed_f), default=0)
+                if parsed_f and min_fr >= 4 and (min_fr - start_r) > 0 and len(parsed_f) <= len(aligned_rows) + 2:
+                    shift = min_fr - start_r
+                    fixed_items: List[Tuple[str, str]] = []
+                    for col_l, orig_r, f_s in parsed_f:
+                        new_r = max(start_r, orig_r - shift)
+                        def _shift_ref(m_r: re.Match[str]) -> str:
+                            if m_r.group(2) == "$":
+                                return m_r.group(0)
+                            rn = int(m_r.group(3))
+                            if rn >= min_fr and rn <= min_fr + len(aligned_rows) - 1:
+                                return f"{m_r.group(1)}{m_r.group(2)}{max(start_r, rn - shift)}"
+                            return m_r.group(0)
+                        new_f = re.sub(r"(\$?[A-Za-z]{1,3})(\$?)(\d+)", _shift_ref, f_s)
+                        fixed_items.append((f"{col_l}{new_r}", new_f))
+                    formula_items = fixed_items
+
+            for cell_ref, formula_str in formula_items:
                 _ha.ensure_not_aborted(stop_event, abort_check_fn)
                 rng = ws.Range(str(cell_ref))
                 rng.Select()

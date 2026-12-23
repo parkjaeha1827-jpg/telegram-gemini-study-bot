@@ -42,6 +42,7 @@ import live_office as _lo  # noqa: E402
 import live_voice_chat as _lvc  # noqa: E402
 import office_bridge as _ob  # noqa: E402
 import office_copilot_ui as _ocu  # noqa: E402
+import pc_universal_controller as _puc  # noqa: E402
 import text_composer_ui as _tcu  # noqa: E402
 import tray_manager as _tm  # noqa: E402
 import voice_listener as _vl  # noqa: E402
@@ -1595,6 +1596,35 @@ class LocalVoiceOrchestrator:
                 self.widget.set_chat_subtitle("muted", user_text=heard_text, ai_text="⏹ បានបញ្ឈប់តាមសំឡេង", auto_hide=True)
                 return "aborted", "stopped"
 
+            # Universal PC Tier 2 fast-path for spoken OS/Window/URL/File/System commands
+            if not from_hands_free and not self.dry_run and intent_type != "quick_action" and _puc.infer_is_pc_command(heard_text):
+                pc_spec = _puc.classify_pc_command(heard_text)
+                if pc_spec.get("tier") == 2 and pc_spec.get("action") not in ("open_app",):
+                    if pc_spec.get("blocked"):
+                        msg_blk = str(pc_spec.get("reason_kh") or "Blocked")
+                        self.widget.set_chat_subtitle("muted", user_text=heard_text, ai_text=msg_blk[:180], auto_hide=True)
+                        return "failed", msg_blk
+                    confirmed_pc = False
+                    if pc_spec.get("needs_confirm"):
+                        confirmed_pc = self._on_local_confirm(str(pc_spec.get("action")), str(pc_spec.get("confirm_summary_kh") or "យល់ព្រម?"))
+                        if not confirmed_pc:
+                            self.widget.set_chat_subtitle("ready", user_text=heard_text, ai_text="✋ បានបោះបង់", auto_hide=True)
+                            return "aborted", "cancelled"
+                    t_pc0 = time.monotonic()
+                    if EXECUTION_LOCK.acquire(timeout=1.5):
+                        try:
+                            pc_r = _puc.run_pc_command(heard_text, confirmed=confirmed_pc, stop_event=self._task_abort_event, log_fn=agent_log)
+                        finally:
+                            EXECUTION_LOCK.release()
+                        pc_ms = int(round((time.monotonic() - t_pc0) * 1000))
+                        tot_ms = int(round((time.monotonic() - t_cmd0) * 1000))
+                        ok_pc = bool(pc_r.get("ok"))
+                        agent_log(f"[Perf] trigger=voice app=pc mode=tier2 speed={self._execution_mode} stt_ms={stt_ms} plan_ms=0 com_ms=0 exec_ms={pc_ms} total_ms={tot_ms} calls=1 ok={str(ok_pc).lower()}")
+                        out_txt = str(pc_r.get("summary") or pc_r.get("error") or "រួចរាល់")
+                        _vl.play_sound_chime("done" if ok_pc else "error", enabled=self._sounds_on)
+                        self.widget.set_chat_subtitle("ready", user_text=heard_text, ai_text=out_txt[:190], auto_hide=True)
+                        return ("done" if ok_pc else "failed"), out_txt
+
             agent_log(f"[PC Voice] Heard={heard_text!r} Intent={intent_type} Goal={goal!r} Mode={self._execution_mode}")
             self._task_abort_event.clear()
             if EXECUTION_LOCK.locked():
@@ -1746,6 +1776,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         except Exception:
             pass
 
+    def _on_text_drawer_vis(is_vis: bool) -> None:
+        vo = _voice_orch_ref.get("obj")
+        if vo is None or getattr(vo, "widget", None) is None:
+            return
+        try:
+            vo.widget.set_drawer_visible(is_vis)
+        except Exception:
+            pass
+
     text_drawer = _tcu.StandaloneTextCommandDrawer(
         exec_lock=EXECUTION_LOCK,
         enabled=(not args.once),
@@ -1753,6 +1792,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         initial_speed_mode=(os.environ.get("PC_EXECUTION_MODE") or "human").strip().lower(),
         on_log=lambda m: agent_log(m, "info"),
         on_status_change=_on_text_drawer_status,
+        on_visibility_change=_on_text_drawer_vis,
     )
 
     voice_orch = LocalVoiceOrchestrator(

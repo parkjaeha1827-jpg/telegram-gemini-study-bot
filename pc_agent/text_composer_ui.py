@@ -28,6 +28,7 @@ try:
     import office_bridge as _ob
     import office_copilot_engine as _oce
     import office_presets as _op
+    import pc_universal_controller as _puc
     import telegram_desktop_controller as _tg
     import voice_listener as _vl
     import win32_unicode_input as _wui
@@ -36,6 +37,7 @@ except ImportError:
     from pc_agent import office_bridge as _ob  # type: ignore
     from pc_agent import office_copilot_engine as _oce  # type: ignore
     from pc_agent import office_presets as _op  # type: ignore
+    from pc_agent import pc_universal_controller as _puc  # type: ignore
     from pc_agent import telegram_desktop_controller as _tg  # type: ignore
     from pc_agent import voice_listener as _vl  # type: ignore
     from pc_agent import win32_unicode_input as _wui  # type: ignore
@@ -194,6 +196,7 @@ class StandaloneTextCommandDrawer:
         history_path: Optional[str] = None,
         on_log: Optional[Callable[[str], None]] = None,
         on_status_change: Optional[Callable[[str, str], None]] = None,
+        on_visibility_change: Optional[Callable[[bool], None]] = None,
     ) -> None:
         self._exec_lock = exec_lock or threading.Lock()
         self._enabled = bool(enabled)
@@ -202,6 +205,7 @@ class StandaloneTextCommandDrawer:
         self._history_path = history_path
         self._on_log = on_log
         self._on_status_change = on_status_change
+        self._on_visibility_change = on_visibility_change
 
         self._target_app = "auto"
         self._doc_mode = "new"  # Auto-switches to `edit` once an Office doc is created or detected!
@@ -489,19 +493,20 @@ class StandaloneTextCommandDrawer:
             ("excel", "📗 Excel"),
             ("powerpoint", "📙 PowerPoint"),
             ("telegram", "✈️ Telegram"),
+            ("pc", "🖥️ PC"),
         ]
         for app_key, app_lbl in app_defs:
             btn = tk.Button(
                 sel_row1,
                 text=app_lbl,
                 relief="flat",
-                padx=10,
+                padx=8,
                 pady=4,
                 font=f_small_b,
                 cursor="hand2",
                 command=lambda k=app_key: self._set_target_app(k),
             )
-            btn.pack(side="left", padx=(0, 6))
+            btn.pack(side="left", padx=(0, 5))
             self._app_btns[app_key] = btn
 
         self._speed_btn = tk.Button(
@@ -764,7 +769,11 @@ class StandaloneTextCommandDrawer:
         self._action_stop.clear()
         self._restore_send_button(busy=True)
         dname = str(pending.get("doc_name") or "")
-        self._set_status(f"⌨️ កំពុងអនុវត្តក្នុង {dname or 'ឯកសារ'}...", "working")
+        is_pc_confirm = bool(pending.get("is_pc_command"))
+        self._set_status(
+            f"🖥️ កំពុងអនុវត្តបញ្ជា PC..." if is_pc_confirm else f"⌨️ កំពុងអនុវត្តក្នុង {dname or 'ឯកសារ'}...",
+            "working",
+        )
 
         def _do_apply() -> None:
             try:
@@ -772,6 +781,21 @@ class StandaloneTextCommandDrawer:
                     self._emit_ui("done", (False, "⚠️ មានការងារផ្សេងកំពុងដំណើរការ — ចុច ⏹ ឬរង់ចាំបន្តិច"), my_seq)
                     return
                 try:
+                    if is_pc_confirm:
+                        res = _puc.run_pc_command(
+                            prompt=str(pending.get("prompt") or ""),
+                            confirmed=True,
+                            stop_event=self._action_stop,
+                            progress_fn=lambda m: self._emit_ui("status", m, my_seq),
+                            log_fn=self._log,
+                        )
+                        if res.get("aborted"):
+                            self._emit_ui("done", (False, "⏹ បានបញ្ឈប់តាមសំណើ"), my_seq)
+                        elif res.get("ok"):
+                            self._emit_ui("done", (True, str(res.get("summary") or "✅ រួចរាល់")), my_seq)
+                        else:
+                            self._emit_ui("done", (False, f"❌ {res.get('error') or res.get('summary') or 'PC command failed'}"), my_seq)
+                        return
                     res = _ob.execute_office_action(
                         kind=str(pending.get("kind") or "word"),
                         action=str(pending.get("action") or ""),
@@ -780,7 +804,9 @@ class StandaloneTextCommandDrawer:
                         stop_event=self._action_stop,
                         doc_name=dname,
                     )
-                    if res.get("ok"):
+                    if res.get("aborted"):
+                        self._emit_ui("done", (False, "⏹ បានបញ្ឈប់តាមសំណើ"), my_seq)
+                    elif res.get("ok"):
                         resolved = str(res.get("doc_name") or dname)
                         self._log(f"[TextCmd] exec_done ok=True route=edit_confirm saved={resolved} err=")
                         self._emit_ui("sticky_doc", (str(pending.get("kind") or "word"), resolved), my_seq)
@@ -802,7 +828,7 @@ class StandaloneTextCommandDrawer:
 
     def _refresh_open_docs_async(self) -> None:
         target = self._target_app
-        if target == "telegram":
+        if target in ("telegram", "pc"):
             return
         kinds = [target] if target in ("word", "excel", "powerpoint") else ["word", "excel", "powerpoint"]
 
@@ -1120,6 +1146,45 @@ class StandaloneTextCommandDrawer:
                     self._exec_lock.release()
                 return
 
+            # 1B) Universal PC & All-Apps Controller (`🖥️ PC` pill OR `Auto` general PC/app intent!)
+            if app_sel == "pc" or (app_sel == "auto" and _puc.infer_is_pc_command(prompt)):
+                t_pc0 = time.monotonic()
+                self._log(f"[TextCmd] route_select=pc app={app_sel}")
+                if not self._exec_lock.acquire(timeout=1.5):
+                    self._emit_ui("done", (False, "⚠️ មានការងារផ្សេងកំពុងដំណើរការ — ចុច ⏹ ឬរង់ចាំបន្តិច"), job_seq)
+                    return
+                try:
+                    pc_res = _puc.run_pc_command(
+                        prompt=prompt,
+                        confirmed=False,
+                        stop_event=self._action_stop,
+                        progress_fn=lambda m: self._emit_ui("status", m, job_seq),
+                        log_fn=self._log,
+                    )
+                    pc_ms = int(round((time.monotonic() - t_pc0) * 1000))
+                    self._log(
+                        f"[Perf] trigger=drawer app=pc mode=pc speed={speed_mode} "
+                        f"stt_ms=0 plan_ms=0 com_ms=0 exec_ms={pc_ms} total_ms={pc_ms} calls=1 ok={str(bool(pc_res.get('ok'))).lower()}"
+                    )
+                    if pc_res.get("aborted"):
+                        self._emit_ui("done", (False, "⏹ បានបញ្ឈប់តាមសំណើ"), job_seq)
+                    elif pc_res.get("needs_confirm"):
+                        self._emit_ui("office_confirm", {
+                            "is_pc_command": True,
+                            "prompt": prompt,
+                            "doc_name": "PC",
+                            "summary_kh": str(pc_res.get("confirm_summary_kh") or "យល់ព្រមអនុវត្តបញ្ជា PC?"),
+                        }, job_seq)
+                    elif pc_res.get("ask_user"):
+                        self._emit_ui("done", (False, str(pc_res.get("summary") or "❓ សូមបញ្ជាក់បន្ថែម")), job_seq)
+                    elif pc_res.get("ok"):
+                        self._emit_ui("done", (True, str(pc_res.get("summary") or "✅ រួចរាល់")), job_seq)
+                    else:
+                        self._emit_ui("done", (False, f"❌ {pc_res.get('error') or pc_res.get('summary') or 'PC command failed'}"), job_seq)
+                finally:
+                    self._exec_lock.release()
+                return
+
             # 2) Sticky Same-Document Mode check (`new` ONLY if explicit button / new-file words / no open doc!)
             active_doc_ctx: Dict[str, Any] = {"ok": False, "kind": ""}
             check_cands = [app_sel] if app_sel in ("word", "excel", "powerpoint") else (
@@ -1321,6 +1386,11 @@ class StandaloneTextCommandDrawer:
                     return
                 if kind == "show_focus":
                     self._visible = True
+                    if self._on_visibility_change is not None:
+                        try:
+                            self._on_visibility_change(True)
+                        except Exception:
+                            pass
                     self._root.deiconify()
                     self._root.lift()
                     self._root.attributes("-topmost", True)
@@ -1332,6 +1402,11 @@ class StandaloneTextCommandDrawer:
                         pass
                 elif kind == "hide":
                     self._visible = False
+                    if self._on_visibility_change is not None:
+                        try:
+                            self._on_visibility_change(False)
+                        except Exception:
+                            pass
                     self._root.withdraw()
                 elif kind == "cancel_reset":
                     self._hide_office_confirm_bar()

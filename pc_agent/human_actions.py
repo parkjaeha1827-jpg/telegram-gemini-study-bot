@@ -29,6 +29,10 @@ DEFAULT_CELL_DELAY_SEC = 0.18
 DEFAULT_MOUSE_DURATION_SEC = 0.30
 DEFAULT_STEP_DELAY_SEC = 0.25
 
+
+class TaskAbortedError(InterruptedError):
+    """Raised whenever the user clicks Stop (`⏹`), presses `F9`/cancel, or `stop_event` is set."""
+
 _KHMER_CHAR_RE = re.compile(r"[\u1780-\u17FF\u19E0-\u19FF]")
 
 _FAST_INTENT_HINTS: tuple[str, ...] = (
@@ -167,7 +171,7 @@ def ensure_not_aborted(
     abort_check_fn: Optional[Callable[[], bool]] = None,
 ) -> None:
     if is_abort_requested(stop_event=stop_event, abort_check_fn=abort_check_fn):
-        raise InterruptedError("បានបញ្ឈប់តាមសំណើរបស់អ្នកប្រើ")
+        raise TaskAbortedError("បានបញ្ឈប់តាមសំណើរបស់អ្នកប្រើ")
 
 
 def interruptible_sleep(

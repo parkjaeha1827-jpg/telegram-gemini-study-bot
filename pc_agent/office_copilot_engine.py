@@ -246,7 +246,7 @@ _RICH_BLUEPRINT_SYSTEM_PROMPT = (
     '"kpi_cards": [{"label": "សរុប", "formula": "=SUM(C4:C13)"}], '
     '"chart": {"type": "bar", "title": "...", "label_col": 2, "data_cols": [3, 4]}}\n'
     "  CRITICAL EXCEL RULE: NEVER hardcode totals/averages/ranks/pass-fail! ALWAYS write dynamic Excel formulas starting with '=' (=SUM, =AVERAGE, =IF, =COUNTIF, =RANK).\n"
-    "  Note: Row 1 is the title banner, Row 2 is the subtitle, Row 3 is the styled header row, and data rows start at Row 4!\n\n"
+    "  Note: Match formula row numbers EXACTLY to the written sheet row! If headers are written on Row 1, data rows start at Row 2 (`=C2*D2`, `=C3*D3`, ...). When appending below an existing table, start at `next_append_row`.\n\n"
     "3) powerpoint (`ppt_create_rich`):\n"
     '  {"deck_title": "...", "palette": {"primary": "#0F172A", "accent": "#0284C7", "bg": "#F8FAFC"}, '
     '"slides": [\n'

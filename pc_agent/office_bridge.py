@@ -545,11 +545,14 @@ def read_office_context(
             sel_addr = _safe_str(getattr(sel, "Address", "A1")).replace("$", "")
 
             used_shape = ""
+            last_used_row = 0
             try:
                 ur = ws.UsedRange
                 used_shape = f"{int(ur.Rows.Count)}x{int(ur.Columns.Count)}"
+                last_used_row = get_excel_last_used_row(ws)
             except Exception:
                 used_shape = ""
+                last_used_row = 0
 
             rows_vals: List[List[Any]] = []
             rows_forms: List[List[str]] = []
@@ -590,6 +593,8 @@ def read_office_context(
                 "sheet_name": sh_name,
                 "selection_address": sel_addr,
                 "used_range_shape": used_shape,
+                "last_used_row": last_used_row,
+                "next_append_row": last_used_row + 1,
                 "headers": headers,
                 "values": rows_vals[:MAX_EXCEL_ROWS],
                 "formulas": rows_forms[:MAX_EXCEL_ROWS],
@@ -726,6 +731,95 @@ def check_action_safety(
 # ---------------------------------------------------------------------------
 # Safe Live Action Executors (Word / Excel / PowerPoint)
 # ---------------------------------------------------------------------------
+
+_ROW_REF_RE = re.compile(r"(\$?[A-Za-z]{1,3})(\$?)(\d+)")
+
+
+def get_excel_last_used_row(ws: Any) -> int:
+    """Returns the last used 1-indexed row on an Excel worksheet (0 if completely empty)."""
+    try:
+        ur = getattr(ws, "UsedRange", None)
+        if ur is None:
+            return 0
+        start_r = int(getattr(ur, "Row", 1) or 1)
+        count_r = int(getattr(ur, "Rows").Count or 0)
+        if count_r <= 0:
+            return 0
+        # Handle default empty sheet (`UsedRange` is 1x1 at A1 with Value=None)
+        if count_r == 1 and start_r == 1:
+            try:
+                v = getattr(ur, "Value", None)
+                if v is None or str(v).strip() == "":
+                    return 0
+            except Exception:
+                pass
+        return start_r + count_r - 1
+    except Exception:
+        return 0
+
+
+def align_excel_row_formulas(
+    rows: Sequence[Sequence[Any]],
+    first_data_row: int,
+    expected_start_row: Optional[int] = None,
+) -> List[List[Any]]:
+    """
+    Deterministically aligns row-relative Excel formulas (e.g. `=C4*D4`, `=SUM(C4:D4)`,
+    `=C{r}*D{r}`) to match the EXACT target sheet row `actual_r = first_data_row + idx`.
+    Fixes classic `+2` row shift (`10×5 -> 75`) when headers live on Row 1 (data starts Row 2)
+    while AI emitted formulas assuming Row 4! Preserves absolute `$row` refs & multi-row ranges.
+    """
+    base_r = max(1, int(first_data_row or 1))
+    # Auto-detect uniform shifted start row from single-row formulas (e.g. row 0 uses `=C4*D4`)
+    if expected_start_row is None:
+        detected_r0: Optional[int] = None
+        for r_idx, row in enumerate(rows):
+            for cell in row:
+                if not isinstance(cell, str):
+                    continue
+                s = cell.strip()
+                if not s.startswith("=") or "{r}" in s or "{R}" in s:
+                    continue
+                refs = [m for m in _ROW_REF_RE.finditer(s) if m.group(2) != "$"]
+                if not refs:
+                    continue
+                nums = {int(m.group(3)) for m in refs}
+                if len(nums) == 1:
+                    only_num = next(iter(nums))
+                    if only_num >= 1:
+                        detected_r0 = only_num - r_idx
+                        break
+            if detected_r0 is not None:
+                break
+        expected_start_row = detected_r0 if detected_r0 is not None else base_r
+
+    out_rows: List[List[Any]] = []
+    for r_idx, row in enumerate(rows):
+        actual_r = base_r + r_idx
+        expected_r = int(expected_start_row) + r_idx
+        new_row: List[Any] = []
+        for cell in row:
+            if isinstance(cell, str) and cell.strip().startswith("="):
+                s = cell.strip()
+                if "{r}" in s or "{R}" in s:
+                    s = s.replace("{r}", str(actual_r)).replace("{R}", str(actual_r))
+                elif expected_r != actual_r:
+                    # Only shift relative single-row formulas whose relative row numbers all equal expected_r
+                    rel_nums = {int(m.group(3)) for m in _ROW_REF_RE.finditer(s) if m.group(2) != "$"}
+                    if rel_nums == {expected_r}:
+                        def _repl(m: re.Match[str]) -> str:
+                            if m.group(2) == "$":
+                                return m.group(0)
+                            if int(m.group(3)) == expected_r:
+                                return f"{m.group(1)}{m.group(2)}{actual_r}"
+                            return m.group(0)
+                        s = _ROW_REF_RE.sub(_repl, s)
+                new_row.append(s)
+            else:
+                new_row.append(cell)
+        out_rows.append(new_row)
+    return out_rows
+
 
 def _rgb_to_excel_bgr(hex_color: str) -> int:
     h = str(hex_color or "#1E3A8A").lstrip("#")
@@ -1018,7 +1112,7 @@ def execute_office_action(
                             else:
                                 apply_word_font(cell_rng.Font, DEFAULT_KHMER_BODY_FONT, size_pt=11.0, bold=False)
                             if norm_mode == "human":
-                                _ha.sleep_interruptible(0.06, stop_event=stop_event)
+                                _ha.interruptible_sleep(0.06, stop_event=stop_event)
                     return {"ok": True, "action": act, "summary": f"Inserted Word table {n_r}x{n_c}"}
 
                 if act == "word_apply_khmer_font":
@@ -1049,7 +1143,7 @@ def execute_office_action(
                     for i in range(1, len(formula) + 1):
                         if _check_stop(stop_event):
                             return {"ok": False, "action": act, "aborted": True, "error": "Stopped by user"}
-                        _ha.sleep_interruptible(0.02, stop_event=stop_event)
+                        _ha.interruptible_sleep(0.02, stop_event=stop_event)
                     com_call_retry(lambda: setattr(tgt, "Formula", formula), stop_event=stop_event)
                 else:
                     com_call_retry(lambda: setattr(tgt, "Formula", formula), stop_event=stop_event)
@@ -1057,11 +1151,19 @@ def execute_office_action(
 
             if act in ("excel_fill_cells", "excel_create_table"):
                 headers = [str(x) for x in (prms.get("headers") or [])]
-                rows = [list(r) for r in (prms.get("rows") or [])]
+                raw_rows = [list(r) for r in (prms.get("rows") or [])]
                 start_cell = str(prms.get("start_cell") or "").strip()
-                anchor = ws.Range(start_cell) if start_cell else app_obj.ActiveCell
-                r0 = int(getattr(anchor, "Row", 1))
-                c0 = int(getattr(anchor, "Column", 1))
+                is_append = bool(prms.get("append"))
+                last_row = get_excel_last_used_row(ws)
+                if is_append or (not start_cell and not headers and last_row > 0):
+                    r0 = last_row + 1
+                    c0 = 1
+                else:
+                    anchor = ws.Range(start_cell) if start_cell else app_obj.ActiveCell
+                    r0 = int(getattr(anchor, "Row", 1))
+                    c0 = int(getattr(anchor, "Column", 1))
+                first_data_row = r0 + (1 if headers else 0)
+                rows = align_excel_row_formulas(raw_rows, first_data_row=first_data_row)
                 cur_r = r0
                 n_c = max(len(headers), max((len(r) for r in rows), default=1))
                 if norm_mode == "fast" and rows and hasattr(ws, "Range") and hasattr(ws, "Cells"):
@@ -1104,7 +1206,7 @@ def execute_office_action(
                             except Exception:
                                 pass
                             if norm_mode == "human":
-                                _ha.sleep_interruptible(_ha.get_human_chunk_delay(), stop_event=stop_event)
+                                _ha.interruptible_sleep(_ha.get_human_chunk_delay(), stop_event=stop_event)
                         cur_r += 1
                     for r_data in rows:
                         for j, val in enumerate(r_data):
@@ -1116,15 +1218,19 @@ def execute_office_action(
                             else:
                                 c_obj.Value = val
                             if norm_mode == "human":
-                                _ha.sleep_interruptible(_ha.get_human_chunk_delay(), stop_event=stop_event)
+                                _ha.interruptible_sleep(_ha.get_human_chunk_delay(), stop_event=stop_event)
                         cur_r += 1
                 try:
                     full_rng = ws.Range(ws.Cells(r0, c0), ws.Cells(max(r0, cur_r - 1), c0 + max(1, n_c) - 1))
                     full_rng.Borders.LineStyle = 1
+                    try:
+                        full_rng.Font.Name = DEFAULT_KHMER_BODY_FONT
+                    except Exception:
+                        pass
                     ws.Columns.AutoFit()
                 except Exception:
                     pass
-                return {"ok": True, "action": act, "doc_name": active_wb_name, "summary": f"Filled {cur_r - r0} Excel row(s) in {active_wb_name}"}
+                return {"ok": True, "action": act, "doc_name": active_wb_name, "first_data_row": first_data_row, "summary": f"Filled {cur_r - r0} Excel row(s) in {active_wb_name}"}
 
             if act == "excel_create_chart":
                 rng_addr = str(prms.get("range") or "").strip()
@@ -1174,7 +1280,7 @@ def execute_office_action(
                                 return {"ok": False, "action": act, "aborted": True, "error": "Stopped by user"}
                             prefix = "\r" if bi > 0 else ""
                             body_tr.InsertAfter(prefix + b_txt)
-                            _ha.sleep_interruptible(0.08, stop_event=stop_event)
+                            _ha.interruptible_sleep(0.08, stop_event=stop_event)
 
                 img_query = str(prms.get("image_query") or "").strip()
                 if img_query:
