@@ -40,6 +40,7 @@ import desktop_agent as _da  # noqa: E402
 import human_actions as _ha  # noqa: E402
 import live_office as _lo  # noqa: E402
 import live_voice_chat as _lvc  # noqa: E402
+import office_copilot_ui as _ocu  # noqa: E402
 import tray_manager as _tm  # noqa: E402
 import voice_listener as _vl  # noqa: E402
 import voice_speaker as _vs  # noqa: E402
@@ -1604,6 +1605,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         except Exception as exc:
             agent_log(f"[PC Agent] Rescan Apps Error: {exc}", "warning")
 
+    office_sidebar_enabled = (not args.once and _parse_bool_env("PC_OFFICE_COPILOT", default=True))
+    office_sidebar_hk = (os.environ.get("PC_OFFICE_COPILOT_HOTKEY") or "<ctrl>+<alt>+space").strip()
+    try:
+        office_sidebar_w = int((os.environ.get("PC_OFFICE_SIDEBAR_WIDTH") or "370").strip())
+    except Exception:
+        office_sidebar_w = 370
+    office_sidebar = _ocu.OfficeCopilotSidebar(
+        exec_lock=EXECUTION_LOCK,
+        enabled=office_sidebar_enabled,
+        sidebar_width=office_sidebar_w,
+        hotkey_spec=office_sidebar_hk,
+        initial_mode=(os.environ.get("PC_EXECUTION_MODE") or "human").strip().lower(),
+        on_log=lambda m: agent_log(m, "warning"),
+    )
+
     tray = _tm.SystemTrayController(
         log_path=LOG_FILE_PATH,
         on_toggle_pause=_on_tray_toggle_pause,
@@ -1618,10 +1634,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         initial_live_active=voice_orch._live_chat_mode,
         on_toggle_tts=voice_orch.toggle_tts,
         initial_tts_enabled=voice_orch._tts_on,
+        on_toggle_office_sidebar=office_sidebar.toggle_visible_and_focus,
     )
     tray_started = tray.start()
     voice_orch.bind_tray(tray)
     voice_info = voice_orch.start() if not args.once else {"widget": False, "hotkey": False, "hands_free": False}
+    office_info = office_sidebar.start() if office_sidebar_enabled else {"ui": False, "hotkey": False, "hotkey_spec": office_sidebar_hk}
 
     if not args.once:
         def _bg_initial_app_scan() -> None:
@@ -1709,6 +1727,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             sleep_sec = compute_next_poll_interval(has_task, last_task_activity_ts)
             stop_event.wait(timeout=sleep_sec)
     finally:
+        office_sidebar.stop()
         voice_orch.stop()
         tray.stop()
         if keep_awake:

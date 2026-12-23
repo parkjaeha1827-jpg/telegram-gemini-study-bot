@@ -5404,6 +5404,181 @@ class TestZeroRegressionAll(unittest.TestCase):
         except FileNotFoundError:
             pass
 
+    def test_35_office_copilot_bridge_safety_lock_and_planner(self):
+        import threading
+        pc_dir = os.path.join(ROOT_DIR, "pc_agent")
+        if pc_dir not in sys.path:
+            sys.path.insert(0, pc_dir)
+        import office_bridge as ob
+        import office_copilot_engine as oce
+        import office_copilot_ui as ocu
+        import pc_agent as pa
+
+        # 1) Window class detection & last-connected Office handle retention when Sidebar focused
+        self.assertEqual(ob.detect_office_kind_from_class("OpusApp"), "word")
+        self.assertEqual(ob.detect_office_kind_from_class("XLMAIN"), "excel")
+        self.assertEqual(ob.detect_office_kind_from_class("PPTFrameClass"), "powerpoint")
+        self.assertEqual(ob.detect_office_kind_from_class("Notepad"), "")
+
+        class _FakeW32:
+            def __init__(self):
+                self.fg = 1001
+                self.cls = {1001: "OpusApp", 9999: "TkTopLevel"}
+                self.titles = {1001: "Report.docx - Word", 9999: "DARA Office AI Copilot"}
+            def GetForegroundWindow(self): return self.fg
+            def GetClassName(self, h): return self.cls.get(h, "")
+            def GetWindowText(self, h): return self.titles.get(h, "")
+            def GetWindowRect(self, h): return (0, 0, 1280, 720)
+            def IsWindow(self, h): return h in self.cls
+
+        fw32 = _FakeW32()
+        tracker = ob.OfficeWindowTracker(win32gui_mod=fw32)
+        p1 = tracker.poll(own_hwnds=[9999])
+        self.assertEqual(p1["kind"], "word")
+        self.assertTrue(p1["focused"])
+        # User clicks inside Sidebar (`hwnd=9999`) -> retains Word (`hwnd=1001`)!
+        fw32.fg = 9999
+        p2 = tracker.poll(own_hwnds=[9999])
+        self.assertEqual(p2["kind"], "word")
+        self.assertEqual(p2["hwnd"], 1001)
+        self.assertTrue(p2["sidebar_focused"])
+
+        # 2) Mocked Word COM context read + insert_at_cursor (human vs fast) + UndoRecord + stop_event
+        typed_units = []
+        undo_calls = []
+
+        class _FakeUndo:
+            def StartCustomRecord(self, name): undo_calls.append(("start", name))
+            def EndCustomRecord(self): undo_calls.append(("end", ""))
+
+        class _FakeSel:
+            Text = "Selected Khmer"
+            def TypeText(self, s): typed_units.append(s)
+
+        class _FakeWordApp:
+            UndoRecord = _FakeUndo()
+            Selection = _FakeSel()
+            class ActiveDocument:
+                Name = "Lesson.docx"
+                class Content:
+                    Text = "សួស្ដី Word Document"
+
+        w_ctx = ob.read_office_context("word", com_app=_FakeWordApp())
+        self.assertTrue(w_ctx["ok"])
+        self.assertEqual(w_ctx["doc_name"], "Lesson.docx")
+        self.assertIn("📘 Word", w_ctx["badge_label"])
+
+        res_fast = ob.execute_office_action("word", "word_insert_at_cursor", {"text": "សួស្ដី"}, mode="fast", com_app=_FakeWordApp())
+        self.assertTrue(res_fast["ok"])
+        self.assertEqual(typed_units, ["សួស្ដី"])
+        self.assertEqual([x[0] for x in undo_calls], ["start", "end"])
+
+        typed_units.clear()
+        res_hum = ob.execute_office_action("word", "word_insert_at_cursor", {"text": "ABC"}, mode="human", com_app=_FakeWordApp())
+        self.assertTrue(res_hum["ok"])
+        self.assertEqual(typed_units, ["A", "B", "C"])
+
+        # stop_event cancels before writing
+        ev_stop = threading.Event()
+        ev_stop.set()
+        res_stop = ob.execute_office_action("word", "word_insert_at_cursor", {"text": "NO"}, mode="human", stop_event=ev_stop, com_app=_FakeWordApp())
+        self.assertTrue(res_stop.get("aborted"))
+
+        # 3) Mocked Excel write_formula + safety gate on >1 non-empty cells + VBA block
+        class _FakeCell:
+            def __init__(self): self.Formula = ""; self.Value = ""
+        class _FakeExcelApp:
+            ActiveCell = _FakeCell()
+            class ActiveSheet:
+                Name = "Sales"
+                def Range(self, addr): return _FakeExcelApp.ActiveCell
+            class ActiveWorkbook:
+                Name = "Budget.xlsx"
+            class Selection:
+                Address = "$A$1:$B$2"
+                Row = 1; Column = 1
+                class Rows: Count = 2
+                class Columns: Count = 2
+
+        ex_res = ob.execute_office_action("excel", "excel_write_formula", {"formula": "=SUM(A1:A5)"}, mode="fast", com_app=_FakeExcelApp())
+        self.assertTrue(ex_res["ok"])
+        self.assertEqual(_FakeExcelApp.ActiveCell.Formula, "=SUM(A1:A5)")
+
+        allowed_vba, _c_vba, msg_vba = ob.check_action_safety("run_vba_macro", {}, w_ctx)
+        self.assertFalse(allowed_vba)
+        self.assertIn("VBA", msg_vba)
+
+        allowed_ov, need_conf_ov, _m_ov = ob.check_action_safety("excel_fill_cells", {}, {"non_empty_selected_cells": 5})
+        self.assertTrue(allowed_ov)
+        self.assertTrue(need_conf_ov)
+
+        allowed_rep, need_conf_rep, _m_rep = ob.check_action_safety("ppt_replace_slide_text", {}, {"active_slide_text": "Old slide text"})
+        self.assertTrue(allowed_rep)
+        self.assertTrue(need_conf_rep)
+
+        # 4) Mocked PowerPoint add_new_slide
+        added_slides = []
+        class _FakeTR:
+            def __init__(self): self.Text = ""
+            def InsertAfter(self, s): self.Text += s
+        class _FakeSlide:
+            def __init__(self):
+                self._title_tr = _FakeTR()
+                self._body_tr = _FakeTR()
+                class _TitleTF: TextRange = self._title_tr
+                class _TitleSh: TextFrame = _TitleTF()
+                class _BodyTF: TextRange = self._body_tr
+                class _BodySh: TextFrame = _BodyTF()
+                class _Shapes:
+                    Title = _TitleSh()
+                    @staticmethod
+                    def Placeholders(i): return _BodySh()
+                self.Shapes = _Shapes()
+        class _FakeSlides:
+            Count = 2
+            def Add(self, idx, layout):
+                sl = _FakeSlide()
+                added_slides.append((idx, layout, sl))
+                return sl
+        class _FakePptApp:
+            class ActivePresentation:
+                Name = "Deck.pptx"
+                Slides = _FakeSlides()
+
+        ppt_res = ob.execute_office_action(
+            "powerpoint",
+            "ppt_add_new_slide",
+            {"title": "សេចក្ដីសន្និដ្ឋាន", "bullets": ["ចំណុច ១", "ចំណុច ២"]},
+            mode="fast",
+            com_app=_FakePptApp(),
+        )
+        self.assertTrue(ppt_res["ok"])
+        self.assertEqual(len(added_slides), 1)
+        self.assertEqual(added_slides[0][2].Shapes.Title.TextFrame.TextRange.Text, "សេចក្ដីសន្និដ្ឋាន")
+
+        # 5) Planner enforces deterministic safety confirmation even if AI returns needs_confirm=False
+        plan = oce.plan_office_copilot_turn(
+            "បំពេញទិន្នន័យលើជួរនេះ",
+            context={"kind": "excel", "ok": True, "non_empty_selected_cells": 6},
+            gemini_caller=lambda **kw: (True, {
+                "reply_kh": "ខ្ញុំនឹងបំពេញតារាងជូន",
+                "action": "excel_fill_cells",
+                "params": {"headers": ["A"], "rows": [["1"]]},
+                "needs_confirm": False,
+            }, ""),
+        )
+        self.assertTrue(plan["ok"])
+        self.assertTrue(plan["needs_confirm"])
+
+        # 6) Shared EXECUTION_LOCK prevents overlap + setup guide exists + Vercel requirements.txt clean
+        sidebar = ocu.OfficeCopilotSidebar(exec_lock=pa.EXECUTION_LOCK, enabled=False)
+        self.assertIs(sidebar._exec_lock, pa.EXECUTION_LOCK)
+        self.assertTrue(os.path.isfile(os.path.join(pc_dir, "office_copilot_setup.md")))
+        with open(os.path.join(ROOT_DIR, "requirements.txt"), "r", encoding="utf-8") as rf:
+            req_txt = rf.read().lower()
+        for banned in ("pywin32", "comtypes", "tkinter", "pystray"):
+            self.assertNotIn(banned, req_txt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -81,6 +81,7 @@ class SystemTrayController:
         initial_live_active: bool = False,
         on_toggle_tts: Optional[Callable[[], bool]] = None,
         initial_tts_enabled: bool = False,
+        on_toggle_office_sidebar: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.log_path = log_path
         self._on_toggle_pause = on_toggle_pause
@@ -90,6 +91,7 @@ class SystemTrayController:
         self._on_rescan_apps = on_rescan_apps
         self._on_toggle_live = on_toggle_live
         self._on_toggle_tts = on_toggle_tts
+        self._on_toggle_office_sidebar = on_toggle_office_sidebar
         self._hands_free = bool(initial_hands_free)
         self._live_active = bool(initial_live_active)
         self._tts_enabled = bool(initial_tts_enabled)
@@ -168,6 +170,8 @@ class SystemTrayController:
             ]
             if self._on_toggle_widget is not None:
                 items.append(pystray.MenuItem("Show/Hide Voice Bar", self._handle_toggle_widget))
+            if self._on_toggle_office_sidebar is not None:
+                items.append(pystray.MenuItem("Show/Hide Office AI Sidebar", self._handle_toggle_office_sidebar))
             if self._on_toggle_hands_free is not None:
                 items.append(pystray.MenuItem(self._hands_free_menu_label, self._handle_toggle_hands_free))
             if self._on_toggle_live is not None:
@@ -230,6 +234,13 @@ class SystemTrayController:
         if self._on_toggle_widget is not None:
             try:
                 self._on_toggle_widget()
+            except Exception:
+                pass
+
+    def _handle_toggle_office_sidebar(self, _icon: Any = None, _item: Any = None) -> None:
+        if self._on_toggle_office_sidebar is not None:
+            try:
+                self._on_toggle_office_sidebar()
             except Exception:
                 pass
 
