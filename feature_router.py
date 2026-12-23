@@ -227,6 +227,7 @@ MEDIA_CAPTION_ROUTES: Tuple[Tuple[frozenset, str, Optional[str], str, str, str],
     (frozenset({"/essay", "/somner", "/teng", "/taeng"}), "khmer_essay_engine", "dispatch_essay_command", "KhmerEssay Photo Caption Error", "⚠️ មុខងារបង្កើតតែងសេចក្ដីខ្មែរមានបញ្ហា", "full_uid"),
     (frozenset({"/code", "/solve_code", "/fix_code"}), "image_to_code_service", "dispatch_code_command", "ImageToCode Photo Caption Error", "⚠️ មុខងារបម្លែងរូបភាពជាកូដមានបញ្ហា", "full_uid"),
     (frozenset({"/mark", "/sheet_start", "/sheet_solve", "/sheet_fill"}), "exercise_marker", "dispatch_mark_or_sheet_command", "SheetMark Photo Caption Error", "⚠️ មុខងារបំពេញសន្លឹកចម្លើយមានបញ្ហា", "full_uid"),
+    (frozenset({"/solve_card", "/card", "/solve"}), "solution_template", "dispatch_solve_card_command", "SolutionCard Photo Caption Error", "⚠️ មុខងារកាតដំណោះស្រាយលំហាត់មានបញ្ហា", "full_uid"),
     (frozenset({"/lesson", "/ktk"}), "__self__", "dispatch_lesson_hub_command", "LessonHub Photo Caption Error", "⚠️ មុខងារកិច្ចតែងការមានបញ្ហា", "full_uid"),
 )
 
@@ -675,7 +676,26 @@ def dispatch_slash_command(
             _safe_send_err(bot, chat_id, message_id, "⚠️ មុខងារបំពេញសន្លឹកចម្លើយ (/mark) កំពុងរវល់បណ្ដោះអាសន្ន។")
         return True
 
-    # 16. Language Preference Command (`/lang`, `/language`)
+    # 16. Unified All-Subject Solution Card (`/solve_card`, `/card`, `/solve`)
+    if cmd in ("/solve_card", "/card", "/solve"):
+        try:
+            st_mod = importlib.import_module("solution_template")
+            st_mod.dispatch_solve_card_command(
+                bot,
+                chat_id=chat_id,
+                message_id=message_id,
+                raw_text=text,
+                photo=photo,
+                document=document,
+                reply_to_msg=reply_to_msg,
+                update_id=update_id,
+            )
+        except Exception as e:
+            print(f"[SolutionTemplateFallback] err={e}")
+            _safe_send_err(bot, chat_id, message_id, "⚠️ មុខងារកាតដំណោះស្រាយលំហាត់កំពុងរវល់បណ្ដោះអាសន្ន។")
+        return True
+
+    # 17. Language Preference Command (`/lang`, `/language`)
     if cmd in ("/lang", "/language"):
         try:
             ps_mod = importlib.import_module("proactive_service")

@@ -1576,6 +1576,18 @@ class TelegramBot:
             self.send_message(chat_id, answer, reply_to_message_id=message_id)
             return
 
+        # Optional Unified All-Subject Solution Template hook (flag `UNIFIED_SOLUTION_TEMPLATE`, fail-safe fallback!)
+        if not force_text and not force_photo and "render_solution_to_png" not in globals():
+            try:
+                import solution_template as _st
+                if _st.is_unified_solution_enabled():
+                    st_payload = _st.parse_markdown_to_solution_payload(answer, user_prompt=user_prompt)
+                    if st_payload.get("steps") or st_payload.get("final_content"):
+                        _st.send_unified_solution_reply(self, chat_id, st_payload, message_id=message_id)
+                        return
+            except Exception as exc:
+                print(f"[SolutionTemplateFallback] err={exc}")
+
         self.send_chat_action(chat_id, "upload_photo")
         cards = _lazy("split_solution_into_cards")(answer)
         total_cards = len(cards)

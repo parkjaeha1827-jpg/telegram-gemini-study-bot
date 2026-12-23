@@ -53,6 +53,10 @@
       "destination": "/api/index?route=health-ocr"
     },
     {
+      "source": "/solution/:id",
+      "destination": "/api/index?route=solution&id=:id"
+    },
+    {
       "source": "/solution",
       "destination": "/api/index?route=solution"
     },

@@ -7120,6 +7120,155 @@ class TestZeroRegressionAll(unittest.TestCase):
         for banned in ("pywin32", "comtypes", "tkinter", "pystray"):
             self.assertNotIn(banned, req_txt)
 
+    def test_46_unified_all_subject_solution_template(self):
+        import feature_router
+        import help_registry
+        import solution_template as st
+        from http.server import HTTPServer
+        import threading
+        import urllib.request
+        import urllib.error
+        import api.index as api_index
+
+        # 1) Route integrity + auto-discovery in help_registry
+        audit = feature_router.audit_route_integrity()
+        self.assertEqual(audit["duplicate_callbacks"], [])
+        self.assertEqual(audit["shadow_conflicts"], [])
+        self.assertEqual(audit["media_cmd_conflicts"], [])
+        self.assertIn("/solve_card", {c.get("command") for c in help_registry.build_capability_registry()})
+
+        # 2) Payload normalization, NFC, XSS escaping & sample layout elements across 4 subjects
+        subjects_samples = [
+            {
+                "subject_kh": "គណិតវិទ្យា",
+                "grade_kh": "ថ្នាក់ទី៩",
+                "problem_kh": "គេឱ្យ $x^2+y^2=1$ និង $bx^2=ay^2$ <script>alert(1)</script>",
+                "steps": [
+                    {
+                        "lead_kh": "តាមបម្រាប់៖",
+                        "lines": [
+                            {"kind": "math", "content": "\\frac{x^{2028}}{a^{1014}} = \\frac{1}{(a+b)^{1014}}", "label": "(1)"},
+                            {"kind": "math", "content": "\\frac{y^{2028}}{b^{1014}} = \\frac{1}{(a+b)^{1014}}", "label": "(2)"},
+                        ],
+                    }
+                ],
+                "final_content": "\\frac{x^{2028}}{a^{1014}} + \\frac{y^{2028}}{b^{1014}} = \\frac{2}{(a+b)^{1014}}",
+                "final_is_math": True,
+                "final_suffix_kh": "(ពិត)",
+            },
+            {"subject_kh": "រូបវិទ្យា", "grade_kh": "", "problem_kh": "គណនាល្បឿន $v = s/t$", "steps": [{"lead_kh": "តាមរូបមន្ត៖", "lines": [{"kind": "text_math", "content": "$v = 100/10 = 10\\text{ m/s}$", "label": ""}]}], "final_content": "10\\text{ m/s}", "final_is_math": True, "final_suffix_kh": ""},
+            {"subject_kh": "គីមីវិទ្យា", "grade_kh": "ថ្នាក់ទី១០", "problem_kh": "ថ្លឹងសមីការ $H_2 + O_2 \\to H_2O$", "steps": [{"lead_kh": "ដំណោះស្រាយ៖", "lines": [{"kind": "math", "content": "2H_2 + O_2 \\to 2H_2O", "label": ""}]}], "final_content": "2H_2 + O_2 \\to 2H_2O", "final_is_math": True, "final_suffix_kh": ""},
+            {"subject_kh": "ភាសាខ្មែរ", "grade_kh": "ថ្នាក់ទី១២", "problem_kh": "វិភាគន័យសុភាសិត «ចេះពីរៀន មានពីរក»", "steps": [{"lead_kh": "តាមប្រធាន៖", "lines": [{"kind": "text", "content": "បង្ហាញពីសារៈសំខាន់នៃការសិក្សា។", "label": ""}]}], "final_content": "ការព្យាយាមរៀនសូត្រនាំមកនូវជោគជ័យ", "final_is_math": False, "final_suffix_kh": ""},
+        ]
+
+        math_html = ""
+        for idx, smp in enumerate(subjects_samples):
+            norm = st.normalize_solution_payload(smp)
+            html_out = st.render_solution_html(norm)
+            self.assertIn("kbach-left", html_out)
+            self.assertIn("kbach-right", html_out)
+            self.assertIn("លំហាត់៖", html_out)
+            self.assertIn("ដំណោះស្រាយ (Solution)", html_out)
+            self.assertIn("24px 24px", html_out)
+            self.assertIn("•", html_out)
+            self.assertIn("ដូចនេះ៖", html_out)
+            self.assertIn(smp["subject_kh"], html_out)
+            self.assertNotIn("<script>alert(1)</script>", html_out)
+            tg_txt = st.format_solution_telegram_html(norm)
+            self.assertIn("<b>ដំណោះស្រាយ (Solution)</b>", tg_txt)
+            self.assertIn("<b>ដូចនេះ៖</b>", tg_txt)
+            if idx == 0:
+                math_html = html_out
+                self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html_out)
+                self.assertIn("(1)", html_out)
+                self.assertIn("(2)", html_out)
+                self.assertIn("(ពិត)", html_out)
+                self.assertIn("outline-offset: -5px", html_out)
+            elif idx == 1:
+                # Optional blank grade must NOT guess a grade!
+                self.assertIn("<h1 class=\"header-title\">លំហាត់រូបវិទ្យា</h1>", html_out)
+
+        # 3) Save & serve `/solution/<id>` over HTTP (200 HTML) and missing id (404)
+        sol_id = st.save_solution_card(subjects_samples[0])
+        self.assertIsNotNone(st.load_solution_card(sol_id))
+        srv = HTTPServer(("127.0.0.1", 0), api_index.handler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(f"http://127.0.0.1:{port}/solution/{sol_id}", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                body = resp.read().decode("utf-8")
+                self.assertIn("ដំណោះស្រាយ (Solution)", body)
+                self.assertIn("kbach-left", body)
+            with self.assertRaises(urllib.error.HTTPError) as ctx_404:
+                opener.open(f"http://127.0.0.1:{port}/solution/0123456789abcdef", timeout=5)
+            self.assertEqual(ctx_404.exception.code, 404)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 4) Feature flag `UNIFIED_SOLUTION_TEMPLATE=false` & exception fallback -> legacy KaTeX solver!
+        bot, sent, _ed, _ans, _kx = _make_mock_bot()
+        sent_photos = []
+        bot.send_photo = lambda cid, data, caption="", **kw: sent_photos.append((cid, data, caption)) or True
+        sample_md = "**លំហាត់ ១**\n• តាមបម្រាប់៖\n$$x^2 = 4$$\nដូចនេះ៖ $x = \\pm 2$"
+
+        import bot_core as _bc_mod
+        bot_real = _bc_mod.TelegramBot(token="test_real_sol_tok")
+        bot_real.send_chat_action = lambda *a, **k: True
+        bot_real.send_message = lambda *a, **kw: True
+        bot_real.send_photo = lambda cid, data, caption="", **kw: sent_photos.append((cid, data, caption)) or True
+        with patch.dict(os.environ, {"UNIFIED_SOLUTION_TEMPLATE": "false"}, clear=False):
+            with patch("bot_core.render_solution_to_png", return_value=b"\x89PNGlegacy") as mock_leg:
+                bot_real._send_rendered_solution_or_text(101, sample_md, message_id=1)
+        self.assertEqual(mock_leg.call_count, 1)
+        self.assertEqual(len(sent_photos), 1)
+
+        sent_photos.clear()
+        orig_cached_r = _bc_mod.__dict__.pop("render_solution_to_png", None)
+        try:
+            with patch.dict(os.environ, {"UNIFIED_SOLUTION_TEMPLATE": "true"}, clear=False):
+                with patch("solution_template.send_unified_solution_reply", side_effect=RuntimeError("boom")):
+                    with patch("renderer.render_solution_to_png", return_value=b"\x89PNGfallback") as mock_fb:
+                        bot_real._send_rendered_solution_or_text(101, sample_md, message_id=2)
+            self.assertEqual(mock_fb.call_count, 1)
+        finally:
+            if orig_cached_r is not None:
+                _bc_mod.__dict__["render_solution_to_png"] = orig_cached_r
+
+        # 5) `/solve_card` single clean reply (1 PNG photo + button, OR 1 HTML fallback) & access_control locked non-owner
+        sent.clear()
+        sent_photos.clear()
+        with patch.dict(os.environ, {"UNIFIED_SOLUTION_TEMPLATE": "true", "BOT_ACCESS_LOCK_ENABLED": "false"}, clear=False):
+            with patch("solution_template.solve_to_unified_payload", return_value=(True, subjects_samples[0], "")):
+                with patch("solution_template.render_solution_card_to_png", return_value=b"\x89PNGcard"):
+                    bot.handle_update({
+                        "update_id": int(time.time() * 1000) + 91,
+                        "message": {"chat": {"id": 55501}, "from": {"id": 55501}, "message_id": 10, "text": "/solve_card x^2+y^2=1"},
+                    })
+        self.assertEqual(len(sent_photos), 1)
+        self.assertEqual(len(sent), 0)
+
+        # Locked non-owner MUST be blocked on `/solve_card` when access lock is enabled!
+        sent.clear()
+        sent_photos.clear()
+        with patch.dict(os.environ, {"BOT_ACCESS_LOCK_ENABLED": "true", "PC_OWNER_TELEGRAM_ID": "777888999", "BOT_ACCESS_PASSCODE": "123456"}, clear=False):
+            with patch("access_control.is_user_approved", return_value=False):
+                with patch("solution_template.solve_to_unified_payload", side_effect=AssertionError("Locked non-owner reached solver!")):
+                    bot.handle_update({
+                        "update_id": int(time.time() * 1000) + 92,
+                        "message": {"chat": {"id": 999888}, "from": {"id": 999888}, "message_id": 11, "text": "/solve_card 2+2"},
+                    })
+        self.assertEqual(len(sent_photos), 0)
+
+        # 6) Vercel requirements.txt MUST remain completely free of heavy screenshot binaries!
+        with open(os.path.join(ROOT_DIR, "requirements.txt"), "r", encoding="utf-8") as rf:
+            v_req = rf.read().lower()
+        for heavy in ("playwright", "chromium", "pycairo", "weasyprint", "torch"):
+            self.assertNotIn(heavy, v_req)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

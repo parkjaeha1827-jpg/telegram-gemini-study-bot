@@ -30,6 +30,8 @@ _LAZY_EXPORTS = {
     "TelegramBot": "bot_core",
     "decode_solution_payload": "renderer",
     "get_solution_html": "renderer",
+    "load_solution_card": "solution_template",
+    "render_solution_html": "solution_template",
     "PreviewStore": "preview_service",
     "render_preview_not_found_html": "preview_service",
     "create_live_ephemeral_token": "live_service",
@@ -622,6 +624,36 @@ class handler(BaseHTTPRequestHandler):
         )
 
         if is_solution:
+            # 4A. Unified All-Subject Solution Card route (`/solution/<id>` or `?id=<id>`)
+            sol_id = (query_params.get("id") or [""])[0].strip().lower()
+            if not sol_id:
+                for cand_p in (
+                    parsed.path,
+                    self.headers.get("x-forwarded-uri", ""),
+                    self.headers.get("x-matched-path", ""),
+                ):
+                    if not cand_p:
+                        continue
+                    clean_sp = urllib.parse.urlparse(cand_p).path.strip("/")
+                    if clean_sp.startswith("solution/"):
+                        sol_id = clean_sp[len("solution/"):].split("/")[0].strip().lower()
+                        break
+            if sol_id:
+                card_data = _lazy("load_solution_card")(sol_id)
+                if card_data:
+                    card_html = _lazy("render_solution_html")(card_data)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Cache-Control", STATIC_HTML_CACHE_HEADER)
+                    self.end_headers()
+                    self.wfile.write(card_html.encode("utf-8"))
+                    return
+                self.send_response(404)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write("<html><meta charset='utf-8'><body><h3>មិនមានកាតដំណោះស្រាយនេះទេ (Solution card expired or not found)</h3></body></html>".encode("utf-8"))
+                return
+
             c_list = query_params.get("c", [])
             payload = c_list[0] if c_list else ""
             markdown_text = _lazy("decode_solution_payload")(payload)
