@@ -1621,12 +1621,25 @@ def main(argv: Optional[List[str]] = None) -> int:
     local_state: Dict[str, Any] = {"paused": False, "auto_send_telegram": None}
 
     text_cmd_hk = (os.environ.get("PC_TEXT_COMMAND_HOTKEY") or "<ctrl>+<alt>+k").strip()
+    _voice_orch_ref: Dict[str, Any] = {"obj": None}
+
+    def _on_text_drawer_status(level: str, msg: str) -> None:
+        vo = _voice_orch_ref.get("obj")
+        if vo is None or getattr(vo, "widget", None) is None:
+            return
+        w_status = {"working": "working", "error": "muted", "ready": "ready"}.get(level, "ready")
+        try:
+            vo.widget.set_status(w_status, str(msg)[:180], auto_hide=(level == "ready"))
+        except Exception:
+            pass
+
     text_drawer = _tcu.StandaloneTextCommandDrawer(
         exec_lock=EXECUTION_LOCK,
         enabled=(not args.once),
         hotkey_spec=text_cmd_hk,
         initial_speed_mode=(os.environ.get("PC_EXECUTION_MODE") or "human").strip().lower(),
         on_log=lambda m: agent_log(m, "info"),
+        on_status_change=_on_text_drawer_status,
     )
 
     voice_orch = LocalVoiceOrchestrator(
@@ -1641,6 +1654,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         enable_hotkey=(not args.once),
         on_open_text_command=text_drawer.open_and_focus,
     )
+    _voice_orch_ref["obj"] = voice_orch
 
     def _on_tray_toggle_pause() -> bool:
         local_state["paused"] = not bool(local_state["paused"])

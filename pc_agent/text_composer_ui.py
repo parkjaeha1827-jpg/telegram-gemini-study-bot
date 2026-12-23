@@ -191,6 +191,7 @@ class StandaloneTextCommandDrawer:
         initial_speed_mode: str = "human",
         history_path: Optional[str] = None,
         on_log: Optional[Callable[[str], None]] = None,
+        on_status_change: Optional[Callable[[str, str], None]] = None,
     ) -> None:
         self._exec_lock = exec_lock or threading.Lock()
         self._enabled = bool(enabled)
@@ -198,6 +199,7 @@ class StandaloneTextCommandDrawer:
         self._speed_mode = "fast" if str(initial_speed_mode or "human").lower() == "fast" else "human"
         self._history_path = history_path
         self._on_log = on_log
+        self._on_status_change = on_status_change
 
         self._target_app = "auto"
         self._doc_mode = "new"  # default `new` from Floating Widget / standalone drawer
@@ -295,16 +297,41 @@ class StandaloneTextCommandDrawer:
         root.title("DARA — វាយបញ្ជាបង្កើតឯកសារ (Word / Excel / PowerPoint)")
         root.attributes("-topmost", True)
         root.configure(bg="#0F172A")
-        root.resizable(True, False)
+        root.resizable(True, True)
+        root.minsize(700, 340)
         sw = root.winfo_screenwidth()
         sh = root.winfo_screenheight()
-        w, h = 620, 325
+        w, h = 760, 405
         root.geometry(f"{w}x{h}+{max(20, (sw - w) // 2)}+{max(40, (sh - h) // 3)}")
         root.protocol("WM_DELETE_WINDOW", self.hide)
 
+        # 0. ALWAYS-VISIBLE Status Bar — MUST be packed FIRST (`side="bottom"`) so Tk NEVER clips it!
+        self._status_var = tk.StringVar(value="🟢 រួចរាល់ — ជ្រើសកម្មវិធី ឬវាយបំណងដើម្បីបង្កើតឯកសារ!")
+        status_bar = tk.Frame(
+            root,
+            bg="#0B1220",
+            padx=12,
+            pady=7,
+            highlightbackground="#38BDF8",
+            highlightthickness=1,
+            bd=0,
+        )
+        status_bar.pack(fill="x", side="bottom")
+        self._status_lbl = tk.Label(
+            status_bar,
+            textvariable=self._status_var,
+            bg="#0B1220",
+            fg="#86EFAC",
+            font=(font_fam, 9),
+            anchor="w",
+            wraplength=720,
+            justify="left",
+        )
+        self._status_lbl.pack(fill="x")
+
         # 1. Header
-        hdr = tk.Frame(root, bg="#1E293B", padx=10, pady=6)
-        hdr.pack(fill="x")
+        hdr = tk.Frame(root, bg="#1E293B", padx=12, pady=6)
+        hdr.pack(fill="x", side="top")
         tk.Label(
             hdr,
             text="⌨️ សរសេរបំណង ឬពាក្យបញ្ជា (បង្កើត Word / Excel / PowerPoint)",
@@ -315,9 +342,9 @@ class StandaloneTextCommandDrawer:
         ).pack(side="left", fill="x", expand=True)
         tk.Label(hdr, text=self._hotkey_spec, bg="#0F172A", fg="#94A3B8", font=("Consolas", 8), padx=6, pady=2).pack(side="right", padx=(6, 0))
 
-        # 2. Top Selector Bar: Target App Pills + Mode Toggle + Speed Toggle
-        sel_bar = tk.Frame(root, bg="#0F172A", padx=10, pady=7)
-        sel_bar.pack(fill="x")
+        # 2A. Selector Row 1: Target App Pills (left) + Speed Toggle (right)
+        sel_row1 = tk.Frame(root, bg="#0F172A", padx=12)
+        sel_row1.pack(fill="x", side="top", pady=(7, 3))
 
         self._app_btns: Dict[str, Any] = {}
         app_defs = [
@@ -328,52 +355,68 @@ class StandaloneTextCommandDrawer:
         ]
         for app_key, app_lbl in app_defs:
             btn = tk.Button(
-                sel_bar,
+                sel_row1,
                 text=app_lbl,
                 relief="flat",
-                padx=8,
-                pady=3,
+                padx=10,
+                pady=4,
                 font=f_small_b,
                 cursor="hand2",
                 command=lambda k=app_key: self._set_target_app(k),
             )
-            btn.pack(side="left", padx=(0, 4))
+            btn.pack(side="left", padx=(0, 6))
             self._app_btns[app_key] = btn
 
         self._speed_btn = tk.Button(
-            sel_bar,
+            sel_row1,
             text="⚡ Fast" if self._speed_mode == "fast" else "🚶 Human",
             relief="flat",
-            padx=8,
-            pady=3,
+            padx=12,
+            pady=4,
             font=f_small_b,
             cursor="hand2",
             command=self._toggle_speed_mode,
         )
-        self._speed_btn.pack(side="right", padx=(4, 0))
+        self._speed_btn.pack(side="right")
 
-        self._mode_btn = tk.Button(
-            sel_bar,
+        # 2B. Selector Row 2: Action Mode Toggle (full readable label, ZERO clipping!)
+        sel_row2 = tk.Frame(root, bg="#0F172A", padx=12)
+        sel_row2.pack(fill="x", side="top", pady=(2, 5))
+        tk.Label(sel_row2, text="របៀប៖", bg="#0F172A", fg="#94A3B8", font=f_small).pack(side="left", padx=(0, 6))
+        self._mode_new_btn = tk.Button(
+            sel_row2,
             text="📄 បង្កើតថ្មី",
             relief="flat",
-            padx=8,
+            padx=12,
             pady=3,
             font=f_small_b,
             cursor="hand2",
-            command=self._toggle_doc_mode,
+            command=lambda: self._set_doc_mode("new"),
         )
-        self._mode_btn.pack(side="right", padx=(6, 0))
+        self._mode_new_btn.pack(side="left", padx=(0, 6))
+        self._mode_edit_btn = tk.Button(
+            sel_row2,
+            text="✏️ កែឯកសារកំពុងបើក",
+            relief="flat",
+            padx=12,
+            pady=3,
+            font=f_small_b,
+            cursor="hand2",
+            command=lambda: self._set_doc_mode("edit"),
+        )
+        self._mode_edit_btn.pack(side="left")
+        self._mode_btn = self._mode_new_btn  # Backward compat alias
 
         # 3. Quick Khmer Presets Bar (click pre-fills ONLY, never auto-sends!)
-        preset_wrap = tk.Frame(root, bg="#0F172A", padx=10)
-        preset_wrap.pack(fill="x", pady=(0, 4))
-        tk.Label(preset_wrap, text="គម្រូ៖", bg="#0F172A", fg="#94A3B8", font=f_small).pack(side="left", padx=(0, 4))
+        preset_wrap = tk.Frame(root, bg="#0F172A", padx=12)
+        preset_wrap.pack(fill="x", side="top", pady=(0, 5))
+        tk.Label(preset_wrap, text="គម្រូ៖", bg="#0F172A", fg="#94A3B8", font=f_small).pack(side="left", padx=(0, 6))
         self._presets_frame = tk.Frame(preset_wrap, bg="#0F172A")
         self._presets_frame.pack(side="left", fill="x", expand=True)
 
         # 4. Native Win32 Unicode Multi-line Composer (`RICHEDIT50W` / `EDIT` — zero `????` for Khmer!)
         in_wrap = tk.Frame(root, bg="#1E293B", padx=10, pady=8)
-        in_wrap.pack(fill="x", padx=10, pady=(2, 6))
+        in_wrap.pack(fill="both", expand=True, padx=12, pady=(2, 6))
         self._input_text = _wui.Win32UnicodeTextBox(
             in_wrap,
             on_submit=lambda: self._on_send_click(trigger="enter"),
@@ -385,15 +428,15 @@ class StandaloneTextCommandDrawer:
             height_px=96,
             on_error=lambda m: self._log(m),
         )
-        self._input_text.pack(fill="x")
+        self._input_text.pack(fill="both", expand=True)
 
         # Hide only on Escape or X button (never kill pc_agent, never auto-hide on Enter!)
         root.bind("<Escape>", lambda _e: self.hide())
         root.report_callback_exception = self._on_tk_callback_exception
 
-        # 5. Action Buttons Row
-        btn_row = tk.Frame(root, bg="#0F172A", padx=10, pady=4)
-        btn_row.pack(fill="x")
+        # 5. Action Buttons Row (packed above Status Bar)
+        btn_row = tk.Frame(root, bg="#0F172A", padx=12)
+        btn_row.pack(fill="x", side="bottom", pady=(2, 8))
 
         self._send_btn = tk.Button(
             btn_row,
@@ -459,23 +502,8 @@ class StandaloneTextCommandDrawer:
             text="Enter = ផ្ញើ | Shift+Enter = បន្ទាត់ថ្មី",
             bg="#0F172A",
             fg="#64748B",
-            font=(font_fam, 7),
+            font=(font_fam, 8),
         ).pack(side="right")
-
-        # 6. Live Status Bar
-        self._status_var = tk.StringVar(value="🟢 រួចរាល់ — ជ្រើសកម្មវិធី ឬវាយបំណងដើម្បីបង្កើតឯកសារ!")
-        status_bar = tk.Frame(root, bg="#1E293B", padx=10, pady=6)
-        status_bar.pack(fill="x", side="bottom")
-        tk.Label(
-            status_bar,
-            textvariable=self._status_var,
-            bg="#1E293B",
-            fg="#86EFAC",
-            font=f_small,
-            anchor="w",
-            wraplength=590,
-            justify="left",
-        ).pack(fill="x")
 
         self._refresh_toggle_styles()
         self._rebuild_preset_chips(font_fam)
@@ -498,6 +526,22 @@ class StandaloneTextCommandDrawer:
         except Exception:
             pass
 
+    def _set_status(self, text: str, level: str = "ready") -> None:
+        msg = str(text or "")
+        color_map = {"ready": "#86EFAC", "working": "#FCD34D", "error": "#FCA5A5"}
+        fg = color_map.get(level, "#86EFAC")
+        try:
+            self._status_var.set(msg)
+            if getattr(self, "_status_lbl", None) is not None:
+                self._status_lbl.configure(fg=fg)
+        except Exception:
+            pass
+        if self._on_status_change is not None:
+            try:
+                self._on_status_change(level, msg)
+            except Exception:
+                pass
+
     def _refresh_toggle_styles(self) -> None:
         for k, btn in self._app_btns.items():
             active = (k == self._target_app)
@@ -505,14 +549,25 @@ class StandaloneTextCommandDrawer:
                 bg="#0284C7" if active else "#1E293B",
                 fg="#FFFFFF" if active else "#CBD5E1",
             )
-        if self._doc_mode == "new":
-            self._mode_btn.configure(text="📄 បង្កើតថ្មី", bg="#14532D", fg="#BBF7D0")
-        else:
-            self._mode_btn.configure(text="✏️ កែឯកសារកំពុងបើក", bg="#78350F", fg="#FDE68A")
+        is_new = (self._doc_mode == "new")
+        if getattr(self, "_mode_new_btn", None) is not None:
+            self._mode_new_btn.configure(
+                bg="#15803D" if is_new else "#1E293B",
+                fg="#FFFFFF" if is_new else "#CBD5E1",
+            )
+        if getattr(self, "_mode_edit_btn", None) is not None:
+            self._mode_edit_btn.configure(
+                bg="#B45309" if not is_new else "#1E293B",
+                fg="#FFFFFF" if not is_new else "#CBD5E1",
+            )
         if self._speed_mode == "fast":
             self._speed_btn.configure(text="⚡ Fast", bg="#334155", fg="#FACC15")
         else:
             self._speed_btn.configure(text="🚶 Human", bg="#334155", fg="#38BDF8")
+
+    def _set_doc_mode(self, mode: str) -> None:
+        self._doc_mode = "edit" if str(mode or "").lower() == "edit" else "new"
+        self._refresh_toggle_styles()
 
     def _rebuild_preset_chips(self, font_fam: str) -> None:
         import tkinter as tk
@@ -591,17 +646,24 @@ class StandaloneTextCommandDrawer:
 
     def _on_send_click(self, trigger: str = "button") -> None:
         """Handles BOTH `Enter` and `➤ បង្កើត/ផ្ញើ` WITHOUT closing or hiding the drawer."""
+        # Immediate visible feedback BEFORE get_text(), lock acquisition, or AI call!
         if self._busy:
-            self._status_var.set("⚠️ មានការងារផ្សេងកំពុងដំណើរការ — សូមរង់ចាំ ឬចុច ⏹ បញ្ឈប់")
+            self._log(f"[TextCmd] trigger={trigger} skipped=busy")
+            self._set_status("⚠️ មានការងារផ្សេងកំពុងដំណើរការ — សូមរង់ចាំ ឬចុច ⏹ បញ្ឈប់", "working")
             return
-        raw = unicodedata.normalize("NFC", self._input_text.get_text().strip())
-        if not raw:
-            self._status_var.set("⚠️ សូមវាយបំណងប្រាថ្នាជាមុន")
-            return
+        self._set_status("🟡 កំពុងអានបញ្ជា...", "working")
+        raw_full = self._input_text.get_text()
+        raw = unicodedata.normalize("NFC", raw_full.strip())
         app_sel = self._target_app
         doc_mode = self._doc_mode
         speed_mode = self._speed_mode
-        self._log(f"[TextCmd] trigger={trigger} text_len={len(raw)} app={app_sel} mode={doc_mode} speed={speed_mode}")
+        self._log(
+            f"[TextCmd] trigger={trigger} raw_len={len(raw_full)} text_preview_len={len(raw)} "
+            f"app={app_sel} doc_mode={doc_mode} speed={speed_mode}"
+        )
+        if not raw:
+            self._set_status("⚠️ មិនអាចអានអត្ថបទបាន ឬប្រអប់ទទេ", "error")
+            return
         _op.append_command_history(
             raw,
             target_app=app_sel,
@@ -616,7 +678,7 @@ class StandaloneTextCommandDrawer:
         except Exception:
             pass
         # Keep typed text & keep drawer VISIBLE while working!
-        self._status_var.set("⏳ កំពុងរៀបគម្រោង...")
+        self._set_status("⏳ កំពុងរៀបគម្រោង...", "working")
 
         threading.Thread(
             target=self._run_request_worker,
@@ -693,6 +755,7 @@ class StandaloneTextCommandDrawer:
 
             # Brand-new rich document(s) creation (single or multi-file `jobs[]`)
             t0 = time.monotonic()
+            self._log("[TextCmd] plan_start")
             self._ui_queue.put(("status", "⏳ កំពុងរៀបគម្រោង..."))
             plan = _oce.plan_document_from_wish(
                 prompt=prompt,
@@ -703,23 +766,28 @@ class StandaloneTextCommandDrawer:
             plan_ms = int(round((time.monotonic() - t0) * 1000))
             if not plan.get("ok") or not plan.get("jobs"):
                 err_pl = str(plan.get("reply_kh") or "មិនអាចរៀបចំប្លង់បានទេ")
-                self._log(f"[TextCmd] done ok=False route=plan err={err_pl[:120]}")
-                self._ui_queue.put(("done", (False, f"❌ កំហុស៖ {err_pl}")))
+                self._log(f"[TextCmd] plan_done action=failed ms={plan_ms} err={err_pl[:120]}")
+                self._log(f"[TextCmd] exec_done ok=False saved= err={err_pl[:120]}")
+                self._ui_queue.put(("done", (False, f"❌ កំហុស AI៖ {err_pl}")))
                 return
 
             jobs: List[Dict[str, Any]] = list(plan["jobs"])
-            if not self._exec_lock.acquire(timeout=1.5):
-                self._log("[TextCmd] done ok=False route=new err=lock_busy")
-                self._ui_queue.put(("done", (False, "⚠️ មានការងារផ្សេងកំពុងដំណើរការ — សូមរង់ចាំ ឬចុច ⏹ បញ្ឈប់")))
+            self._log(f"[TextCmd] plan_done action={jobs[0].get('action')} jobs={len(jobs)} ms={plan_ms}")
+            lock_ok = self._exec_lock.acquire(timeout=1.5)
+            self._log(f"[TextCmd] lock_acquired={str(lock_ok).lower()}")
+            if not lock_ok:
+                self._log("[TextCmd] exec_done ok=False saved= err=lock_busy")
+                self._ui_queue.put(("done", (False, "⚠️ មានការងារផ្សេងកំពុងដំណើរការ — ចុច ⏹ ឬរង់ចាំបន្តិច")))
                 return
             try:
                 summaries: List[str] = []
                 for idx, job in enumerate(jobs, start=1):
                     if self._action_stop.is_set() or self._stop_event.is_set():
-                        self._log("[TextCmd] done ok=False route=new err=aborted")
+                        self._log("[TextCmd] exec_done ok=False saved= err=aborted")
                         self._ui_queue.put(("done", (False, "⏹ បានបញ្ឈប់តាមសំណើ")))
                         return
                     app_name = str(job.get("app") or "word").capitalize()
+                    self._log(f"[TextCmd] exec_start route={speed_mode} app={app_name.lower()} idx={idx}/{len(jobs)}")
                     self._ui_queue.put(("status", f"📘 [{idx}/{len(jobs)}] កំពុងបើក {app_name}..."))
                     res = _lo.run_office_create_job(
                         job=job,
@@ -733,17 +801,18 @@ class StandaloneTextCommandDrawer:
                     )
                     route_used = str(res.get("route") or route_used or speed_mode)
                     if res.get("aborted"):
-                        self._log(f"[TextCmd] done ok=False route={route_used} err=aborted")
+                        self._log(f"[TextCmd] exec_done ok=False route={route_used} saved= err=aborted")
                         self._ui_queue.put(("done", (False, "⏹ បានបញ្ឈប់តាមសំណើ")))
                         return
                     if not res.get("ok"):
                         err_r = str(res.get("result") or "Create failed")
-                        self._log(f"[TextCmd] done ok=False route={route_used} err={err_r[:120]}")
+                        self._log(f"[TextCmd] exec_done ok=False route={route_used} saved= err={err_r[:120]}")
                         self._ui_queue.put(("done", (False, f"❌ កំហុស៖ {err_r}")))
                         return
-                    label = os.path.basename(str(res.get("filepath") or "")) or str(job.get("filename") or app_name)
+                    saved_fp = str(res.get("filepath") or "")
+                    label = os.path.basename(saved_fp) or str(job.get("filename") or app_name)
                     summaries.append(label)
-                self._log(f"[TextCmd] done ok=True route={route_used} err=")
+                self._log(f"[TextCmd] exec_done ok=True route={route_used} saved={','.join(summaries)} err=")
                 self._ui_queue.put(("done", (True, "✅ រួចរាល់ — " + ", ".join(summaries))))
             finally:
                 self._exec_lock.release()
@@ -785,7 +854,7 @@ class StandaloneTextCommandDrawer:
                     self._visible = False
                     self._root.withdraw()
                 elif kind == "status":
-                    self._status_var.set(str(payload))
+                    self._set_status(str(payload), "working")
                 elif kind == "done":
                     self._busy = False
                     ok_d, msg_d = payload
@@ -793,7 +862,7 @@ class StandaloneTextCommandDrawer:
                         self._send_btn.configure(state="normal")
                     except Exception:
                         pass
-                    self._status_var.set(str(msg_d))
+                    self._set_status(str(msg_d), "ready" if ok_d else "error")
                     if ok_d:
                         try:
                             self._input_text.clear()

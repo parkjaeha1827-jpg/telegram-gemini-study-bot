@@ -47,6 +47,24 @@ def _emit(progress_fn: Optional[Callable[[str], None]], msg: str) -> None:
 # Optional pywin32 COM Probing (Graceful GUI Step-by-Step Fallback if Absent)
 # ---------------------------------------------------------------------------
 
+def _com_call_retry(fn: Callable[[], Any], retries: int = 4, delay_sec: float = 0.2) -> Any:
+    """Retries transient COM `RPC_E_CALL_REJECTED` (-2147418111) while Office initializes."""
+    last_exc: Optional[Exception] = None
+    for attempt in range(max(1, int(retries))):
+        try:
+            return fn()
+        except Exception as exc:
+            last_exc = exc
+            hres = getattr(exc, "hresult", None)
+            if hres == -2147418111 or "call was rejected by callee" in str(exc).lower():
+                time.sleep(delay_sec * (attempt + 1))
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+    return None
+
+
 def _try_import_win32com() -> Tuple[Any, str]:
     try:
         import pythoncom  # type: ignore
@@ -175,11 +193,11 @@ def _emit_word_item_com(
 
     def _com_type(unit: str) -> None:
         if unit == "\n":
-            sel.TypeParagraph()
+            _com_call_retry(lambda: sel.TypeParagraph())
         elif unit == "\t":
-            sel.TypeText("\t")
+            _com_call_retry(lambda: sel.TypeText("\t"))
         else:
-            sel.TypeText(unit)
+            _com_call_retry(lambda: sel.TypeText(unit))
 
     if tag == "TITLE":
         try:
@@ -290,34 +308,6 @@ def _execute_word_live(
     t0 = time.monotonic()
     _emit(progress_fn, "កំពុងបើក Microsoft Word...")
 
-    # Parallel Word COM / GUI launch AT THE EXACT SAME TIME as Gemini stream!
-    launch_box: Dict[str, Any] = {"com_ctx": None, "fallback_used": False, "fb_reason": "", "ready": threading.Event()}
-
-    def _launch_word() -> None:
-        com_ctx, _app, fb_err = _word_com_worker_init()
-        if com_ctx is not None:
-            launch_box["com_ctx"] = com_ctx
-            timing_out["route"] = "com"
-            timing_out["fallback_used"] = False
-        else:
-            launch_box["fallback_used"] = True
-            launch_box["fb_reason"] = fb_err
-            timing_out["route"] = "gui"
-            timing_out["fallback_used"] = True
-            _log_info(f"[LiveOffice Word] COM unavailable ({fb_err}) — using visible GUI step-by-step")
-            res_l = _al.focus_or_launch_app("word", wait_sec=1.2, sleep_fn=sleep_fn)
-            launch_box["launch_res"] = res_l
-            if res_l.get("ok"):
-                _ha.interruptible_sleep(0.5, stop_event, abort_check_fn, sleep_fn=sleep_fn)
-                gui.hotkey("ctrl", "n")
-                _ha.interruptible_sleep(0.45, stop_event, abort_check_fn, sleep_fn=sleep_fn)
-        if timing_out.get("first_action_ms") is None:
-            timing_out["first_action_ms"] = int(round((time.monotonic() - t0) * 1000))
-        launch_box["ready"].set()
-
-    launch_thread = threading.Thread(target=_launch_word, name="dara_live_word_launch", daemon=True)
-    launch_thread.start()
-
     first_char_recorded = {"v": False}
 
     def _mark_first_char() -> None:
@@ -325,7 +315,9 @@ def _execute_word_live(
             first_char_recorded["v"] = True
             timing_out["first_char_ms"] = int(round((time.monotonic() - t0) * 1000))
 
-    # If pre-built spec provided (`create_word_doc` in human mode), stream its sections into queue directly!
+    # Start Gemini SSE/spec producer thread FIRST so it overlaps with COM launch!
+    # IMPORTANT: COM (`Word.Application`, `doc`, `sel`) MUST be created AND used on THIS SAME thread
+    # to prevent `0x800401fd` (`CO_E_OBJNOTCONNECTED` / `AttributeError: <unknown>.TypeText`)!
     item_q: "queue.Queue[Optional[Tuple[str, str]]]" = queue.Queue()
     gen_err = {"err": "", "title": str((spec_override or {}).get("title") or "ឯកសារថ្មី")}
 
@@ -379,16 +371,30 @@ def _execute_word_live(
     prod_thread = threading.Thread(target=_producer, name="dara_live_word_stream", daemon=True)
     prod_thread.start()
 
-    # Wait briefly for Word window / COM readiness, then consume streamed lines live!
-    launch_box["ready"].wait(timeout=8.0)
-    com_ctx = launch_box.get("com_ctx")
-    if com_ctx is None:
-        lr = launch_box.get("launch_res") or {}
-        if lr and not lr.get("ok"):
-            return {"ok": False, "filepath": "", "result": str(lr.get("result") or "មិនអាចបើក Word")}
+    # Initialize Word COM DIRECTLY on this calling thread (exact same STA apartment!)
+    com_ctx, _app, fb_err = _word_com_worker_init()
+    launch_res: Dict[str, Any] = {}
+    if com_ctx is not None:
+        timing_out["route"] = "com"
+        timing_out["fallback_used"] = False
+    else:
+        timing_out["route"] = "gui"
+        timing_out["fallback_used"] = True
+        _log_info(f"[LiveOffice Word] COM unavailable ({fb_err}) — using visible GUI step-by-step")
+        launch_res = _al.focus_or_launch_app("word", wait_sec=1.2, sleep_fn=sleep_fn)
+        if launch_res.get("ok"):
+            _ha.interruptible_sleep(0.5, stop_event, abort_check_fn, sleep_fn=sleep_fn)
+            gui.hotkey("ctrl", "n")
+            _ha.interruptible_sleep(0.45, stop_event, abort_check_fn, sleep_fn=sleep_fn)
+    if timing_out.get("first_action_ms") is None:
+        timing_out["first_action_ms"] = int(round((time.monotonic() - t0) * 1000))
+
+    if com_ctx is None and launch_res and not launch_res.get("ok"):
+        return {"ok": False, "filepath": "", "result": str(launch_res.get("result") or "មិនអាចបើក Word")}
 
     pending_table: List[List[str]] = []
     typed_any = False
+    com_failed_midway = False
     try:
         while True:
             _ha.ensure_not_aborted(stop_event, abort_check_fn)
@@ -403,28 +409,36 @@ def _execute_word_live(
             tag, val = item
             typed_any = True
             _emit(progress_fn, f"កំពុងវាយ ({tag})៖ {val[:45]}...")
-            if com_ctx is not None:
-                _emit_word_item_com(com_ctx, tag, val, pending_table, stop_event, abort_check_fn, _mark_first_char)
+            if com_ctx is not None and not com_failed_midway:
+                try:
+                    _emit_word_item_com(com_ctx, tag, val, pending_table, stop_event, abort_check_fn, _mark_first_char)
+                    continue
+                except InterruptedError:
+                    raise
+                except Exception as com_exc:
+                    com_failed_midway = True
+                    timing_out["route"] = "gui"
+                    timing_out["fallback_used"] = True
+                    _log_info(f"[LiveOffice Word] Mid-stream COM error ({type(com_exc).__name__}: {com_exc}) — switching to GUI typing")
+            if tag in ("TH", "TR"):
+                line_txt = " | ".join(c.strip() for c in val.split("|") if c.strip())
+            elif tag == "B":
+                line_txt = f"• {val}"
+            elif tag == "CONCLUSION":
+                line_txt = f"សេចក្ដីសន្និដ្ឋាន៖\n{val}"
             else:
-                if tag in ("TH", "TR"):
-                    line_txt = " | ".join(c.strip() for c in val.split("|") if c.strip())
-                elif tag == "B":
-                    line_txt = f"• {val}"
-                elif tag == "CONCLUSION":
-                    line_txt = f"សេចក្ដីសន្និដ្ឋាន៖\n{val}"
-                else:
-                    line_txt = val
-                _ha.type_human_unicode(
-                    line_txt,
-                    press_enter=True,
-                    stop_event=stop_event,
-                    abort_check_fn=abort_check_fn,
-                    on_first_char=_mark_first_char,
-                    pyperclip_mod=clip,
-                    pyautogui_mod=gui,
-                    sleep_fn=sleep_fn,
-                )
-        if com_ctx is not None and pending_table:
+                line_txt = val
+            _ha.type_human_unicode(
+                line_txt,
+                press_enter=True,
+                stop_event=stop_event,
+                abort_check_fn=abort_check_fn,
+                on_first_char=_mark_first_char,
+                pyperclip_mod=clip,
+                pyautogui_mod=gui,
+                sleep_fn=sleep_fn,
+            )
+        if com_ctx is not None and not com_failed_midway and pending_table:
             _flush_word_table_com(com_ctx[2], com_ctx[3], pending_table, stop_event, abort_check_fn, _mark_first_char)
     finally:
         if com_ctx is not None:
@@ -459,47 +473,50 @@ def _execute_excel_live(
     t0 = time.monotonic()
     _emit(progress_fn, "កំពុងបើក Microsoft Excel...")
 
-    launch_box: Dict[str, Any] = {"com_ctx": None, "launch_res": None, "ready": threading.Event()}
+    # Generate Excel JSON in parallel (pure HTTP, no COM) while THIS thread initializes Excel COM!
+    gen_box: Dict[str, Any] = {"ok": False, "spec": None, "err": ""}
 
-    def _launch_excel() -> None:
-        mods, mod_err = _try_import_win32com()
-        if mods is not None:
-            pythoncom, win32 = mods
-            try:
-                pythoncom.CoInitialize()
-                app = win32.Dispatch("Excel.Application")
-                app.Visible = True
-                app.ScreenUpdating = True
-                wb = app.Workbooks.Add()
-                ws = wb.ActiveSheet
-                launch_box["com_ctx"] = (pythoncom, app, wb, ws)
-                timing_out["route"] = "com"
-                timing_out["fallback_used"] = False
-            except Exception as exc:
-                mod_err = f"Excel COM error ({type(exc).__name__}: {exc})"
-        if launch_box["com_ctx"] is None:
-            timing_out["route"] = "gui"
-            timing_out["fallback_used"] = True
-            _log_info(f"[LiveOffice Excel] COM unavailable ({mod_err}) — using visible GUI cell-by-cell")
-            res_l = _al.focus_or_launch_app("excel", wait_sec=1.2, sleep_fn=sleep_fn)
-            launch_box["launch_res"] = res_l
-            if res_l.get("ok"):
-                _ha.interruptible_sleep(0.5, stop_event, abort_check_fn, sleep_fn=sleep_fn)
-                gui.hotkey("ctrl", "n")
-                _ha.interruptible_sleep(0.45, stop_event, abort_check_fn, sleep_fn=sleep_fn)
-        if timing_out.get("first_action_ms") is None:
-            timing_out["first_action_ms"] = int(round((time.monotonic() - t0) * 1000))
-        launch_box["ready"].set()
+    def _gen_excel() -> None:
+        if spec_override is not None:
+            gen_box["ok"], gen_box["spec"], gen_box["err"] = True, spec_override, ""
+        else:
+            gen_box["ok"], gen_box["spec"], gen_box["err"] = _da.generate_structured_excel_json(topic=topic)
 
-    threading.Thread(target=_launch_excel, name="dara_live_excel_launch", daemon=True).start()
+    gen_thread = threading.Thread(target=_gen_excel, name="dara_live_excel_gen", daemon=True)
+    gen_thread.start()
 
-    if spec_override is not None:
-        ok, spec, err = True, spec_override, ""
-    else:
-        ok, spec, err = _da.generate_structured_excel_json(topic=topic)
+    # Initialize Excel COM DIRECTLY on this calling thread (same STA apartment!)
+    com_ctx = None
+    launch_res: Dict[str, Any] = {}
+    mods, mod_err = _try_import_win32com()
+    if mods is not None:
+        pythoncom, win32 = mods
+        try:
+            pythoncom.CoInitialize()
+            app = win32.Dispatch("Excel.Application")
+            app.Visible = True
+            app.ScreenUpdating = True
+            wb = _com_call_retry(lambda: app.Workbooks.Add())
+            ws = wb.ActiveSheet
+            com_ctx = (pythoncom, app, wb, ws)
+            timing_out["route"] = "com"
+            timing_out["fallback_used"] = False
+        except Exception as exc:
+            mod_err = f"Excel COM error ({type(exc).__name__}: {exc})"
+    if com_ctx is None:
+        timing_out["route"] = "gui"
+        timing_out["fallback_used"] = True
+        _log_info(f"[LiveOffice Excel] COM unavailable ({mod_err}) — using visible GUI cell-by-cell")
+        launch_res = _al.focus_or_launch_app("excel", wait_sec=1.2, sleep_fn=sleep_fn)
+        if launch_res.get("ok"):
+            _ha.interruptible_sleep(0.5, stop_event, abort_check_fn, sleep_fn=sleep_fn)
+            gui.hotkey("ctrl", "n")
+            _ha.interruptible_sleep(0.45, stop_event, abort_check_fn, sleep_fn=sleep_fn)
+    if timing_out.get("first_action_ms") is None:
+        timing_out["first_action_ms"] = int(round((time.monotonic() - t0) * 1000))
 
-    launch_box["ready"].wait(timeout=8.0)
-    com_ctx = launch_box.get("com_ctx")
+    gen_thread.join(timeout=35.0)
+    ok, spec, err = bool(gen_box["ok"]), gen_box["spec"] or {}, str(gen_box["err"] or "")
     if not ok:
         if com_ctx is not None:
             try:
@@ -592,9 +609,8 @@ def _execute_excel_live(
                 pass
 
     # Visible GUI cell-by-cell fallback (NO office_tools!)
-    lr = launch_box.get("launch_res") or {}
-    if lr and not lr.get("ok"):
-        return {"ok": False, "filepath": "", "result": str(lr.get("result") or "មិនអាចបើក Excel")}
+    if launch_res and not launch_res.get("ok"):
+        return {"ok": False, "filepath": "", "result": str(launch_res.get("result") or "មិនអាចបើក Excel")}
 
     if headers:
         _emit(progress_fn, "កំពុងបំពេញក្បាលតារាង Excel...")
@@ -707,51 +723,54 @@ def _execute_powerpoint_live(
     t0 = time.monotonic()
     _emit(progress_fn, "កំពុងបើក Microsoft PowerPoint...")
 
-    launch_box: Dict[str, Any] = {"com_ctx": None, "launch_res": None, "ready": threading.Event()}
+    # Generate slide JSON in parallel (pure HTTP, no COM) while THIS thread initializes PowerPoint COM!
+    gen_box: Dict[str, Any] = {"ok": False, "spec": None, "err": ""}
 
-    def _launch_ppt() -> None:
-        mods, mod_err = _try_import_win32com()
-        if mods is not None:
-            pythoncom, win32 = mods
+    def _gen_ppt() -> None:
+        if spec_override is not None:
+            gen_box["ok"], gen_box["spec"], gen_box["err"] = True, spec_override, ""
+        else:
+            n_slides = _ot.parse_requested_slide_count(topic, default=6)
+            gen_box["ok"], gen_box["spec"], gen_box["err"] = _da.generate_structured_slides_json(topic=topic, num_slides=n_slides)
+
+    gen_thread = threading.Thread(target=_gen_ppt, name="dara_live_ppt_gen", daemon=True)
+    gen_thread.start()
+
+    # Initialize PowerPoint COM DIRECTLY on this calling thread (same STA apartment!)
+    com_ctx = None
+    launch_res: Dict[str, Any] = {}
+    mods, mod_err = _try_import_win32com()
+    if mods is not None:
+        pythoncom, win32 = mods
+        try:
+            pythoncom.CoInitialize()
+            app = win32.Dispatch("PowerPoint.Application")
+            app.Visible = True
+            prs = _com_call_retry(lambda: app.Presentations.Add())
             try:
-                pythoncom.CoInitialize()
-                app = win32.Dispatch("PowerPoint.Application")
-                app.Visible = True
-                prs = app.Presentations.Add()
-                try:
-                    prs.PageSetup.SlideWidth = 960
-                    prs.PageSetup.SlideHeight = 540
-                except Exception:
-                    pass
-                launch_box["com_ctx"] = (pythoncom, app, prs)
-                timing_out["route"] = "com"
-                timing_out["fallback_used"] = False
-            except Exception as exc:
-                mod_err = f"PowerPoint COM error ({type(exc).__name__}: {exc})"
-        if launch_box["com_ctx"] is None:
-            timing_out["route"] = "gui"
-            timing_out["fallback_used"] = True
-            _log_info(f"[LiveOffice PowerPoint] COM unavailable ({mod_err}) — using visible GUI slide-by-slide")
-            res_l = _al.focus_or_launch_app("powerpoint", wait_sec=1.2, sleep_fn=sleep_fn)
-            launch_box["launch_res"] = res_l
-            if res_l.get("ok"):
-                _ha.interruptible_sleep(0.55, stop_event, abort_check_fn, sleep_fn=sleep_fn)
-                gui.hotkey("ctrl", "n")
-                _ha.interruptible_sleep(0.45, stop_event, abort_check_fn, sleep_fn=sleep_fn)
-        if timing_out.get("first_action_ms") is None:
-            timing_out["first_action_ms"] = int(round((time.monotonic() - t0) * 1000))
-        launch_box["ready"].set()
+                prs.PageSetup.SlideWidth = 960
+                prs.PageSetup.SlideHeight = 540
+            except Exception:
+                pass
+            com_ctx = (pythoncom, app, prs)
+            timing_out["route"] = "com"
+            timing_out["fallback_used"] = False
+        except Exception as exc:
+            mod_err = f"PowerPoint COM error ({type(exc).__name__}: {exc})"
+    if com_ctx is None:
+        timing_out["route"] = "gui"
+        timing_out["fallback_used"] = True
+        _log_info(f"[LiveOffice PowerPoint] COM unavailable ({mod_err}) — using visible GUI slide-by-slide")
+        launch_res = _al.focus_or_launch_app("powerpoint", wait_sec=1.2, sleep_fn=sleep_fn)
+        if launch_res.get("ok"):
+            _ha.interruptible_sleep(0.55, stop_event, abort_check_fn, sleep_fn=sleep_fn)
+            gui.hotkey("ctrl", "n")
+            _ha.interruptible_sleep(0.45, stop_event, abort_check_fn, sleep_fn=sleep_fn)
+    if timing_out.get("first_action_ms") is None:
+        timing_out["first_action_ms"] = int(round((time.monotonic() - t0) * 1000))
 
-    threading.Thread(target=_launch_ppt, name="dara_live_ppt_launch", daemon=True).start()
-
-    if spec_override is not None:
-        ok, spec, err = True, spec_override, ""
-    else:
-        n_slides = _ot.parse_requested_slide_count(topic, default=6)
-        ok, spec, err = _da.generate_structured_slides_json(topic=topic, num_slides=n_slides)
-
-    launch_box["ready"].wait(timeout=8.0)
-    com_ctx = launch_box.get("com_ctx")
+    gen_thread.join(timeout=35.0)
+    ok, spec, err = bool(gen_box["ok"]), gen_box["spec"] or {}, str(gen_box["err"] or "")
     if not ok:
         if com_ctx is not None:
             try:
@@ -843,9 +862,8 @@ def _execute_powerpoint_live(
                     pass
 
         # Visible GUI fallback
-        lr = launch_box.get("launch_res") or {}
-        if lr and not lr.get("ok"):
-            return {"ok": False, "filepath": "", "result": str(lr.get("result") or "មិនអាចបើក PowerPoint")}
+        if launch_res and not launch_res.get("ok"):
+            return {"ok": False, "filepath": "", "result": str(launch_res.get("result") or "មិនអាចបើក PowerPoint")}
 
         for idx, slide in enumerate(slides, start=1):
             if not isinstance(slide, dict):

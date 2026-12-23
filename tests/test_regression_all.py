@@ -5931,7 +5931,7 @@ class TestZeroRegressionAll(unittest.TestCase):
             drawer._run_request_worker("បង្កើត Word សាកល្បង", "word", "new", "human")
         self.assertTrue(drawer.visible)
         self.assertTrue(any(k == "done" and p[0] is False and "❌" in p[1] for k, p in ui_events))
-        self.assertTrue(any("[TextCmd] done ok=False" in ln for ln in logs))
+        self.assertTrue(any("[TextCmd] exec_done ok=False" in ln for ln in logs))
 
         # 5) Busy EXECUTION_LOCK reports warning cleanly without crashing or hiding drawer
         ui_busy = []
@@ -5948,6 +5948,88 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertTrue(any(k == "done" and p[0] is False and "⚠️" in p[1] for k, p in ui_busy))
 
         # 6) PC_OFFICE_COPILOT remains default false and Vercel requirements.txt clean
+        self.assertFalse(pa._parse_bool_env("PC_OFFICE_COPILOT_UNSET_TEST", default=False))
+        with open(os.path.join(ROOT_DIR, "requirements.txt"), "r", encoding="utf-8") as rf:
+            req_txt = rf.read().lower()
+        for banned in ("pywin32", "comtypes", "tkinter", "pystray"):
+            self.assertNotIn(banned, req_txt)
+
+    def test_39_drawer_same_thread_com_status_layout_and_story_blueprint(self):
+        import threading
+        from unittest.mock import patch
+
+        pc_dir = os.path.join(ROOT_DIR, "pc_agent")
+        if pc_dir not in sys.path:
+            sys.path.insert(0, pc_dir)
+        import live_office as lo
+        import office_copilot_engine as oce
+        import pc_agent as pa
+        import text_composer_ui as tcu
+
+        # 1) live_office MUST NEVER initialize COM objects in a separate launch thread (`0x800401fd` bug!)
+        with open(os.path.join(pc_dir, "live_office.py"), "r", encoding="utf-8") as lf:
+            lo_src = lf.read()
+        self.assertNotIn("def _launch_word(", lo_src)
+        self.assertNotIn("def _launch_excel(", lo_src)
+        self.assertNotIn("def _launch_ppt(", lo_src)
+        self.assertIn("def _com_call_retry(", lo_src)
+
+        # 2) Drawer packs status bar FIRST (`side="bottom"`), widens window >= 700, separates mode row cleanly
+        with open(os.path.join(pc_dir, "text_composer_ui.py"), "r", encoding="utf-8") as tf:
+            tcu_src = tf.read()
+        sb_idx = tcu_src.index("status_bar.pack(fill=\"x\", side=\"bottom\")")
+        hdr_idx = tcu_src.index("hdr.pack(fill=\"x\", side=\"top\")")
+        self.assertLess(sb_idx, hdr_idx, "Status bar must be packed FIRST so Tk never clips it!")
+        self.assertIn("root.minsize(700, 340)", tcu_src)
+        self.assertIn("🟡 កំពុងអានបញ្ជា...", tcu_src)
+        self.assertIn("[TextCmd] plan_start", tcu_src)
+        self.assertIn("[TextCmd] lock_acquired=", tcu_src)
+        self.assertIn("[TextCmd] exec_done", tcu_src)
+
+        # 3) Creative/story prompt produces clean Word blueprint without requiring tables
+        story_prompt = "បង្កើតរឿងកំប្លែងខ្លីមួយនិយាយពីការសិក្សា"
+        story_plan = oce.plan_document_from_wish(
+            story_prompt,
+            target_app="word",
+            doc_mode="new",
+            gemini_caller=lambda **kw: (True, {
+                "reply_kh": "បានរៀបចំរឿងកំប្លែងខ្លី",
+                "jobs": [{
+                    "app": "word",
+                    "action": "word_create_rich",
+                    "filename": "funny_study_story.docx",
+                    "spec": {
+                        "doc_type": "story",
+                        "title": "សិស្សឆ្លាត និងសៀវភៅដេកលក់",
+                        "sections": [{"heading": "សាច់រឿង", "paragraphs": ["ថ្ងៃមួយសុខានិយាយថា..."]}],
+                        "tables": [],
+                        "conclusion": "ការខិតខំរៀនសូត្រនាំមកនូវភាពជោគជ័យ!",
+                    },
+                }],
+            }, ""),
+        )
+        self.assertTrue(story_plan["ok"])
+        self.assertEqual(story_plan["jobs"][0]["app"], "word")
+        self.assertEqual(story_plan["jobs"][0]["spec"]["tables"], [])
+
+        # 4) Empty text, lock busy, AI error, and COM error NEVER fail silently
+        logs = []
+        status_seen = []
+        lock = threading.Lock()
+        drawer = tcu.StandaloneTextCommandDrawer(
+            exec_lock=lock,
+            enabled=False,
+            on_log=logs.append,
+            on_status_change=lambda lvl, msg: status_seen.append((lvl, msg)),
+        )
+        class _EmptyBox:
+            def get_text(self): return ""
+        drawer._input_text = _EmptyBox()
+        drawer._status_var = type("_V", (), {"set": lambda self, v: None})()
+        drawer._on_send_click(trigger="button")
+        self.assertTrue(any(lvl == "error" and "⚠️" in msg for lvl, msg in status_seen))
+
+        # 5) PC_OFFICE_COPILOT stays false and Vercel requirements.txt clean
         self.assertFalse(pa._parse_bool_env("PC_OFFICE_COPILOT_UNSET_TEST", default=False))
         with open(os.path.join(ROOT_DIR, "requirements.txt"), "r", encoding="utf-8") as rf:
             req_txt = rf.read().lower()

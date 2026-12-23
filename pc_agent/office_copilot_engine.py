@@ -206,7 +206,9 @@ _RICH_BLUEPRINT_SYSTEM_PROMPT = (
     '"sections": [{"heading": "១. ...", "paragraphs": ["..."], "bullets": ["..."]}], '
     '"tables": [{"caption": "...", "headers": ["..."], "rows": [["..."]]}], '
     '"conclusion": "...", '
-    '"signature_block": {"place_date": "រាជធានីភ្នំពេញ, ថ្ងៃទី... ខែ... ឆ្នាំ...", "left_role": "អ្នករៀបចំ", "left_name": "...", "right_role": "ប្រធាន", "right_name": "..."}}\n\n'
+    '"signature_block": {"place_date": "រាជធានីភ្នំពេញ, ថ្ងៃទី... ខែ... ឆ្នាំ...", "left_role": "អ្នករៀបចំ", "left_name": "...", "right_role": "ប្រធាន", "right_name": "..."}}\n'
+    '  (For creative/story requests like jokes, short stories, poems, or essays: use "doc_type": "story", '
+    'engaging "title", rich narrative "paragraphs" across sections, optional moral/lesson in "conclusion", and "tables": [] — tables are optional!)\n\n'
     "2) excel (`excel_create_rich`):\n"
     '  {"sheet_name": "ទិន្នន័យ", "title": "...", "subtitle": "...", '
     '"headers": ["ល.រ", "ឈ្មោះ", ...], '
