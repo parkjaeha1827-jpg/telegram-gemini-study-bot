@@ -21,6 +21,14 @@
       "destination": "/api/index?route=live-token"
     },
     {
+      "source": "/api/live/token",
+      "destination": "/api/index?route=live-token"
+    },
+    {
+      "source": "/api/live/think",
+      "destination": "/api/index?route=live-think"
+    },
+    {
       "source": "/api/live-khmer-turn",
       "destination": "/api/index?route=live-khmer-turn"
     },

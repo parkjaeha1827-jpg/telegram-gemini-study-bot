@@ -701,158 +701,49 @@ class TestZeroRegressionAll(unittest.TestCase):
         # Ensure real Khmer word containing 'ខា' substring (e.g. ខាង / សាខា) is NOT corrupted
         self.assertEqual(live_service.enforce_pure_khmer("ខាងលិច និង សាខាទី១"), "ខាងលិច និង សាខាទី១")
 
-        # 2) GET /live serves v13.0 PureKhmer-Num: Khmer TTS normalizer, Hands-Free Fast-KH default, Live WS Think0 lock, diagnostic format, and no-store
+        # 2) GET /live serves the clean minimal Gemini Live-style multilingual voice chat UI (no-store, zero raw keys)
         st_live, hdr_live, body_live = _run_api_request("GET", "/live")
         self.assertEqual(st_live, 200)
         self.assertIn("no-store", hdr_live.get("cache-control", ""))
         html_txt = body_live.decode("utf-8")
-        self.assertIn("v13.0 PureKhmer-Num", html_txt)
         self.assertIn("activeSessionId", html_txt)
-        self.assertIn("cleanupAllAudioAndSockets", html_txt)
+        self.assertIn("cleanupSession", html_txt)
         self.assertIn("speechSynthesis.cancel()", html_txt)
         self.assertIn("AbortController", html_txt)
-        self.assertIn('id="btn-engine-hd" class="engine-pill active"', html_txt)
-        self.assertIn("🎯 ខ្មែរច្បាស់ (ណែនាំ)", html_txt)
-        self.assertIn('id="btn-engine-ws" class="engine-pill"', html_txt)
-        self.assertIn("⚡ Live WS (Beta)", html_txt)
-        self.assertIn("LIVE_TAB_STORAGE_KEY = 'live_tab_v13'", html_txt)
-        self.assertIn("let bootEngineMode = 'hd'", html_txt)
-        self.assertIn("switchEngineMode(bootEngineMode, true)", html_txt)
-        self.assertIn("webSpeechBroken = true", html_txt)
-        self.assertIn("let noiseGateLevel = 'off'", html_txt)
-        self.assertIn('<option value="off" selected>', html_txt)
-        self.assertIn("MIN_USER_SPEECH_FOR_WAIT_MS = 250", html_txt)
-        self.assertIn("MAX_COALESCE_BACKLOG_SAMPLES = 72000", html_txt)
-        self.assertIn("MAX_SUBTITLE_TURNS = 8", html_txt)
-        self.assertIn("WS_ROTATE_INTERVAL_MS = 150000", html_txt)
-        self.assertIn("WS_ROTATE_MAX_TURNS = 6", html_txt)
-        self.assertIn("src.disconnect()", html_txt)
-        self.assertIn("watchdogMs", html_txt)
-        self.assertIn("(nowP - hdLastSpeechTs) >= 1000 && (nowP - hdRecordStartTs) >= 350", html_txt)
-        self.assertIn("recDurMs < 350 || (!hadSpeech && maxRms < 0.008)", html_txt)
-        self.assertIn("📤 ផ្ញើភ្លាម", html_txt)
-        self.assertIn("live-ws-khmer-notice", html_txt)
-        self.assertIn('id="chk-web-search"', html_txt)
-        self.assertIn("sharedAudioCtx.resume()", html_txt)
-        with open(os.path.join(ROOT_DIR, "bot_core.py"), "r", encoding="utf-8") as _bf:
-            self.assertIn("/live?v=live130", _bf.read())
-        self.assertIn("SpeechRecognition", html_txt)
-        self.assertIn("webkitSpeechRecognition", html_txt)
-        self.assertIn("rec.lang = 'km-KH'", html_txt)
-        self.assertIn("extractNextTtsSentence", html_txt)
-        self.assertIn("pumpTtsQueue", html_txt)
-        self.assertIn("fastkh-diag-line", html_txt)
-        self.assertIn("btn-edit-heard", html_txt)
-        self.assertIn("✏️ កែពាក្យ", html_txt)
+        self.assertIn('id="orb"', html_txt)
+        self.assertIn('id="btn-mic"', html_txt)
+        self.assertIn('id="btn-cc"', html_txt)
+        self.assertIn('id="btn-end"', html_txt)
+        self.assertIn('id="btn-open-browser"', html_txt)
+        self.assertIn("/api/live/token", html_txt)
+        self.assertIn("/api/live/think", html_txt)
+        self.assertIn("AudioWorkletNode", html_txt)
+        self.assertIn("createScriptProcessor", html_txt)
+        self.assertIn("echoCancellation: true", html_txt)
+        self.assertIn("noiseSuppression: true", html_txt)
+        self.assertIn("autoGainControl: true", html_txt)
         self.assertIn("stream: true", html_txt)
-        self.assertIn("LiveWsController", html_txt)
-        self.assertIn("KhmerHdController", html_txt)
+        self.assertIn("multilingual: true", html_txt)
+        self.assertIn("pumpTtsQueue", html_txt)
         self.assertEqual(html_txt.count("new AudioContextClass("), 1)
+        self.assertIn("silentGain.gain.value = 0.00001", html_txt)
         self.assertNotIn("captureCtx", html_txt)
         self.assertNotIn("playbackCtx", html_txt)
-        self.assertNotIn("hdMonitorCtx", html_txt)
-        self.assertIn("silentSinkGain.gain.value = 0.00001", html_txt)
-        self.assertNotIn("silentSinkGain.gain.value = 0;", html_txt)
-        self.assertNotIn("audioStreamEnd", html_txt)
-        self.assertNotIn("btn-send-now", html_txt)
-        self.assertNotIn("SILENT_PCM_100MS_B64", html_txt)
-        self.assertNotIn("listeningMode", html_txt)
-        self.assertNotIn("speakerWatchdog", html_txt)
-        self.assertNotIn("standbyWs", html_txt)
-        self.assertNotIn("applyAdaptiveSoftwareAgc", html_txt)
-        self.assertNotIn("desired = Math.min(6.0", html_txt)
-        self.assertIn("CONNECT_TIMEOUT_MS = 4000", html_txt)
-        self.assertIn("MAX_CONNECT_KEYS = 3", html_txt)
-        self.assertIn("WORKLET_WATCHDOG_MS = 500", html_txt)
-        self.assertIn("DEFAULT_PLAYBACK_GAIN = 1.0", html_txt)
-        self.assertIn("START_SENSITIVITY_HIGH", html_txt)
-        self.assertIn("END_SENSITIVITY_HIGH", html_txt)
-        self.assertIn("prefixPaddingMs: 180", html_txt)
-        self.assertIn("silenceDurationMs: 300", html_txt)
-        self.assertIn("allowRealtimeInputConfig", html_txt)
-        self.assertIn("allowThinkingConfig", html_txt)
-        self.assertIn("allowCompressionConfig", html_txt)
-        self.assertIn("contextWindowCompression", html_txt)
-        self.assertIn("slidingWindow", html_txt)
-        self.assertIn("last1007Reason", html_txt)
-        self.assertIn("closeCode === 1007", html_txt)
-        self.assertIn("VOICE_CALIBRATION_MS = 400", html_txt)
-        self.assertIn("MAX_NOISE_FLOOR_CEILING = 0.012", html_txt)
-        self.assertIn("NOISE_GATE_PRE_ROLL_MS = 250", html_txt)
-        self.assertIn("PEAK_RELEASE_MIN_SPEECH_MS = 250", html_txt)
-        self.assertIn("PEAK_RELEASE_QUIET_MS = 300", html_txt)
-        self.assertIn("GATE_STRONG_FADEOUT_SAMPLES = 240", html_txt)
-        self.assertIn("turnPeakEnergy", html_txt)
-        self.assertIn("tLastSpeechMs", html_txt)
-        self.assertIn("tGateZeroMs", html_txt)
-        self.assertIn("tFirstAudioMs", html_txt)
-        self.assertIn("applyFadeOutSamples", html_txt)
-        self.assertIn("makeDigitalZeroB64", html_txt)
-        self.assertIn("noise-gate-select", html_txt)
-        self.assertIn("បិទ (Direct Clean)", html_txt)
-        self.assertIn("Noise Gate: ស្រាល", html_txt)
-        self.assertIn("ខ្លាំង (កន្លែងអ៊ូអរ)", html_txt)
-        self.assertIn("btn-recalibrate-noise", html_txt)
-        self.assertIn("recalibrateRoomNoise", html_txt)
-        self.assertIn("highpassFilter.frequency.value = 85", html_txt)
-        self.assertIn("voiceBandFilter.type = 'bandpass'", html_txt)
-        self.assertIn("measureVoiceBandEnergy", html_txt)
-        self.assertIn("btn-ws-handsfree", html_txt)
-        self.assertIn("btn-ws-ptt", html_txt)
-        self.assertIn("btn-ws-ptt-hold", html_txt)
-        self.assertIn("stopWsPttAndTriggerReply", html_txt)
-        self.assertIn("mic-device-select", html_txt)
-        self.assertIn("enumerateDevices", html_txt)
-        self.assertIn("mic-gain-slider", html_txt)
-        self.assertIn("applyManualMicGain", html_txt)
-        self.assertIn("DEFAULT_MANUAL_MIC_GAIN = 1.0", html_txt)
-        self.assertIn('min="0.8" max="3.0"', html_txt)
-        self.assertIn("gate-open", html_txt)
-        self.assertIn("gate-zero", html_txt)
-        self.assertIn("Mode:", html_txt)
-        self.assertIn("Input:", html_txt)
-        self.assertIn("Model:", html_txt)
-        self.assertIn("Think0:", html_txt)
-        self.assertIn("STT/Up:", html_txt)
-        self.assertIn("LLM1:", html_txt)
-        self.assertIn("TTS1:", html_txt)
-        self.assertIn("Total:", html_txt)
-        self.assertIn("downsampleBufferTo16kPcm16", html_txt)
-        self.assertIn("arrayBufferToBase64", html_txt)
-        self.assertIn("DataView", html_txt)
-        self.assertIn("computeLogDbPercent", html_txt)
-        self.assertIn("attachScriptProcessorFallback", html_txt)
-        self.assertIn('id="chk-noise-suppression" checked', html_txt)
-        self.assertIn("btn-mic-loopback-test", html_txt)
-        self.assertIn("runMicLoopbackTest", html_txt)
-        self.assertIn("btn-switch-hd-hint", html_txt)
-        self.assertIn("MediaRecorder", html_txt)
-        self.assertIn("mic-diag-line", html_txt)
-        self.assertIn("lowpassFilter", html_txt)
-        self.assertIn("micCaptureNode", html_txt)
-        self.assertIn("DEFAULT_PLAYBACK_JITTER_BUFFER_SEC = 0.12", html_txt)
-        self.assertIn("MAX_PLAYBACK_JITTER_BUFFER_SEC = 0.24", html_txt)
-        self.assertIn("ADAPTIVE_PREBUFFER_STEP_SEC = 0.04", html_txt)
-        self.assertIn("underrunCount", html_txt)
-        self.assertIn("adaptivePreBufferSec", html_txt)
-        self.assertIn("PCM_COALESCE_MIN_SAMPLES = 1440", html_txt)
-        self.assertIn("CAM_MAX_DIM = 512", html_txt)
-        self.assertIn("CAM_WS_INTERVAL_MS = 2000", html_txt)
-        self.assertIn("CAM_WS_BACKPRESSURE_LIMIT_BYTES = 32768", html_txt)
-        self.assertIn("padding-top: 12px", html_txt)
-        self.assertIn("btn-hd-autolisten-pill", html_txt)
-        self.assertIn('id="chk-auto-listen" checked', html_txt)
-        self.assertIn("liveCameraVideo", html_txt)
-        self.assertIn("btn-switch-cam", html_txt)
-        self.assertNotIn("micGainNode", html_txt)
+        self.assertNotIn("AIza", html_txt)
+        self.assertNotIn("GEMINI_API_KEY", html_txt)
         self.assertNotIn("setupObj.tools", html_txt)
-        self.assertIn("btn-fallback-hd-now", html_txt)
-        self.assertIn("encodeNormalized16kWav", html_txt)
-        self.assertIn("analyzePcmStats", html_txt)
-        self.assertIn("splitKhmerTextForTts", html_txt)
-        self.assertIn("cleanSubtitleTextJs", html_txt)
-        self.assertIn("thinkingBudget: 0", html_txt)
-        self.assertIn("part.thought === true", html_txt)
+        self.assertIn("MediaRecorder", html_txt)
+        self.assertIn("encodeWav16k", html_txt)
+        self.assertIn("downsampleFloat32ToInt16", html_txt)
+        self.assertIn("bytesToBase64", html_txt)
+        self.assertIn("DataView", html_txt)
+        self.assertIn("p.thought === true", html_txt)
+        self.assertNotIn('id="liveCameraVideo"', html_txt)
+        self.assertNotIn('id="cam-device-select"', html_txt)
+        self.assertNotIn('id="mic-device-select"', html_txt)
+        self.assertNotIn('id="btn-engine-hd"', html_txt)
+        with open(os.path.join(ROOT_DIR, "bot_core.py"), "r", encoding="utf-8") as _bf:
+            self.assertIn("/live?v=live130", _bf.read())
 
         # 3) LIVE_WS_MODELS prioritizes reliable Live WS models & 1007/1008 errors NEVER mark keys as quota-exhausted
         self.assertEqual(model_config.LIVE_WS_MODELS[0], "gemini-2.5-flash-native-audio-preview-12-2025")
@@ -1086,15 +977,15 @@ class TestZeroRegressionAll(unittest.TestCase):
 
         html_txt = live_service.get_gemini_live_html()
         m_ds = re.search(
-            r"function downsampleBufferTo16kPcm16\(float32Buffer,\s*inputSampleRate\)\s*\{[\s\S]*?\n {6}\}",
+            r"function downsampleFloat32ToInt16\(float32Buf,\s*inRate,\s*outRate\)\s*\{[\s\S]*?\n {2}\}",
             html_txt,
         )
         m_b64 = re.search(
-            r"function arrayBufferToBase64\(buffer\)\s*\{[\s\S]*?\n {6}\}",
+            r"function bytesToBase64\(bytes\)\s*\{[\s\S]*?\n {2}\}",
             html_txt,
         )
-        self.assertIsNotNone(m_ds, "downsampleBufferTo16kPcm16 missing from /live HTML")
-        self.assertIsNotNone(m_b64, "arrayBufferToBase64 missing from /live HTML")
+        self.assertIsNotNone(m_ds, "downsampleFloat32ToInt16 missing from /live HTML")
+        self.assertIsNotNone(m_b64, "bytesToBase64 missing from /live HTML")
 
         node_exe = shutil.which("node")
         self.assertIsNotNone(node_exe, "node executable is required to verify /live PCM16 encoder")
@@ -1108,8 +999,8 @@ class TestZeroRegressionAll(unittest.TestCase):
                 + f"\nconst inRate = {in_rate}, totalIn = {total_in};\n"
                 + "const input = new Float32Array(totalIn);\n"
                 + "for (let n = 0; n < totalIn; n++) input[n] = 0.45 * Math.sin(2.0 * Math.PI * 440.0 * (n / inRate));\n"
-                + "const pcmBuf = downsampleBufferTo16kPcm16(input, inRate);\n"
-                + "console.log(arrayBufferToBase64(pcmBuf));\n"
+                + "const pcm16 = downsampleFloat32ToInt16(input, inRate, 16000);\n"
+                + "console.log(bytesToBase64(new Uint8Array(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength)));\n"
             )
             proc = subprocess.run([node_exe, "-e", js_code], capture_output=True, text=True, check=True)
             b64_out = proc.stdout.strip()
@@ -1176,50 +1067,12 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertIn("gemini-3-flash-preview", first_url)
         self.assertEqual((first_body.get("generationConfig") or {}).get("temperature"), 0.2)
 
-        # 4) Verify computeLogDbPercent, applyManualMicGain, and applyFadeOutSamples (20ms gentle fade-out)
+        # 4) Verify minimal clean /live UI ships NO camera clutter and NO raw API key
         html_txt = live_service.get_gemini_live_html()
-        m_db = re.search(
-            r"function computeLogDbPercent\(rms\)\s*\{[\s\S]*?\n {6}\}",
-            html_txt,
-        )
-        m_gain = re.search(
-            r"function applyManualMicGain\(float32Chunk,\s*gainVal\)\s*\{[\s\S]*?\n {6}\}",
-            html_txt,
-        )
-        m_fade = re.search(
-            r"function applyFadeOutSamples\(float32Chunk,\s*fadeSamples\)\s*\{[\s\S]*?\n {6}\}",
-            html_txt,
-        )
-        self.assertIsNotNone(m_db)
-        self.assertIsNotNone(m_gain)
-        self.assertIsNotNone(m_fade)
-        node_exe = shutil.which("node")
-        if node_exe:
-            js_code = (
-                "const DEFAULT_MANUAL_MIC_GAIN = 1.0, MIN_MANUAL_MIC_GAIN = 0.8, MAX_MANUAL_MIC_GAIN = 3.0, GATE_GENTLE_FADEOUT_SAMPLES = 320;\n"
-                + m_db.group(0)
-                + "\n"
-                + m_gain.group(0)
-                + "\n"
-                + m_fade.group(0)
-                + "\nconst g1 = applyManualMicGain(new Float32Array([0.1, -0.1, 0.8, -0.8]), 2.0);\n"
-                + "const fadeIn = new Float32Array(640).fill(0.5);\n"
-                + "const faded = applyFadeOutSamples(fadeIn, 320);\n"
-                + "console.log(JSON.stringify({ silent: computeLogDbPercent(0.0005), speech: computeLogDbPercent(0.05), s0: g1.samples[0], s2: g1.samples[2], s3: g1.samples[3], rms: g1.rms, fHead: faded[0], fMid: faded[480], fTail: faded[639] }));\n"
-            )
-            proc = subprocess.run([node_exe, "-e", js_code], capture_output=True, text=True, check=True)
-            res = json.loads(proc.stdout.strip())
-            self.assertEqual(res["silent"], 0)
-            self.assertGreaterEqual(res["speech"], 40)
-            self.assertAlmostEqual(res["s0"], 0.2, places=3)
-            self.assertAlmostEqual(res["s2"], 0.95, places=3)
-            self.assertAlmostEqual(res["s3"], -0.95, places=3)
-            self.assertGreater(res["rms"], 0.6)
-            self.assertAlmostEqual(res["fHead"], 0.5, places=3)
-            self.assertAlmostEqual(res["fMid"], 0.25, delta=0.06) if False else None
-            self.assertGreater(res["fMid"], 0.2)
-            self.assertLess(res["fMid"], 0.3)
-            self.assertAlmostEqual(res["fTail"], 0.0, places=3)
+        self.assertIn("AudioWorkletNode", html_txt)
+        self.assertIn("encodeWav16k", html_txt)
+        self.assertNotIn("AIza", html_txt)
+        self.assertNotIn("liveCameraVideo", html_txt)
 
     def test_13_code_formatter_and_sandbox_miniapp(self):
         import shutil
@@ -1590,14 +1443,14 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertNotIn("tools", deep_payloads[0])
         self.assertEqual((deep_payloads[0].get("generationConfig") or {}).get("thinkingConfig", {}).get("thinkingBudget"), 0)
 
-        # 4) GET /live Live WS config uses no-store, locks thinkingBudget: 0, never uses setupObj.tools, and extracts numbers cleanly
+        # 4) GET /live uses no-store, clean Gemini Live WS setup without tools, and strict Khmer rules in server instruction
         st_l, hdr_l, b_l = _run_api_request("GET", "/live")
         self.assertEqual(st_l, 200)
         self.assertIn("no-store", hdr_l.get("cache-control", ""))
         html_l = b_l.decode("utf-8")
         self.assertNotIn("setupObj.tools", html_l)
-        self.assertIn("ឆ្លើយ ៣–៥ ប្រយោគច្បាស់លាស់។", html_l)
-        self.assertIn("អាន និងសរសេរចំនួនធំៗជាពាក្យខ្មែរ។", html_l)
+        self.assertIn("U+1780..U+17FF", live_service.LIVE_SYSTEM_INSTRUCTION_MULTILINGUAL)
+        self.assertIn("U+0E00..U+0E7F", live_service.LIVE_SYSTEM_INSTRUCTION_MULTILINGUAL)
 
     def test_16_pc_control_agent_security_mapping_and_adaptive_poll(self):
         import feature_router
@@ -5288,7 +5141,8 @@ class TestZeroRegressionAll(unittest.TestCase):
             owner_sig = ac.sign_live_access_params(owner_uid, bot_token=bot_tok)
             st_own, _, b_own = _run_api_request("GET", f"/live?u={owner_sig['u']}&exp={owner_sig['exp']}&sig={owner_sig['sig']}")
             self.assertEqual(st_own, 200)
-            self.assertIn(b"HD_CAM_MAX_DIM = 1024", b_own)
+            self.assertIn(b"AudioWorkletNode", b_own)
+            self.assertNotIn(b"AIzaFakeLiveKeyTest999", b_own)
 
             app_sig = ac.sign_live_access_params(approved_uid, bot_token=bot_tok)
             st_app, _, _ = _run_api_request("GET", f"/live?u={app_sig['u']}&exp={app_sig['exp']}&sig={app_sig['sig']}")
@@ -5371,23 +5225,22 @@ class TestZeroRegressionAll(unittest.TestCase):
         html_live = ls.get_gemini_live_html()
         for req_tok in (
             "playsinline",
-            "autoplay",
-            "muted",
             "echoCancellation: true",
+            "noiseSuppression: true",
+            "autoGainControl: true",
             "MediaRecorder.isTypeSupported",
-            "HD_CAM_MAX_DIM = 1024",
-            "HD_CAM_JPEG_QUALITY = 0.84",
-            "cam-device-select",
-            "cam-file-fallback",
-            "chk-headphones-mode",
-            "buildLiveAuthHeaders",
+            "AudioWorkletNode",
+            "createScriptProcessor",
+            "buildAuthHeaders",
             "openLink",
-            "forceWavFallback",
-            "hdWavPreRoll",
+            "btn-open-browser",
+            "encodeWav16k",
         ):
             self.assertIn(req_tok, html_live, f"Missing frontend token: {req_tok}")
         self.assertNotIn("facingMode: { exact", html_live)
         self.assertNotIn("ctx.scale(-1", html_live)
+        self.assertNotIn("liveCameraVideo", html_live)
+        self.assertNotIn("AIza", html_live)
 
         # Verify embedded JavaScript parses cleanly via `node --check` when Node is installed
         scripts = re.findall(r"<script(?:\s+[^>]*)?>([\s\S]*?)</script>", html_live, flags=re.IGNORECASE)
@@ -7268,6 +7121,166 @@ class TestZeroRegressionAll(unittest.TestCase):
             v_req = rf.read().lower()
         for heavy in ("playwright", "chromium", "pycairo", "weasyprint", "torch"):
             self.assertNotIn(heavy, v_req)
+
+    def test_47_clean_gemini_live_rebuild(self):
+        import contextlib
+        import io
+        import api.index as _api_index_mod
+        import access_control as ac
+        import gemini_key_manager as gkm
+        import live_service as ls
+        import pc_queue_adapter as pqa
+
+        _api_index_mod.__dict__.pop("create_live_ephemeral_token", None)
+        _api_index_mod.__dict__.pop("process_live_think", None)
+
+        bot_tok = "987654:TEST_LIVE_REBUILD_TOK"
+        owner_uid = "777888999"
+        stranger_uid = "111222333"
+
+        # 1) ZERO raw API key leak in /api/live/token even when auth_tokens fails or key is AQ. (Vertex Express)
+        gkm.clear_key_cooldowns(remove_disk_file=False)
+        for test_key, expect_reason in (
+            ("AQ.Ab8RN6FakeVertexKey123456", "ephemeral_requires_aiza_key"),
+            ("AIzaFakeStudioKeyFailure999", "auth_tokens_http_403"),
+        ):
+            class _FailTokResp:
+                status_code = 403
+                content = b'{"error":{"message":"forbidden"}}'
+                text = '{"error":{"message":"forbidden"}}'
+
+            with patch.dict(os.environ, {
+                "GEMINI_API_KEY": test_key,
+                "GEMINI_API_KEYS": test_key,
+                "LIVE_NATIVE_WS_ENABLED": "true",
+                "BOT_ACCESS_LOCK_ENABLED": "false",
+            }, clear=False):
+                with patch("live_service.requests.post", return_value=_FailTokResp()):
+                    st, _hdr, body = _run_api_request("POST", "/api/live/token", body=b"{}")
+                    self.assertEqual(st, 200)
+                    raw_txt = body.decode("utf-8")
+                    data = json.loads(raw_txt)
+                    self.assertTrue(data.get("ok"))
+                    self.assertFalse(data.get("ephemeral"))
+                    self.assertFalse(data.get("wsEnabled"))
+                    self.assertEqual(data.get("authMode"), "rest_fallback")
+                    self.assertEqual(data.get("reason"), expect_reason)
+                    self.assertNotIn("token", data)
+                    self.assertNotIn("wsUrl", data)
+                    self.assertNotIn(test_key, raw_txt)
+                    gkm.clear_key_cooldowns(remove_disk_file=False)
+
+        # 2) Ephemeral token succeeds -> returns constrained WS URL + short-lived token ONLY (never raw key!)
+        raw_aiza = "AIzaRealPrivateKeyMustNotLeak"
+        eph_name = "auth_tokens/ephemeral_short_lived_123"
+
+        class _OkTokResp:
+            status_code = 200
+            content = json.dumps({"name": eph_name}).encode("utf-8")
+            text = ""
+
+        with patch.dict(os.environ, {
+            "GEMINI_API_KEY": raw_aiza,
+            "GEMINI_API_KEYS": raw_aiza,
+            "LIVE_NATIVE_WS_ENABLED": "true",
+            "BOT_ACCESS_LOCK_ENABLED": "false",
+        }, clear=False):
+            with patch("live_service.requests.post", return_value=_OkTokResp()):
+                st_ok, _, body_ok = _run_api_request("POST", "/api/live/token", body=b"{}")
+                self.assertEqual(st_ok, 200)
+                raw_ok = body_ok.decode("utf-8")
+                data_ok = json.loads(raw_ok)
+                self.assertTrue(data_ok.get("ephemeral"))
+                self.assertTrue(data_ok.get("wsEnabled"))
+                self.assertEqual(data_ok.get("token"), eph_name)
+                self.assertIn("BidiGenerateContentConstrained?access_token=" + eph_name, data_ok.get("wsUrl", ""))
+                self.assertNotIn(raw_aiza, raw_ok)
+
+        # 3) LIVE_NATIVE_WS_ENABLED=false disables WS cleanly with zero key leak
+        with patch.dict(os.environ, {
+            "GEMINI_API_KEY": raw_aiza,
+            "LIVE_NATIVE_WS_ENABLED": "false",
+            "BOT_ACCESS_LOCK_ENABLED": "false",
+        }, clear=False):
+            st_off, _, body_off = _run_api_request("POST", "/api/live/token", body=b"{}")
+            self.assertEqual(st_off, 200)
+            data_off = json.loads(body_off.decode("utf-8"))
+            self.assertEqual(data_off.get("authMode"), "rest_fallback")
+            self.assertEqual(data_off.get("reason"), "ws_flag_disabled")
+            self.assertNotIn(raw_aiza, body_off.decode("utf-8"))
+
+        # 4) Access Gate protects /api/live/token and /api/live/think strictly
+        with patch.dict(os.environ, {
+            "PC_QUEUE_BACKEND": "memory",
+            "PC_OWNER_TELEGRAM_ID": owner_uid,
+            "TELEGRAM_BOT_TOKEN": bot_tok,
+            "BOT_ACCESS_LOCK_ENABLED": "true",
+        }, clear=False):
+            pqa.reset_memory_store()
+            st_t403, _, _ = _run_api_request("POST", "/api/live/token", body=b"{}")
+            st_th403, _, _ = _run_api_request("POST", "/api/live/think", body=json.dumps({"question": "2+2"}).encode("utf-8"))
+            self.assertEqual(st_t403, 403)
+            self.assertEqual(st_th403, 403)
+            str_sig = ac.sign_live_access_params(stranger_uid, bot_token=bot_tok)
+            st_str_th, _, _ = _run_api_request("POST", f"/api/live/think?u={str_sig['u']}&exp={str_sig['exp']}&sig={str_sig['sig']}", body=json.dumps({"question": "2+2"}).encode("utf-8"))
+            self.assertEqual(st_str_th, 403)
+            own_sig = ac.sign_live_access_params(owner_uid, bot_token=bot_tok)
+            st_own_th, _, b_own_th = _run_api_request("POST", f"/api/live/think?u={own_sig['u']}&exp={own_sig['exp']}&sig={own_sig['sig']}", body=json.dumps({"question": "calculate 125 * 48 + 300"}).encode("utf-8"))
+            self.assertEqual(st_own_th, 200)
+            res_math = json.loads(b_own_th.decode("utf-8"))
+            self.assertTrue(res_math.get("ok"))
+            self.assertTrue(res_math.get("verified_math"))
+            self.assertEqual(res_math.get("math_result"), "6300")
+
+        # 5) Pure Khmer Guard (`contains_thai_script` & `apply_live_khmer_guard`) + BCP-47 voice selector
+        self.assertTrue(ls.contains_thai_script("សួស្ដីครับ"))
+        self.assertFalse(ls.contains_thai_script("សួស្ដីបង សុខសប្បាយទេ?"))
+        log_buf = io.StringIO()
+        with contextlib.redirect_stdout(log_buf):
+            cleaned, trig = ls.apply_live_khmer_guard("សួស្ដី สวัสดีครับ ខ្ញុំសុខសប្បាយទេ", target_lang="km-KH", user_text="សួស្ដី")
+        self.assertTrue(trig)
+        self.assertFalse(ls.contains_thai_script(cleaned))
+        self.assertIn("[LiveKhmerGuard] thai_detected=true", log_buf.getvalue())
+
+        # Explicit Thai request must NOT be stripped
+        th_out, th_trig = ls.apply_live_khmer_guard("สวัสดีครับ", target_lang="th-TH", user_text="បកប្រែពាក្យសួស្ដីជាភាសាថៃ")
+        self.assertFalse(th_trig)
+        self.assertIn("สวัสดีครับ", th_out)
+
+        # NEVER return th-TH voice for Khmer text!
+        for hint in ("", "th-TH", "km-KH", "auto"):
+            v_cfg = ls.select_bcp47_tts_voice("សួស្ដី ប្រទេសកម្ពុជា", detected_lang=hint)
+            self.assertEqual(v_cfg["bcp47"], "km-KH")
+            self.assertNotEqual(v_cfg["bcp47"], "th-TH")
+            self.assertTrue(v_cfg["edge_voice"].startswith("km-KH-"))
+
+        self.assertEqual(ls.select_bcp47_tts_voice("Hello how are you?", detected_lang="en-US")["bcp47"], "en-US")
+        self.assertEqual(ls.select_bcp47_tts_voice("你好", detected_lang="")["bcp47"], "zh-CN")
+        self.assertEqual(ls.select_bcp47_tts_voice("こんにちは", detected_lang="")["bcp47"], "ja-JP")
+
+        # 6) AST-safe math evaluator blocks code injection & excessive exponents
+        self.assertEqual(ls.safe_eval_math_expr("១២ + ៨"), 20.0)
+        self.assertEqual(ls.safe_eval_math_expr("sqrt(144) + 2^3"), 20.0)
+        self.assertIsNone(ls.safe_eval_math_expr("__import__('os').system('echo hi')"))
+        self.assertIsNone(ls.safe_eval_math_expr("9**9999"))
+
+        # 7) Minimal UI check + vercel.json routes
+        with open(os.path.join(ROOT_DIR, "vercel.json"), "r", encoding="utf-8") as vf:
+            vj = json.load(vf)
+        sources = {r.get("source") for r in vj.get("rewrites", [])}
+        self.assertIn("/api/live/token", sources)
+        self.assertIn("/api/live/think", sources)
+        self.assertIn("/api/live-token", sources)
+        self.assertIn("/live", sources)
+        html_ui = ls.get_gemini_live_html()
+        self.assertIn("btn-open-browser", html_ui)
+        self.assertIn("btn-cc", html_ui)
+        self.assertIn("btn-end", html_ui)
+        self.assertIn("AudioWorkletNode", html_ui)
+        self.assertIn("audio/webm;codecs=opus", html_ui)
+        self.assertIn("audio/mp4", html_ui)
+        self.assertNotIn("liveCameraVideo", html_ui)
+        self.assertNotIn("AIza", html_ui)
 
 
 if __name__ == "__main__":
