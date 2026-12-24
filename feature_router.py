@@ -213,6 +213,7 @@ CALLBACK_ROUTES: Tuple[Tuple[str, Optional[str], str, str, str], ...] = (
     ("sheet_next:", "sheet_marker", "handle_sheet_callback", "⚠️ មុខងារបំពេញសន្លឹកចម្លើយមានបញ្ហាបណ្ដោះអាសន្ន", "pc_cb"),
     ("sheet_render:", "sheet_marker", "handle_sheet_callback", "⚠️ មុខងារបំពេញសន្លឹកចម្លើយមានបញ្ហាបណ្ដោះអាសន្ន", "pc_cb"),
     ("sheet_cancel:", "sheet_marker", "handle_sheet_callback", "⚠️ មុខងារបំពេញសន្លឹកចម្លើយមានបញ្ហាបណ្ដោះអាសន្ន", "pc_cb"),
+    ("solve_next:", "solution_template", "handle_solve_next_callback", "⚠️ មុខងារដោះស្រាយផ្នែកបន្ទាប់មានបញ្ហា", "pc_cb"),
     ("vc:", "voice_clone", "handle_voice_clone_callback", "⚠️ មុខងារសំឡេងកំពុងរវល់", "vc_cb"),
 )
 
@@ -248,11 +249,23 @@ INTERACTIVE_SESSION_ENGINES: Tuple[Tuple[str, str, str, str, str, str, str], ...
 # Internal Safe Call Helper
 # ---------------------------------------------------------------------------
 
-def _safe_send_err(bot: Any, chat_id: int, message_id: Optional[int], text: str) -> None:
+def _safe_send_err(
+    bot: Any,
+    chat_id: int,
+    message_id: Optional[int],
+    text: str,
+    parse_mode: Optional[str] = None,
+) -> None:
     try:
-        bot.send_message(chat_id, text, reply_to_message_id=message_id)
+        if parse_mode:
+            bot.send_message(chat_id, text, reply_to_message_id=message_id, parse_mode=parse_mode)
+        else:
+            bot.send_message(chat_id, text, reply_to_message_id=message_id)
     except Exception:
-        pass
+        try:
+            bot.send_message(chat_id, text, reply_to_message_id=message_id)
+        except Exception:
+            pass
 
 
 def _invoke_engine_dispatch(
@@ -680,6 +693,7 @@ def dispatch_slash_command(
     if cmd in ("/solve_card", "/card", "/solve"):
         try:
             st_mod = importlib.import_module("solution_template")
+            extra_txt = text.split(None, 1)[1].strip() if len((text or "").split(None, 1)) > 1 else ""
             st_mod.dispatch_solve_card_command(
                 bot,
                 chat_id=chat_id,
@@ -689,10 +703,19 @@ def dispatch_slash_command(
                 document=document,
                 reply_to_msg=reply_to_msg,
                 update_id=update_id,
+                extra_args=extra_txt,
+                user_id=user_id,
             )
         except Exception as e:
             print(f"[SolutionTemplateFallback] err={e}")
-            _safe_send_err(bot, chat_id, message_id, "⚠️ មុខងារកាតដំណោះស្រាយលំហាត់កំពុងរវល់បណ្ដោះអាសន្ន។")
+            safe_e = _html.escape(f"{type(e).__name__}: {str(e)[:180]}", quote=False)
+            _safe_send_err(
+                bot,
+                chat_id,
+                message_id,
+                f"⚠️ មុខងារកាតដំណោះស្រាយលំហាត់មានបញ្ហា៖ <code>{safe_e}</code>",
+                parse_mode="HTML",
+            )
         return True
 
     # 17. Language Preference Command (`/lang`, `/language`)
@@ -850,7 +873,15 @@ def dispatch_photo_or_doc_caption_or_reply(
             )
         except Exception as e:
             print(f"[{err_tag}] {e}")
-            _safe_send_err(bot, chat_id, message_id, f"{err_prefix}៖ {type(e).__name__}: {str(e)[:180]}")
+            safe_prefix = _html.escape(str(err_prefix), quote=False)
+            safe_err = _html.escape(f"{type(e).__name__}: {str(e)[:180]}", quote=False)
+            _safe_send_err(
+                bot,
+                chat_id,
+                message_id,
+                f"{safe_prefix}៖ <code>{safe_err}</code>",
+                parse_mode="HTML",
+            )
         return True
 
     # 2. Stateless ForceReply replies (photo/doc replying to an engine ForceReply prompt)

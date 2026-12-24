@@ -7411,6 +7411,209 @@ class TestZeroRegressionAll(unittest.TestCase):
         proc_chk = subprocess.run([node_exe, "--check"], input=js_all.encode("utf-8"), capture_output=True)
         self.assertEqual(proc_chk.returncode, 0, proc_chk.stderr.decode("utf-8", errors="replace")[:300])
 
+    def test_49_solve_card_extra_args_multiproblem_and_html_escape(self):
+        import feature_router as fr
+        import solution_template as st
+
+        # 1) Section filter parser handles empty, Roman numerals, duplicate labels, numeric ranges, and free text
+        self.assertEqual(st.parse_section_filter(""), ("", ""))
+        self.assertEqual(st.parse_section_filter("IV"), ("filter", "IV"))
+        self.assertEqual(st.parse_section_filter("III, IV"), ("filter", "III, IV"))
+        self.assertEqual(st.parse_section_filter("1-5"), ("filter", "1-5"))
+        self.assertEqual(st.parse_section_filter("VII (ទី២)"), ("filter", "VII (ទី២)"))
+        self.assertEqual(st.parse_section_filter("ដោះស្រាយសមីការ 2x+3=7"), ("prompt", "ដោះស្រាយសមីការ 2x+3=7"))
+
+        # 2) Direct call via feature_router exact kwargs (photo caption, extra_args="", "IV", "1-3", reply-to-photo)
+        sent_msgs = []
+        sent_photos = []
+        cq_answers = []
+
+        class _MockBot:
+            def send_message(self, chat_id, text, **kw):
+                sent_msgs.append((chat_id, text, kw))
+                return True
+            def send_photo(self, chat_id, data, caption="", **kw):
+                sent_photos.append((chat_id, data, caption, kw))
+                return True
+            def send_chat_action(self, *a, **k):
+                return True
+            def get_file_bytes(self, fid):
+                return b"\xff\xd8\xff\xe0FAKE_EXAM_IMG"
+            def answer_callback_query(self, cq_id, text="", **kw):
+                cq_answers.append((cq_id, text, kw))
+                return True
+
+        mbot = _MockBot()
+        multi_exam = {
+            "subject_kh": "គណិតវិទ្យា",
+            "grade_kh": "ថ្នាក់ទី៩",
+            "subtitle_kh": "ដំណោះស្រាយវិញ្ញាសា",
+            "problems": [
+                {
+                    "label_kh": "I.1",
+                    "problem_kh": "គណនា $A = 2^3 + 4$",
+                    "steps": [{"lead_kh": "តាមបម្រាប់៖", "lines": [{"kind": "math", "content": "A = 8 + 4 = 12", "label": "(1)"}]}],
+                    "final_prefix_kh": "ដូចនេះ៖",
+                    "final_content": "A = 12",
+                    "final_is_math": True,
+                    "final_suffix_kh": "",
+                },
+                {
+                    "label_kh": "VII.ក",
+                    "problem_kh": "ស្រាយបញ្ជាក់ $x^2 + y^2 \\ge 2xy$",
+                    "steps": [{"lead_kh": "តាមលក្ខណៈ៖", "lines": [{"kind": "text_math", "content": "$(x-y)^2 \\ge 0$", "label": "(2)"}]}],
+                    "final_prefix_kh": "ដូចនេះ៖",
+                    "final_content": "x^2 + y^2 \\ge 2xy",
+                    "final_is_math": True,
+                    "final_suffix_kh": "(ពិត)",
+                },
+                {
+                    "label_kh": "VII (ទី២).ខ",
+                    "problem_kh": "រកមុំផ្ចិតលើរង្វង់ដែលមានមុំចារឹក $35^\\circ$",
+                    "steps": [{"lead_kh": "តាមរូបមន្ត៖", "lines": [{"kind": "math", "content": "\\alpha = 2 \\times 35^\\circ = 70^\\circ", "label": ""}]}],
+                    "final_prefix_kh": "ដូចនេះ៖",
+                    "final_content": "70^\\circ",
+                    "final_is_math": True,
+                    "final_suffix_kh": "",
+                },
+            ],
+            "has_more": True,
+            "remaining_sections": ["VII (ទី២).ឃ", "VIII"],
+        }
+
+        seen_filters = []
+        def _fake_solve(prompt="", image_bytes=None, image_mime="image/jpeg", section_filter="", remaining_sections=None):
+            seen_filters.append((prompt, section_filter, remaining_sections))
+            return True, st.normalize_solution_payload(multi_exam), ""
+
+        with patch.dict(os.environ, {"UNIFIED_SOLUTION_TEMPLATE": "true", "BOT_ACCESS_LOCK_ENABLED": "false"}, clear=False):
+            with patch("solution_template.solve_to_unified_payload", side_effect=_fake_solve):
+                with patch("solution_template.render_solution_card_to_png", return_value=None):
+                    for extra in ("", "IV", "1-3"):
+                        fr.dispatch_photo_or_doc_caption_or_reply(
+                            mbot,
+                            chat_id=1001,
+                            message_id=50,
+                            caption=f"/solve_card {extra}".strip(),
+                            photo=[{"file_id": "tg_fid_exam_9"}],
+                            img_doc=None,
+                            reply_to_msg={},
+                            first_token="/solve_card",
+                            extra_args=extra,
+                            update_id=9001,
+                            user_id=1001,
+                        )
+                    # Reply-to-photo with direct filter
+                    st.dispatch_solve_card_command(
+                        mbot,
+                        chat_id=1001,
+                        message_id=51,
+                        raw_text="/solve_card III, IV",
+                        reply_to_msg={"photo": [{"file_id": "tg_fid_rep"}]},
+                        extra_args="III, IV",
+                        user_id=1001,
+                    )
+
+        self.assertEqual([f[1] for f in seen_filters], ["", "IV", "1-3", "III, IV"])
+        self.assertTrue(sent_msgs)
+        last_html = sent_msgs[-1][1]
+        last_kw = sent_msgs[-1][2]
+        self.assertEqual(last_kw.get("parse_mode"), "HTML")
+        self.assertIn("VII (ទី២).ខ", last_html)
+        self.assertIn("ដំណោះស្រាយ (Solution)", last_html)
+        btns = [b for row in (last_kw.get("reply_markup") or {}).get("inline_keyboard", []) for b in row]
+        cb_data_list = [b.get("callback_data", "") for b in btns if b.get("callback_data", "").startswith("solve_next:")]
+        self.assertEqual(len(cb_data_list), 1)
+        job_id = cb_data_list[0].split(":", 1)[1]
+
+        # Job stores ONLY file_id + remaining_sections (ZERO image bytes!)
+        saved_job = st.load_solve_job(job_id)
+        self.assertEqual(saved_job["file_id"], "tg_fid_rep")
+        self.assertEqual(saved_job["remaining_sections"], ["VII (ទី២).ឃ", "VIII"])
+        self.assertNotIn("image_bytes", saved_job)
+        self.assertNotIn("FAKE_EXAM_IMG", json.dumps(saved_job))
+
+        # 3) Error handler HTML-escapes underscores & angle brackets (NO Markdown italics!)
+        sent_msgs.clear()
+        with patch("solution_template.dispatch_solve_card_command", side_effect=TypeError("dispatch_solve_card_command() got 'extra_args' <bad>&1")):
+            fr.dispatch_photo_or_doc_caption_or_reply(
+                mbot,
+                chat_id=1002,
+                message_id=60,
+                caption="/solve_card",
+                photo=[{"file_id": "fid_err"}],
+                img_doc=None,
+                reply_to_msg={},
+                first_token="/solve_card",
+                extra_args="",
+                update_id=9002,
+                user_id=1002,
+            )
+        self.assertEqual(len(sent_msgs), 1)
+        self.assertEqual(sent_msgs[0][2].get("parse_mode"), "HTML")
+        self.assertIn("<code>", sent_msgs[0][1])
+        self.assertIn("dispatch_solve_card_command", sent_msgs[0][1])
+        self.assertIn("extra_args", sent_msgs[0][1])
+        self.assertIn("&lt;bad&gt;&amp;1", sent_msgs[0][1])
+
+        # 4) Multi-problem HTML/SVG/KaTeX rendering + ToC + duplicate VII + graph paper + double border
+        html_multi = st.render_solution_html(multi_exam)
+        for tok in (
+            "kbach-left", "kbach-right", "toc-bar", "I.1", "VII.ក", "VII (ទី២).ខ",
+            "លំហាត់៖", "ដំណោះស្រាយ (Solution)", "24px 24px", "(1)", "(2)", "ដូចនេះ៖", "(ពិត)",
+            "Kantumruy+Pro", "Moul",
+        ):
+            self.assertIn(tok, html_multi, f"Missing {tok}")
+
+        # 5) Single-problem backward compatibility + Physics/Chemistry/Khmer subject adaptation
+        single_leg = st.normalize_solution_payload({
+            "subject_kh": "រូបវិទ្យា",
+            "problem_kh": "រកល្បឿន $v = s/t$",
+            "steps": [{"lead_kh": "តាមបម្រាប់៖", "lines": [{"kind": "text_math", "content": "$s=100\\text{m}, t=10\\text{s}$", "label": ""}]}],
+            "final_content": "v = 10\\text{ m/s}",
+            "final_is_math": True,
+        })
+        self.assertEqual(len(single_leg["problems"]), 1)
+        self.assertEqual(single_leg["final_content"], "v = 10\\text{ m/s}")
+        for subj in ("គណិតវិទ្យា", "រូបវិទ្យា", "គីមីវិទ្យា", "ភាសាខ្មែរ"):
+            h_s = st.render_solution_html({"subject_kh": subj, "problem_kh": "សាកល្បង", "steps": [], "final_content": "ចម្លើយ"})
+            self.assertIn(subj, h_s)
+
+        # 6) chunk_html_safe keeps tags balanced across splits
+        long_html = "\n".join(f"<b>• ជំហាន {i}</b> <code>x_{i} = {i}</code>" for i in range(180))
+        chunks = st.chunk_html_safe(long_html, max_len=3800)
+        self.assertGreater(len(chunks), 1)
+        for ch in chunks:
+            self.assertLessEqual(len(ch), 3800)
+            self.assertEqual(ch.count("<b>"), ch.count("</b>"))
+            self.assertEqual(ch.count("<code>"), ch.count("</code>"))
+
+        # 7) Locked non-owner MUST be blocked on BOTH `/solve_card` and `solve_next:` callback
+        cq_answers.clear()
+        sent_msgs.clear()
+        with patch.dict(os.environ, {"BOT_ACCESS_LOCK_ENABLED": "true", "PC_OWNER_TELEGRAM_ID": "777888999"}, clear=False):
+            with patch("access_control.is_user_approved", return_value=False):
+                with patch("solution_template.solve_to_unified_payload", side_effect=AssertionError("Locked caller bypassed gate!")):
+                    st.dispatch_solve_card_command(mbot, chat_id=999, message_id=1, raw_text="/solve_card 2+2", user_id=999)
+                    fr.dispatch_callback(mbot, "cq_locked", f"solve_next:{job_id}", {}, 999, 1, user_id=999)
+        self.assertEqual(len(cq_answers), 1)
+        self.assertIn("ចាក់សោ", cq_answers[0][1])
+
+        # 8) Approved/Owner `solve_next:` callback runs cleanly and sends next batch
+        cq_answers.clear()
+        sent_msgs.clear()
+        with patch.dict(os.environ, {"BOT_ACCESS_LOCK_ENABLED": "true", "PC_OWNER_TELEGRAM_ID": "777888999"}, clear=False):
+            with patch("solution_template.solve_to_unified_payload", return_value=(True, st.normalize_solution_payload({
+                "subject_kh": "គណិតវិទ្យា",
+                "problems": [{"label_kh": "VIII", "problem_kh": "Done", "steps": [], "final_content": "5"}],
+                "has_more": False,
+                "remaining_sections": [],
+            }), "")):
+                with patch("solution_template.render_solution_card_to_png", return_value=None):
+                    fr.dispatch_callback(mbot, "cq_ok", f"solve_next:{job_id}", {}, 1001, 51, user_id=777888999)
+        self.assertEqual(len(cq_answers), 1)
+        self.assertTrue(any("VIII" in m[1] for m in sent_msgs))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
