@@ -8661,6 +8661,259 @@ class TestZeroRegressionAll(unittest.TestCase):
         drawer.clear_last_source_attachments()
         self.assertEqual(drawer.get_last_source_attachments(), [])
 
+    def test_54_pdf_import_word_excel_ppt_and_drawer_fix(self):
+        import io
+        import tempfile
+        import threading
+        from unittest.mock import patch
+
+        pc_dir = os.path.join(ROOT_DIR, "pc_agent")
+        if pc_dir not in sys.path:
+            sys.path.insert(0, pc_dir)
+
+        import human_actions as ha
+        import layout_spec_renderer as lsr
+        import office_bridge as ob
+        import office_tools as ot
+        import pdf_importer as pdfi
+        import pypdf
+        import telegram_desktop_controller as tdc
+        import text_composer_ui as tcu
+
+        self.assertTrue(hasattr(ha, "TaskAbortedError"))
+        self.assertTrue(callable(getattr(ot, "fetch_wikimedia_image", None)))
+        self.assertFalse(tdc.is_auto_send_enabled())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Build portrait 2-page PDF and landscape 1-page PDF
+            pdf_port = os.path.join(tmp, "sample_portrait.pdf")
+            wp = pypdf.PdfWriter()
+            for _ in range(2):
+                wp.add_blank_page(width=595, height=842)
+            with open(pdf_port, "wb") as f:
+                wp.write(f)
+
+            pdf_land = os.path.join(tmp, "sample_landscape.pdf")
+            wl = pypdf.PdfWriter()
+            wl.add_blank_page(width=842, height=595)
+            with open(pdf_land, "wb") as f:
+                wl.write(f)
+
+            # 1) inspect_pdf: page count, orientation, digital vs scanned detection
+            info_p = pdfi.inspect_pdf(pdf_port)
+            self.assertEqual(info_p["page_count"], 2)
+            self.assertEqual(info_p["orientation"], "portrait")
+            self.assertFalse(info_p["is_digital_unicode"])  # blank pages => scanned => AI 1:1
+            self.assertEqual(info_p["recommended_word_mode"], "ai_1to1")
+
+            info_l = pdfi.inspect_pdf(pdf_land)
+            self.assertEqual(info_l["orientation"], "landscape")
+
+            # 2) Word Mode A (Word Native Import) mock: ConfirmConversions=False + saves .docx copy + fallback on garbage!
+            class _FakeNativeDoc:
+                def __init__(self, txt):
+                    self.Name = "sample_word_import.docx"
+                    self.Content = type("C", (), {"Text": txt})()
+                    self.saved_to = ""
+                    self.closed = False
+                def SaveAs2(self, path, FileFormat=16):
+                    self.saved_to = path
+                def Close(self, SaveChanges=False):
+                    self.closed = True
+
+            class _FakeWordDocs:
+                def __init__(self, doc):
+                    self.doc = doc
+                    self.open_args = None
+                def Open(self, path, ConfirmConversions=False, ReadOnly=False):
+                    self.open_args = (path, ConfirmConversions, ReadOnly)
+                    return self.doc
+
+            fake_ok_doc = _FakeNativeDoc("សូមស្វាគមន៍មកកាន់ឯកសារភាសាខ្មែរពេញលេញសម្រាប់ការតេស្ត Word Native។")
+            fake_app_ok = type("W", (), {"DisplayAlerts": 1, "Visible": False, "Documents": _FakeWordDocs(fake_ok_doc)})()
+            with patch("pdf_importer.inspect_pdf", return_value={**info_p, "is_digital_unicode": True}):
+                with patch("pdf_importer._extract_page_texts_digital", return_value=["សូមស្វាគមន៍មកកាន់ឯកសារភាសាខ្មែរពេញលេញ។"]):
+                    res_nat = pdfi.import_pdf_to_word_native(pdf_port, output_dir=tmp, com_app=fake_app_ok)
+            self.assertTrue(res_nat["ok"])
+            self.assertEqual(fake_app_ok.Documents.open_args[1], False)  # ConfirmConversions=False
+            self.assertTrue(res_nat["filepath"].endswith(".docx"))
+            self.assertNotEqual(res_nat["filepath"], pdf_port)  # Never overwrites original PDF!
+
+            # Garbled/broken Khmer triggers automatic fallback to Mode B!
+            fake_bad_doc = _FakeNativeDoc("á\x9e¶á\x9e» broken limon")
+            fake_app_bad = type("W", (), {"DisplayAlerts": 1, "Visible": False, "Documents": _FakeWordDocs(fake_bad_doc)})()
+            with patch("pdf_importer.inspect_pdf", return_value={**info_p, "is_digital_unicode": True}):
+                with patch("pdf_importer._extract_page_texts_digital", return_value=["សូមស្វាគមន៍មកកាន់ឯកសារភាសាខ្មែរពេញលេញសម្រាប់ការតេស្ត។"]):
+                    res_bad = pdfi.import_pdf_to_word_native(pdf_port, output_dir=tmp, com_app=fake_app_bad)
+            self.assertFalse(res_bad["ok"])
+            self.assertTrue(res_bad["fallback_to_ai"])
+            self.assertTrue(fake_bad_doc.closed)
+
+            # 3) Word Mode B (AI 1:1): 1 call/page, order_index sorting, MAX_TOKENS half-split retry,
+            #    AutoFitBehavior(0) + PreferredWidthType=3 + Columns.Width BEFORE Merge + explicit Borders!
+            calls_b = []
+            def _fake_page_render(_raw, p_num, dpi=190, max_dim=1800, fmt="PNG"):
+                return b"\x89PNG\r\n\x1a\n" + str(p_num).encode(), 800, 1100
+            def _fake_half_render(_raw, p_num, dpi=190, max_dim=1800):
+                return b"\x89PNGTOP", b"\x89PNGBOT"
+            def _fake_gemini_1to1(**kw):
+                calls_b.append(kw)
+                if len(calls_b) == 1:
+                    return False, {}, "gemini:MAX_TOKENS", "MAX_TOKENS"
+                if len(calls_b) == 2:
+                    return True, {
+                        "filename": "p1_doc",
+                        "blocks": [
+                            {"order_index": 2, "kind": "paragraph", "text": "ជួរទី ២", "font_size_pt": 9.5, "color_hex": "#000000"},
+                            {"order_index": 1, "kind": "heading", "text": "ចំណងជើង ១", "font_size_pt": 14.0, "bold": True, "color_hex": "#000000"},
+                        ],
+                    }, "", "STOP"
+                if len(calls_b) == 3:
+                    return True, {"blocks": [{"order_index": 3, "kind": "table", "headers": ["ទី", "ឈ្មោះ", "ផ្សេងៗ"], "rows": [["ទី៣", "លោកតា សោម លឿន", "(ស្លាប់)"]], "col_widths_pct": [12, 58, 30], "borders": "all"}]}, "", "STOP"
+                return True, {"blocks": [{"order_index": 1, "kind": "paragraph", "text": "ទំព័រទី ២"}]}, "", "STOP"
+
+            plan_b = pdfi.plan_pdf_to_word_ai_1to1(
+                pdf_port, gemini_caller=_fake_gemini_1to1,
+                page_renderer=_fake_page_render, half_renderer=_fake_half_render,
+            )
+            self.assertTrue(plan_b["ok"])
+            self.assertEqual(len(calls_b), 4)  # p1 fail -> top+bot -> p2
+            self.assertEqual(plan_b["meta"]["split_retries"], 1)
+            blks_b = plan_b["jobs"][0]["spec"]["layout_spec"]["blocks"]
+            # Strict order_index: 'ចំណងជើង ១' before 'ជួរទី ២', then table, then page_break, then 'ទំព័រទី ២'!
+            self.assertEqual(blks_b[0]["text"], "ចំណងជើង ១")
+            self.assertEqual(blks_b[1]["text"], "ជួរទី ២")
+            self.assertEqual(blks_b[2]["kind"], "table")
+            self.assertEqual(blks_b[3]["kind"], "page_break")
+
+            # Verify AutoFitBehavior(0), PreferredWidthType=3, Columns.Width BEFORE Merge, & explicit Borders!
+            op_log = []
+            class _OrdCol:
+                def __init__(self, idx):
+                    self.idx = idx; self.width = 0
+                @property
+                def Width(self):
+                    return self.width
+                @Width.setter
+                def Width(self, v):
+                    self.width = v
+                    op_log.append(("col_width", self.idx, round(v, 1)))
+            class _OrdCell:
+                def __init__(self, r, c):
+                    self.r = r; self.c = c
+                    self.Range = type("R", (), {"Text": "", "Font": type("F", (), {})(), "ParagraphFormat": type("PF", (), {})()})()
+                    self.Shading = type("S", (), {"BackgroundPatternColor": 0})()
+                def Merge(self, other):
+                    op_log.append(("merge", self.r, self.c, other.r, other.c))
+            class _OrdBorder:
+                def __init__(self):
+                    self.LineStyle = 0; self.LineWidth = 0; self.Color = 0
+            class _OrdTbl:
+                def __init__(self, nr, nc):
+                    self.borders = {i: _OrdBorder() for i in lsr.WD_ALL_BORDERS}
+                    self.cols = [_OrdCol(i) for i in range(1, nc + 1)]
+                    self.grid = [[_OrdCell(r, c) for c in range(1, nc + 1)] for r in range(1, nr + 1)]
+                    self.Range = type("R", (), {"End": 5})()
+                def AutoFitBehavior(self, mode):
+                    op_log.append(("autofit", mode))
+                @property
+                def PreferredWidthType(self):
+                    return 0
+                @PreferredWidthType.setter
+                def PreferredWidthType(self, v):
+                    op_log.append(("pref_w_type", v))
+                def Borders(self, idx):
+                    return self.borders[idx]
+                def Columns(self, ci):
+                    return self.cols[ci - 1]
+                def Cell(self, r, c):
+                    return self.grid[r - 1][c - 1]
+
+            ord_tbl = _OrdTbl(2, 3)
+            ord_doc = type("D", (), {
+                "PageSetup": type("PS", (), {"PageWidth": 595.0, "LeftMargin": 50.0, "RightMargin": 50.0})(),
+                "Tables": type("T", (), {"Add": lambda _self, _r, _nr, _nc: ord_tbl})(),
+            })()
+            ord_sel = type("S", (), {"Range": None, "SetRange": lambda *_a: None, "TypeParagraph": lambda *_a: None})()
+            lsr._render_word_table_block(
+                ord_doc, ord_sel,
+                {"kind": "table", "headers": ["ទី", "ឈ្មោះ", "ផ្សេងៗ"], "rows": [["ទី៣", "លោកតា", "(ស្លាប់)"]], "col_widths_pct": [12, 58, 30], "merges": [[2, 2, 2, 3]], "borders": "all"},
+                {"default_font_name": "Khmer OS Battambang", "default_font_size_pt": 11, "default_color_hex": "#000000"},
+                ob.apply_word_font,
+            )
+            self.assertEqual(op_log[0], ("autofit", 0))
+            self.assertEqual(op_log[1], ("pref_w_type", 3))
+            # Columns.Width MUST happen BEFORE Merge!
+            cw_idx = next(i for i, e in enumerate(op_log) if e[0] == "col_width")
+            mg_idx = next(i for i, e in enumerate(op_log) if e[0] == "merge")
+            self.assertLess(cw_idx, mg_idx)
+            # Narrow column 'ទី៣' (12%) MUST be narrower than name column (58%)!
+            self.assertLess(ord_tbl.cols[0].width, ord_tbl.cols[1].width)
+            # Borders explicitly enabled (LineStyle=1) for `borders='all'`!
+            self.assertEqual(ord_tbl.borders[lsr.WD_BORDER_TOP].LineStyle, 1)
+            self.assertEqual(ord_tbl.borders[lsr.WD_BORDER_INSIDE_H].LineStyle, 1)
+
+            # 4) PDF-to-Excel: Vision fallback + dynamic formula + openpyxl export
+            def _fake_xl_caller(**kw):
+                return True, {
+                    "tables": [{
+                        "name": "Page_1",
+                        "headers": ["ល.រ", "ទំនិញ", "បរិមាណ", "តម្លៃ", "សរុប"],
+                        "rows": [[1, "ប៊ិច", 10, 5, "=C2*D2"]],
+                        "summary_row": {"label": "សរុប", "formulas": {"E3": "=SUM(E2:E2)"}},
+                    }]
+                }, "", "STOP"
+            xl_plan = pdfi.plan_pdf_to_excel(pdf_port, page_range=[1], gemini_caller=_fake_xl_caller, page_renderer=_fake_page_render)
+            self.assertTrue(xl_plan["ok"])
+            out_xlsx = os.path.join(tmp, "imported.xlsx")
+            pdfi.export_excel_sheets_openpyxl(xl_plan["sheets"], out_xlsx)
+            self.assertTrue(os.path.isfile(out_xlsx))
+            import openpyxl
+            wb_chk = openpyxl.load_workbook(out_xlsx)
+            ws_chk = wb_chk["Page_1"]
+            self.assertEqual(ws_chk["E2"].value, "=C2*D2")
+            self.assertEqual(ws_chk["E3"].value, "=SUM(E2:E2)")
+            self.assertEqual(ws_chk["A1"].font.name, "Khmer OS Battambang")
+
+            # 5) PDF-to-PowerPoint: Image Slides match PDF aspect ratio 1:1 (portrait & landscape) + Editable NameComplexScript!
+            out_pptx_p = os.path.join(tmp, "slides_portrait.pptx")
+            rp_p = pdfi.import_pdf_to_ppt_image_slides(pdf_port, output_path=out_pptx_p, include_notes=False)
+            self.assertTrue(rp_p["ok"])
+            self.assertLess(rp_p["slide_width_pt"], rp_p["slide_height_pt"])  # Portrait preserved!
+            self.assertEqual(rp_p["slides"], 2)
+
+            out_pptx_l = os.path.join(tmp, "slides_land.pptx")
+            rp_l = pdfi.import_pdf_to_ppt_image_slides(pdf_land, output_path=out_pptx_l, include_notes=False)
+            self.assertTrue(rp_l["ok"])
+            self.assertGreater(rp_l["slide_width_pt"], rp_l["slide_height_pt"])  # Landscape preserved!
+
+            class _FakePptFont:
+                Name = ""; NameComplexScript = ""; NameFarEast = ""; NameAscii = ""; Size = 0; Bold = False
+                Color = type("C", (), {"RGB": 0})()
+            f_pf = _FakePptFont()
+            pdfi.apply_ppt_font(f_pf, "Khmer OS Battambang", size_pt=16, bold=True)
+            self.assertEqual(f_pf.NameComplexScript, "Khmer OS Battambang")
+            self.assertEqual(f_pf.NameFarEast, "Khmer OS Battambang")
+
+            # 6) Drawer UI check: `Word: Document1` shown even when `Auto` selected + PDF mode toggles + DPI auto-fit present!
+            drawer = tcu.StandaloneTextCommandDrawer(exec_lock=threading.Lock(), enabled=False)
+            drawer._target_app = "auto"
+            drawer._doc_combo = {"values": ["(ស្វ័យប្រវត្តិ)"]}
+            class _Var:
+                v = ""
+                def set(self, val): self.v = val
+                def get(self): return self.v
+            drawer._doc_combo_var = _Var()
+            drawer._apply_sticky_doc_to_dropdown("word", "Document1")
+            self.assertEqual(drawer._doc_combo_var.get(), "Word: Document1")
+            drawer._set_pdf_word_mode("ai_1to1")
+            self.assertEqual(drawer._pdf_word_mode, "ai_1to1")
+            drawer._set_pdf_ppt_mode("ppt_editable")
+            self.assertEqual(drawer._pdf_ppt_mode, "ppt_editable")
+            with open(os.path.join(pc_dir, "text_composer_ui.py"), "r", encoding="utf-8") as tf:
+                tcu_src = tf.read()
+            self.assertIn("winfo_reqwidth", tcu_src)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

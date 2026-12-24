@@ -997,6 +997,12 @@ def execute_office_action(
                         continue
                     nc = max(len(r) for r in all_r)
                     tbl = com_call_retry(lambda: target_doc.Tables.Add(target_sel.Range, len(all_r), nc), stop_event=stop_event)
+                    try:
+                        tbl.AutoFitBehavior(0)  # wdAutoFitFixed
+                        tbl.PreferredWidthType = 3  # wdPreferredWidthPoints
+                    except Exception:
+                        pass
+                    _lsr._apply_table_borders(tbl, tbl_spec.get("borders") or "all")
                     for r_i, rd in enumerate(all_r, start=1):
                         for c_i in range(1, nc + 1):
                             if _check_stop(stop_event):

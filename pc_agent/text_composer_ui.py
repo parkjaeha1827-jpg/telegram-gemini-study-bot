@@ -29,6 +29,7 @@ try:
     import office_bridge as _ob
     import office_copilot_engine as _oce
     import office_presets as _op
+    import pdf_importer as _pdfi
     import pc_universal_controller as _puc
     import telegram_desktop_controller as _tg
     import voice_listener as _vl
@@ -39,6 +40,7 @@ except ImportError:
     from pc_agent import office_bridge as _ob  # type: ignore
     from pc_agent import office_copilot_engine as _oce  # type: ignore
     from pc_agent import office_presets as _op  # type: ignore
+    from pc_agent import pdf_importer as _pdfi  # type: ignore
     from pc_agent import pc_universal_controller as _puc  # type: ignore
     from pc_agent import telegram_desktop_controller as _tg  # type: ignore
     from pc_agent import voice_listener as _vl  # type: ignore
@@ -218,6 +220,12 @@ class StandaloneTextCommandDrawer:
         self._attachments: List[Dict[str, Any]] = []
         self._last_source_attachments: List[Dict[str, Any]] = []
         self._attachment_mode: str = "replica"  # Default: strict 1:1 verbatim replica!
+        self._pdf_word_mode: str = "auto"       # "auto" | "word_native" | "ai_1to1" | "summary"
+        self._pdf_excel_mode: str = "excel_tables"  # "excel_tables" | "summary"
+        self._pdf_ppt_mode: str = "ppt_image"       # "ppt_image" | "ppt_editable"
+        self._pending_pdf_conflict: Optional[Dict[str, Any]] = None
+        self._pdf_conflict_bar: Any = None
+        self._pdf_conflict_lbl: Any = None
         self._att_strip: Any = None
         self._att_btn: Any = None
         self._drop_target: Any = None
@@ -481,22 +489,59 @@ class StandaloneTextCommandDrawer:
             padx=10, pady=3, font=f_small_b, cursor="hand2", command=self._on_office_confirm_cancel,
         ).pack(side="left")
 
+        # 0D. Inline PDF New-vs-Append Conflict Bar (prevents accidental append onto open Document1!)
+        self._pdf_conflict_bar = tk.Frame(
+            root,
+            bg="#312E81",
+            padx=10,
+            pady=6,
+            highlightbackground="#818CF8",
+            highlightthickness=1,
+        )
+        self._pdf_conflict_lbl = tk.Label(
+            self._pdf_conflict_bar,
+            text="",
+            bg="#312E81",
+            fg="#EEF2FF",
+            font=(font_fam, 8, "bold"),
+            anchor="w",
+            justify="left",
+            wraplength=710,
+        )
+        self._pdf_conflict_lbl.pack(fill="x", pady=(0, 4))
+        pc_btns = tk.Frame(self._pdf_conflict_bar, bg="#312E81")
+        pc_btns.pack(fill="x")
+        tk.Button(
+            pc_btns, text="📄 នាំចូលទៅឯកសារថ្មី", bg="#16A34A", fg="#FFFFFF", relief="flat",
+            padx=9, pady=3, font=f_small_b, cursor="hand2", command=lambda: self._resolve_pdf_conflict("new"),
+        ).pack(side="left", padx=(0, 6))
+        tk.Button(
+            pc_btns, text="➕ បន្ថែមចូលឯកសារកំពុងបើក", bg="#B45309", fg="#FFFFFF", relief="flat",
+            padx=9, pady=3, font=f_small_b, cursor="hand2", command=lambda: self._resolve_pdf_conflict("edit"),
+        ).pack(side="left", padx=(0, 6))
+        tk.Button(
+            pc_btns, text="❌ បោះបង់", bg="#DC2626", fg="#FFFFFF", relief="flat",
+            padx=9, pady=3, font=f_small_b, cursor="hand2", command=lambda: self._resolve_pdf_conflict("cancel"),
+        ).pack(side="left")
+
         # 1. Header (`side="top"`)
-        hdr = tk.Frame(root, bg="#1E293B", padx=12, pady=6)
+        hdr = tk.Frame(root, bg="#1E293B", padx=10, pady=5)
         hdr.pack(fill="x", side="top")
+        self._hdr_bar = hdr
         tk.Label(
             hdr,
-            text="⌨️ សរសេរបំណង ឬពាក្យបញ្ជា (បង្កើត Word / Excel / PowerPoint)",
+            text="⌨️ សរសេរបំណង ឬពាក្យបញ្ជា (Word / Excel / PowerPoint)",
             bg="#1E293B",
             fg="#F8FAFC",
             font=f_title,
             anchor="w",
         ).pack(side="left", fill="x", expand=True)
-        tk.Label(hdr, text=self._hotkey_spec, bg="#0F172A", fg="#94A3B8", font=("Consolas", 8), padx=6, pady=2).pack(side="right", padx=(6, 0))
+        tk.Label(hdr, text=self._hotkey_spec, bg="#0F172A", fg="#94A3B8", font=("Consolas", 8), padx=5, pady=2).pack(side="right", padx=(6, 0))
 
-        # 2A. Selector Row 1: Target App Pills (left) + Speed Toggle (right)
-        sel_row1 = tk.Frame(root, bg="#0F172A", padx=12)
-        sel_row1.pack(fill="x", side="top", pady=(7, 3))
+        # 2A. Selector Row 1: Target App Pills
+        sel_row1 = tk.Frame(root, bg="#0F172A", padx=10)
+        sel_row1.pack(fill="x", side="top", pady=(6, 3))
+        self._sel_row1 = sel_row1
 
         self._app_btns: Dict[str, Any] = {}
         app_defs = [
@@ -512,54 +557,55 @@ class StandaloneTextCommandDrawer:
                 sel_row1,
                 text=app_lbl,
                 relief="flat",
-                padx=10,
-                pady=4,
+                padx=8,
+                pady=3,
                 font=f_small_b,
                 cursor="hand2",
                 command=lambda k=app_key: self._set_target_app(k),
             )
-            btn.pack(side="left", padx=(0, 6))
+            btn.pack(side="left", padx=(0, 5))
             self._app_btns[app_key] = btn
 
         # 2B. Selector Row 2: Action Mode Toggle + Open-Document Picker + Refresh + Speed Toggle (`Human / Fast`)
-        sel_row2 = tk.Frame(root, bg="#0F172A", padx=12)
-        sel_row2.pack(fill="x", side="top", pady=(2, 5))
-        tk.Label(sel_row2, text="របៀប៖", bg="#0F172A", fg="#94A3B8", font=f_small).pack(side="left", padx=(0, 6))
+        sel_row2 = tk.Frame(root, bg="#0F172A", padx=10)
+        sel_row2.pack(fill="x", side="top", pady=(2, 4))
+        self._sel_row2 = sel_row2
+        tk.Label(sel_row2, text="របៀប៖", bg="#0F172A", fg="#94A3B8", font=f_small).pack(side="left", padx=(0, 4))
         self._mode_new_btn = tk.Button(
             sel_row2,
             text="📄 បង្កើតថ្មី",
             relief="flat",
-            padx=10,
+            padx=7,
             pady=3,
             font=f_small_b,
             cursor="hand2",
             command=lambda: self._set_doc_mode("new"),
         )
-        self._mode_new_btn.pack(side="left", padx=(0, 6))
+        self._mode_new_btn.pack(side="left", padx=(0, 4))
         self._mode_edit_btn = tk.Button(
             sel_row2,
             text="✏️ កែឯកសារកំពុងបើក",
             relief="flat",
-            padx=10,
+            padx=7,
             pady=3,
             font=f_small_b,
             cursor="hand2",
             command=lambda: self._set_doc_mode("edit"),
         )
-        self._mode_edit_btn.pack(side="left", padx=(0, 10))
+        self._mode_edit_btn.pack(side="left", padx=(0, 6))
         self._mode_btn = self._mode_new_btn  # Backward compat alias
 
-        tk.Label(sel_row2, text="ឯកសារ៖", bg="#0F172A", fg="#94A3B8", font=f_small).pack(side="left", padx=(0, 4))
+        tk.Label(sel_row2, text="ឯកសារ៖", bg="#0F172A", fg="#94A3B8", font=f_small).pack(side="left", padx=(0, 3))
         self._doc_combo_var = tk.StringVar(value="(ស្វ័យប្រវត្តិ)")
         self._doc_combo = ttk.Combobox(
             sel_row2,
             textvariable=self._doc_combo_var,
             state="readonly",
-            width=19,
+            width=15,
             font=(font_fam, 8),
         )
         self._doc_combo["values"] = ["(ស្វ័យប្រវត្តិ)"]
-        self._doc_combo.pack(side="left", padx=(0, 4))
+        self._doc_combo.pack(side="left", padx=(0, 3))
         self._doc_combo.bind("<<ComboboxSelected>>", self._on_doc_combo_selected)
         tk.Button(
             sel_row2,
@@ -568,19 +614,19 @@ class StandaloneTextCommandDrawer:
             fg="#E2E8F0",
             activebackground="#334155",
             relief="flat",
-            padx=6,
+            padx=5,
             pady=2,
             font=f_small_b,
             cursor="hand2",
             command=self._refresh_open_docs_async,
-        ).pack(side="left")
+        ).pack(side="left", padx=(0, 4))
 
         self._speed_btn = tk.Button(
             sel_row2,
             text="⚡ Fast" if self._speed_mode == "fast" else "🚶 Human",
             relief="flat",
-            width=10,
-            padx=8,
+            width=9,
+            padx=6,
             pady=3,
             font=f_small_b,
             cursor="hand2",
@@ -724,6 +770,21 @@ class StandaloneTextCommandDrawer:
         self._refresh_toggle_styles()
         self._rebuild_preset_chips(font_fam)
         self._rebuild_attachment_strip()
+        # DPI-aware auto-fit width guard: guarantee ZERO right-edge clipping on 125%/150% displays!
+        try:
+            root.update_idletasks()
+            req_widths = [
+                int(fr.winfo_reqwidth())
+                for fr in (self._hdr_bar, self._sel_row1, self._sel_row2, self._preset_wrap, self._btn_row)
+                if fr is not None
+            ]
+            max_req = max(req_widths) if req_widths else w
+            fit_w = min(max(w, max_req + 28), max(w, sw - 40))
+            if fit_w > w:
+                root.minsize(fit_w, 420)
+                root.geometry(f"{fit_w}x{h}+{max(12, (sw - fit_w) // 2)}+{max(24, (sh - h) // 3)}")
+        except Exception:
+            pass
         root.withdraw()
         root.after(70, self._poll_ui_queue)
         try:
@@ -886,16 +947,33 @@ class StandaloneTextCommandDrawer:
         kinds = [target] if target in ("word", "excel", "powerpoint") else ["word", "excel", "powerpoint"]
 
         def _scan() -> None:
-            found: List[Tuple[str, str]] = []
-            for k in kinds:
+            com_ok = False
+            pcom = None
+            if sys.platform == "win32":
                 try:
-                    for item in _ob.list_open_office_docs(k):
-                        nm = str(item.get("name") or "").strip()
-                        if nm:
-                            found.append((k, nm))
+                    import pythoncom  # type: ignore
+                    pcom = pythoncom
+                    pcom.CoInitialize()
+                    com_ok = True
                 except Exception:
-                    continue
-            self._ui_queue.put(("open_docs", found))
+                    com_ok = False
+            try:
+                found: List[Tuple[str, str]] = []
+                for k in kinds:
+                    try:
+                        for item in _ob.list_open_office_docs(k):
+                            nm = str(item.get("name") or "").strip()
+                            if nm:
+                                found.append((k, nm))
+                    except Exception:
+                        continue
+                self._ui_queue.put(("open_docs", found))
+            finally:
+                if com_ok and pcom is not None:
+                    try:
+                        pcom.CoUninitialize()
+                    except Exception:
+                        pass
 
         threading.Thread(target=_scan, name="dara_scan_open_docs", daemon=True).start()
 
@@ -944,6 +1022,8 @@ class StandaloneTextCommandDrawer:
                 cur_vals.append(target_lbl)
             combo["values"] = cur_vals
             var.set(target_lbl)
+            if self._root is not None:
+                self._root.update_idletasks()
         except Exception:
             pass
 
@@ -1348,20 +1428,47 @@ class StandaloneTextCommandDrawer:
             ).pack(side="right", pady=2)
 
             if self._attachments:
-                is_rep = (self._attachment_mode == "replica")
-                tk.Button(
-                    strip,
-                    text="📋 ចម្លងតាមគម្រូពេញ (1:1)" if is_rep else "📝 សង្ខេប",
-                    bg="#0284C7" if is_rep else "#B45309",
-                    fg="#FFFFFF",
-                    activebackground="#0369A1" if is_rep else "#92400E",
-                    relief="flat",
-                    font=(font_fam, 7, "bold"),
-                    padx=7,
-                    pady=1,
-                    cursor="hand2",
-                    command=self.toggle_attachment_mode,
-                ).pack(side="right", padx=(0, 6), pady=2)
+                has_pdf = any(str(x.get("kind") or "").lower() == "pdf" for x in self._attachments)
+                if has_pdf and self._target_app == "excel":
+                    for mk, ml in (("excel_tables", "📊 ទាញតារាងពេញ"), ("summary", "📝 សង្ខេប")):
+                        act = (self._pdf_excel_mode == mk)
+                        tk.Button(
+                            strip, text=ml, bg="#15803D" if act else "#1E293B", fg="#FFFFFF" if act else "#CBD5E1",
+                            relief="flat", font=(font_fam, 7, "bold"), padx=6, pady=1, cursor="hand2",
+                            command=lambda m=mk: self._set_pdf_excel_mode(m),
+                        ).pack(side="right", padx=(0, 4), pady=2)
+                elif has_pdf and self._target_app == "powerpoint":
+                    for mk, ml in (("ppt_editable", "✏️ កែអត្ថបទបាន"), ("ppt_image", "🖼 ស្លាយដូច PDF")):
+                        act = (self._pdf_ppt_mode == mk)
+                        tk.Button(
+                            strip, text=ml, bg="#B45309" if act else "#1E293B", fg="#FFFFFF" if act else "#CBD5E1",
+                            relief="flat", font=(font_fam, 7, "bold"), padx=6, pady=1, cursor="hand2",
+                            command=lambda m=mk: self._set_pdf_ppt_mode(m),
+                        ).pack(side="right", padx=(0, 4), pady=2)
+                elif has_pdf:
+                    cur_wm = self._pdf_word_mode
+                    for mk, ml in (("summary", "📝 សង្ខេប"), ("ai_1to1", "👁 AI 1:1"), ("word_native", "⚡ Word Native")):
+                        act = (cur_wm == mk) or (cur_wm == "auto" and mk == "word_native")
+                        tk.Button(
+                            strip, text=ml, bg="#0284C7" if act else "#1E293B", fg="#FFFFFF" if act else "#CBD5E1",
+                            relief="flat", font=(font_fam, 7, "bold"), padx=6, pady=1, cursor="hand2",
+                            command=lambda m=mk: self._set_pdf_word_mode(m),
+                        ).pack(side="right", padx=(0, 4), pady=2)
+                else:
+                    is_rep = (self._attachment_mode == "replica")
+                    tk.Button(
+                        strip,
+                        text="📋 ចម្លងតាមគម្រូពេញ (1:1)" if is_rep else "📝 សង្ខេប",
+                        bg="#0284C7" if is_rep else "#B45309",
+                        fg="#FFFFFF",
+                        activebackground="#0369A1" if is_rep else "#92400E",
+                        relief="flat",
+                        font=(font_fam, 7, "bold"),
+                        padx=7,
+                        pady=1,
+                        cursor="hand2",
+                        command=self.toggle_attachment_mode,
+                    ).pack(side="right", padx=(0, 6), pady=2)
 
             anchor = getattr(self, "_preset_wrap", None)
             if anchor is not None:
@@ -1401,6 +1508,77 @@ class StandaloneTextCommandDrawer:
             return True
         return False
 
+    def _set_pdf_word_mode(self, mode: str) -> None:
+        self._pdf_word_mode = str(mode or "auto")
+        self._attachment_mode = "summary" if mode == "summary" else "replica"
+        self._rebuild_attachment_strip()
+
+    def _set_pdf_excel_mode(self, mode: str) -> None:
+        self._pdf_excel_mode = str(mode or "excel_tables")
+        self._attachment_mode = "summary" if mode == "summary" else "replica"
+        self._rebuild_attachment_strip()
+
+    def _set_pdf_ppt_mode(self, mode: str) -> None:
+        self._pdf_ppt_mode = str(mode or "ppt_image")
+        self._rebuild_attachment_strip()
+
+    def _show_pdf_conflict_bar(self, payload: Dict[str, Any]) -> None:
+        self._hide_tg_confirm_bar()
+        self._hide_office_confirm_bar()
+        self._pending_pdf_conflict = dict(payload)
+        try:
+            bar = getattr(self, "_pdf_conflict_bar", None)
+            if bar is not None:
+                dname = str(payload.get("doc_name") or "ឯកសារកំពុងបើក")
+                self._pdf_conflict_lbl.configure(
+                    text=f"📄 មាន PDF ភ្ជាប់ ខណៈ «{dname}» កំពុងបើក — ជ្រើសនាំចូល៖"
+                )
+                anchor_bar = getattr(self, "_status_bar", None)
+                if anchor_bar is not None:
+                    bar.pack(fill="x", side="bottom", after=anchor_bar)
+                else:
+                    bar.pack(fill="x", side="bottom")
+        except Exception:
+            pass
+
+    def _hide_pdf_conflict_bar(self) -> None:
+        self._pending_pdf_conflict = None
+        try:
+            bar = getattr(self, "_pdf_conflict_bar", None)
+            if bar is not None:
+                bar.pack_forget()
+        except Exception:
+            pass
+
+    def _resolve_pdf_conflict(self, choice: str) -> None:
+        pending = self._pending_pdf_conflict
+        self._hide_pdf_conflict_bar()
+        if not pending or choice == "cancel":
+            self._set_status("✋ បានបោះបង់ការនាំចូល PDF", "ready")
+            return
+        with self._state_lock:
+            self._job_seq += 1
+            my_seq = self._job_seq
+            self._busy = True
+        self._action_stop.clear()
+        self._restore_send_button(busy=True)
+        self._set_status("⏳ កំពុងនាំចូល PDF...", "working")
+        threading.Thread(
+            target=self._run_request_worker,
+            args=(
+                pending["prompt"],
+                pending["app_sel"],
+                choice,  # "new" or "edit"
+                pending["speed_mode"],
+                my_seq,
+                pending.get("selected_doc_name") or "",
+                pending.get("attachments") or [],
+                pending.get("attachment_mode") or "replica",
+            ),
+            name="dara_pdf_conflict_worker",
+            daemon=True,
+        ).start()
+
     def _on_drop_files(self, paths: List[str]) -> None:
         if paths:
             self.attach_file_paths(paths, source="drop")
@@ -1427,6 +1605,21 @@ class StandaloneTextCommandDrawer:
         )
         if not raw:
             self._set_status("⚠️ មិនអាចអានអត្ថបទបាន ឬប្រអប់ទទេ", "error")
+            return
+        # PDF New-vs-Append Conflict Guard: never silently append a PDF onto open Document1!
+        has_pdf_att = any(str(x.get("kind") or "").lower() == "pdf" for x in atts_snapshot)
+        explicit_append_kw = any(k in raw.lower() for k in ("បន្ថែម", "append", "ជំនួស", "replace", "កែ", "edit", "ផ្ទៀងផ្ទាត់"))
+        if has_pdf_att and doc_mode == "edit" and not explicit_append_kw and app_sel not in ("telegram", "pc"):
+            self._show_pdf_conflict_bar({
+                "prompt": raw,
+                "app_sel": app_sel,
+                "speed_mode": speed_mode,
+                "selected_doc_name": self._selected_doc_name,
+                "doc_name": self._selected_doc_name or self._last_doc_name or "Document1",
+                "attachments": atts_snapshot,
+                "attachment_mode": att_mode,
+            })
+            self._set_status("❓ ជ្រើស «📄 នាំចូលទៅឯកសារថ្មី» ឬ «➕ បន្ថែមចូលឯកសារកំពុងបើក»", "working")
             return
         _op.append_command_history(
             raw,
@@ -1652,6 +1845,105 @@ class StandaloneTextCommandDrawer:
                 return
 
             # Brand-new rich document(s) creation (single or multi-file `jobs[]`)
+            # Brand-new rich document(s) creation (OR direct PDF-to-Word / Excel / PowerPoint importer!)
+            pdf_atts = [x for x in (attachments or []) if isinstance(x, dict) and str(x.get("kind") or "").lower() == "pdf" and x.get("path")]
+            if pdf_atts and app_sel != "telegram":
+                pdf_path = str(pdf_atts[0]["path"])
+                inferred_pdf_app = _oce.infer_target_app(prompt, target_app=app_sel)[0]
+                page_hint = _aload.parse_page_range_from_prompt(prompt)
+                if inferred_pdf_app == "excel" and self._pdf_excel_mode != "summary":
+                    self._emit_ui("status", "📊 កំពុងទាញតារាងពី PDF ចូល Excel...", job_seq)
+                    x_plan = _pdfi.plan_pdf_to_excel(pdf_path, prompt=prompt, page_range=page_hint or None, progress_fn=lambda m: self._emit_ui("status", m, job_seq), stop_event=self._action_stop)
+                    if not x_plan.get("ok"):
+                        self._emit_ui("done", (False, str(x_plan.get("reply_kh") or "រកមិនឃើញតារាងក្នុង PDF")), job_seq)
+                        return
+                    if not self._exec_lock.acquire(timeout=1.5):
+                        self._emit_ui("done", (False, "⚠️ មានការងារផ្សេងកំពុងដំណើរការ"), job_seq)
+                        return
+                    try:
+                        import win32com.client  # type: ignore
+                        xl_app = win32com.client.Dispatch("Excel.Application")
+                        xl_app.Visible = True
+                        x_res = _pdfi.export_excel_sheets_com(x_plan["sheets"], com_app=xl_app, mode=speed_mode, stop_event=self._action_stop, progress_fn=lambda m: self._emit_ui("status", m, job_seq))
+                        self._emit_ui("retain_source", list(attachments or []), job_seq)
+                        self._emit_ui("sticky_doc", ("excel", str(x_res.get("doc_name") or "Book1")), job_seq)
+                        self._emit_ui("done", (True, str(x_res.get("result") or "✅ នាំចូល PDF ចូល Excel រួចរាល់")), job_seq)
+                        return
+                    except Exception:
+                        out_x = _op.ensure_unique_path(os.path.join(_op.get_default_output_folder(), _op.sanitize_office_filename(os.path.splitext(os.path.basename(pdf_path))[0], default_stem="pdf_tables", ext=".xlsx")))
+                        _pdfi.export_excel_sheets_openpyxl(x_plan["sheets"], out_x)
+                        self._emit_ui("retain_source", list(attachments or []), job_seq)
+                        self._emit_ui("sticky_doc", ("excel", os.path.basename(out_x)), job_seq)
+                        self._emit_ui("done", (True, f"✅ បានបង្កើត Excel៖ {os.path.basename(out_x)}"), job_seq)
+                        return
+                    finally:
+                        self._exec_lock.release()
+
+                if inferred_pdf_app == "powerpoint":
+                    self._emit_ui("status", "📙 កំពុងនាំចូល PDF ចូល PowerPoint...", job_seq)
+                    if not self._exec_lock.acquire(timeout=1.5):
+                        self._emit_ui("done", (False, "⚠️ មានការងារផ្សេងកំពុងដំណើរការ"), job_seq)
+                        return
+                    try:
+                        import win32com.client  # type: ignore
+                        ppt_app = win32com.client.Dispatch("PowerPoint.Application")
+                        ppt_app.Visible = True
+                        if self._pdf_ppt_mode == "ppt_editable":
+                            ep = _pdfi.plan_pdf_to_ppt_editable(pdf_path, prompt=prompt, page_range=page_hint or None, progress_fn=lambda m: self._emit_ui("status", m, job_seq), stop_event=self._action_stop)
+                            if not ep.get("ok"):
+                                self._emit_ui("done", (False, "⚠️ មិនអាចបម្លែង PDF ជាស្លាយកែអត្ថបទបានទេ"), job_seq)
+                                return
+                            pr = _pdfi.render_ppt_editable_com(ep["slides"], ppt_app, ep["slide_width_pt"], ep["slide_height_pt"], stop_event=self._action_stop)
+                            done_p = f"✅ បានបង្កើតស្លាយកែអត្ថបទបាន ({pr['slides']} ស្លាយ) ក្នុង {pr['doc_name']}"
+                        else:
+                            pr = _pdfi.import_pdf_to_ppt_image_slides(pdf_path, page_range=page_hint or None, com_app=ppt_app, stop_event=self._action_stop, progress_fn=lambda m: self._emit_ui("status", m, job_seq))
+                            done_p = str(pr.get("result") or "✅ នាំចូល PDF ចូល PowerPoint រួចរាល់")
+                        self._emit_ui("retain_source", list(attachments or []), job_seq)
+                        self._emit_ui("sticky_doc", ("powerpoint", str(pr.get("doc_name") or "Presentation1")), job_seq)
+                        self._emit_ui("done", (True, done_p), job_seq)
+                        return
+                    finally:
+                        self._exec_lock.release()
+
+                if inferred_pdf_app == "word" and (attachment_mode or self._attachment_mode) != "summary" and self._pdf_word_mode != "summary":
+                    want_native = self._pdf_word_mode in ("auto", "word_native")
+                    if want_native and not page_hint:
+                        if not self._exec_lock.acquire(timeout=1.5):
+                            self._emit_ui("done", (False, "⚠️ មានការងារផ្សេងកំពុងដំណើរការ"), job_seq)
+                            return
+                        try:
+                            nat_res = _pdfi.import_pdf_to_word_native(pdf_path, stop_event=self._action_stop, progress_fn=lambda m: self._emit_ui("status", m, job_seq))
+                            if nat_res.get("ok"):
+                                self._emit_ui("retain_source", list(attachments or []), job_seq)
+                                self._emit_ui("sticky_doc", ("word", str(nat_res.get("doc_name") or "Document1")), job_seq)
+                                self._emit_ui("done", (True, str(nat_res.get("result") or "✅ នាំចូល Word Native រួចរាល់")), job_seq)
+                                return
+                            if nat_res.get("fallback_to_ai"):
+                                self._emit_ui("status", f"⚠️ {nat_res.get('reason')}...", job_seq)
+                        except _ha.TaskAbortedError:
+                            self._emit_ui("done", (False, "⏹ បានបញ្ឈប់តាមសំណើ"), job_seq)
+                            return
+                        finally:
+                            self._exec_lock.release()
+                    # Mode B: AI 1:1 strictly 1 PDF page per call with AutoFit/Borders/order_index!
+                    plan_b = _pdfi.plan_pdf_to_word_ai_1to1(pdf_path, prompt=prompt, page_range=page_hint or None, progress_fn=lambda m: self._emit_ui("status", m, job_seq), stop_event=self._action_stop)
+                    if plan_b.get("ok") and plan_b.get("jobs"):
+                        if not self._exec_lock.acquire(timeout=1.5):
+                            self._emit_ui("done", (False, "⚠️ មានការងារផ្សេងកំពុងដំណើរការ"), job_seq)
+                            return
+                        try:
+                            res_b = _lo.run_office_create_job(job=plan_b["jobs"][0], execution_mode=speed_mode, doc_mode="new", goal=prompt, stop_event=self._action_stop, progress_fn=lambda m: self._emit_ui("status", m, job_seq), log_fn=self._log)
+                            if res_b.get("ok"):
+                                nm_b = str(res_b.get("doc_name") or os.path.basename(str(res_b.get("filepath") or "")) or "Document1")
+                                self._emit_ui("retain_source", list(attachments or []), job_seq)
+                                self._emit_ui("sticky_doc", ("word", nm_b), job_seq)
+                                self._emit_ui("done", (True, str(res_b.get("result") or plan_b["reply_kh"])), job_seq)
+                                return
+                            self._emit_ui("done", (False, f"❌ {res_b.get('result') or 'Import failed'}"), job_seq)
+                            return
+                        finally:
+                            self._exec_lock.release()
+
             t0 = time.monotonic()
             self._log("[TextCmd] plan_start")
             self._emit_ui("status", "⏳ កំពុងរៀបគម្រោង...", job_seq)

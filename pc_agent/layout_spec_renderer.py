@@ -123,6 +123,46 @@ def sort_merges_bottom_right_first(merges: Sequence[Any]) -> List[Tuple[int, int
     return out
 
 
+def sort_blocks_by_order_index(blocks: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Sorts `blocks[]` strictly by integer `order_index` **WITHIN EACH PAGE** (preserving
+    `page_break` boundaries so Page 2's `order_index=1` NEVER jumps ahead of Page 1!).
+    """
+    items = [b for b in (blocks or []) if isinstance(b, dict)]
+    if not any(b.get("order_index") is not None for b in items):
+        return list(items)
+
+    def _sort_segment(seg: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        if not any(b.get("order_index") is not None for b in seg):
+            return seg
+
+        def _key(pair: Tuple[int, Dict[str, Any]]) -> Tuple[int, float, int]:
+            pos, blk = pair
+            raw_idx = blk.get("order_index")
+            if raw_idx is None:
+                return (1, float(pos), pos)
+            try:
+                return (0, float(raw_idx), pos)
+            except (TypeError, ValueError):
+                return (1, float(pos), pos)
+
+        return [blk for _pos, blk in sorted(enumerate(seg), key=_key)]
+
+    out: List[Dict[str, Any]] = []
+    cur_seg: List[Dict[str, Any]] = []
+    for blk in items:
+        if str(blk.get("kind") or "").strip().lower() == "page_break":
+            if cur_seg:
+                out.extend(_sort_segment(cur_seg))
+                cur_seg = []
+            out.append(blk)
+        else:
+            cur_seg.append(blk)
+    if cur_seg:
+        out.extend(_sort_segment(cur_seg))
+    return out
+
+
 def normalize_layout_spec(raw_spec: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """
     Normalizes an arbitrary `layout_spec` dict while keeping strict black `#000000`
@@ -156,7 +196,7 @@ def normalize_layout_spec(raw_spec: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         page_setup["default_color_hex"] = DEFAULT_COLOR_HEX
 
     blocks_out: List[Dict[str, Any]] = []
-    for raw_b in list(src.get("blocks") or []):
+    for raw_b in sort_blocks_by_order_index(list(src.get("blocks") or [])):
         if not isinstance(raw_b, dict):
             continue
         kind = str(raw_b.get("kind") or "paragraph").strip().lower()
@@ -374,19 +414,43 @@ def _render_word_table_block(
     n_c = max(max((len(r) for r in all_rows), default=1), int(block.get("cols") or 0), 1)
     tbl = doc.Tables.Add(sel.Range, n_r, n_c)
 
-    # Borders (`none` default for `signature_grid`)
-    _apply_table_borders(tbl, block.get("borders") if block.get("borders") is not None else ("none" if is_sig else "all"))
+    # CRITICAL WORD COM FIX (prevents equal/wrong column widths like oversized `ទី៣`!):
+    # 1) Disable Word AutoFit and switch PreferredWidthType to points BEFORE setting widths!
+    try:
+        tbl.AutoFitBehavior(0)  # wdAutoFitFixed = 0
+    except Exception:
+        pass
+    try:
+        tbl.PreferredWidthType = 3  # wdPreferredWidthPoints = 3
+    except Exception:
+        pass
 
-    # Column widths (`col_widths_pct`)
+    # 2) Explicit Borders (`all` by default for data tables; `none` ONLY for `signature_grid`!)
+    b_spec = block.get("borders")
+    if b_spec is None or str(b_spec).strip() == "":
+        b_spec = "none" if is_sig else "all"
+    _apply_table_borders(tbl, b_spec)
+
+    # 3) Column widths (`col_widths_pct`) MUST be applied BEFORE `cell.Merge(...)`!
     col_pcts = list(block.get("col_widths_pct") or [])
     if col_pcts and len(col_pcts) == n_c:
         total_pct = sum(max(1.0, float(p)) for p in col_pcts) or 100.0
         usable_w = _get_table_usable_width_pt(doc)
+        try:
+            tbl.PreferredWidth = usable_w
+        except Exception:
+            pass
         for ci, pct in enumerate(col_pcts, start=1):
+            col_w = usable_w * (max(1.0, float(pct)) / total_pct)
             try:
-                tbl.Columns(ci).Width = usable_w * (max(1.0, float(pct)) / total_pct)
+                tbl.Columns(ci).Width = col_w
             except Exception:
-                pass
+                # Fallback if Word rejects Columns(ci).Width directly
+                for ri_w in range(1, n_r + 1):
+                    try:
+                        tbl.Cell(ri_w, ci).Width = col_w
+                    except Exception:
+                        pass
 
     # Repeat header across pages
     if headers and bool(block.get("header_repeat_across_pages", True)):
@@ -536,7 +600,10 @@ def render_word_layout_spec(
         # Text blocks: `header_banner`, `heading`, `paragraph`, `list_item`
         _apply_paragraph_format(getattr(sel, "ParagraphFormat", None), block)
         b_font = str(block.get("font_name") or def_font)
-        b_size = float(block.get("font_size_pt") or (def_size + 2.0 if kind == "heading" else def_size))
+        if block.get("font_size_pt") is not None:
+            b_size = float(block["font_size_pt"])
+        else:
+            b_size = float(def_size + 2.0 if kind == "heading" else def_size)
         b_bold = bool(block.get("bold", kind in ("heading", "header_banner")))
         b_italic = bool(block.get("italic", False))
         b_underline = bool(block.get("underline", False))
