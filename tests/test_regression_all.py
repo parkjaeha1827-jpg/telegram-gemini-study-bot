@@ -7048,7 +7048,7 @@ class TestZeroRegressionAll(unittest.TestCase):
                 # Optional blank grade must NOT guess a grade!
                 self.assertIn("<h1 class=\"header-title\">លំហាត់រូបវិទ្យា</h1>", html_out)
 
-        # 3) Save & serve `/solution/<id>` over HTTP (200 HTML) and missing id (404)
+        # 3) Save & serve `/solution/<id>` over HTTP (200 HTML when unlocked or signed; 403 when locked; 404 when missing)
         sol_id = st.save_solution_card(subjects_samples[0])
         self.assertIsNotNone(st.load_solution_card(sol_id))
         srv = HTTPServer(("127.0.0.1", 0), api_index.handler)
@@ -7057,14 +7057,20 @@ class TestZeroRegressionAll(unittest.TestCase):
         th.start()
         try:
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            with opener.open(f"http://127.0.0.1:{port}/solution/{sol_id}", timeout=5) as resp:
-                self.assertEqual(resp.status, 200)
-                body = resp.read().decode("utf-8")
-                self.assertIn("ដំណោះស្រាយ (Solution)", body)
-                self.assertIn("kbach-left", body)
-            with self.assertRaises(urllib.error.HTTPError) as ctx_404:
-                opener.open(f"http://127.0.0.1:{port}/solution/0123456789abcdef", timeout=5)
-            self.assertEqual(ctx_404.exception.code, 404)
+            with patch.dict(os.environ, {"BOT_ACCESS_LOCK_ENABLED": "false"}, clear=False):
+                with opener.open(f"http://127.0.0.1:{port}/solution/{sol_id}", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    body = resp.read().decode("utf-8")
+                    self.assertIn("ដំណោះស្រាយ (Solution)", body)
+                    self.assertIn("kbach-left", body)
+                with self.assertRaises(urllib.error.HTTPError) as ctx_404:
+                    opener.open(f"http://127.0.0.1:{port}/solution/0123456789abcdef", timeout=5)
+                self.assertEqual(ctx_404.exception.code, 404)
+            # When access lock is enabled, unsigned request MUST return 403
+            with patch.dict(os.environ, {"BOT_ACCESS_LOCK_ENABLED": "true", "PC_OWNER_TELEGRAM_ID": "777888999", "TELEGRAM_BOT_TOKEN": "123:TOK"}, clear=False):
+                with self.assertRaises(urllib.error.HTTPError) as ctx_403:
+                    opener.open(f"http://127.0.0.1:{port}/solution/{sol_id}", timeout=5)
+                self.assertEqual(ctx_403.exception.code, 403)
         finally:
             srv.shutdown()
             srv.server_close()
@@ -7098,17 +7104,20 @@ class TestZeroRegressionAll(unittest.TestCase):
             if orig_cached_r is not None:
                 _bc_mod.__dict__["render_solution_to_png"] = orig_cached_r
 
-        # 5) `/solve_card` single clean reply (1 PNG photo + button, OR 1 HTML fallback) & access_control locked non-owner
+        # 5) `/solve_card` single clean reply (1 real PDF document + button) & access_control locked non-owner
         sent.clear()
         sent_photos.clear()
+        sent_docs_46 = []
+        bot.send_document = lambda cid, data, filename="", caption="", **kw: sent_docs_46.append((cid, data, filename, caption, kw)) or True
         with patch.dict(os.environ, {"UNIFIED_SOLUTION_TEMPLATE": "true", "BOT_ACCESS_LOCK_ENABLED": "false"}, clear=False):
             with patch("solution_template.solve_to_unified_payload", return_value=(True, subjects_samples[0], "")):
-                with patch("solution_template.render_solution_card_to_png", return_value=b"\x89PNGcard"):
-                    bot.handle_update({
-                        "update_id": int(time.time() * 1000) + 91,
-                        "message": {"chat": {"id": 55501}, "from": {"id": 55501}, "message_id": 10, "text": "/solve_card x^2+y^2=1"},
-                    })
-        self.assertEqual(len(sent_photos), 1)
+                bot.handle_update({
+                    "update_id": int(time.time() * 1000) + 91,
+                    "message": {"chat": {"id": 55501}, "from": {"id": 55501}, "message_id": 10, "text": "/solve_card x^2+y^2=1"},
+                })
+        self.assertEqual(len(sent_docs_46), 1)
+        self.assertTrue(sent_docs_46[0][1].startswith(b"%PDF-"))
+        self.assertEqual(len(sent_photos), 0)
         self.assertEqual(len(sent), 0)
 
         # Locked non-owner MUST be blocked on `/solve_card` when access lock is enabled!
@@ -7489,30 +7498,31 @@ class TestZeroRegressionAll(unittest.TestCase):
         with patch.dict(os.environ, {"UNIFIED_SOLUTION_TEMPLATE": "true", "BOT_ACCESS_LOCK_ENABLED": "false"}, clear=False):
             with patch("solution_template.solve_to_unified_payload", side_effect=_fake_solve):
                 with patch("solution_template.render_solution_card_to_png", return_value=None):
-                    for extra in ("", "IV", "1-3"):
-                        fr.dispatch_photo_or_doc_caption_or_reply(
+                    with patch("solution_template.generate_solution_pdf_bytes", return_value=None):
+                        for extra in ("", "IV", "1-3"):
+                            fr.dispatch_photo_or_doc_caption_or_reply(
+                                mbot,
+                                chat_id=1001,
+                                message_id=50,
+                                caption=f"/solve_card {extra}".strip(),
+                                photo=[{"file_id": "tg_fid_exam_9"}],
+                                img_doc=None,
+                                reply_to_msg={},
+                                first_token="/solve_card",
+                                extra_args=extra,
+                                update_id=9001,
+                                user_id=1001,
+                            )
+                        # Reply-to-photo with direct filter
+                        st.dispatch_solve_card_command(
                             mbot,
                             chat_id=1001,
-                            message_id=50,
-                            caption=f"/solve_card {extra}".strip(),
-                            photo=[{"file_id": "tg_fid_exam_9"}],
-                            img_doc=None,
-                            reply_to_msg={},
-                            first_token="/solve_card",
-                            extra_args=extra,
-                            update_id=9001,
+                            message_id=51,
+                            raw_text="/solve_card III, IV",
+                            reply_to_msg={"photo": [{"file_id": "tg_fid_rep"}]},
+                            extra_args="III, IV",
                             user_id=1001,
                         )
-                    # Reply-to-photo with direct filter
-                    st.dispatch_solve_card_command(
-                        mbot,
-                        chat_id=1001,
-                        message_id=51,
-                        raw_text="/solve_card III, IV",
-                        reply_to_msg={"photo": [{"file_id": "tg_fid_rep"}]},
-                        extra_args="III, IV",
-                        user_id=1001,
-                    )
 
         self.assertEqual([f[1] for f in seen_filters], ["", "IV", "1-3", "III, IV"])
         self.assertTrue(sent_msgs)
@@ -7599,20 +7609,79 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertEqual(len(cq_answers), 1)
         self.assertIn("ចាក់សោ", cq_answers[0][1])
 
-        # 8) Approved/Owner `solve_next:` callback runs cleanly and sends next batch
+        # 8) Approved/Owner `solve_next:` callback runs cleanly, merges solved_problems[], sends real PDF + web_app button
         cq_answers.clear()
         sent_msgs.clear()
-        with patch.dict(os.environ, {"BOT_ACCESS_LOCK_ENABLED": "true", "PC_OWNER_TELEGRAM_ID": "777888999"}, clear=False):
+        sent_docs = []
+        mbot.send_document = lambda cid, data, filename="", caption="", **kw: sent_docs.append((cid, data, filename, caption, kw)) or True
+        with patch.dict(os.environ, {"BOT_ACCESS_LOCK_ENABLED": "true", "PC_OWNER_TELEGRAM_ID": "777888999", "TELEGRAM_BOT_TOKEN": "987:TOK"}, clear=False):
             with patch("solution_template.solve_to_unified_payload", return_value=(True, st.normalize_solution_payload({
                 "subject_kh": "គណិតវិទ្យា",
-                "problems": [{"label_kh": "VIII", "problem_kh": "Done", "steps": [], "final_content": "5"}],
+                "grade_kh": "ថ្នាក់ទី៩",
+                "problems": [{"label_kh": "VIII", "problem_kh": "Done", "steps": [{"lead_kh": "តាមបម្រាប់៖", "lines": [{"kind": "math", "content": "x = 5", "label": ""}]}], "final_content": "5"}],
                 "has_more": False,
                 "remaining_sections": [],
             }), "")):
-                with patch("solution_template.render_solution_card_to_png", return_value=None):
-                    fr.dispatch_callback(mbot, "cq_ok", f"solve_next:{job_id}", {}, 1001, 51, user_id=777888999)
+                fr.dispatch_callback(mbot, "cq_ok", f"solve_next:{job_id}", {}, 1001, 51, user_id=777888999)
         self.assertEqual(len(cq_answers), 1)
-        self.assertTrue(any("VIII" in m[1] for m in sent_msgs))
+        self.assertEqual(len(sent_docs), 1)
+        self.assertTrue(sent_docs[0][1].startswith(b"%PDF-"))
+        self.assertGreater(len(sent_docs[0][1]), 5000)
+        self.assertEqual(sent_docs[0][2], "solution_math_grade9.pdf")
+        # Private chat uses in-app `web_app` button (NO external arrow `↗`!)
+        doc_btns = [b for row in sent_docs[0][4]["reply_markup"]["inline_keyboard"] for b in row]
+        self.assertIn("web_app", doc_btns[0])
+        self.assertNotIn("url", doc_btns[0])
+        # Group chat falls back to `url` button
+        grp_btn = st._make_card_open_button("https://example.invalid/solution/abc", -10012345)
+        self.assertIn("url", grp_btn)
+        self.assertNotIn("web_app", grp_btn)
+
+        # 9) Simulated error in `solve_next:` logs traceback safely AND RETAINS retry button `solve_next:<job_id>`
+        sent_msgs.clear()
+        cq_answers.clear()
+        with patch.dict(os.environ, {"BOT_ACCESS_LOCK_ENABLED": "false"}, clear=False):
+            with patch("solution_template.solve_to_unified_payload", return_value=(False, {}, "gemini-3.1-flash-lite:HTTP429")):
+                fr.dispatch_callback(mbot, "cq_err", f"solve_next:{job_id}", {}, 1001, 51, user_id=1001)
+        self.assertEqual(len(cq_answers), 1)
+        self.assertEqual(len(sent_msgs), 1)
+        retry_btns = [b.get("callback_data") for row in sent_msgs[0][2]["reply_markup"]["inline_keyboard"] for b in row]
+        self.assertIn(f"solve_next:{job_id}", retry_btns)
+
+        # 10) `solve_to_unified_payload` handles HTTP 429 WITHOUT `report_model_key_error` TypeError!
+        import gemini_key_manager as gkm
+        gkm.clear_model_key_cooldowns()
+
+        class _Resp429:
+            status_code = 429
+            text = "quota exceeded"
+            content = b"quota exceeded"
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaFakeSolKey429", "GEMINI_API_KEYS": "AIzaFakeSolKey429"}, clear=False):
+            with patch("requests.post", return_value=_Resp429()):
+                ok_429, _p429, err_429 = st.solve_to_unified_payload(prompt="2+2")
+        self.assertFalse(ok_429)
+        self.assertNotIn("TypeError", err_429)
+        self.assertIn("HTTP429", err_429)
+        gkm.clear_model_key_cooldowns()
+
+        # 11) `latex_to_readable_unicode` cleans raw LaTeX in chat text while HTML card keeps KaTeX
+        u_clean = st.latex_to_readable_unicode(r"$\frac{3x - x^2}{2x^2 + 3x} + \sqrt{2} + \sqrt{2+\sqrt{3}} + \text{សមភាពនេះ}$")
+        self.assertNotIn("\\frac", u_clean)
+        self.assertNotIn("\\sqrt", u_clean)
+        self.assertNotIn("\\text", u_clean)
+        self.assertNotIn("$", u_clean)
+        self.assertIn("√2", u_clean)
+        self.assertIn("√(2+√3)", u_clean)
+        self.assertIn("សមភាពនេះ", u_clean)
+        self.assertIn("x²", u_clean)
+        # Prompt enforces nested radical inspection rule!
+        self.assertIn("nested radicals", st.build_solution_system_prompt())
+        # Requirements stay free of heavy browser/PDF binaries
+        with open(os.path.join(ROOT_DIR, "requirements.txt"), "r", encoding="utf-8") as rf:
+            v_req = rf.read().lower()
+        for heavy in ("playwright", "chromium", "pycairo", "weasyprint", "torch"):
+            self.assertNotIn(heavy, v_req)
 
 
 if __name__ == "__main__":

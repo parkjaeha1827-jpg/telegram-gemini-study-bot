@@ -667,6 +667,24 @@ class handler(BaseHTTPRequestHandler):
                         sol_id = clean_sp[len("solution/"):].split("/")[0].strip().lower()
                         break
             if sol_id:
+                try:
+                    import access_control as _ac_sol
+                    if _ac_sol.is_access_lock_enabled():
+                        ok_sol, _r_sol, _u_sol = _ac_sol.authorize_live_request(self.headers, query_params)
+                        if not ok_sol:
+                            self.send_response(403)
+                            self.send_header("Content-Type", "text/html; charset=utf-8")
+                            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                            self.end_headers()
+                            self.wfile.write("<html><meta charset='utf-8'><body style='background:#F8F4EA;color:#1F1F1F;font-family:sans-serif;text-align:center;padding:40px'><h3>🔒 កាតដំណោះស្រាយនេះត្រូវបានចាក់សោ — សូមវាយ /unlock ក្នុង Bot ជាមុន។</h3></body></html>".encode("utf-8"))
+                            return
+                except Exception:
+                    self.send_response(403)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                    self.end_headers()
+                    self.wfile.write("<html><meta charset='utf-8'><body><h3>🔒 មិនអាចផ្ទៀងផ្ទាត់សិទ្ធិបានទេ</h3></body></html>".encode("utf-8"))
+                    return
                 card_data = _lazy("load_solution_card")(sol_id)
                 if card_data:
                     card_html = _lazy("render_solution_html")(card_data)

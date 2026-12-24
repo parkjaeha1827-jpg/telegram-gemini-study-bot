@@ -104,6 +104,133 @@ def _safe_err_html(exc: Any, max_len: int = 180) -> str:
     return f"<code>{_html.escape(txt, quote=False)}</code>"
 
 
+def _find_matching_brace(s: str, open_idx: int) -> int:
+    """Returns index of matching `}` for `{` at `open_idx`, or -1."""
+    if open_idx < 0 or open_idx >= len(s) or s[open_idx] != "{":
+        return -1
+    depth = 0
+    for i in range(open_idx, len(s)):
+        ch = s[i]
+        if ch == "\\" and i + 1 < len(s):
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def latex_to_readable_unicode(raw_text: str) -> str:
+    """
+    Converts raw LaTeX expressions into clean readable Unicode math for Telegram chat text
+    and fpdf2 fallback text (HTML/KaTeX cards keep raw LaTeX untouched!).
+    Handles nested `\\frac{a}{b}`, nested `\\sqrt{2+\\sqrt{3}}`, `\\text{...}`, superscripts,
+    and common math symbols cleanly.
+    """
+    s = _nfc(raw_text)
+    if not s:
+        return ""
+    # Strip math delimiters
+    s = s.replace("$$", "").replace("\\[", "").replace("\\]", "").replace("\\(", "").replace("\\)", "")
+    s = s.replace("$", "")
+
+    # Unwrap \text{...}, \mathrm{...}, \textbf{...}, \mathbf{...}
+    for cmd in ("\\text", "\\mathrm", "\\textbf", "\\mathbf", "\\textit", "\\operatorname"):
+        while True:
+            idx = s.find(cmd + "{")
+            if idx < 0:
+                break
+            open_b = idx + len(cmd)
+            close_b = _find_matching_brace(s, open_b)
+            if close_b < 0:
+                break
+            inner = s[open_b + 1:close_b]
+            s = s[:idx] + inner + s[close_b + 1:]
+
+    # Replace \sqrt{...} (innermost/nested safe)
+    for _ in range(12):
+        idx = s.find("\\sqrt{")
+        if idx < 0:
+            break
+        open_b = idx + 5
+        close_b = _find_matching_brace(s, open_b)
+        if close_b < 0:
+            break
+        inner = s[open_b + 1:close_b].strip()
+        rep = f"√{inner}" if (len(inner) <= 2 and re.fullmatch(r"[0-9A-Za-z]", inner)) else f"√({inner})"
+        s = s[:idx] + rep + s[close_b + 1:]
+
+    # Replace \frac{a}{b} (nested safe)
+    for _ in range(16):
+        idx = s.find("\\frac{")
+        if idx < 0:
+            break
+        open_a = idx + 5
+        close_a = _find_matching_brace(s, open_a)
+        if close_a < 0 or close_a + 1 >= len(s) or s[close_a + 1] != "{":
+            break
+        open_b = close_a + 1
+        close_b = _find_matching_brace(s, open_b)
+        if close_b < 0:
+            break
+        num = s[open_a + 1:close_a].strip()
+        den = s[open_b + 1:close_b].strip()
+        num_s = num if (len(num) <= 3 and re.fullmatch(r"[0-9A-Za-z]+", num)) else f"({num})"
+        den_s = den if (len(den) <= 3 and re.fullmatch(r"[0-9A-Za-z]+", den)) else f"({den})"
+        s = s[:idx] + f"{num_s}/{den_s}" + s[close_b + 1:]
+
+    # Handle \circ degree notation before generic commands
+    s = re.sub(r"\^\s*\{\s*\\circ\s*\}", "°", s)
+    s = re.sub(r"\^\s*\\circ", "°", s)
+    s = s.replace("\\circ", "°")
+
+    # Superscripts & common symbols
+    sym_map = (
+        ("\\implies", "⇒"), ("\\Rightarrow", "⇒"), ("\\Longrightarrow", "⇒"),
+        ("\\iff", "⇔"), ("\\Leftrightarrow", "⇔"), ("\\Longleftrightarrow", "⇔"),
+        ("\\rightarrow", "→"), ("\\to", "→"),
+        ("\\neq", "≠"), ("\\ne", "≠"),
+        ("\\leq", "≤"), ("\\le", "≤"),
+        ("\\geq", "≥"), ("\\ge", "≥"),
+        ("\\approx", "≈"), ("\\equiv", "≡"),
+        ("\\times", "×"), ("\\div", "÷"), ("\\cdot", "·"), ("\\pm", "±"), ("\\mp", "∓"),
+        ("\\angle", "∠"), ("\\triangle", "△"), ("\\perp", "⊥"), ("\\parallel", "∥"),
+        ("\\infty", "∞"), ("\\pi", "π"), ("\\alpha", "α"), ("\\beta", "β"),
+        ("\\gamma", "γ"), ("\\theta", "θ"), ("\\Delta", "Δ"), ("\\delta", "δ"),
+        ("\\in", "∈"), ("\\notin", "∉"), ("\\subset", "⊂"), ("\\cup", "∪"), ("\\cap", "∩"),
+        ("\\quad", " "), ("\\qquad", "  "), ("\\,", " "), ("\\;", " "), ("\\!", ""),
+        ("\\left", ""), ("\\right", ""), ("\\displaystyle", ""),
+    )
+    for k, v in sym_map:
+        s = s.replace(k, v)
+
+    # Simple superscripts (^2, ^3, ^{2}, ^{3}, ^4, ^5)
+    sup_digits = str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹")
+    s = re.sub(r"\^\s*\{\s*([2345])\s*\}", lambda m: m.group(1).translate(sup_digits), s)
+    s = re.sub(r"\^\s*([23])(?![0-9A-Za-z])", lambda m: m.group(1).translate(sup_digits), s)
+    # Clean remaining simple single-brace escapes like \{ or \} or \_
+    s = s.replace("\\{", "{").replace("\\}", "}").replace("\\%", "%").replace("\\_", "_")
+    s = re.sub(r"[ \t]{2,}", " ", s)
+    return _nfc(s)
+
+
+def _pdf_safe_math_text(raw_text: str) -> str:
+    """Replaces the few Unicode math glyphs missing from KhmerOSBattambang.ttf to avoid □□□ boxes."""
+    s = latex_to_readable_unicode(raw_text)
+    repl = (
+        ("⇒", "=>"), ("⇔", "<=>"), ("→", "->"),
+        ("∠", "មុំ "), ("△", "ត្រីកោណ "), ("⊥", "កែង"), ("∥", "//"),
+        ("α", "alpha"), ("β", "beta"), ("γ", "gamma"), ("θ", "theta"), ("Δ", "Delta"), ("δ", "delta"),
+        ("∈", "in"), ("∉", "not in"), ("⊂", "subset"), ("∪", "U"), ("∩", "∩"),
+        ("⁴", "^4"), ("⁵", "^5"), ("⁰", "^0"), ("¹", "^1"), ("⁶", "^6"), ("⁷", "^7"), ("⁸", "^8"), ("⁹", "^9"),
+    )
+    for k, v in repl:
+        s = s.replace(k, v)
+    return _nfc(s)
+
+
 def chunk_html_safe(html_text: str, max_len: int = 3800) -> List[str]:
     """
     Splits a Telegram HTML message cleanly on line boundaries without cutting HTML tags
@@ -266,6 +393,11 @@ def build_solution_system_prompt(section_filter: str = "", remaining_sections: O
         "  * រូបវិទ្យា / គីមីវិទ្យា: តាមបម្រាប់៖ (data + SI units) -> តាមរូបមន្ត៖ -> ជំនួសលេខ/គណនា៖ -> ដូចនេះ៖ (final value + unit).\n"
         "  * ភាសាខ្មែរ / ជីវវិទ្យា / ប្រវត្តិ / ភូមិ / សីលធម៌ / អង់គ្លេស / ព័ត៌មានវិទ្យា: តាមប្រធាន/បម្រាប់៖ -> វិភាគ/ដំណោះស្រាយតាមចំណុច៖ -> សរុបគំនិត៖ -> ដូចនេះ៖.\n"
         "- Escape LaTeX backslashes properly inside JSON strings (e.g. \"\\\\frac{a}{b}\").\n"
+        "- NESTED RADICAL OCR & NUMERIC VERIFICATION RULE (CRITICAL):\n"
+        "  * Inspect horizontal radical overbars (\\sqrt{...}) pixel-carefully, especially nested radicals "
+        "(e.g. \\sqrt{2+\\sqrt{3}} is completely DIFFERENT from \\sqrt{2}+\\sqrt{3}!).\n"
+        "  * BEFORE concluding any problem statement or equality is false/wrong, RE-READ the image carefully "
+        "and numerically approximate both sides to verify!\n"
         "- Verify every calculation carefully before emitting final_content!"
     )
 
@@ -659,7 +791,7 @@ def render_solution_html(payload: Dict[str, Any]) -> str:
       {more_note}
     </div>
     <div class="actions-bar">
-      <button class="btn-print" onclick="window.print()">🖨️ Print / រក្សាទុកជា PDF</button>
+      <button class="btn-print" onclick="window.print()">⬇️ ទាញយកជា File PDF (A4)</button>
     </div>
   </div>
   <script>
@@ -675,6 +807,9 @@ def render_solution_html(payload: Dict[str, Any]) -> str:
           throwOnError: false
         }});
       }}
+      if (new URLSearchParams(window.location.search).get("download") === "1") {{
+        setTimeout(function () {{ try {{ window.print(); }} catch (_) {{}} }}, 700);
+      }}
     }});
   </script>
 </body>
@@ -686,7 +821,7 @@ def render_solution_html(payload: Dict[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 
 def format_solution_telegram_html(payload: Dict[str, Any]) -> str:
-    """Formats normalized single- or multi-problem solution JSON into XSS-safe Telegram HTML."""
+    """Formats normalized single- or multi-problem solution JSON into clean Unicode Telegram HTML (no raw LaTeX!)."""
     data = normalize_solution_payload(payload)
     title_line = f"លំហាត់{data['subject_kh']}" + (f" {data['grade_kh']}" if data["grade_kh"] else "")
     lines: List[str] = [f"<b>📐 {_html.escape(title_line)}</b>", f"<i>{_html.escape(data['subtitle_kh'])}</i>"]
@@ -695,19 +830,21 @@ def format_solution_telegram_html(payload: Dict[str, Any]) -> str:
         lines.append("")
         lbl = f"[{_html.escape(prob['label_kh'])}] " if prob.get("label_kh") else ""
         if prob.get("problem_kh"):
-            lines.append(f"<b>{lbl}លំហាត់៖</b> {_html.escape(prob['problem_kh'])}")
+            lines.append(f"<b>{lbl}លំហាត់៖</b> {_html.escape(latex_to_readable_unicode(prob['problem_kh']))}")
         elif lbl:
             lines.append(f"<b>{lbl}</b>")
         lines.append("<b>ដំណោះស្រាយ (Solution)</b>")
         for st in prob.get("steps") or []:
             lead = st.get("lead_kh") or ""
             if lead:
-                lines.append(f"• <b>{_html.escape(lead)}</b>")
+                lines.append(f"• <b>{_html.escape(latex_to_readable_unicode(lead))}</b>")
             for ln in st.get("lines") or []:
-                body = _strip_math_delims(ln.get("content") or "") if ln.get("kind") == "math" else (ln.get("content") or "")
+                raw_c = _strip_math_delims(ln.get("content") or "") if ln.get("kind") == "math" else (ln.get("content") or "")
+                body = latex_to_readable_unicode(raw_c)
                 eq_lbl = f"  {_html.escape(ln['label'])}" if ln.get("label") else ""
                 lines.append(f"   {_html.escape(body)}{eq_lbl}")
-        f_body = _strip_math_delims(prob["final_content"]) if prob.get("final_is_math") else (prob.get("final_content") or "")
+        f_raw = _strip_math_delims(prob["final_content"]) if prob.get("final_is_math") else (prob.get("final_content") or "")
+        f_body = latex_to_readable_unicode(f_raw)
         f_sfx = f" {_html.escape(prob['final_suffix_kh'])}" if prob.get("final_suffix_kh") else ""
         lines.append(f"<b>{_html.escape(prob.get('final_prefix_kh') or 'ដូចនេះ៖')}</b> {_html.escape(f_body)}{f_sfx}")
 
@@ -807,6 +944,14 @@ def load_solution_card(sol_id: str) -> Optional[Dict[str, Any]]:
     return normalize_solution_payload(obj) if isinstance(obj, dict) else None
 
 
+def _norm_remaining_sections(val: Any) -> List[str]:
+    if isinstance(val, str):
+        return [_nfc(x)[:48] for x in re.split(r"[,;\n]+", val) if _nfc(x)][:30]
+    if isinstance(val, (list, tuple)):
+        return [_nfc(x)[:48] for x in val if _nfc(x)][:30]
+    return []
+
+
 def save_solve_job(
     file_id: str,
     image_mime: str,
@@ -815,18 +960,24 @@ def save_solve_job(
     chat_id: int,
     owner_uid: Any,
     subject_hint: str = "",
+    solved_problems: Optional[List[Dict[str, Any]]] = None,
+    grade_kh: str = "",
+    subtitle_kh: str = "ដំណោះស្រាយលំហាត់",
     ttl_sec: int = SOLVE_JOB_TTL_SEC,
 ) -> str:
     """
-    Stores ONLY Telegram `file_id` + remaining section labels in Redis (TTL 3600s).
-    NEVER stores raw image bytes in Redis!
+    Stores ONLY Telegram `file_id`, `remaining_sections`, and `solved_problems[]` JSON text
+    in Redis (TTL 3600s). NEVER stores raw image bytes in Redis!
     """
     job_id = uuid.uuid4().hex[:16]
     job_data = {
         "file_id": str(file_id or "").strip(),
         "image_mime": str(image_mime or "image/jpeg"),
         "prompt_text": _nfc(prompt_text)[:800],
-        "remaining_sections": [_nfc(x)[:48] for x in (remaining_sections or []) if _nfc(x)][:30],
+        "remaining_sections": _norm_remaining_sections(remaining_sections),
+        "solved_problems": list(solved_problems or [])[:32],
+        "grade_kh": _nfc(grade_kh)[:24],
+        "subtitle_kh": _nfc(subtitle_kh)[:60] or "ដំណោះស្រាយលំហាត់",
         "chat_id": int(chat_id),
         "owner_uid": str(owner_uid or ""),
         "subject_hint": _nfc(subject_hint)[:40],
@@ -840,12 +991,269 @@ def load_solve_job(job_id: str) -> Optional[Dict[str, Any]]:
     clean_id = str(job_id or "").strip().lower()
     if not _ID_RE.match(clean_id):
         return None
-    return _kv_get_json(f"solvejob:{clean_id}", _JOB_RAM_STORE, "solvejob")
+    obj = _kv_get_json(f"solvejob:{clean_id}", _JOB_RAM_STORE, "solvejob")
+    if not isinstance(obj, dict):
+        return None
+    obj["remaining_sections"] = _norm_remaining_sections(obj.get("remaining_sections"))
+    if not isinstance(obj.get("solved_problems"), list):
+        obj["solved_problems"] = []
+    return obj
 
 
-def build_solution_card_url(sol_id: str, host: Optional[str] = None) -> str:
+def build_solution_card_url(
+    sol_id: str,
+    host: Optional[str] = None,
+    user_id: Optional[Any] = None,
+    download: bool = False,
+) -> str:
     base = (host or os.environ.get("VERCEL_APP_URL") or DEFAULT_VERCEL_HOST).rstrip("/")
-    return f"{base}/solution/{sol_id}"
+    params: Dict[str, str] = {}
+    if download:
+        params["download"] = "1"
+    if user_id is not None and str(user_id).strip():
+        try:
+            import access_control as _ac
+            sig_p = _ac.sign_live_access_params(user_id)
+            if sig_p:
+                params.update({k: str(v) for k, v in sig_p.items()})
+        except Exception:
+            pass
+    qs = urllib.parse.urlencode(params)
+    return f"{base}/solution/{sol_id}" + (f"?{qs}" if qs else "")
+
+
+# ---------------------------------------------------------------------------
+# Server-Side Khmer-Shaped Parchment PDF Generator (`fpdf2` + `uharfbuzz`)
+# ---------------------------------------------------------------------------
+
+def _bundled_khmer_font_paths() -> Dict[str, str]:
+    base_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "fonts")
+    paths = {
+        "regular": os.path.join(base_dir, "KhmerOSBattambang.ttf"),
+        "moul": os.path.join(base_dir, "KhmerOSMoul.ttf"),
+        "moul_light": os.path.join(base_dir, "KhmerOSMoulLight.ttf"),
+        "bold": os.path.join(base_dir, "KhmerUIBold.ttf"),
+    }
+    return {k: (v if os.path.isfile(v) else "") for k, v in paths.items()}
+
+
+def generate_solution_pdf_bytes(payload: Dict[str, Any]) -> Optional[bytes]:
+    """
+    Renders a crisp A4 portrait parchment PDF using the repo's bundled zero-binary stack:
+    `fpdf2` + `uharfbuzz` (`set_text_shaping(True)`) + `assets/fonts/KhmerOSBattambang.ttf`
+    & `KhmerOSMoulLight.ttf`.
+    Matches reference card: parchment `#F8F4EA`, double-bordered header, `លំហាត់៖`,
+    `ដំណោះស្រាយ (Solution)` over drawn graph-paper grid, `•` steps + right-aligned `(1)/(2)`,
+    and double-bordered `ដូចនេះ៖` box. Zero `□□□` boxes!
+    """
+    try:
+        from fpdf import FPDF
+
+        fonts = _bundled_khmer_font_paths()
+        if not fonts["regular"]:
+            return None
+
+        data = normalize_solution_payload(payload)
+        subject = data["subject_kh"]
+        grade = data["grade_kh"]
+        title_line1 = f"លំហាត់{subject}" + (f" {grade}" if grade else "")
+        title_line2 = data["subtitle_kh"] or "ដំណោះស្រាយលំហាត់"
+
+        class _SolPDF(FPDF):
+            def header(self):
+                # Warm parchment background on every page
+                self.set_fill_color(248, 244, 234)
+                self.rect(0, 0, self.w, self.h, style="F")
+
+        pdf = _SolPDF(orientation="P", unit="mm", format="A4")
+        pdf.set_auto_page_break(auto=True, margin=16)
+        pdf.set_text_shaping(True)
+        pdf.add_font("KhBat", "", fonts["regular"])
+        pdf.add_font("KhMoul", "", fonts["moul_light"] or fonts["moul"] or fonts["regular"])
+        pdf.add_page()
+
+        content_w = pdf.w - 28  # 14mm margins
+        left_x = 14.0
+
+        # Double-bordered rounded header banner + decorative kbach side accents
+        banner_x, banner_y, banner_w, banner_h = 34.0, 14.0, pdf.w - 68.0, 26.0
+        pdf.set_draw_color(45, 45, 45)
+        pdf.set_fill_color(250, 246, 236)
+        pdf.set_line_width(0.6)
+        pdf.rect(banner_x, banner_y, banner_w, banner_h, style="DF", round_corners=True, corner_radius=9)
+        pdf.set_line_width(0.3)
+        pdf.rect(banner_x + 1.5, banner_y + 1.5, banner_w - 3.0, banner_h - 3.0, style="D", round_corners=True, corner_radius=7.5)
+        # Symmetrical kbach flourishes (vector arcs/diamonds)
+        for side in (-1, 1):
+            cx = (banner_x - 7) if side == -1 else (banner_x + banner_w + 7)
+            cy = banner_y + banner_h / 2.0
+            pdf.set_line_width(0.45)
+            pdf.ellipse(cx - 4.5, cy - 4.5, 9, 9, style="D")
+            pdf.ellipse(cx - 2.2, cy - 2.2, 4.4, 4.4, style="D")
+            pdf.line(cx - (5.5 if side == 1 else 10), cy, cx + (10 if side == 1 else 5.5), cy)
+
+        pdf.set_text_color(26, 26, 26)
+        pdf.set_font("KhMoul", "", 15)
+        pdf.set_xy(banner_x + 4, banner_y + 4)
+        pdf.cell(banner_w - 8, 9, _pdf_safe_math_text(title_line1), align="C")
+        pdf.set_font("KhMoul", "", 12)
+        pdf.set_xy(banner_x + 4, banner_y + 13.5)
+        pdf.cell(banner_w - 8, 8, _pdf_safe_math_text(title_line2), align="C")
+        pdf.set_y(banner_y + banner_h + 7)
+
+        for prob in data["problems"]:
+            if pdf.get_y() > 235:
+                pdf.add_page()
+                pdf.set_y(16)
+
+            lbl = _pdf_safe_math_text(prob.get("label_kh") or "")
+            q_text = _pdf_safe_math_text(prob.get("problem_kh") or "")
+            prefix_lbl = f"[{lbl}] " if lbl else ""
+
+            # Measure & draw Question Box
+            pdf.set_font("KhBat", "", 11)
+            q_full = f"{prefix_lbl}លំហាត់៖ {q_text}" if q_text else f"{prefix_lbl}លំហាត់៖"
+            q_lines = max(1, len(pdf.multi_cell(content_w - 10, 6.8, q_full, dry_run=True, output="LINES")))
+            q_box_h = max(14.0, q_lines * 6.8 + 7.0)
+            q_y = pdf.get_y()
+            pdf.set_fill_color(253, 251, 245)
+            pdf.set_draw_color(58, 58, 58)
+            pdf.set_line_width(0.45)
+            pdf.rect(left_x, q_y, content_w, q_box_h, style="DF", round_corners=True, corner_radius=3)
+            pdf.set_xy(left_x + 5, q_y + 3.5)
+            pdf.multi_cell(content_w - 10, 6.8, q_full, align="L")
+            pdf.set_y(q_y + q_box_h + 6)
+
+            # Collect step lines first to size the graph-paper box cleanly
+            rendered_items: List[Tuple[str, str, str]] = []
+            for st in prob.get("steps") or []:
+                lead = _pdf_safe_math_text(st.get("lead_kh") or "")
+                if lead:
+                    rendered_items.append(("lead", f"• {lead}", ""))
+                for ln in st.get("lines") or []:
+                    raw_c = _strip_math_delims(ln.get("content") or "") if ln.get("kind") == "math" else (ln.get("content") or "")
+                    rendered_items.append(("line", _pdf_safe_math_text(raw_c), _pdf_safe_math_text(ln.get("label") or "")))
+
+            # Estimate height for graph box on current page (paginate if tall)
+            body_h = 10.0
+            line_heights: List[Tuple[str, str, str, float]] = []
+            pdf.set_font("KhBat", "", 10.5)
+            for kind, txt, eq_lbl in rendered_items:
+                w_use = content_w - (12 if kind == "lead" else 28)
+                n_ln = max(1, len(pdf.multi_cell(w_use, 6.4, txt, dry_run=True, output="LINES")))
+                h_it = n_ln * 6.4 + (1.8 if kind == "lead" else 1.2)
+                body_h += h_it
+                line_heights.append((kind, txt, eq_lbl, h_it))
+
+            f_raw = _strip_math_delims(prob.get("final_content") or "") if prob.get("final_is_math") else (prob.get("final_content") or "")
+            f_sfx = f" {_pdf_safe_math_text(prob.get('final_suffix_kh') or '')}" if prob.get("final_suffix_kh") else ""
+            f_txt = f"{_pdf_safe_math_text(prob.get('final_prefix_kh') or 'ដូចនេះ៖')} {_pdf_safe_math_text(f_raw)}{f_sfx}".strip()
+            f_lines = max(1, len(pdf.multi_cell(content_w - 30, 7.0, f_txt, dry_run=True, output="LINES")))
+            f_box_h = f_lines * 7.0 + 7.5
+            total_box_h = body_h + f_box_h + 10.0
+
+            if pdf.get_y() + min(total_box_h, 90.0) > pdf.h - 18:
+                pdf.add_page()
+                pdf.set_y(16)
+
+            box_top_y = pdf.get_y() + 4.0
+            avail_h = max(35.0, min(total_box_h, pdf.h - 16 - box_top_y))
+
+            def _draw_graph_box(x0: float, y0: float, w0: float, h0: float, draw_tab: bool) -> None:
+                pdf.set_fill_color(252, 249, 242)
+                pdf.set_draw_color(58, 58, 58)
+                pdf.set_line_width(0.45)
+                pdf.rect(x0, y0, w0, h0, style="DF", round_corners=True, corner_radius=3)
+                # Subtle square graph-paper grid (6mm step)
+                pdf.set_draw_color(222, 216, 202)
+                pdf.set_line_width(0.15)
+                gx = x0 + 6.0
+                while gx < x0 + w0 - 1.0:
+                    pdf.line(gx, y0 + 1.0, gx, y0 + h0 - 1.0)
+                    gx += 6.0
+                gy = y0 + 6.0
+                while gy < y0 + h0 - 1.0:
+                    pdf.line(x0 + 1.0, gy, x0 + w0 - 1.0, gy)
+                    gy += 6.0
+                # Re-stroke border on top of grid
+                pdf.set_draw_color(58, 58, 58)
+                pdf.set_line_width(0.45)
+                pdf.rect(x0, y0, w0, h0, style="D", round_corners=True, corner_radius=3)
+                if draw_tab:
+                    tab_w = 62.0
+                    pdf.set_fill_color(250, 246, 236)
+                    pdf.rect(x0 + 5.0, y0 - 4.5, tab_w, 8.2, style="DF", round_corners=True, corner_radius=2.5)
+                    pdf.set_font("KhMoul", "", 9.5)
+                    pdf.set_text_color(30, 30, 30)
+                    pdf.set_xy(x0 + 5.0, y0 - 4.2)
+                    pdf.cell(tab_w, 7.6, "ដំណោះស្រាយ (Solution)", align="C")
+
+            _draw_graph_box(left_x, box_top_y, content_w, avail_h, draw_tab=True)
+            cur_y = box_top_y + 7.5
+            pdf.set_font("KhBat", "", 10.5)
+            pdf.set_text_color(31, 31, 31)
+
+            for kind, txt, eq_lbl, h_it in line_heights:
+                if cur_y + h_it > pdf.h - 20:
+                    pdf.add_page()
+                    box_top_y = 16.0
+                    _draw_graph_box(left_x, box_top_y, content_w, pdf.h - 32.0, draw_tab=False)
+                    cur_y = box_top_y + 5.0
+                x_pad = left_x + (5.0 if kind == "lead" else 11.0)
+                w_use = content_w - (12.0 if kind == "lead" else 28.0)
+                pdf.set_xy(x_pad, cur_y)
+                pdf.multi_cell(w_use, 6.4, txt, align="L")
+                if eq_lbl:
+                    pdf.set_xy(left_x + content_w - 19.0, cur_y)
+                    pdf.cell(14.0, 6.4, eq_lbl, align="R")
+                cur_y += h_it
+
+            # Double-bordered centered conclusion box (`ដូចនេះ៖`)
+            if cur_y + f_box_h + 6 > pdf.h - 18:
+                pdf.add_page()
+                cur_y = 20.0
+            fb_w = min(content_w - 16.0, max(72.0, pdf.get_string_width(f_txt) + 20.0))
+            fb_x = left_x + (content_w - fb_w) / 2.0
+            fb_y = cur_y + 2.5
+            pdf.set_fill_color(253, 251, 245)
+            pdf.set_draw_color(45, 45, 45)
+            pdf.set_line_width(0.55)
+            pdf.rect(fb_x, fb_y, fb_w, f_box_h, style="DF")
+            pdf.set_line_width(0.25)
+            pdf.rect(fb_x + 1.2, fb_y + 1.2, fb_w - 2.4, f_box_h - 2.4, style="D")
+            pdf.set_xy(fb_x + 4.0, fb_y + 3.5)
+            pdf.set_font("KhBat", "", 11)
+            pdf.multi_cell(fb_w - 8.0, 7.0, f_txt, align="C")
+            pdf.set_y(max(fb_y + f_box_h + 8.0, box_top_y + avail_h + 7.0 if box_top_y + avail_h < pdf.h - 16 else fb_y + f_box_h + 8.0))
+
+        out = bytes(pdf.output())
+        return out if out.startswith(b"%PDF-") and len(out) > 200 else None
+    except Exception as exc:
+        print(f"[SolutionPdf Fallback] {type(exc).__name__}: {exc}", flush=True)
+        return None
+
+
+def _prepare_vision_image(image_bytes: bytes, image_mime: str) -> Tuple[bytes, str]:
+    """
+    Preserves full crispness for nested radical overbars (`\\sqrt{2+\\sqrt{3}}`):
+    keeps original bytes untouched when <= 2 MB; only downscales > 2 MB lazily via PIL (<=1600px, q=90).
+    """
+    if not image_bytes or len(image_bytes) <= 2 * 1024 * 1024:
+        return image_bytes, image_mime or "image/jpeg"
+    try:
+        import io
+        from PIL import Image
+        im = Image.open(io.BytesIO(image_bytes))
+        if im.mode not in ("RGB", "L"):
+            im = im.convert("RGB")
+        max_side = 1600
+        if max(im.size) > max_side:
+            im.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=90, optimize=True)
+        return buf.getvalue(), "image/jpeg"
+    except Exception:
+        return image_bytes, image_mime or "image/jpeg"
 
 
 # ---------------------------------------------------------------------------
@@ -936,20 +1344,22 @@ def solve_to_unified_payload(
     models = ("gemini-2.5-flash", "gemini-3-flash-preview", "gemini-3.1-flash-lite")
     user_parts: List[Dict[str, Any]] = []
     if image_bytes:
+        clean_bytes, clean_mime = _prepare_vision_image(image_bytes, image_mime or "image/jpeg")
         user_parts.append({
             "inlineData": {
-                "mimeType": image_mime or "image/jpeg",
-                "data": base64.b64encode(image_bytes).decode("ascii"),
+                "mimeType": clean_mime,
+                "data": base64.b64encode(clean_bytes).decode("ascii"),
             }
         })
     user_text = _nfc(prompt) or "សូមដោះស្រាយលំហាត់ក្នុងរូបភាពនេះឱ្យបានត្រឹមត្រូវ និងលម្អិត។"
     if remaining_sections:
-        user_text += "\nផ្នែកបន្ទាប់ដែលត្រូវដោះស្រាយ៖ " + ", ".join(remaining_sections[:12])
+        rem_clean = _norm_remaining_sections(remaining_sections)
+        user_text += "\nផ្នែកបន្ទាប់ដែលត្រូវដោះស្រាយ៖ " + ", ".join(rem_clean[:12])
     elif section_filter:
         user_text += f"\nសូមដោះស្រាយតែផ្នែក/លំហាត់៖ {section_filter}"
     user_parts.append({"text": user_text})
 
-    sys_prompt = build_solution_system_prompt(section_filter=section_filter, remaining_sections=remaining_sections)
+    sys_prompt = build_solution_system_prompt(section_filter=section_filter, remaining_sections=_norm_remaining_sections(remaining_sections))
     last_err = ""
     t_deadline = time.monotonic() + 44.0
     for model in models:
@@ -995,7 +1405,8 @@ def solve_to_unified_payload(
                             timeout=(timeout_sec[0], max(5.0, rem - 1.5)),
                         )
                     if resp.status_code != 200:
-                        _gkm.report_model_key_error(model, k, status_code=resp.status_code, err_text=str(resp.text or "")[:120])
+                        # ROOT-CAUSE FIX: gemini_key_manager.report_model_key_error expects `error_text=` (NOT `err_text=`!)
+                        _gkm.report_model_key_error(model, k, status_code=resp.status_code, error_text=str(resp.text or "")[:120])
                         last_err = f"{model}:HTTP{resp.status_code}"
                         continue
                     raw_b = getattr(resp, "content", None)
@@ -1011,6 +1422,11 @@ def solve_to_unified_payload(
                         return True, normalize_solution_payload(parsed), ""
                     last_err = f"{model}:InvalidJSON"
                 except Exception as exc:
+                    import traceback
+                    tb_last = traceback.extract_tb(exc.__traceback__)[-1] if exc.__traceback__ else None
+                    loc = f"{os.path.basename(tb_last.filename)}:{tb_last.lineno}" if tb_last else "unknown"
+                    safe_msg = re.sub(r"(AIza|AQ\.)[A-Za-z0-9_\-\.]+", "***", str(exc))[:140]
+                    print(f"[SolveNextErr] model={model} exc_type={type(exc).__name__} msg={safe_msg} loc={loc}", flush=True)
                     last_err = f"{model}:{type(exc).__name__}"
     return False, {}, last_err or "solve_failed"
 
@@ -1019,6 +1435,24 @@ def solve_to_unified_payload(
 # Single Clean Reply Helpers + Batch Continuation (`solve_next:<job_id>`)
 # ---------------------------------------------------------------------------
 
+def _make_card_open_button(card_url: str, chat_id: int) -> Dict[str, Any]:
+    """Uses Telegram in-app `web_app` button in private chats (no external `↗`), `url` fallback in groups."""
+    if int(chat_id or 0) > 0:
+        return {"text": "📄 បើកកាត & ទាញយក PDF", "web_app": {"url": card_url}}
+    return {"text": "📄 បើកកាត & ទាញយក PDF", "url": card_url}
+
+
+def _safe_pdf_filename(subject_kh: str, grade_kh: str = "") -> str:
+    subj_map = {
+        "គណិតវិទ្យា": "math", "រូបវិទ្យា": "physics", "គីមីវិទ្យា": "chemistry",
+        "ជីវវិទ្យា": "biology", "ភាសាខ្មែរ": "khmer", "ភាសាអង់គ្លេស": "english",
+        "ប្រវត្តិវិទ្យា": "history", "ភូមិវិទ្យា": "geography", "ព័ត៌មានវិទ្យា": "it",
+    }
+    s_slug = subj_map.get(_nfc(subject_kh), "solution")
+    digits = re.sub(r"[^0-9]", "", _nfc(grade_kh).translate(str.maketrans("០១២៣៤៥៦៧៨៩", "0123456789")))
+    return f"solution_{s_slug}_grade{digits}.pdf" if digits else f"solution_{s_slug}.pdf"
+
+
 def send_unified_solution_reply(
     bot: Any,
     chat_id: int,
@@ -1026,51 +1460,76 @@ def send_unified_solution_reply(
     message_id: Optional[int] = None,
     png_renderer: Optional[Callable[[str], Optional[bytes]]] = None,
     continue_job_id: Optional[str] = None,
+    user_id: Optional[Any] = None,
+    send_pdf: bool = True,
 ) -> bool:
     """
-    Delivers ONE clean Telegram solution card reply:
-      - Saves full payload to `/solution/<id>`
-      - Sends crisp PNG card (for single/compact sheets <= 3 problems) OR structured Telegram HTML
-        with button `📄 បើកកាតដំណោះស្រាយពេញ (Print/PDF)`
-      - Adds `➡️ ដោះស្រាយផ្នែកបន្ទាប់` (`solve_next:<job_id>`) when `has_more=true`.
+    Delivers ONE clean Telegram solution reply:
+      - Saves full (or combined) payload to `/solution/<id>` with HMAC auth when lock enabled
+      - Generates real Khmer-shaped A4 parchment `.pdf` (`fpdf2` + `uharfbuzz`) and sends directly
+        via `bot.send_document(...)` when available (NO broken `□□□` Khmer boxes!)
+      - Attaches in-app `web_app` Mini App button (`url` fallback in groups) + `➡️ ដោះស្រាយផ្នែកបន្ទាប់`
+      - Falls back cleanly to readable Unicode Telegram HTML text (NO raw LaTeX!) if PDF unavailable.
     """
     data = normalize_solution_payload(payload)
     sol_id = save_solution_card(data)
-    card_url = build_solution_card_url(sol_id)
+    card_url = build_solution_card_url(sol_id, user_id=user_id)
 
-    buttons: List[List[Dict[str, str]]] = [
-        [{"text": "📄 បើកកាតដំណោះស្រាយពេញ (Print/PDF)", "url": card_url}]
+    buttons: List[List[Dict[str, Any]]] = [
+        [_make_card_open_button(card_url, chat_id)]
     ]
     if continue_job_id and data["has_more"] and data["remaining_sections"]:
         buttons.append([{"text": "➡️ ដោះស្រាយផ្នែកបន្ទាប់", "callback_data": f"solve_next:{continue_job_id}"}])
     markup = {"inline_keyboard": buttons}
 
     title_line = f"លំហាត់{data['subject_kh']}" + (f" {data['grade_kh']}" if data["grade_kh"] else "")
-    r_fn = png_renderer or render_solution_card_to_png
-    png_bytes = None
-    # Single/compact cards render great as PNG; long multi-problem batches still try PNG if custom renderer injected or <= 3 problems
-    if png_renderer is not None or len(data["problems"]) <= 3:
+
+    # Custom PNG renderer hook (kept for backward compatibility with existing tests/callers)
+    if png_renderer is not None:
+        png_bytes = None
         try:
-            png_bytes = r_fn(sol_id)
+            png_bytes = png_renderer(sol_id)
         except Exception as exc:
             print(f"[SolutionTemplateFallback] err=png_render:{exc}")
+        if png_bytes:
+            try:
+                bot.send_chat_action(chat_id, "upload_photo")
+            except Exception:
+                pass
+            caption = f"📐 {title_line} — ដំណោះស្រាយលំហាត់"
+            if data["has_more"] and data["remaining_sections"]:
+                caption += f"\n➡️ ផ្នែកនៅសល់៖ {', '.join(data['remaining_sections'][:8])}"
+            try:
+                ok_p = bot.send_photo(chat_id, png_bytes, caption=caption[:1024], reply_to_message_id=message_id, reply_markup=markup)
+            except TypeError:
+                ok_p = bot.send_photo(chat_id, png_bytes, caption=caption[:1024], reply_to_message_id=message_id)
+            if ok_p:
+                return True
 
-    if png_bytes:
-        try:
-            bot.send_chat_action(chat_id, "upload_photo")
-        except Exception:
-            pass
-        caption = f"📐 {title_line} — ដំណោះស្រាយលំហាត់"
-        if data["has_more"] and data["remaining_sections"]:
-            caption += f"\n➡️ ផ្នែកនៅសល់៖ {', '.join(data['remaining_sections'][:8])}"
-        try:
-            ok_p = bot.send_photo(chat_id, png_bytes, caption=caption[:1024], reply_to_message_id=message_id, reply_markup=markup)
-        except TypeError:
-            ok_p = bot.send_photo(chat_id, png_bytes, caption=caption[:1024], reply_to_message_id=message_id)
-        if ok_p:
-            return True
+    # Priority 1: Real Khmer-shaped `.pdf` sent directly via Telegram sendDocument
+    if send_pdf and hasattr(bot, "send_document"):
+        pdf_bytes = generate_solution_pdf_bytes(data)
+        if pdf_bytes:
+            fname = _safe_pdf_filename(data["subject_kh"], data["grade_kh"])
+            n_probs = len(data["problems"])
+            cap = f"📐 <b>{_html.escape(title_line)}</b> — {n_probs} លំហាត់ (PDF ក្រឡាការ៉ូ)"
+            if data["has_more"] and data["remaining_sections"]:
+                cap += f"\n➡️ <i>ផ្នែកនៅសល់៖</i> {_html.escape(', '.join(data['remaining_sections'][:8]))}"
+            try:
+                bot.send_chat_action(chat_id, "upload_document")
+            except Exception:
+                pass
+            try:
+                ok_doc = bot.send_document(
+                    chat_id, pdf_bytes, filename=fname, caption=cap[:1024],
+                    reply_to_message_id=message_id, reply_markup=markup, parse_mode="HTML",
+                )
+            except TypeError:
+                ok_doc = bot.send_document(chat_id, pdf_bytes, filename=fname, caption=cap[:1024], reply_to_message_id=message_id)
+            if ok_doc:
+                return True
 
-    # Clean HTML-safe chunked fallback matching exact sample order
+    # Clean Unicode-formatted Telegram HTML fallback (NO raw LaTeX!)
     tg_html = format_solution_telegram_html(data)
     chunks = chunk_html_safe(tg_html, max_len=3800)
     for idx, chunk in enumerate(chunks):
@@ -1195,6 +1654,9 @@ def dispatch_solve_card_command(
                 chat_id=chat_id,
                 owner_uid=user_id,
                 subject_hint=str(payload.get("subject_kh") or ""),
+                solved_problems=list(payload.get("problems") or []),
+                grade_kh=str(payload.get("grade_kh") or ""),
+                subtitle_kh=str(payload.get("subtitle_kh") or "ដំណោះស្រាយលំហាត់"),
             )
 
         send_unified_solution_reply(
@@ -1203,6 +1665,7 @@ def dispatch_solve_card_command(
             payload=payload,
             message_id=message_id,
             continue_job_id=cont_job_id,
+            user_id=user_id,
         )
         return True
     except Exception as exc:
@@ -1216,6 +1679,14 @@ def dispatch_solve_card_command(
         return True
 
 
+def _retry_solve_next_markup(job_id: str) -> Dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [{"text": "🔄 សាកដោះស្រាយផ្នែកបន្ទាប់ម្ដងទៀត", "callback_data": f"solve_next:{job_id}"}]
+        ]
+    }
+
+
 def handle_solve_next_callback(
     bot: Any,
     cq_id: str,
@@ -1224,7 +1695,7 @@ def handle_solve_next_callback(
     data: str,
     user_id: Optional[int] = None,
 ) -> bool:
-    """Synchronous callback handler for `solve_next:<job_id>` (enforces access_control.py!)."""
+    """Synchronous callback handler for `solve_next:<job_id>` (enforces access_control.py, keeps retry button, merges full PDF!)."""
     if not _check_access_allowed(user_id):
         try:
             bot.answer_callback_query(cq_id, text="🔒 មុខងារនេះត្រូវបានចាក់សោ — សូមវាយ /unlock ជាមុន។", show_alert=True)
@@ -1250,14 +1721,25 @@ def handle_solve_next_callback(
         )
         return True
 
-    rem = list(job.get("remaining_sections") or [])
+    rem = _norm_remaining_sections(job.get("remaining_sections"))
     fid = str(job.get("file_id") or "")
     if not fid or not rem:
         bot.send_message(chat_id, "✅ បានដោះស្រាយគ្រប់ផ្នែករួចរាល់ហើយ!", reply_to_message_id=message_id)
         return True
 
+    retry_markup = _retry_solve_next_markup(job_id)
     try:
         img_bytes = bot.get_file_bytes(fid)
+        if not img_bytes:
+            bot.send_message(
+                chat_id,
+                "⚠️ មិនអាចទាញយករូបភាពដើមពី Telegram បានទេ — សូមចុចសាកម្ដងទៀត។",
+                reply_to_message_id=message_id,
+                reply_markup=retry_markup,
+                parse_mode="HTML",
+            )
+            return True
+
         ok, payload, err = solve_to_unified_payload(
             prompt=str(job.get("prompt_text") or ""),
             image_bytes=img_bytes,
@@ -1269,35 +1751,55 @@ def handle_solve_next_callback(
                 chat_id,
                 f"⚠️ មិនអាចដោះស្រាយផ្នែកបន្ទាប់បានទេ៖ {_safe_err_html(err)}",
                 reply_to_message_id=message_id,
+                reply_markup=retry_markup,
                 parse_mode="HTML",
             )
             return True
 
+        # Combine previously solved problems + new batch into ONE unified full card/PDF!
+        prev_probs = list(job.get("solved_problems") or [])
+        new_probs = list(payload.get("problems") or [])
+        combined_probs = (prev_probs + new_probs)[:32]
+        combined_payload = dict(payload)
+        combined_payload["problems"] = combined_probs
+        if not combined_payload.get("grade_kh") and job.get("grade_kh"):
+            combined_payload["grade_kh"] = job["grade_kh"]
+        if not combined_payload.get("subject_kh") and job.get("subject_hint"):
+            combined_payload["subject_kh"] = job["subject_hint"]
+
         next_job_id = None
-        if payload.get("has_more") and payload.get("remaining_sections"):
+        if combined_payload.get("has_more") and combined_payload.get("remaining_sections"):
             next_job_id = save_solve_job(
                 file_id=fid,
                 image_mime=str(job.get("image_mime") or "image/jpeg"),
                 prompt_text=str(job.get("prompt_text") or ""),
-                remaining_sections=list(payload["remaining_sections"]),
+                remaining_sections=list(combined_payload["remaining_sections"]),
                 chat_id=chat_id,
                 owner_uid=user_id,
-                subject_hint=str(payload.get("subject_kh") or job.get("subject_hint") or ""),
+                subject_hint=str(combined_payload.get("subject_kh") or job.get("subject_hint") or ""),
+                solved_problems=combined_probs,
+                grade_kh=str(combined_payload.get("grade_kh") or ""),
+                subtitle_kh=str(combined_payload.get("subtitle_kh") or job.get("subtitle_kh") or "ដំណោះស្រាយលំហាត់"),
             )
 
         send_unified_solution_reply(
             bot,
             chat_id=chat_id,
-            payload=payload,
+            payload=combined_payload,
             message_id=message_id,
             continue_job_id=next_job_id,
+            user_id=user_id,
         )
     except Exception as exc:
-        print(f"[SolveNext Error] {type(exc).__name__}: {exc}")
+        import traceback
+        tb_last = traceback.extract_tb(exc.__traceback__)[-1] if exc.__traceback__ else None
+        loc = f"{os.path.basename(tb_last.filename)}:{tb_last.lineno}" if tb_last else "unknown"
+        print(f"[SolveNextErr] model=callback exc_type={type(exc).__name__} msg={str(exc)[:140]} loc={loc}", flush=True)
         bot.send_message(
             chat_id,
             f"⚠️ មានបញ្ហាពេលដោះស្រាយផ្នែកបន្ទាប់៖ {_safe_err_html(f'{type(exc).__name__}: {exc}')}",
             reply_to_message_id=message_id,
+            reply_markup=retry_markup,
             parse_mode="HTML",
         )
     return True
