@@ -8907,9 +8907,9 @@ class TestZeroRegressionAll(unittest.TestCase):
             drawer._apply_sticky_doc_to_dropdown("word", "Document1")
             self.assertEqual(drawer._doc_combo_var.get(), "Word: Document1")
             drawer._set_pdf_word_mode("ai_1to1")
-            self.assertEqual(drawer._pdf_word_mode, "ai_1to1")
+            self.assertEqual(drawer._pdf_word_mode, "ai_editable")
             drawer._set_pdf_ppt_mode("ppt_editable")
-            self.assertEqual(drawer._pdf_ppt_mode, "ppt_editable")
+            self.assertEqual(drawer._pdf_ppt_mode, "ai_editable")
             with open(os.path.join(pc_dir, "text_composer_ui.py"), "r", encoding="utf-8") as tf:
                 tcu_src = tf.read()
             self.assertIn("winfo_reqwidth", tcu_src)
@@ -9034,6 +9034,157 @@ class TestZeroRegressionAll(unittest.TestCase):
         # Default drawer controls: deep quality ON, conclusion checkbox OFF!
         self.assertEqual(drawer._quality_mode, "deep")
         self.assertFalse(drawer._include_conclusion)
+
+    def test_56_pdf_word_ppt_exact_fidelity_and_wikimedia_block(self):
+        import io
+        import tempfile
+        import threading
+        from unittest.mock import patch
+        from PIL import Image
+        import pypdf
+
+        pc_dir = os.path.join(ROOT_DIR, "pc_agent")
+        if pc_dir not in sys.path:
+            sys.path.insert(0, pc_dir)
+
+        import human_actions as ha
+        import office_tools as ot
+        import pdf_importer as pdfi
+        import telegram_desktop_controller as tdc
+        import text_composer_ui as tcu
+
+        # 1) Verify REAL renderer works in .venv (pypdfium2 or fitz)
+        renderer_name = pdfi.detect_available_renderer()
+        self.assertIn(renderer_name, ("pypdfium2", "fitz"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Build mixed-orientation 2-page PDF: Page 1 portrait, Page 2 landscape
+            pdf_mix = os.path.join(tmp, "mixed_2p.pdf")
+            wr = pypdf.PdfWriter()
+            wr.add_blank_page(width=595, height=842)
+            wr.add_blank_page(width=842, height=595)
+            with open(pdf_mix, "wb") as f:
+                wr.write(f)
+            with open(pdf_mix, "rb") as f:
+                raw_mix = f.read()
+
+            # Real PNG render check!
+            real_png, rw, rh = pdfi.render_pdf_page_image(raw_mix, 1, dpi=144, max_dim=1400, fmt="PNG")
+            self.assertTrue(real_png.startswith(b"\x89PNG"))
+            self.assertGreater(rw, 500)
+            self.assertGreater(rh, 700)
+
+            # Real crop helper check (`image_boxes`)
+            cropped_b = pdfi.crop_box_from_png(real_png, {"x_pct": 10, "y_pct": 10, "w_pct": 40, "h_pct": 30})
+            self.assertTrue(cropped_b and cropped_b.startswith(b"\x89PNG"))
+            with Image.open(io.BytesIO(cropped_b)) as cim:
+                self.assertGreater(cim.size[0], 100)
+                self.assertGreater(cim.size[1], 100)
+
+            # 2) PDF -> Word `exact_image` (DEFAULT): NEVER calls Documents.Open(pdf)!
+            #    Sets Margins=0, portrait->landscape section break (wdSectionBreakNextPage=2), 1 pic/page!
+            breaks = []
+            pics_added = []
+            class _FakePS:
+                def __init__(self):
+                    self.TopMargin = 99; self.BottomMargin = 99; self.LeftMargin = 99; self.RightMargin = 99
+                    self.HeaderDistance = 99; self.FooterDistance = 99
+                    self.PageWidth = 0; self.PageHeight = 0; self.Orientation = -1
+            class _FakeSec:
+                def __init__(self):
+                    self.PageSetup = _FakePS()
+            class _FakeSecs:
+                def __init__(self):
+                    self.items = [_FakeSec()]
+                @property
+                def Count(self):
+                    return len(self.items)
+                def __call__(self, idx):
+                    return self.items[idx - 1]
+            class _FakeInShapes:
+                def AddPicture(self, FileName, LinkToFile=False, SaveWithDocument=True):
+                    pics_added.append(FileName)
+                    return type("Shp", (), {"LockAspectRatio": False, "Width": 0, "Height": 0})()
+            class _FakeExactDoc:
+                def __init__(self):
+                    self.Name = "mixed_exact.docx"
+                    self.Sections = _FakeSecs()
+                    self.PageSetup = self.Sections.items[0].PageSetup
+                    self.saved_to = ""
+                def SaveAs2(self, p, FileFormat=16):
+                    self.saved_to = p
+            class _FakeExactSel:
+                def __init__(self, doc):
+                    self._doc = doc
+                    self.ParagraphFormat = type("PF", (), {"Alignment": 0, "SpaceBefore": 0, "SpaceAfter": 0})()
+                    self.InlineShapes = _FakeInShapes()
+                def InsertBreak(self, code):
+                    breaks.append(code)
+                    if code == 2:
+                        self._doc.Sections.items.append(_FakeSec())
+            class _FakeWordDocsStrict:
+                def __init__(self):
+                    self.doc = _FakeExactDoc()
+                    self.open_called = False
+                def Add(self):
+                    return self.doc
+                def Open(self, *_a, **_kw):
+                    self.open_called = True
+                    raise AssertionError("MUST NOT call Documents.Open(pdf) in exact_image mode!")
+
+            fake_w_docs = _FakeWordDocsStrict()
+            fake_w_app = type("W", (), {"Visible": False, "Documents": fake_w_docs, "Selection": _FakeExactSel(fake_w_docs.doc)})()
+            res_ex = pdfi.import_pdf_to_word_exact_image(pdf_mix, output_dir=tmp, com_app=fake_w_app, dpi=120)
+            self.assertTrue(res_ex["ok"])
+            self.assertFalse(fake_w_docs.open_called)
+            self.assertEqual(len(pics_added), 2)
+            self.assertEqual(breaks, [2])  # wdSectionBreakNextPage for portrait -> landscape!
+            self.assertEqual(fake_w_docs.doc.Sections.items[0].PageSetup.TopMargin, 0.0)
+            self.assertEqual(fake_w_docs.doc.Sections.items[0].PageSetup.Orientation, 0)
+            self.assertEqual(fake_w_docs.doc.Sections.items[1].PageSetup.Orientation, 1)
+
+            # Word Native manual guard refuses Khmer/scanned PDF!
+            res_nat_guard = pdfi.import_pdf_to_word_native(pdf_mix, output_dir=tmp, auto_guard=True)
+            self.assertFalse(res_nat_guard["ok"])
+            self.assertTrue(res_nat_guard["fallback_to_exact_image"])
+
+            # 3) PDF -> PowerPoint (`exact_image` default): HARD BLOCK on fetch_wikimedia_image
+            #    & zero silent fallback on render failure!
+            out_ppt = os.path.join(tmp, "exact_slides.pptx")
+            with patch("office_tools.fetch_wikimedia_image", side_effect=AssertionError("Wikimedia MUST be blocked for PDF imports!")), \
+                 patch("office_copilot_engine.plan_document_from_wish", side_effect=AssertionError("MUST NOT call plan_document_from_wish for PDF->PPT!")):
+                res_ppt_ok = pdfi.import_pdf_to_powerpoint(pdf_mix, mode="exact_image", output_path=out_ppt)
+            self.assertTrue(res_ppt_ok["ok"])
+            self.assertEqual(res_ppt_ok["slides"], 2)
+            self.assertTrue(os.path.isfile(out_ppt))
+
+            # Render failure stops cleanly (NO silent fallback to AI slides!)
+            with patch("pdf_importer.detect_available_renderer", return_value="none"):
+                res_ppt_fail = pdfi.import_pdf_to_powerpoint(pdf_mix, mode="exact_image")
+            self.assertFalse(res_ppt_fail["ok"])
+            self.assertIn("មិនអាចអាន/Render PDF", res_ppt_fail["error"])
+
+            # 4) PDF -> PowerPoint (`ai_editable`): crops real image_boxes from PDF PNG (ZERO Wikimedia!)
+            def _fake_ppt_vis(**kw):
+                return True, {
+                    "bg_hex": "#FFFFFF",
+                    "image_boxes": [{"x_pct": 10, "y_pct": 20, "w_pct": 35, "h_pct": 35}],
+                    "elements": [{"kind": "textbox", "x_pct": 5, "y_pct": 5, "w_pct": 90, "h_pct": 12, "text": "ស្លាយដើម", "bold": True}],
+                }, "", "STOP"
+            with patch("office_tools.fetch_wikimedia_image", side_effect=AssertionError("Wikimedia MUST be blocked!")):
+                ep = pdfi.import_pdf_to_powerpoint(pdf_mix, mode="ai_editable", page_range=[1], gemini_caller=_fake_ppt_vis)
+            self.assertTrue(ep["ok"])
+            self.assertEqual(len(ep["slides"][0]["cropped_images"]), 1)
+            self.assertTrue(ep["slides"][0]["cropped_images"][0]["png_bytes"].startswith(b"\x89PNG"))
+
+            # 5) Drawer defaults: BOTH Word & PowerPoint default to `exact_image`!
+            drawer = tcu.StandaloneTextCommandDrawer(exec_lock=threading.Lock(), enabled=False)
+            self.assertEqual(drawer._pdf_word_mode, "exact_image")
+            self.assertEqual(drawer._pdf_ppt_mode, "exact_image")
+            # Zero-regression checks
+            self.assertFalse(tdc.is_auto_send_enabled())
+            self.assertTrue(hasattr(ha, "TaskAbortedError"))
+            self.assertTrue(callable(getattr(ot, "fetch_wikimedia_image", None)))
 
 
 if __name__ == "__main__":

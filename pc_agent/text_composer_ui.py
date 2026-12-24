@@ -224,9 +224,9 @@ class StandaloneTextCommandDrawer:
         self._attachments: List[Dict[str, Any]] = []
         self._last_source_attachments: List[Dict[str, Any]] = []
         self._attachment_mode: str = "replica"  # Default: strict 1:1 verbatim replica!
-        self._pdf_word_mode: str = "auto"       # "auto" | "word_native" | "ai_1to1" | "summary"
+        self._pdf_word_mode: str = "exact_image"    # "exact_image" (DEFAULT!) | "ai_editable" | "word_native_en" | "summary"
         self._pdf_excel_mode: str = "excel_tables"  # "excel_tables" | "summary"
-        self._pdf_ppt_mode: str = "ppt_image"       # "ppt_image" | "ppt_editable"
+        self._pdf_ppt_mode: str = "exact_image"     # "exact_image" (DEFAULT!) | "ai_editable"
         self._quality_mode: str = "deep"            # "deep" (🧠 គិតជ្រៅ & ពិត) | "fast"
         self._include_conclusion: bool = False      # Default OFF — NEVER force conclusion!
         self._quality_btn: Any = None
@@ -1475,8 +1475,8 @@ class StandaloneTextCommandDrawer:
                             command=lambda m=mk: self._set_pdf_excel_mode(m),
                         ).pack(side="right", padx=(0, 4), pady=2)
                 elif has_pdf and self._target_app == "powerpoint":
-                    for mk, ml in (("ppt_editable", "✏️ កែអត្ថបទបាន"), ("ppt_image", "🖼 ស្លាយដូច PDF")):
-                        act = (self._pdf_ppt_mode == mk)
+                    for mk, ml in (("ai_editable", "✏️ ស្លាយកែអត្ថបទបាន"), ("exact_image", "🖼 ស្លាយដូច PDF ដើម")):
+                        act = (self._pdf_ppt_mode == mk) or (mk == "exact_image" and self._pdf_ppt_mode == "ppt_image") or (mk == "ai_editable" and self._pdf_ppt_mode == "ppt_editable")
                         tk.Button(
                             strip, text=ml, bg="#B45309" if act else "#1E293B", fg="#FFFFFF" if act else "#CBD5E1",
                             relief="flat", font=(font_fam, 7, "bold"), padx=6, pady=1, cursor="hand2",
@@ -1484,8 +1484,8 @@ class StandaloneTextCommandDrawer:
                         ).pack(side="right", padx=(0, 4), pady=2)
                 elif has_pdf:
                     cur_wm = self._pdf_word_mode
-                    for mk, ml in (("summary", "📝 សង្ខេប"), ("ai_1to1", "👁 AI 1:1"), ("word_native", "⚡ Word Native")):
-                        act = (cur_wm == mk) or (cur_wm == "auto" and mk == "word_native")
+                    for mk, ml in (("word_native_en", "⚡ Native (EN)"), ("ai_editable", "✏️ អក្សរអាចកែបាន"), ("exact_image", "🖼 ដូច PDF ដើម")):
+                        act = (cur_wm == mk) or (mk == "ai_editable" and cur_wm == "ai_1to1") or (mk == "word_native_en" and cur_wm == "word_native")
                         tk.Button(
                             strip, text=ml, bg="#0284C7" if act else "#1E293B", fg="#FFFFFF" if act else "#CBD5E1",
                             relief="flat", font=(font_fam, 7, "bold"), padx=6, pady=1, cursor="hand2",
@@ -1566,9 +1566,20 @@ class StandaloneTextCommandDrawer:
                 self._include_conclusion = False
 
     def _set_pdf_word_mode(self, mode: str) -> None:
-        self._pdf_word_mode = str(mode or "auto")
-        self._attachment_mode = "summary" if mode == "summary" else "replica"
+        norm = str(mode or "exact_image").strip().lower()
+        if norm == "ai_1to1":
+            norm = "ai_editable"
+        elif norm == "word_native":
+            norm = "word_native_en"
+        self._pdf_word_mode = norm
+        self._attachment_mode = "summary" if norm == "summary" else "replica"
         self._rebuild_attachment_strip()
+        if norm == "exact_image":
+            self._set_status("🖼 រក្សាក្បាច់/តារាង/អក្សរខ្មែរដូចដើមឥតដាច់ជើង (រូបភាពពេញទំព័រ)", "ready")
+        elif norm == "ai_editable":
+            self._set_status("✏️ អាចកែអត្ថបទ/តារាងបាន តែក្បាច់ស្មុគស្មាញអាចខុសដើមតិចតួច", "ready")
+        elif norm == "word_native_en":
+            self._set_status("⚠️ Word Native (EN): សម្រាប់ PDF អង់គ្លេសសាមញ្ញប៉ុណ្ណោះ — មិនស័ក្តិសមសម្រាប់ PDF ខ្មែរ!", "working")
 
     def _set_pdf_excel_mode(self, mode: str) -> None:
         self._pdf_excel_mode = str(mode or "excel_tables")
@@ -1576,8 +1587,17 @@ class StandaloneTextCommandDrawer:
         self._rebuild_attachment_strip()
 
     def _set_pdf_ppt_mode(self, mode: str) -> None:
-        self._pdf_ppt_mode = str(mode or "ppt_image")
+        norm = str(mode or "exact_image").strip().lower()
+        if norm == "ppt_image":
+            norm = "exact_image"
+        elif norm == "ppt_editable":
+            norm = "ai_editable"
+        self._pdf_ppt_mode = norm
         self._rebuild_attachment_strip()
+        if norm == "exact_image":
+            self._set_status("🖼 ស្លាយដូច PDF ដើម 1:1 (គ្មាន Wikimedia, គ្មានទាញយឺតរូប)", "ready")
+        else:
+            self._set_status("✏️ ស្លាយកែអត្ថបទបាន (ប្រើ PNG ពី PDF ដើម + កាត់រូបភាពពិត, គ្មាន Wikimedia)", "ready")
 
     def _show_pdf_conflict_bar(self, payload: Dict[str, Any]) -> None:
         self._hide_tg_confirm_bar()
@@ -1834,6 +1854,153 @@ class StandaloneTextCommandDrawer:
                 finally:
                     self._exec_lock.release()
 
+            # 0C) HIGHEST-PRIORITY PDF IMPORT GUARD (runs BEFORE Sticky `edit` mode & BEFORE `plan_document_from_wish`!)
+            # Guarantees PDF->PowerPoint NEVER calls `fetch_wikimedia_image` and PDF->Word NEVER calls `Documents.Open(pdf)` by default!
+            pdf_atts = [x for x in (attachments or []) if isinstance(x, dict) and str(x.get("kind") or "").lower() == "pdf" and x.get("path")]
+            explicit_edit_pdf = (
+                str(doc_mode or "").lower() == "edit"
+                and any(k in prompt.lower() for k in ("ផ្ទៀងផ្ទាត់", "reconcile", "បន្ថែម", "append", "កែតារាង"))
+            )
+            if pdf_atts and app_sel != "telegram" and not explicit_edit_pdf:
+                pdf_path = str(pdf_atts[0]["path"])
+                inferred_pdf_app = _oce.infer_target_app(prompt, target_app=app_sel)[0]
+                page_hint = _aload.parse_page_range_from_prompt(prompt)
+
+                if inferred_pdf_app == "excel" and self._pdf_excel_mode != "summary":
+                    self._emit_ui("status", "📊 កំពុងទាញតារាងពី PDF ចូល Excel...", job_seq)
+                    x_plan = _pdfi.plan_pdf_to_excel(pdf_path, prompt=prompt, page_range=page_hint or None, progress_fn=lambda m: self._emit_ui("status", m, job_seq), stop_event=self._action_stop)
+                    if not x_plan.get("ok"):
+                        self._emit_ui("done", (False, str(x_plan.get("reply_kh") or "រកមិនឃើញតារាងក្នុង PDF")), job_seq)
+                        return
+                    if not self._exec_lock.acquire(timeout=1.5):
+                        self._emit_ui("done", (False, "⚠️ មានការងារផ្សេងកំពុងដំណើរការ"), job_seq)
+                        return
+                    try:
+                        import win32com.client  # type: ignore
+                        xl_app = win32com.client.Dispatch("Excel.Application")
+                        xl_app.Visible = True
+                        x_res = _pdfi.export_excel_sheets_com(x_plan["sheets"], com_app=xl_app, mode=speed_mode, stop_event=self._action_stop, progress_fn=lambda m: self._emit_ui("status", m, job_seq))
+                        self._emit_ui("retain_source", list(attachments or []), job_seq)
+                        self._emit_ui("sticky_doc", ("excel", str(x_res.get("doc_name") or "Book1")), job_seq)
+                        self._emit_ui("done", (True, str(x_res.get("result") or "✅ នាំចូល PDF ចូល Excel រួចរាល់")), job_seq)
+                        return
+                    except Exception:
+                        out_x = _op.ensure_unique_path(os.path.join(_op.get_default_output_folder(), _op.sanitize_office_filename(os.path.splitext(os.path.basename(pdf_path))[0], default_stem="pdf_tables", ext=".xlsx")))
+                        _pdfi.export_excel_sheets_openpyxl(x_plan["sheets"], out_x)
+                        self._emit_ui("retain_source", list(attachments or []), job_seq)
+                        self._emit_ui("sticky_doc", ("excel", os.path.basename(out_x)), job_seq)
+                        self._emit_ui("done", (True, f"✅ បានបង្កើត Excel៖ {os.path.basename(out_x)}"), job_seq)
+                        return
+                    finally:
+                        self._exec_lock.release()
+
+                if inferred_pdf_app == "powerpoint":
+                    self._emit_ui("status", "📙 កំពុងនាំចូល PDF ចូល PowerPoint (គ្មាន Wikimedia)...", job_seq)
+                    if not self._exec_lock.acquire(timeout=1.5):
+                        self._emit_ui("done", (False, "⚠️ មានការងារផ្សេងកំពុងដំណើរការ"), job_seq)
+                        return
+                    try:
+                        import win32com.client  # type: ignore
+                        ppt_app = win32com.client.Dispatch("PowerPoint.Application")
+                        ppt_app.Visible = True
+                        pr = _pdfi.import_pdf_to_powerpoint(
+                            pdf_path,
+                            mode=self._pdf_ppt_mode,
+                            page_range=page_hint or None,
+                            prompt=prompt,
+                            com_app=ppt_app,
+                            stop_event=self._action_stop,
+                            progress_fn=lambda m: self._emit_ui("status", m, job_seq),
+                        )
+                        if not pr.get("ok"):
+                            # ZERO SILENT FALLBACK to AI topic slides / Wikimedia!
+                            self._emit_ui("done", (False, str(pr.get("error") or "❌ មិនអាចអាន/Render PDF ចូល PowerPoint បានទេ")), job_seq)
+                            return
+                        self._emit_ui("retain_source", list(attachments or []), job_seq)
+                        self._emit_ui("sticky_doc", ("powerpoint", str(pr.get("doc_name") or "Presentation1")), job_seq)
+                        done_p = str(pr.get("result") or f"✅ បាននាំចូល PDF ចូល PowerPoint ({pr.get('slides', 0)} ស្លាយ) — {pr.get('doc_name')}")
+                        self._emit_ui("done", (True, done_p), job_seq)
+                        return
+                    except _ha.TaskAbortedError:
+                        self._emit_ui("done", (False, "⏹ បានបញ្ឈប់តាមសំណើ"), job_seq)
+                        return
+                    except Exception as exc:
+                        self._emit_ui("done", (False, f"❌ មិនអាចអាន/Render PDF ចូល PowerPoint បាន៖ {str(exc)[:140]}"), job_seq)
+                        return
+                    finally:
+                        self._exec_lock.release()
+
+                if inferred_pdf_app == "word" and (attachment_mode or self._attachment_mode) != "summary" and self._pdf_word_mode != "summary":
+                    w_mode = self._pdf_word_mode
+                    if w_mode in ("exact_image", "auto"):
+                        if not self._exec_lock.acquire(timeout=1.5):
+                            self._emit_ui("done", (False, "⚠️ មានការងារផ្សេងកំពុងដំណើរការ"), job_seq)
+                            return
+                        try:
+                            ex_res = _pdfi.import_pdf_to_word_exact_image(
+                                pdf_path,
+                                page_range=page_hint or None,
+                                stop_event=self._action_stop,
+                                progress_fn=lambda m: self._emit_ui("status", m, job_seq),
+                            )
+                            if not ex_res.get("ok"):
+                                self._emit_ui("done", (False, str(ex_res.get("error") or "❌ មិនអាច Render PDF ចូល Word បានទេ")), job_seq)
+                                return
+                            self._emit_ui("retain_source", list(attachments or []), job_seq)
+                            self._emit_ui("sticky_doc", ("word", str(ex_res.get("doc_name") or "Document1")), job_seq)
+                            self._emit_ui("done", (True, str(ex_res.get("result") or "✅ នាំចូល PDF ដូចដើមរួចរាល់")), job_seq)
+                            return
+                        except _ha.TaskAbortedError:
+                            self._emit_ui("done", (False, "⏹ បានបញ្ឈប់តាមសំណើ"), job_seq)
+                            return
+                        finally:
+                            self._exec_lock.release()
+
+                    if w_mode in ("word_native_en", "word_native"):
+                        if not self._exec_lock.acquire(timeout=1.5):
+                            self._emit_ui("done", (False, "⚠️ មានការងារផ្សេងកំពុងដំណើរការ"), job_seq)
+                            return
+                        try:
+                            nat_res = _pdfi.import_pdf_to_word_native(pdf_path, stop_event=self._action_stop, progress_fn=lambda m: self._emit_ui("status", m, job_seq), auto_guard=True)
+                            if nat_res.get("ok"):
+                                self._emit_ui("retain_source", list(attachments or []), job_seq)
+                                self._emit_ui("sticky_doc", ("word", str(nat_res.get("doc_name") or "Document1")), job_seq)
+                                self._emit_ui("done", (True, str(nat_res.get("result") or "✅ នាំចូល Word Native រួចរាល់")), job_seq)
+                                return
+                            # Refuse Khmer Word PDF Reflow -> fall back safely to exact_image!
+                            self._emit_ui("status", f"⚠️ {nat_res.get('reason') or 'ប្ដូរទៅ 🖼 ដូច PDF ដើម...'}", job_seq)
+                            ex_fb = _pdfi.import_pdf_to_word_exact_image(pdf_path, page_range=page_hint or None, stop_event=self._action_stop, progress_fn=lambda m: self._emit_ui("status", m, job_seq))
+                            if ex_fb.get("ok"):
+                                self._emit_ui("retain_source", list(attachments or []), job_seq)
+                                self._emit_ui("sticky_doc", ("word", str(ex_fb.get("doc_name") or "Document1")), job_seq)
+                                self._emit_ui("done", (True, str(ex_fb.get("result") or "✅ នាំចូល PDF ដូចដើមរួចរាល់")), job_seq)
+                                return
+                            self._emit_ui("done", (False, str(ex_fb.get("error") or "❌ មិនអាច Render PDF បានទេ")), job_seq)
+                            return
+                        finally:
+                            self._exec_lock.release()
+
+                    # `ai_editable`: Visual-only PNG page-by-page + auto-split + real cropped images!
+                    plan_b = _pdfi.plan_pdf_to_word_ai_1to1(pdf_path, prompt=prompt, page_range=page_hint or None, progress_fn=lambda m: self._emit_ui("status", m, job_seq), stop_event=self._action_stop)
+                    if not plan_b.get("ok") or not plan_b.get("jobs"):
+                        self._emit_ui("done", (False, str(plan_b.get("reply_kh") or "❌ មិនអាចអាន PDF ជាអក្សរកែបានទេ")), job_seq)
+                        return
+                    if not self._exec_lock.acquire(timeout=1.5):
+                        self._emit_ui("done", (False, "⚠️ មានការងារផ្សេងកំពុងដំណើរការ"), job_seq)
+                        return
+                    try:
+                        res_b = _lo.run_office_create_job(job=plan_b["jobs"][0], execution_mode=speed_mode, doc_mode="new", goal=prompt, stop_event=self._action_stop, progress_fn=lambda m: self._emit_ui("status", m, job_seq), log_fn=self._log)
+                        if res_b.get("ok"):
+                            nm_b = str(res_b.get("doc_name") or os.path.basename(str(res_b.get("filepath") or "")) or "Document1")
+                            self._emit_ui("retain_source", list(attachments or []), job_seq)
+                            self._emit_ui("sticky_doc", ("word", nm_b), job_seq)
+                            self._emit_ui("done", (True, str(res_b.get("result") or plan_b["reply_kh"])), job_seq)
+                            return
+                        self._emit_ui("done", (False, f"❌ {res_b.get('result') or 'Import failed'}"), job_seq)
+                        return
+                    finally:
+                        self._exec_lock.release()
+
             # 1) Telegram Desktop direct human-step messaging (`✈️ Telegram` pill OR `Auto` intent!)
             if app_sel == "telegram" or (app_sel == "auto" and _tg.infer_is_telegram_prompt(prompt)):
                 self._log(f"[TextCmd] route_select=telegram mode={doc_mode}")
@@ -2007,105 +2174,6 @@ class StandaloneTextCommandDrawer:
                 return
 
             # Brand-new rich document(s) creation (single or multi-file `jobs[]`)
-            # Brand-new rich document(s) creation (OR direct PDF-to-Word / Excel / PowerPoint importer!)
-            pdf_atts = [x for x in (attachments or []) if isinstance(x, dict) and str(x.get("kind") or "").lower() == "pdf" and x.get("path")]
-            if pdf_atts and app_sel != "telegram":
-                pdf_path = str(pdf_atts[0]["path"])
-                inferred_pdf_app = _oce.infer_target_app(prompt, target_app=app_sel)[0]
-                page_hint = _aload.parse_page_range_from_prompt(prompt)
-                if inferred_pdf_app == "excel" and self._pdf_excel_mode != "summary":
-                    self._emit_ui("status", "📊 កំពុងទាញតារាងពី PDF ចូល Excel...", job_seq)
-                    x_plan = _pdfi.plan_pdf_to_excel(pdf_path, prompt=prompt, page_range=page_hint or None, progress_fn=lambda m: self._emit_ui("status", m, job_seq), stop_event=self._action_stop)
-                    if not x_plan.get("ok"):
-                        self._emit_ui("done", (False, str(x_plan.get("reply_kh") or "រកមិនឃើញតារាងក្នុង PDF")), job_seq)
-                        return
-                    if not self._exec_lock.acquire(timeout=1.5):
-                        self._emit_ui("done", (False, "⚠️ មានការងារផ្សេងកំពុងដំណើរការ"), job_seq)
-                        return
-                    try:
-                        import win32com.client  # type: ignore
-                        xl_app = win32com.client.Dispatch("Excel.Application")
-                        xl_app.Visible = True
-                        x_res = _pdfi.export_excel_sheets_com(x_plan["sheets"], com_app=xl_app, mode=speed_mode, stop_event=self._action_stop, progress_fn=lambda m: self._emit_ui("status", m, job_seq))
-                        self._emit_ui("retain_source", list(attachments or []), job_seq)
-                        self._emit_ui("sticky_doc", ("excel", str(x_res.get("doc_name") or "Book1")), job_seq)
-                        self._emit_ui("done", (True, str(x_res.get("result") or "✅ នាំចូល PDF ចូល Excel រួចរាល់")), job_seq)
-                        return
-                    except Exception:
-                        out_x = _op.ensure_unique_path(os.path.join(_op.get_default_output_folder(), _op.sanitize_office_filename(os.path.splitext(os.path.basename(pdf_path))[0], default_stem="pdf_tables", ext=".xlsx")))
-                        _pdfi.export_excel_sheets_openpyxl(x_plan["sheets"], out_x)
-                        self._emit_ui("retain_source", list(attachments or []), job_seq)
-                        self._emit_ui("sticky_doc", ("excel", os.path.basename(out_x)), job_seq)
-                        self._emit_ui("done", (True, f"✅ បានបង្កើត Excel៖ {os.path.basename(out_x)}"), job_seq)
-                        return
-                    finally:
-                        self._exec_lock.release()
-
-                if inferred_pdf_app == "powerpoint":
-                    self._emit_ui("status", "📙 កំពុងនាំចូល PDF ចូល PowerPoint...", job_seq)
-                    if not self._exec_lock.acquire(timeout=1.5):
-                        self._emit_ui("done", (False, "⚠️ មានការងារផ្សេងកំពុងដំណើរការ"), job_seq)
-                        return
-                    try:
-                        import win32com.client  # type: ignore
-                        ppt_app = win32com.client.Dispatch("PowerPoint.Application")
-                        ppt_app.Visible = True
-                        if self._pdf_ppt_mode == "ppt_editable":
-                            ep = _pdfi.plan_pdf_to_ppt_editable(pdf_path, prompt=prompt, page_range=page_hint or None, progress_fn=lambda m: self._emit_ui("status", m, job_seq), stop_event=self._action_stop)
-                            if not ep.get("ok"):
-                                self._emit_ui("done", (False, "⚠️ មិនអាចបម្លែង PDF ជាស្លាយកែអត្ថបទបានទេ"), job_seq)
-                                return
-                            pr = _pdfi.render_ppt_editable_com(ep["slides"], ppt_app, ep["slide_width_pt"], ep["slide_height_pt"], stop_event=self._action_stop)
-                            done_p = f"✅ បានបង្កើតស្លាយកែអត្ថបទបាន ({pr['slides']} ស្លាយ) ក្នុង {pr['doc_name']}"
-                        else:
-                            pr = _pdfi.import_pdf_to_ppt_image_slides(pdf_path, page_range=page_hint or None, com_app=ppt_app, stop_event=self._action_stop, progress_fn=lambda m: self._emit_ui("status", m, job_seq))
-                            done_p = str(pr.get("result") or "✅ នាំចូល PDF ចូល PowerPoint រួចរាល់")
-                        self._emit_ui("retain_source", list(attachments or []), job_seq)
-                        self._emit_ui("sticky_doc", ("powerpoint", str(pr.get("doc_name") or "Presentation1")), job_seq)
-                        self._emit_ui("done", (True, done_p), job_seq)
-                        return
-                    finally:
-                        self._exec_lock.release()
-
-                if inferred_pdf_app == "word" and (attachment_mode or self._attachment_mode) != "summary" and self._pdf_word_mode != "summary":
-                    want_native = self._pdf_word_mode in ("auto", "word_native")
-                    if want_native and not page_hint:
-                        if not self._exec_lock.acquire(timeout=1.5):
-                            self._emit_ui("done", (False, "⚠️ មានការងារផ្សេងកំពុងដំណើរការ"), job_seq)
-                            return
-                        try:
-                            nat_res = _pdfi.import_pdf_to_word_native(pdf_path, stop_event=self._action_stop, progress_fn=lambda m: self._emit_ui("status", m, job_seq))
-                            if nat_res.get("ok"):
-                                self._emit_ui("retain_source", list(attachments or []), job_seq)
-                                self._emit_ui("sticky_doc", ("word", str(nat_res.get("doc_name") or "Document1")), job_seq)
-                                self._emit_ui("done", (True, str(nat_res.get("result") or "✅ នាំចូល Word Native រួចរាល់")), job_seq)
-                                return
-                            if nat_res.get("fallback_to_ai"):
-                                self._emit_ui("status", f"⚠️ {nat_res.get('reason')}...", job_seq)
-                        except _ha.TaskAbortedError:
-                            self._emit_ui("done", (False, "⏹ បានបញ្ឈប់តាមសំណើ"), job_seq)
-                            return
-                        finally:
-                            self._exec_lock.release()
-                    # Mode B: AI 1:1 strictly 1 PDF page per call with AutoFit/Borders/order_index!
-                    plan_b = _pdfi.plan_pdf_to_word_ai_1to1(pdf_path, prompt=prompt, page_range=page_hint or None, progress_fn=lambda m: self._emit_ui("status", m, job_seq), stop_event=self._action_stop)
-                    if plan_b.get("ok") and plan_b.get("jobs"):
-                        if not self._exec_lock.acquire(timeout=1.5):
-                            self._emit_ui("done", (False, "⚠️ មានការងារផ្សេងកំពុងដំណើរការ"), job_seq)
-                            return
-                        try:
-                            res_b = _lo.run_office_create_job(job=plan_b["jobs"][0], execution_mode=speed_mode, doc_mode="new", goal=prompt, stop_event=self._action_stop, progress_fn=lambda m: self._emit_ui("status", m, job_seq), log_fn=self._log)
-                            if res_b.get("ok"):
-                                nm_b = str(res_b.get("doc_name") or os.path.basename(str(res_b.get("filepath") or "")) or "Document1")
-                                self._emit_ui("retain_source", list(attachments or []), job_seq)
-                                self._emit_ui("sticky_doc", ("word", nm_b), job_seq)
-                                self._emit_ui("done", (True, str(res_b.get("result") or plan_b["reply_kh"])), job_seq)
-                                return
-                            self._emit_ui("done", (False, f"❌ {res_b.get('result') or 'Import failed'}"), job_seq)
-                            return
-                        finally:
-                            self._exec_lock.release()
-
             t0 = time.monotonic()
             self._log("[TextCmd] plan_start")
             self._emit_ui("status", "⏳ កំពុងរៀបគម្រោង...", job_seq)

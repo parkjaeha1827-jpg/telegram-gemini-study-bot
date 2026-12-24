@@ -51,10 +51,70 @@ except ImportError:
 
 DEFAULT_KHMER_BODY_FONT = "Khmer OS Battambang"
 DEFAULT_KHMER_HEADING_FONT = "Khmer OS Moul Light"
-DEFAULT_PDF_DPI = 190
-DEFAULT_PDF_MAX_DIM = 1800
+DEFAULT_PDF_DPI = 210
+DEFAULT_PDF_WORD_DPI = 225
+DEFAULT_PDF_MAX_DIM = 2200
 
 WD_FORMAT_DOCX = 16
+WD_SECTION_BREAK_NEXT_PAGE = 2
+
+
+def detect_available_renderer() -> str:
+    """Returns `'pypdfium2'`, `'fitz'`, or `'none'`."""
+    try:
+        import pypdfium2  # noqa: F401
+        return "pypdfium2"
+    except Exception:
+        pass
+    try:
+        import fitz  # noqa: F401
+        return "fitz"
+    except Exception:
+        pass
+    return "none"
+
+
+def _emit_pdf_log(
+    app: str,
+    mode: str,
+    pages: int,
+    renderer: str,
+    ok: bool,
+    fallback: str = "none",
+    err: str = "",
+) -> None:
+    """Sanitized diagnostic log (zero secrets/base64/private text)."""
+    clean_err = re.sub(r"[\r\n]+", " ", str(err or ""))[:140]
+    print(
+        f"[PdfImport] app={app} mode={mode} pages={int(pages)} renderer={renderer} "
+        f"wikimedia_blocked=true fallback={fallback} ok={str(bool(ok)).lower()} err={clean_err}",
+        flush=True,
+    )
+
+
+def crop_box_from_png(
+    png_bytes: bytes,
+    box_pct: Dict[str, Any],
+) -> Optional[bytes]:
+    """Crops `{x_pct, y_pct, w_pct, h_pct}` (0..100) directly from a rendered PDF page PNG."""
+    try:
+        from PIL import Image
+        x_p = max(0.0, min(98.0, float(box_pct.get("x_pct", 0))))
+        y_p = max(0.0, min(98.0, float(box_pct.get("y_pct", 0))))
+        w_p = max(2.0, min(100.0 - x_p, float(box_pct.get("w_pct", 20))))
+        h_p = max(2.0, min(100.0 - y_p, float(box_pct.get("h_pct", 20))))
+        with Image.open(io.BytesIO(png_bytes)) as im:
+            iw, ih = im.size
+            left = int(round(iw * x_p / 100.0))
+            top = int(round(ih * y_p / 100.0))
+            right = min(iw, max(left + 4, int(round(iw * (x_p + w_p) / 100.0))))
+            bottom = min(ih, max(top + 4, int(round(ih * (y_p + h_p) / 100.0))))
+            cropped = im.crop((left, top, right, bottom))
+            buf = io.BytesIO()
+            cropped.save(buf, format="PNG", optimize=True)
+            return buf.getvalue()
+    except Exception:
+        return None
 
 
 def _nfc(val: Any) -> str:
@@ -216,16 +276,14 @@ def render_pdf_page_half_images(
     dpi: int = DEFAULT_PDF_DPI,
     max_dim: int = DEFAULT_PDF_MAX_DIM,
 ) -> Tuple[bytes, bytes]:
-    """Splits 1 PDF page into overlapping top & bottom PNG halves (6% overlap so no row is sliced)."""
+    """Splits 1 PDF page into overlapping top 55% & bottom 55% PNG halves (10% overlap so no row is sliced)."""
     from PIL import Image
 
     full_png, _w, _h = render_pdf_page_image(raw_bytes, page_1based, dpi=dpi, max_dim=max_dim, fmt="PNG")
     with Image.open(io.BytesIO(full_png)) as im:
         w, h = im.size
-        overlap = max(12, int(h * 0.06))
-        mid = h // 2
-        top = im.crop((0, 0, w, min(h, mid + overlap)))
-        bot = im.crop((0, max(0, mid - overlap), w, h))
+        top = im.crop((0, 0, w, min(h, max(16, int(round(h * 0.55))))))
+        bot = im.crop((0, max(0, int(round(h * 0.45))), w, h))
         b_top, b_bot = io.BytesIO(), io.BytesIO()
         top.save(b_top, format="PNG", optimize=True)
         bot.save(b_bot, format="PNG", optimize=True)
@@ -279,7 +337,168 @@ def apply_ppt_font(
 
 
 # ---------------------------------------------------------------------------
-# Word Mode A: Word Native PDF Import (Documents.Open + Khmer Integrity Check)
+# Word Mode 1 (DEFAULT): Exact Visual Image Pages (ZERO Khmer breakage, 100% kbach/tables!)
+# ---------------------------------------------------------------------------
+
+def import_pdf_to_word_exact_image(
+    pdf_path: str,
+    page_range: Optional[Sequence[int]] = None,
+    com_app: Any = None,
+    output_dir: Optional[str] = None,
+    dpi: int = DEFAULT_PDF_WORD_DPI,
+    stop_event: Any = None,
+    progress_fn: Optional[Callable[[str], None]] = None,
+    page_renderer: Any = None,
+) -> Dict[str, Any]:
+    """
+    Renders every PDF page as a high-clarity PNG (`~225 DPI`) and embeds it FULL-PAGE
+    into a NEW Word document (`Documents.Add()`) with `Margins = 0` and per-page
+    portrait/landscape section orientation (`wdSectionBreakNextPage`).
+    NEVER calls `Documents.Open(pdf_path)` — 100% immune to Khmer subscript breakage,
+    lost kbach, or scrambled tables!
+    """
+    renderer = detect_available_renderer()
+    p_render = page_renderer or render_pdf_page_image
+    if renderer == "none" and page_renderer is None:
+        err_msg = "❌ មិនអាចអាន/Render PDF បាន៖ ខ្វះ pypdfium2 ឬ PyMuPDF"
+        _emit_pdf_log("word", "exact_image", 0, renderer, False, err=err_msg)
+        return {"ok": False, "route": "exact_image", "error": err_msg}
+
+    try:
+        raw_pdf = _load_pdf_bytes(pdf_path)
+        info = inspect_pdf(raw_pdf)
+    except Exception as exc:
+        err_msg = f"❌ មិនអាចអាន PDF បាន៖ {str(exc)[:120]}"
+        _emit_pdf_log("word", "exact_image", 0, renderer, False, err=err_msg)
+        return {"ok": False, "route": "exact_image", "error": err_msg}
+
+    total_pg = max(1, int(info["page_count"] or 1))
+    targets = [p for p in (page_range or range(1, total_pg + 1)) if 1 <= p <= total_pg]
+    pages_meta = {int(m["page"]): m for m in (info.get("pages_meta") or [])}
+
+    out_folder = output_dir or _op.get_default_output_folder()
+    os.makedirs(out_folder, exist_ok=True)
+    stem = os.path.splitext(os.path.basename(str(pdf_path)))[0] if isinstance(pdf_path, str) else "pdf_replica"
+    out_docx = _op.ensure_unique_path(
+        os.path.join(out_folder, _op.sanitize_office_filename(f"{stem}_exact", default_stem="pdf_exact", ext=".docx"))
+    )
+
+    tmp_files: List[str] = []
+    try:
+        # Render all requested pages first so failures stop cleanly before creating empty Word doc!
+        rendered_pages: List[Tuple[int, str, float, float, str]] = []
+        for p_num in targets:
+            if stop_event is not None and bool(stop_event.is_set()):
+                raise _ha.TaskAbortedError("Stopped by user")
+            if progress_fn is not None:
+                try:
+                    progress_fn(f"🖼 កំពុង Render ទំព័រ {p_num}/{total_pg} (~{dpi} DPI)...")
+                except Exception:
+                    pass
+            try:
+                png_b, _iw, _ih = p_render(raw_pdf, p_num, dpi=dpi, max_dim=2400, fmt="PNG")
+            except Exception as exc:
+                err_msg = f"❌ មិនអាច Render PDF ទំព័រ {p_num} បាន៖ {str(exc)[:120]}"
+                _emit_pdf_log("word", "exact_image", len(rendered_pages), renderer, False, err=err_msg)
+                return {"ok": False, "route": "exact_image", "error": err_msg}
+            tf = os.path.join(tempfile.gettempdir(), f"dara_wpdf_{os.getpid()}_{p_num}.png")
+            with open(tf, "wb") as fh:
+                fh.write(png_b)
+            tmp_files.append(tf)
+            pm = pages_meta.get(p_num, {})
+            pw_pt = float(pm.get("width_pt") or info["width_pt"] or 595.0)
+            ph_pt = float(pm.get("height_pt") or info["height_pt"] or 842.0)
+            orient = str(pm.get("orientation") or ("landscape" if pw_pt > ph_pt else "portrait"))
+            rendered_pages.append((p_num, tf, pw_pt, ph_pt, orient))
+
+        def _populate_word(word_app: Any) -> Dict[str, Any]:
+            try:
+                word_app.Visible = True
+            except Exception:
+                pass
+            doc = word_app.Documents.Add()
+            sel = word_app.Selection
+            prev_orient = ""
+            for idx, (p_num, tf_path, pw_pt, ph_pt, orient) in enumerate(rendered_pages):
+                if stop_event is not None and bool(stop_event.is_set()):
+                    raise _ha.TaskAbortedError("Stopped by user")
+                if idx > 0:
+                    if orient != prev_orient:
+                        sel.InsertBreak(WD_SECTION_BREAK_NEXT_PAGE)
+                    else:
+                        sel.InsertBreak(7)  # wdPageBreak
+                prev_orient = orient
+                try:
+                    ps = doc.Sections(doc.Sections.Count).PageSetup
+                except Exception:
+                    ps = doc.PageSetup
+                for prop, val in (
+                    ("TopMargin", 0.0),
+                    ("BottomMargin", 0.0),
+                    ("LeftMargin", 0.0),
+                    ("RightMargin", 0.0),
+                    ("HeaderDistance", 0.0),
+                    ("FooterDistance", 0.0),
+                    ("PageWidth", pw_pt),
+                    ("PageHeight", ph_pt),
+                    ("Orientation", 1 if orient == "landscape" else 0),
+                ):
+                    try:
+                        setattr(ps, prop, val)
+                    except Exception:
+                        pass
+                try:
+                    sel.ParagraphFormat.Alignment = 1  # center
+                    sel.ParagraphFormat.SpaceBefore = 0
+                    sel.ParagraphFormat.SpaceAfter = 0
+                except Exception:
+                    pass
+                shp = sel.InlineShapes.AddPicture(FileName=tf_path, LinkToFile=False, SaveWithDocument=True)
+                try:
+                    # Fit exact PDF dimensions without distortion or page overflow!
+                    shp.LockAspectRatio = True
+                    shp.Width = pw_pt
+                    if float(shp.Height) > ph_pt:
+                        shp.Height = ph_pt
+                except Exception:
+                    pass
+            if hasattr(doc, "SaveAs2"):
+                doc.SaveAs2(out_docx, FileFormat=WD_FORMAT_DOCX)
+            elif hasattr(doc, "SaveAs"):
+                doc.SaveAs(out_docx, FileFormat=WD_FORMAT_DOCX)
+            doc_name = _nfc(getattr(doc, "Name", "") or os.path.basename(out_docx))
+            _emit_pdf_log("word", "exact_image", len(rendered_pages), renderer, True)
+            return {
+                "ok": True,
+                "route": "exact_image",
+                "filepath": out_docx,
+                "doc_name": doc_name,
+                "pages": len(rendered_pages),
+                "result": f"✅ បាននាំចូល PDF ដូចដើម 100% ({len(rendered_pages)} ទំព័រ, រក្សាក្បាច់/តារាង/អក្សរខ្មែរ) -> {doc_name}",
+            }
+
+        if com_app is not None:
+            return _populate_word(com_app)
+
+        try:
+            import office_bridge as _ob
+        except ImportError:
+            from pc_agent import office_bridge as _ob  # type: ignore
+        with _ob.com_session():
+            import win32com.client  # type: ignore
+            w_app = win32com.client.Dispatch("Word.Application")
+            return _populate_word(w_app)
+    finally:
+        for tf in tmp_files:
+            try:
+                if os.path.exists(tf):
+                    os.remove(tf)
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# Word Mode 3 (Manual EN-Only): Word Native PDF Import (Documents.Open)
 # ---------------------------------------------------------------------------
 
 def import_pdf_to_word_native(
@@ -288,12 +507,13 @@ def import_pdf_to_word_native(
     com_app: Any = None,
     stop_event: Any = None,
     progress_fn: Optional[Callable[[str], None]] = None,
+    auto_guard: bool = True,
 ) -> Dict[str, Any]:
     """
-    Opens a digital Unicode PDF natively inside Microsoft Word (`Documents.Open(ConfirmConversions=False)`),
-    saves a NEW `.docx` copy inside `PC_ALLOWED_DIRS` (never overwrites original PDF!), and verifies
-    Khmer Unicode integrity against `pdfplumber`/`pypdf` extracted text.
-    If Word mangles Khmer or output text looks like garbage -> returns `fallback_to_ai=True`!
+    Opens a simple English digital PDF via Microsoft Word Native PDF Reflow.
+    STRICT KHMER GUARD (`auto_guard=True`): refuses `Documents.Open(pdf)` for any PDF
+    containing Khmer Unicode, Limon legacy font, or scanned pages (because Word PDF
+    Reflow destroys Khmer subscripts/tables/kbach!).
     """
     abs_pdf = os.path.abspath(str(pdf_path or "").strip())
     if not os.path.isfile(abs_pdf):
@@ -304,11 +524,14 @@ def import_pdf_to_word_native(
 
     raw_pdf = _load_pdf_bytes(abs_pdf)
     info = inspect_pdf(raw_pdf)
-    if not info["is_digital_unicode"]:
+    if auto_guard and (not info["is_digital_unicode"] or info.get("kh_char_count", 0) > 0 or info.get("limon_detected")):
+        reason = "PDF នេះមានអក្សរខ្មែរ/Limon/Scanned — បិទ Word Native Reflow ដើម្បីការពារការដាច់ជើងខ្មែរ"
+        _emit_pdf_log("word", "native", info["page_count"], detect_available_renderer(), False, fallback="exact_image", err=reason)
         return {
             "ok": False,
             "fallback_to_ai": True,
-            "reason": "PDF នេះជា Scanned ឬ Font ចាស់ (Limon) — ប្ដូរទៅ AI 1:1 ដោយស្វ័យប្រវត្តិ",
+            "fallback_to_exact_image": True,
+            "reason": reason,
         }
 
     ref_texts = _extract_page_texts_digital(raw_pdf)
@@ -1039,15 +1262,85 @@ def import_pdf_to_ppt_image_slides(
                 pass
 
 
+# ---------------------------------------------------------------------------
+# Unified PDF-to-PowerPoint Entrypoint (ZERO Wikimedia, ZERO Silent Fallback!)
+# ---------------------------------------------------------------------------
+
+def import_pdf_to_powerpoint(
+    pdf_path_or_bytes: Any,
+    mode: str = "exact_image",
+    page_range: Optional[Sequence[int]] = None,
+    prompt: str = "",
+    com_app: Any = None,
+    output_path: Optional[str] = None,
+    gemini_caller: Any = None,
+    stop_event: Any = None,
+    progress_fn: Optional[Callable[[str], None]] = None,
+    page_renderer: Any = None,
+) -> Dict[str, Any]:
+    """
+    Strict PDF-to-PowerPoint importer with **hard Wikimedia block** and **zero silent fallback**:
+      - `mode='exact_image'` (DEFAULT): 1 PDF page = 1 full-bleed PNG slide matching PDF aspect ratio.
+      - `mode='ai_editable'`: 1 PNG page = 1 Gemini Vision call + real cropped `image_boxes` from PDF!
+    """
+    norm_mode = "ai_editable" if str(mode or "exact_image").strip().lower() in ("ai_editable", "ppt_editable", "editable") else "exact_image"
+    renderer = detect_available_renderer()
+    if renderer == "none" and page_renderer is None:
+        err_msg = "❌ មិនអាចអាន/Render PDF បាន៖ ខ្វះ pypdfium2 ឬ PyMuPDF"
+        _emit_pdf_log("ppt", norm_mode, 0, renderer, False, err=err_msg)
+        return {"ok": False, "route": norm_mode, "error": err_msg}
+
+    if norm_mode == "ai_editable":
+        ep = plan_pdf_to_ppt_editable(
+            pdf_path_or_bytes,
+            prompt=prompt,
+            page_range=page_range,
+            gemini_caller=gemini_caller,
+            progress_fn=progress_fn,
+            stop_event=stop_event,
+            page_renderer=page_renderer,
+        )
+        if not ep.get("ok"):
+            err_msg = str(ep.get("error") or "❌ មិនអាចបម្លែង PDF ជាស្លាយកែអត្ថបទបានទេ")
+            _emit_pdf_log("ppt", norm_mode, 0, renderer, False, err=err_msg)
+            return {"ok": False, "route": norm_mode, "error": err_msg}
+        if com_app is None:
+            _emit_pdf_log("ppt", norm_mode, len(ep["slides"]), renderer, True)
+            return ep
+        res_e = render_ppt_editable_com(
+            ep["slides"],
+            com_app,
+            slide_width_pt=ep["slide_width_pt"],
+            slide_height_pt=ep["slide_height_pt"],
+            stop_event=stop_event,
+        )
+        _emit_pdf_log("ppt", norm_mode, len(ep["slides"]), renderer, bool(res_e.get("ok")))
+        return res_e
+
+    res_i = import_pdf_to_ppt_image_slides(
+        pdf_path_or_bytes,
+        page_range=page_range,
+        com_app=com_app,
+        output_path=output_path,
+        include_notes=False,  # Zero AI-generated overlay on exact visual PDF slides!
+        stop_event=stop_event,
+        progress_fn=progress_fn,
+    )
+    _emit_pdf_log("ppt", "exact_image", int(res_i.get("slides") or 0), renderer, bool(res_i.get("ok")), err=str(res_i.get("error") or ""))
+    return res_i
+
+
 _PPT_EDITABLE_PAGE_PROMPT = (
     "You are DARA PDF-to-EDITABLE-POWERPOINT ARCHITECT.\n"
-    "Convert this single PDF page into positioned editable slide elements using ratio coordinates (0..100):\n"
+    "Convert this single PDF page PNG into positioned editable slide elements using ratio coordinates (0..100):\n"
     '{"bg_hex": "#FFFFFF", "notes": "Speaker notes in Khmer", '
+    '"image_boxes": [{"x_pct": 10, "y_pct": 30, "w_pct": 35, "h_pct": 40}], '
     '"elements": [{"kind": "textbox|table", "x_pct": 5, "y_pct": 5, "w_pct": 90, "h_pct": 12, '
     '"text": "...", "font_name": "Khmer OS Battambang", "font_size_pt": 18, "bold": true, '
     '"color_hex": "#000000", "align": "left|center|right", '
     '"headers": [], "rows": []}]}\n'
-    "Preserve exact colors, Khmer text, tables, and reading order!"
+    "Return EXACT verbatim Khmer/English text, tables, colors, and bounding boxes for real photos/logos in `image_boxes`! "
+    "NEVER invent topics or fetch external images!"
 )
 
 
@@ -1098,11 +1391,24 @@ def plan_pdf_to_ppt_editable(
             thinking_budget=1024,
         )
         if ok_p and isinstance(parsed_p, dict):
+            cropped_imgs: List[Dict[str, Any]] = []
+            for b_box in list(parsed_p.get("image_boxes") or []):
+                if isinstance(b_box, dict):
+                    cb = crop_box_from_png(img_b, b_box)
+                    if cb:
+                        cropped_imgs.append({
+                            "x_pct": float(b_box.get("x_pct", 5)),
+                            "y_pct": float(b_box.get("y_pct", 5)),
+                            "w_pct": float(b_box.get("w_pct", 30)),
+                            "h_pct": float(b_box.get("h_pct", 30)),
+                            "png_bytes": cb,
+                        })
             slides_out.append({
                 "page": p_num,
                 "bg_hex": str(parsed_p.get("bg_hex") or "#FFFFFF"),
                 "notes": _nfc(parsed_p.get("notes") or ""),
                 "elements": list(parsed_p.get("elements") or []),
+                "cropped_images": cropped_imgs,
             })
     return {
         "ok": bool(slides_out),
@@ -1127,51 +1433,77 @@ def render_ppt_editable_com(
         prs.PageSetup.SlideHeight = float(slide_height_pt)
     except Exception:
         pass
-    for idx, sl_data in enumerate(slides_spec, start=1):
-        if stop_event is not None and bool(stop_event.is_set()):
-            raise _ha.TaskAbortedError("Stopped by user")
-        sl = prs.Slides.Add(idx, 12)  # ppLayoutBlank
-        for el in list(sl_data.get("elements") or []):
-            if not isinstance(el, dict):
-                continue
-            left = float(el.get("x_pct", 5)) / 100.0 * slide_width_pt
-            top = float(el.get("y_pct", 5)) / 100.0 * slide_height_pt
-            width = max(40.0, float(el.get("w_pct", 90)) / 100.0 * slide_width_pt)
-            height = max(20.0, float(el.get("h_pct", 12)) / 100.0 * slide_height_pt)
-            kind = str(el.get("kind") or "textbox").lower()
-            if kind == "table":
-                hdrs = list(el.get("headers") or [])
-                rows = ([hdrs] if hdrs else []) + list(el.get("rows") or [])
-                if not rows:
+    tmp_crop_files: List[str] = []
+    try:
+        for idx, sl_data in enumerate(slides_spec, start=1):
+            if stop_event is not None and bool(stop_event.is_set()):
+                raise _ha.TaskAbortedError("Stopped by user")
+            sl = prs.Slides.Add(idx, 12)  # ppLayoutBlank
+            # Insert real cropped images directly from original PDF page PNG (ZERO Wikimedia!)
+            for c_idx, c_img in enumerate(list(sl_data.get("cropped_images") or [])):
+                png_b = c_img.get("png_bytes")
+                if not png_b:
                     continue
-                nc = max(len(r) for r in rows)
-                tbl = sl.Shapes.AddTable(len(rows), nc, left, top, width, height).Table
-                for ri, rv in enumerate(rows, start=1):
-                    for ci in range(1, nc + 1):
-                        val = _nfc(rv[ci - 1]) if ci - 1 < len(rv) else ""
-                        tr = tbl.Cell(ri, ci).Shape.TextFrame.TextRange
-                        tr.Text = val
-                        apply_ppt_font(
-                            tr.Font,
-                            str(el.get("font_name") or DEFAULT_KHMER_BODY_FONT),
-                            size_pt=float(el.get("font_size_pt") or 12),
-                            bold=(bool(hdrs) and ri == 1),
-                            color_rgb=_lsr.parse_hex_rgb(el.get("color_hex"), default=(0, 0, 0)),
-                        )
-            else:
-                shp = sl.Shapes.AddTextbox(1, left, top, width, height)
-                tr = shp.TextFrame.TextRange
-                tr.Text = _nfc(el.get("text") or "")
-                apply_ppt_font(
-                    tr.Font,
-                    str(el.get("font_name") or (DEFAULT_KHMER_HEADING_FONT if el.get("bold") else DEFAULT_KHMER_BODY_FONT)),
-                    size_pt=float(el.get("font_size_pt") or 16),
-                    bold=bool(el.get("bold", False)),
-                    color_rgb=_lsr.parse_hex_rgb(el.get("color_hex"), default=(0, 0, 0)),
-                )
-        if sl_data.get("notes"):
+                tf_c = os.path.join(tempfile.gettempdir(), f"dara_pdf_crop_{os.getpid()}_{idx}_{c_idx}.png")
+                with open(tf_c, "wb") as fh:
+                    fh.write(png_b)
+                tmp_crop_files.append(tf_c)
+                c_left = float(c_img.get("x_pct", 5)) / 100.0 * slide_width_pt
+                c_top = float(c_img.get("y_pct", 5)) / 100.0 * slide_height_pt
+                c_w = max(24.0, float(c_img.get("w_pct", 30)) / 100.0 * slide_width_pt)
+                c_h = max(24.0, float(c_img.get("h_pct", 30)) / 100.0 * slide_height_pt)
+                try:
+                    sl.Shapes.AddPicture(tf_c, LinkToFile=False, SaveWithDocument=True, Left=c_left, Top=c_top, Width=c_w, Height=c_h)
+                except Exception:
+                    pass
+            for el in list(sl_data.get("elements") or []):
+                if not isinstance(el, dict):
+                    continue
+                left = float(el.get("x_pct", 5)) / 100.0 * slide_width_pt
+                top = float(el.get("y_pct", 5)) / 100.0 * slide_height_pt
+                width = max(40.0, float(el.get("w_pct", 90)) / 100.0 * slide_width_pt)
+                height = max(20.0, float(el.get("h_pct", 12)) / 100.0 * slide_height_pt)
+                kind = str(el.get("kind") or "textbox").lower()
+                if kind == "table":
+                    hdrs = list(el.get("headers") or [])
+                    rows = ([hdrs] if hdrs else []) + list(el.get("rows") or [])
+                    if not rows:
+                        continue
+                    nc = max(len(r) for r in rows)
+                    tbl = sl.Shapes.AddTable(len(rows), nc, left, top, width, height).Table
+                    for ri, rv in enumerate(rows, start=1):
+                        for ci in range(1, nc + 1):
+                            val = _nfc(rv[ci - 1]) if ci - 1 < len(rv) else ""
+                            tr = tbl.Cell(ri, ci).Shape.TextFrame.TextRange
+                            tr.Text = val
+                            apply_ppt_font(
+                                tr.Font,
+                                str(el.get("font_name") or DEFAULT_KHMER_BODY_FONT),
+                                size_pt=float(el.get("font_size_pt") or 12),
+                                bold=(bool(hdrs) and ri == 1),
+                                color_rgb=_lsr.parse_hex_rgb(el.get("color_hex"), default=(0, 0, 0)),
+                            )
+                else:
+                    shp = sl.Shapes.AddTextbox(1, left, top, width, height)
+                    tr = shp.TextFrame.TextRange
+                    tr.Text = _nfc(el.get("text") or "")
+                    apply_ppt_font(
+                        tr.Font,
+                        str(el.get("font_name") or (DEFAULT_KHMER_HEADING_FONT if el.get("bold") else DEFAULT_KHMER_BODY_FONT)),
+                        size_pt=float(el.get("font_size_pt") or 16),
+                        bold=bool(el.get("bold", False)),
+                        color_rgb=_lsr.parse_hex_rgb(el.get("color_hex"), default=(0, 0, 0)),
+                    )
+            if sl_data.get("notes"):
+                try:
+                    sl.NotesPage.Shapes.Placeholders(2).TextFrame.TextRange.Text = _nfc(sl_data["notes"])
+                except Exception:
+                    pass
+    finally:
+        for tf_c in tmp_crop_files:
             try:
-                sl.NotesPage.Shapes.Placeholders(2).TextFrame.TextRange.Text = _nfc(sl_data["notes"])
+                if os.path.exists(tf_c):
+                    os.remove(tf_c)
             except Exception:
                 pass
     prs_name = _nfc(getattr(prs, "Name", "") or "Presentation1")
