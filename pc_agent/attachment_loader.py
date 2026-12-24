@@ -707,3 +707,130 @@ def format_chip_label(item: Dict[str, Any], max_len: int = 20) -> str:
         keep = max(6, max_len - len(ext) - 1)
         name = f"{stem[:keep]}…{ext}"
     return f"{icon} {name}"
+
+
+# ---------------------------------------------------------------------------
+# Faithful Replica Helpers (Mode Detection, Page Count, Chunking)
+# ---------------------------------------------------------------------------
+
+_SUMMARY_INTENT_RE = re.compile(
+    r"(?:សង្ខេប|សរុបខ្លី|\bsummariz(?:e|ing|ed)\b|\bsummary\b|\bbrief\s+summary\b|\btl;?dr\b)",
+    re.IGNORECASE,
+)
+
+
+def detect_summary_intent(prompt: str) -> bool:
+    """Returns `True` ONLY when the user explicitly requests a summary instead of 1:1 replica."""
+    clean = _nfc(prompt).strip()
+    if not clean:
+        return False
+    return bool(_SUMMARY_INTENT_RE.search(clean))
+
+
+def resolve_attachment_mode(prompt: str, explicit_mode: Optional[str] = None) -> str:
+    """
+    Resolves `'replica'` (DEFAULT whenever files are attached!) vs `'summary'`.
+    Summary is used ONLY when explicitly toggled OR when the user writes 'សង្ខេប'/'summarize'.
+    """
+    if explicit_mode is not None:
+        m = str(explicit_mode).strip().lower()
+        if m == "summary":
+            return "summary"
+        if m == "replica":
+            return "summary" if detect_summary_intent(prompt) else "replica"
+    return "summary" if detect_summary_intent(prompt) else "replica"
+
+
+def get_pdf_page_count(path_or_bytes: Any) -> int:
+    """Best-effort PDF page count via `pypdfium2` -> `pypdf` -> `fitz` (returns `0` if unknown)."""
+    raw: Optional[bytes] = None
+    if isinstance(path_or_bytes, (bytes, bytearray)):
+        raw = bytes(path_or_bytes)
+    elif isinstance(path_or_bytes, str) and os.path.isfile(path_or_bytes):
+        try:
+            with open(path_or_bytes, "rb") as fh:
+                raw = fh.read()
+        except Exception:
+            return 0
+    if not raw:
+        return 0
+    try:
+        import pypdfium2 as pdfium  # type: ignore
+        doc = pdfium.PdfDocument(raw)
+        try:
+            return int(len(doc))
+        finally:
+            try:
+                doc.close()
+            except Exception:
+                pass
+    except Exception:
+        pass
+    try:
+        import pypdf  # type: ignore
+        return int(len(pypdf.PdfReader(io.BytesIO(raw)).pages))
+    except Exception:
+        pass
+    try:
+        import fitz  # type: ignore
+        doc = fitz.open(stream=raw, filetype="pdf")
+        try:
+            return int(len(doc))
+        finally:
+            try:
+                doc.close()
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return 0
+
+
+def split_pages_into_chunks(pages_1based: Sequence[int], chunk_size: int = 2) -> List[List[int]]:
+    """Splits a list of 1-based page numbers into sequential chunks (default 2 pages/chunk)."""
+    sz = max(1, int(chunk_size or 2))
+    seq = [int(p) for p in pages_1based if int(p) > 0]
+    return [seq[i:i + sz] for i in range(0, len(seq), sz)]
+
+
+def prepare_pdf_page_chunk(
+    raw_bytes: bytes,
+    pages_1based: Sequence[int],
+    max_bytes: int = MAX_TOTAL_BYTES,
+    max_dim: int = MAX_IMAGE_DIM,
+    quality: int = 88,
+) -> Tuple[List[Dict[str, Any]], int, str, bool]:
+    """
+    Renders a specific 1–2 page chunk visually as crisp JPEG `inlineData` for verbatim 1:1
+    replica extraction (protects Limon/ABC fonts, table borders, colors, and alignments!).
+    Falls back cleanly to `pypdf` subset or inline PDF if no raster renderer is available.
+    """
+    want = [int(p) for p in pages_1based if int(p) > 0]
+    if not want:
+        return prepare_pdf_parts(raw_bytes, pages_1based=None, max_bytes=max_bytes)
+
+    _total, sample_txt = _probe_pdf_text_and_pages(raw_bytes)
+    limon = detect_limon_or_garbage_text(sample_txt)
+    jpegs, _tot_r, engine = _render_pdf_pages_to_jpegs(raw_bytes, want, max_dim=max_dim, quality=quality)
+    if jpegs:
+        parts: List[Dict[str, Any]] = []
+        used = 0
+        for jb in jpegs:
+            if used + len(jb) > max_bytes and parts:
+                break
+            parts.append({"inlineData": {"mimeType": "image/jpeg", "data": base64.b64encode(jb).decode("ascii")}})
+            used += len(jb)
+        note = f"ទំព័រ {want[0]}-{want[-1]} ({engine})" if len(want) > 1 else f"ទំព័រ {want[0]} ({engine})"
+        if limon:
+            note = f"Font ចាស់/Limon -> រូបភាព | {note}"
+        return parts, used, note, limon
+
+    sub_pdf, _ = _subset_pdf_bytes_pypdf(raw_bytes, want)
+    if sub_pdf and len(sub_pdf) <= max_bytes:
+        return (
+            [{"inlineData": {"mimeType": "application/pdf", "data": base64.b64encode(sub_pdf).decode("ascii")}}],
+            len(sub_pdf),
+            f"ទំព័រ {want[0]}-{want[-1]} (pypdf)" if len(want) > 1 else f"ទំព័រ {want[0]} (pypdf)",
+            limon,
+        )
+    return prepare_pdf_parts(raw_bytes, pages_1based=want, max_bytes=max_bytes)

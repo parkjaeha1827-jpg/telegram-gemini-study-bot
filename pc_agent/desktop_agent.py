@@ -901,7 +901,7 @@ def _get_audio_model_chain(audio_model: Optional[str] = None) -> List[str]:
     return list(dict.fromkeys([configured, *AUDIO_FALLBACK_MODELS]))
 
 
-def _call_gemini_rest_json(
+def _call_gemini_rest_json_ex(
     system_instruction: str,
     user_parts: List[Dict[str, Any]],
     required_key: Optional[str] = None,
@@ -912,13 +912,16 @@ def _call_gemini_rest_json(
     timeout_sec: Tuple[float, float] = (4.0, 15.0),
     model_chain_override: Optional[Sequence[str]] = None,
     thinking_budget: Optional[int] = 0,
-) -> Tuple[bool, Dict[str, Any], str]:
-    """Shared Gemini REST JSON call with TLS Keep-Alive, `(model, key_index)` cooldown, & `AQ.`/`AIza` fallback."""
+) -> Tuple[bool, Dict[str, Any], str, str]:
+    """
+    Extended Gemini REST JSON call returning `(ok, parsed, err, finish_reason)` so callers
+    (e.g. faithful PDF replica chunker) can detect `finishReason == 'MAX_TOKENS'` and split/retry.
+    """
     global _LAST_USED_MODEL
 
     keys = _gather_pc_gemini_keys(api_key)
     if not keys:
-        return False, {}, "GEMINI_API_KEY / GEMINI_API_KEYS មិនទាន់បានកំណត់ត្រឹមត្រូវក្នុង pc_agent/.env ទេ"
+        return False, {}, "GEMINI_API_KEY / GEMINI_API_KEYS មិនទាន់បានកំណត់ត្រឹមត្រូវក្នុង pc_agent/.env ទេ", ""
 
     model_chain = list(model_chain_override) if model_chain_override else _get_vision_model_chain(vision_model)
     base_gen_cfg: Dict[str, Any] = {
@@ -929,6 +932,7 @@ def _call_gemini_rest_json(
     contents_block = [{"role": "user", "parts": user_parts}]
 
     last_err = ""
+    last_finish = ""
     candidates_tried = 0
     for model in model_chain:
         gen_cfg = dict(base_gen_cfg)
@@ -989,14 +993,22 @@ def _call_gemini_rest_json(
                     else:
                         data = resp.json() or {}
                     parts_txt: List[str] = []
+                    finish_reason = ""
                     for cand in data.get("candidates") or []:
+                        fr = str(cand.get("finishReason") or "").strip().upper()
+                        if fr and not finish_reason:
+                            finish_reason = fr
                         for p in ((cand.get("content") or {}).get("parts") or []):
                             if isinstance(p, dict) and p.get("text") and not p.get("thought"):
                                 parts_txt.append(str(p["text"]))
+                    last_finish = finish_reason
                     parsed = _extract_json_obj("\n".join(parts_txt))
                     if parsed and (not required_key or parsed.get(required_key)):
                         _LAST_USED_MODEL = model
-                        return True, parsed, ""
+                        return True, parsed, "", finish_reason
+                    if finish_reason == "MAX_TOKENS":
+                        last_err = f"{model}:MAX_TOKENS"
+                        return False, parsed if isinstance(parsed, dict) else {}, last_err, "MAX_TOKENS"
                     last_err = f"{model}:InvalidJSON"
                 except Exception as exc:
                     if "Timeout" in type(exc).__name__:
@@ -1004,7 +1016,35 @@ def _call_gemini_rest_json(
                     last_err = f"{model}:{type(exc).__name__}: {str(exc)[:100]}"
     if candidates_tried == 0:
         last_err = "All (model, key) endpoints on temporary cooldown"
-    return False, {}, last_err or "Gemini API កំពុងរវល់"
+    return False, {}, last_err or "Gemini API កំពុងរវល់", last_finish
+
+
+def _call_gemini_rest_json(
+    system_instruction: str,
+    user_parts: List[Dict[str, Any]],
+    required_key: Optional[str] = None,
+    api_key: Optional[str] = None,
+    vision_model: Optional[str] = None,
+    max_output_tokens: int = 3072,
+    temperature: float = 0.2,
+    timeout_sec: Tuple[float, float] = (4.0, 15.0),
+    model_chain_override: Optional[Sequence[str]] = None,
+    thinking_budget: Optional[int] = 0,
+) -> Tuple[bool, Dict[str, Any], str]:
+    """Shared Gemini REST JSON call with TLS Keep-Alive, `(model, key_index)` cooldown, & `AQ.`/`AIza` fallback."""
+    ok, parsed, err, _fr = _call_gemini_rest_json_ex(
+        system_instruction=system_instruction,
+        user_parts=user_parts,
+        required_key=required_key,
+        api_key=api_key,
+        vision_model=vision_model,
+        max_output_tokens=max_output_tokens,
+        temperature=temperature,
+        timeout_sec=timeout_sec,
+        model_chain_override=model_chain_override,
+        thinking_budget=thinking_budget,
+    )
+    return ok, parsed, err
 
 
 def parse_audio_and_plan_office_single_pass(

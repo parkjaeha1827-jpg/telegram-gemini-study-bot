@@ -1073,7 +1073,52 @@ def _execute_rich_com_new(
         except Exception:
             pass
         doc = com_app.Documents.Add()
+        doc_name_out = str(getattr(doc, "Name", "") or "Document1")
         sel = com_app.Selection
+
+        # Exact LayoutSpec 1:1 Replica Path (NO forced blue headings or black bullets!)
+        if isinstance(spec.get("layout_spec"), dict) and (spec["layout_spec"].get("blocks") or []):
+            try:
+                import layout_spec_renderer as _lsr
+                import office_bridge as _ob
+            except ImportError:
+                from pc_agent import layout_spec_renderer as _lsr  # type: ignore
+                from pc_agent import office_bridge as _ob  # type: ignore
+
+            def _type_replica(s_obj: Any, txt: str) -> None:
+                _ha.ensure_not_aborted(stop_event, abort_check_fn)
+                if not txt:
+                    return
+                _ha.type_human_unicode(
+                    txt,
+                    press_enter=False,
+                    stop_event=stop_event,
+                    abort_check_fn=abort_check_fn,
+                    com_type_fn=lambda unit: s_obj.TypeText(unit),
+                    chunk_mode=(len(txt) > 6),
+                )
+
+            stats = _lsr.render_word_layout_spec(
+                doc,
+                sel,
+                spec["layout_spec"],
+                apply_font_fn=_ob.apply_word_font,
+                type_fn=_type_replica,
+                stop_event=stop_event,
+                progress_fn=progress_fn,
+            )
+            return {
+                "ok": True,
+                "filepath": "",
+                "doc_name": doc_name_out,
+                "replica_stats": stats,
+                "result": (
+                    f"បានចម្លងពេញលេញ — ទំព័រ {stats.get('pages', 1)} · "
+                    f"កថាខណ្ឌ {stats.get('paragraphs', 0) + stats.get('headings', 0)} · "
+                    f"តារាង {stats.get('tables', 0)} ({doc_name_out})"
+                ),
+            }
+
         pending_tbl: List[List[str]] = []
         com_ctx = (None, com_app, doc, sel)
 
@@ -1165,10 +1210,16 @@ def _execute_rich_com_new(
             rng = ws.Range(str(ref))
             _type_cell(int(rng.Row), int(rng.Column), str(expr), bold=True)
         try:
+            import layout_spec_renderer as _lsr_x
+            _lsr_x.apply_excel_layout_spec(ws, spec)
+        except Exception:
+            pass
+        try:
             ws.Columns.AutoFit()
         except Exception:
             pass
-        return {"ok": True, "filepath": "", "result": f"បានបង្កើត Excel ថ្មី ({len(rows)} ជួរ) តាមជំហានរួចរាល់"}
+        wb_name_out = str(getattr(wb, "Name", "") or "Book1")
+        return {"ok": True, "filepath": "", "doc_name": wb_name_out, "result": f"បានបង្កើត Excel ថ្មី ({len(rows)} ជួរ) តាមជំហានរួចរាល់"}
 
     if target == "powerpoint":
         try:

@@ -8175,7 +8175,7 @@ class TestZeroRegressionAll(unittest.TestCase):
                     }],
                 }, ""
 
-            w_plan = oce.plan_document_from_wish("", target_app="word", doc_mode="new", attachments=nfc_items, gemini_caller=_mock_word_caller)
+            w_plan = oce.plan_document_from_wish("", target_app="word", doc_mode="new", attachments=nfc_items, attachment_mode="summary", gemini_caller=_mock_word_caller)
             self.assertTrue(w_plan["ok"])
             self.assertIn("[មិនច្បាស់]", w_plan["jobs"][0]["spec"]["sections"][0]["paragraphs"][0])
             self.assertEqual(w_plan["jobs"][0]["spec"]["title"], "ក")  # UTF-8-as-Latin-1 mojibake repaired!
@@ -8281,6 +8281,385 @@ class TestZeroRegressionAll(unittest.TestCase):
                     finished.append(hptr)
             self.assertEqual(wui.extract_hdrop_paths(_FakeShell32(), 12345), [])
             self.assertEqual(len(finished), 1)
+
+    def test_53_faithful_replica_layout_spec_and_iterative_editing(self):
+        import io
+        import tempfile
+        import threading
+        from unittest.mock import patch
+
+        pc_dir = os.path.join(ROOT_DIR, "pc_agent")
+        if pc_dir not in sys.path:
+            sys.path.insert(0, pc_dir)
+
+        import attachment_loader as aload
+        import human_actions as ha
+        import layout_spec_renderer as lsr
+        import office_bridge as ob
+        import office_copilot_engine as oce
+        import office_presets as op
+        import office_tools as ot
+        import telegram_desktop_controller as tdc
+        import text_composer_ui as tcu
+
+        # 1) Default attachment_mode is STRICT `replica` (NO 'សង្ខេប' unless explicitly requested!)
+        self.assertEqual(aload.resolve_attachment_mode("វាយចម្លង PDF នេះ"), "replica")
+        self.assertEqual(aload.resolve_attachment_mode(""), "replica")
+        self.assertEqual(aload.resolve_attachment_mode("សូមសង្ខេបឯកសារនេះ"), "summary")
+        self.assertEqual(aload.resolve_attachment_mode("Please summarize this PDF"), "summary")
+        self.assertEqual(aload.resolve_attachment_mode("វាយចម្លង", explicit_mode="summary"), "summary")
+        self.assertFalse(tdc.is_auto_send_enabled())
+        self.assertTrue(hasattr(ha, "TaskAbortedError"))
+        self.assertTrue(callable(getattr(ot, "fetch_wikimedia_image", None)))
+
+        # 2) Multi-page chunked PDF extraction + MAX_TOKENS auto-split retry!
+        import pypdf
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf_3p = os.path.join(tmp, "three_pages.pdf")
+            wr = pypdf.PdfWriter()
+            for _ in range(3):
+                wr.add_blank_page(width=400, height=560)
+            with open(pdf_3p, "wb") as f:
+                wr.write(f)
+
+            self.assertEqual(aload.get_pdf_page_count(pdf_3p), 3)
+            self.assertEqual(aload.split_pages_into_chunks([1, 2, 3], chunk_size=2), [[1, 2], [3]])
+
+            items_3p, _ = aload.add_attachments([], [pdf_3p], source="file")
+            calls = []
+            prog_msgs = []
+
+            def _chunk_mock(**kw):
+                calls.append(kw)
+                img_count = sum(1 for p in kw["user_parts"] if "inlineData" in p)
+                # First call is 2-page chunk [1,2]: simulate MAX_TOKENS -> must auto-split into 1-page retries!
+                if len(calls) == 1:
+                    self.assertEqual(img_count, 2)
+                    return False, {}, "gemini:MAX_TOKENS", "MAX_TOKENS"
+                # Sub-chunk calls emit exact page blocks in pure black #000000
+                idx = len(calls) - 1
+                return True, {
+                    "reply_kh": f"ទំព័រ {idx}",
+                    "filename": "official_letter",
+                    "layout_spec": {
+                        "page_setup": {
+                            "orientation": "portrait",
+                            "paper_size": "A4",
+                            "margins_cm": {"top": 1.8, "bottom": 1.8, "left": 2.2, "right": 1.8},
+                            "default_font_name": "Khmer OS Battambang",
+                            "default_font_size_pt": 11.5,
+                            "default_color_hex": "#000000",
+                        },
+                        "blocks": [
+                            {"kind": "paragraph", "text": f"កថាខណ្ឌទំព័រ {idx} ពេញលេញ", "alignment": "justify", "color_hex": "#000000"},
+                            {"kind": "list_item", "marker": "១.", "text": f"ចំណុចទី {idx}"},
+                        ],
+                    },
+                }, "", "STOP"
+
+            plan = oce.plan_document_from_wish(
+                "",
+                target_app="word",
+                doc_mode="new",
+                attachments=items_3p,
+                progress_fn=prog_msgs.append,
+                gemini_caller=_chunk_mock,
+            )
+            self.assertTrue(plan["ok"])
+            self.assertEqual(len(calls), 4)  # [1,2] MAX_TOKENS -> [1], [2], [3]
+            self.assertTrue(plan["meta"]["max_tokens_hit"])
+            self.assertEqual(plan["meta"]["pages_read"], 3)
+            self.assertEqual(plan["meta"]["pages_total"], 3)
+            merged_blocks = plan["jobs"][0]["spec"]["layout_spec"]["blocks"]
+            self.assertEqual(sum(1 for b in merged_blocks if b["kind"] == "page_break"), 2)
+            # Strict verbatim system prompt never instructs summarizing!
+            self.assertIn("NEVER summarize", calls[0]["system_instruction"])
+            self.assertNotIn("សង្ខេបខ្លី", plan["reply_kh"])
+
+        # 3) LayoutSpec Word COM Mock: pure black #000000, align, margins, NameBi/SizeBi/BoldBi,
+        #    col_widths_pct, bottom-right-first merges, bg_hex, borders='none' signature_grid!
+        self.assertEqual(
+            lsr.sort_merges_bottom_right_first([[1, 1, 1, 2], [3, 2, 3, 4], [2, 1, 2, 2]]),
+            [(3, 2, 3, 4), (2, 1, 2, 2), (1, 1, 1, 2)],
+        )
+
+        class _FakeFont:
+            def __init__(self):
+                self.Name = ""; self.NameBi = ""; self.Size = 0; self.SizeBi = 0
+                self.Bold = False; self.BoldBi = False; self.Italic = False; self.ItalicBi = False
+                self.Color = -1; self.Underline = 0
+
+        class _FakePF:
+            def __init__(self):
+                self.Alignment = -1; self.LineSpacingRule = 0; self.LineSpacing = 0
+                self.SpaceBefore = 0; self.SpaceAfter = 0; self.FirstLineIndent = 0; self.LeftIndent = 0
+
+        class _FakeRange:
+            def __init__(self, text=""):
+                self.Text = text
+                self.Font = _FakeFont()
+                self.ParagraphFormat = _FakePF()
+                self.End = 10
+
+        class _FakeShading:
+            def __init__(self):
+                self.BackgroundPatternColor = -1
+
+        class _FakeCell:
+            def __init__(self, r, c, log):
+                self.r = r; self.c = c; self.log = log
+                self.Range = _FakeRange("")
+                self.VerticalAlignment = 0
+                self.Shading = _FakeShading()
+                self.TopPadding = 0; self.BottomPadding = 0; self.LeftPadding = 0; self.RightPadding = 0
+            def Merge(self, other):
+                self.log.append((self.r, self.c, other.r, other.c))
+
+        class _FakeBorder:
+            def __init__(self):
+                self.LineStyle = -1; self.LineWidth = 0; self.Color = 0
+
+        class _FakeCol:
+            def __init__(self):
+                self.Width = 0
+
+        class _FakeRow:
+            def __init__(self, cells):
+                self._cells = cells
+                self.HeadingFormat = False
+            def Cells(self, ci):
+                return self._cells[ci - 1]
+            def Delete(self):
+                self._cells.clear()
+
+        class _FakeIndexedCollection:
+            def __init__(self, items):
+                self._items = items
+            @property
+            def Count(self):
+                return len(self._items)
+            def __call__(self, idx):
+                return self._items[idx - 1]
+            def __getitem__(self, idx):
+                return self._items[idx]
+
+        class _FakeTable:
+            def __init__(self, nr, nc):
+                self.nr = nr; self.nc = nc
+                self.merge_log = []
+                self.borders = {i: _FakeBorder() for i in lsr.WD_ALL_BORDERS}
+                self.cols = [_FakeCol() for _ in range(nc)]
+                self.grid = [[_FakeCell(r, c, self.merge_log) for c in range(1, nc + 1)] for r in range(1, nr + 1)]
+                self.rows = [_FakeRow(r) for r in self.grid]
+                self.Rows = _FakeIndexedCollection(self.rows)
+                self.Columns = _FakeIndexedCollection(self.cols)
+                self.Range = _FakeRange("")
+            def Borders(self, idx):
+                return self.borders[idx]
+            def Cell(self, r, c):
+                return self.grid[r - 1][c - 1]
+
+        class _FakeTables:
+            def __init__(self):
+                self.items = []
+            @property
+            def Count(self):
+                return len(self.items)
+            def __call__(self, idx):
+                return self.items[idx - 1]
+            def Add(self, _rng, nr, nc):
+                t = _FakeTable(nr, nc)
+                self.items.append(t)
+                return t
+
+        class _FakePageSetup:
+            Orientation = -1; PaperSize = -1; PageWidth = 595.0
+            TopMargin = 0; BottomMargin = 0; LeftMargin = 0; RightMargin = 0
+
+        class _FakePara:
+            def __init__(self, txt):
+                self.Range = _FakeRange(txt)
+
+        class _FakeParas:
+            def __init__(self, texts):
+                self.items = [_FakePara(t) for t in texts]
+            @property
+            def Count(self):
+                return len(self.items)
+            def __call__(self, idx):
+                return self.items[idx - 1]
+
+        class _FakeDoc:
+            Name = "Document1"
+            def __init__(self):
+                self.PageSetup = _FakePageSetup()
+                self.Tables = _FakeTables()
+                self.Paragraphs = _FakeParas(["សួស្ដីពិភពលោក\r", "ចំណុចចាស់\r"])
+                self.Content = _FakeRange("body")
+
+        class _FakeSel:
+            def __init__(self):
+                self.Font = _FakeFont()
+                self.ParagraphFormat = _FakePF()
+                self.Range = _FakeRange("")
+                self.typed = []
+            def TypeText(self, t):
+                self.typed.append((t, self.Font.Color, self.Font.NameBi, self.Font.SizeBi, self.Font.BoldBi, self.ParagraphFormat.Alignment))
+            def TypeParagraph(self):
+                self.typed.append(("\n", self.Font.Color, self.Font.NameBi, self.Font.SizeBi, self.Font.BoldBi, self.ParagraphFormat.Alignment))
+            def SetRange(self, _a, _b):
+                pass
+            def InsertBreak(self, _b):
+                self.typed.append(("<PAGE_BREAK>", 0, "", 0, False, 0))
+
+        fake_doc = _FakeDoc()
+        fake_sel = _FakeSel()
+        sample_ls = {
+            "page_setup": {
+                "orientation": "landscape",
+                "paper_size": "A4",
+                "margins_cm": {"top": 1.5, "bottom": 1.5, "left": 2.0, "right": 1.5},
+                "default_font_name": "Khmer OS Battambang",
+                "default_font_size_pt": 11.5,
+                "default_color_hex": "#000000",
+            },
+            "blocks": [
+                {"kind": "heading", "text": "ព្រះរាជាណាចក្រកម្ពុជា", "alignment": "center", "bold": True, "font_size_pt": 14, "color_hex": "#000000"},
+                {"kind": "list_item", "marker": "១.", "text": "ខ្លឹមសារដើម", "alignment": "justify"},
+                {
+                    "kind": "table",
+                    "headers": ["ល.រ", "បរិយាយ", "តម្លៃ"],
+                    "rows": [
+                        [{"text": "1", "bg_hex": "#F1F5F9", "align": "center"}, {"text": "សម្ភារៈ", "align": "left"}, {"text": "100"}],
+                        [{"text": "2"}, {"text": "សរុប"}, {"text": "200"}],
+                    ],
+                    "col_widths_pct": [15, 55, 30],
+                    "merges": [[1, 1, 1, 2], [3, 2, 3, 3]],
+                    "borders": "all",
+                    "header_repeat_across_pages": True,
+                },
+                {
+                    "kind": "signature_grid",
+                    "rows": [[{"text": "អ្នករៀបចំ"}, {"text": "នាយក"}]],
+                    "col_widths_pct": [50, 50],
+                },
+                {"kind": "image_placeholder", "description": "ត្រាសាលា"},
+            ],
+        }
+        stats = lsr.render_word_layout_spec(
+            fake_doc, fake_sel, sample_ls,
+            apply_font_fn=ob.apply_word_font,
+            type_fn=lambda s, t: s.TypeText(t),
+        )
+        self.assertEqual(fake_doc.PageSetup.Orientation, 1)  # landscape
+        self.assertAlmostEqual(fake_doc.PageSetup.LeftMargin, lsr.cm_to_pt(2.0), places=2)
+        # Heading stayed pure black #000000 (NOT forced blue!) + centered + NameBi/SizeBi/BoldBi set!
+        h_rec = fake_sel.typed[0]
+        self.assertEqual(h_rec[0], "ព្រះរាជាណាចក្រកម្ពុជា")
+        self.assertEqual(h_rec[1], 0)  # BGR black!
+        self.assertEqual(h_rec[2], "Khmer OS Battambang")
+        self.assertEqual(h_rec[3], 14.0)
+        self.assertTrue(h_rec[4])
+        self.assertEqual(h_rec[5], 1)  # center
+        # Original marker '១.' preserved (NOT replaced with '•'!)
+        self.assertTrue(any(r[0].startswith("១. ") for r in fake_sel.typed))
+        # Table merges sorted bottom-right FIRST!
+        main_tbl = fake_doc.Tables.items[0]
+        self.assertEqual(main_tbl.merge_log, [(3, 2, 3, 3), (1, 1, 1, 2)])
+        self.assertTrue(main_tbl.rows[0].HeadingFormat)
+        # Signature grid uses borders == NONE (0)!
+        sig_tbl = fake_doc.Tables.items[1]
+        self.assertEqual(sig_tbl.borders[lsr.WD_BORDER_TOP].LineStyle, lsr.WD_LINE_STYLE_NONE)
+        self.assertEqual(stats["placeholders"], 1)
+
+        # 4) Granular post-creation editing wrapped in UndoRecord (`word_find_replace` + `word_edit_table` + `word_reformat_doc` + `word_reconcile_source`)
+        main_tbl.Cell(2, 2).Range.Text = "ចំណុចចាស់"
+        class _FakeUndo:
+            def __init__(self):
+                self.starts = []; self.ends = 0
+            def StartCustomRecord(self, name):
+                self.starts.append(name)
+            def EndCustomRecord(self):
+                self.ends += 1
+
+        class _FakeWordApp:
+            def __init__(self, doc, sel):
+                self.doc = doc; self.Selection = sel; self.UndoRecord = _FakeUndo()
+            @property
+            def ActiveDocument(self):
+                return self.doc
+            @property
+            def Documents(self):
+                return [self.doc]
+
+        f_app = _FakeWordApp(fake_doc, fake_sel)
+        r_fr = ob.execute_office_action(
+            "word", "word_find_replace",
+            {"pairs": [{"find": "ចំណុចចាស់", "replace": "ចំណុចថ្មី"}]},
+            mode="fast", com_app=f_app,
+        )
+        self.assertTrue(r_fr["ok"])
+        self.assertEqual(r_fr["hits"], 2)  # 1 in body + 1 in table cell!
+        self.assertIn("ចំណុចថ្មី", fake_doc.Paragraphs(2).Range.Text)
+        self.assertEqual(main_tbl.Cell(2, 2).Range.Text, "ចំណុចថ្មី")
+        self.assertEqual(f_app.UndoRecord.ends, 1)
+
+        r_tbl = ob.execute_office_action(
+            "word", "word_edit_table",
+            {"table_index": 1, "op": "update_cell", "row": 2, "col": 3, "text": "999", "bold": True},
+            mode="fast", com_app=f_app,
+        )
+        self.assertTrue(r_tbl["ok"])
+        self.assertEqual(main_tbl.Cell(2, 3).Range.Text, "999")
+        self.assertTrue(main_tbl.Cell(2, 3).Range.Font.BoldBi)
+
+        r_rf = ob.execute_office_action(
+            "word", "word_reformat_doc",
+            {"body_font": "Khmer OS Battambang", "body_size_pt": 12.0, "color_hex": "#000000", "alignment": "justify"},
+            mode="fast", com_app=f_app,
+        )
+        self.assertTrue(r_rf["ok"])
+        self.assertEqual(fake_doc.Content.Font.SizeBi, 12.0)
+
+        allowed, needs_c, _rsn = ob.check_action_safety("word_reconcile_source", {"replace_all": True}, context={"doc_name": "Document1"})
+        self.assertTrue(allowed and needs_c)
+
+        # 5) Dropdown auto-populates `Word: Document1` (never blank!) + edit quick chips + retained source!
+        class _FakeCombo:
+            def __init__(self):
+                self._d = {"values": []}
+            def __getitem__(self, k):
+                return self._d[k]
+            def __setitem__(self, k, v):
+                self._d[k] = v
+
+        class _FakeVar:
+            def __init__(self):
+                self.v = ""
+            def set(self, val):
+                self.v = val
+            def get(self):
+                return self.v
+
+        drawer = tcu.StandaloneTextCommandDrawer(exec_lock=threading.Lock(), enabled=False)
+        drawer._doc_combo = _FakeCombo()
+        drawer._doc_combo_var = _FakeVar()
+        drawer._apply_sticky_doc_to_dropdown("word", "Document1")
+        self.assertEqual(drawer._doc_combo_var.get(), "Word: Document1")
+        self.assertIn("Word: Document1", drawer._doc_combo["values"])
+        # Even if async COM scan returns empty momentarily, keep `Document1` visible!
+        drawer._last_target_app = "word"
+        drawer._last_doc_name = "Document1"
+        drawer._apply_open_docs_list([])
+        self.assertEqual(drawer._doc_combo_var.get(), "Word: Document1")
+
+        self.assertEqual(drawer.get_attachment_mode(), "replica")
+        self.assertEqual(drawer.toggle_attachment_mode(), "summary")
+        self.assertGreaterEqual(len(op.get_edit_quick_chips()), 5)
+        drawer.retain_source_attachments([{"name": "source.pdf", "path": "C:\\tmp\\source.pdf", "kind": "pdf", "is_temp": False}])
+        self.assertEqual(len(drawer.get_last_source_attachments()), 1)
+        drawer.clear_last_source_attachments()
+        self.assertEqual(drawer.get_last_source_attachments(), [])
 
 
 if __name__ == "__main__":

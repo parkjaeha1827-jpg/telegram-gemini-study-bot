@@ -142,6 +142,34 @@ PRESETS_BY_APP: Dict[str, List[Tuple[str, str]]] = {
     "auto": [WORD_PRESETS[0], EXCEL_PRESETS[0], PPT_PRESETS[0], PC_PRESETS[0]],
 }
 
+EDIT_QUICK_CHIPS: List[Tuple[str, str]] = [
+    (
+        "ផ្ទៀងផ្ទាត់ PDF",
+        "សូមផ្ទៀងផ្ទាត់ឯកសារកំពុងបើកជាមួយ PDF/រូបគម្រូដើម រួចបំពេញចំណុចដែលខ្វះ ឬកែកន្លែងខុស។",
+    ),
+    (
+        "បន្ថែមផ្នែកខ្វះ",
+        "សូមបន្ថែមផ្នែក កថាខណ្ឌ ឬជួរតារាងដែលខ្វះពី PDF/រូបគម្រូដើម ចូលក្នុងឯកសារនេះ។",
+    ),
+    (
+        "កែពាក្យ/អក្ខរាវិរុទ្ធ",
+        "សូមកែពាក្យ «[ពាក្យចាស់]» ទៅជា «[ពាក្យថ្មី]» ទូទាំងឯកសារ (ទាំងក្នុងអត្ថបទ និងតារាង)។",
+    ),
+    (
+        "កែតារាង",
+        "សូមកែតារាងទី 1៖ [បញ្ជាក់ ឧ. បន្ថែមជួរ / ដូរក្រឡា / ដូរទទឹងជួរឈរ / ដកស៊ុម / បញ្ចូលក្រឡា]។",
+    ),
+    (
+        "កែទម្រង់/ពណ៌/Font",
+        "សូមកែទម្រង់ឯកសារ៖ Font Khmer OS Battambang ទំហំ 11.5 ពណ៌ខ្មៅ តម្រឹម [justify/center/left] ដោយមិនលុបអត្ថបទ។",
+    ),
+]
+
+
+def get_edit_quick_chips() -> List[Tuple[str, str]]:
+    """Returns iterative post-creation edit quick chips (pre-fill only, never auto-send!)."""
+    return list(EDIT_QUICK_CHIPS)
+
 
 def get_presets_for_app(target_app: str = "auto") -> List[Tuple[str, str]]:
     """Returns quick Khmer presets for `auto`/`word`/`excel`/`powerpoint`/`telegram`."""

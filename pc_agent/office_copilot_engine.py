@@ -11,20 +11,23 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 import unicodedata
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 try:
     import attachment_loader as _aload
     import desktop_agent as _da
     import human_actions as _ha
+    import layout_spec_renderer as _lsr
     import office_bridge as _ob
     import office_presets as _op
 except ImportError:
     from pc_agent import attachment_loader as _aload  # type: ignore
     from pc_agent import desktop_agent as _da  # type: ignore
     from pc_agent import human_actions as _ha  # type: ignore
+    from pc_agent import layout_spec_renderer as _lsr  # type: ignore
     from pc_agent import office_bridge as _ob  # type: ignore
     from pc_agent import office_presets as _op  # type: ignore
 
@@ -39,9 +42,12 @@ _SYSTEM_PROMPT = (
     "- Word (prefer rich structured actions over plain insert!):\n"
     "  * word_append_rich {title, subtitle, sections: [{heading, paragraphs, bullets}], tables: [{headers, rows}], conclusion} (append formatted sections/tables at END without erasing existing text)\n"
     "  * word_edit_section {target_heading, section_index, new_heading, new_text, paragraphs, bullets} (rewrite ONLY one matching section/paragraph)\n"
+    "  * word_find_replace {pairs: [{find, replace}]} (exact Khmer Unicode NFC find/replace across body AND tables!)\n"
+    "  * word_edit_table {table_index, op: 'update_cell'|'add_row'|'delete_row'|'add_col'|'delete_col'|'merge_cells'|'set_col_widths'|'set_borders'|'set_cell_shading', row, col, text, values, merges, col_widths_pct, borders, bg_hex}\n"
+    "  * word_reconcile_source {layout_spec, replace_all: false} (verify open Word doc against attached source PDF/image and append missing parts or fix discrepancies; set replace_all=true ONLY if user asks full rewrite!)\n"
     "  * word_replace_selection {text} (replace highlighted selection)\n"
-    "  * word_reformat_doc {title_font, title_size_pt, body_font, body_size_pt, bold_headings} (fix Khmer NameBi/SizeBi/BoldBi formatting without erasing text)\n"
-    "  * word_replace_all_rich {title, subtitle, sections, tables, conclusion} (ONLY when user explicitly asks to wipe/overwrite ENTIRE open document — ALWAYS set needs_confirm=true!)\n"
+    "  * word_reformat_doc {title_font, title_size_pt, body_font, body_size_pt, color_hex, alignment, line_spacing_mult, margins_cm, bold_headings} (fix Khmer NameBi/SizeBi/BoldBi, colors, alignment, spacing, margins without erasing text)\n"
+    "  * word_replace_all_rich {layout_spec, title, subtitle, sections, tables, conclusion} (ONLY when user explicitly asks to wipe/overwrite ENTIRE open document — ALWAYS set needs_confirm=true!)\n"
     "  * word_insert_at_cursor {text}, word_append_paragraph {text}, word_insert_table {headers, rows}, word_apply_khmer_font {font_name, size_pt}\n"
     "- Excel: excel_write_formula {cell, formula}, excel_fill_cells {start_cell, headers, rows}, "
     "excel_create_table {start_cell, headers, rows}, excel_create_chart {range, title}, excel_format_range {range, bold, font_name}\n"
@@ -562,6 +568,280 @@ def _normalize_job_dict(raw_job: Dict[str, Any], fallback_app: str, prompt: str)
     }
 
 
+_REPLICA_SYSTEM_PROMPT = (
+    "You are DARA STRICT 1:1 VERBATIM DOCUMENT REPLICATOR.\n"
+    "Your ONLY job is to transcribe EVERY SINGLE readable word, number, Khmer vowel/subscript, "
+    "letterhead, reference number, date, heading, paragraph, list marker, table cell, border, "
+    "shading, merged region, footer, and signature block from the attached page(s) into exact "
+    "`layout_spec` JSON.\n"
+    "ABSOLUTE RULES:\n"
+    "- NEVER summarize, NEVER write 'សង្ខេប', NEVER shorten paragraphs, NEVER skip rows/columns, NEVER invent blurry words!\n"
+    "- Preserve EXACT original colors (default '#000000' BLACK — NEVER force blue headings unless the source page ACTUALLY uses blue!).\n"
+    "- Preserve EXACT original list markers ('១.', 'ក.', '-', '•', or '' empty — NEVER inject '•' unless the source has bullets!).\n"
+    "- For genuinely blurry/unreadable words, write `[មិនច្បាស់]` in place and note it in `reply_kh`.\n"
+    "- For stamps, seals, logos, or complex vector graphics, emit an `image_placeholder` block with a concise Khmer description.\n"
+    "- For signature blocks with left/right signers or dates, emit a `signature_grid` block (`borders: \"none\"`, 2-3 columns).\n"
+    "- Output STRICT JSON ONLY matching:\n"
+    "{\n"
+    '  "reply_kh": "សង្ខេបស្ថានភាពខ្លីៗ (ឧ. បានចម្លងទំព័រ ១-២ ពេញលេញ)",\n'
+    '  "filename": "clean_name",\n'
+    '  "layout_spec": {\n'
+    '    "page_setup": {"orientation": "portrait|landscape", "paper_size": "A4|Letter", '
+    '"margins_cm": {"top": 2.0, "bottom": 2.0, "left": 2.0, "right": 2.0}, '
+    '"default_font_name": "Khmer OS Battambang", "default_font_size_pt": 11.5, "default_color_hex": "#000000"},\n'
+    '    "blocks": [\n'
+    '      {"kind": "header_banner|heading|paragraph|list_item|table|signature_grid|page_break|image_placeholder",\n'
+    '       "text": "...", "marker": "", "font_name": "Khmer OS Battambang", "font_size_pt": 11.5, '
+    '"bold": false, "italic": false, "underline": false, "color_hex": "#000000", '
+    '"alignment": "left|center|right|justify", "line_spacing_mult": 1.15, "space_before_pt": 0, "space_after_pt": 4, '
+    '"first_line_indent_cm": 0, "left_indent_cm": 0, '
+    '"runs": [{"text": "...", "bold": false, "italic": false, "color_hex": "#000000"}],\n'
+    '       "headers": ["..."], "rows": [[{"text": "...", "bg_hex": "", "align": "left", "valign": "top", "bold": false, "color_hex": "#000000"}]], '
+    '"col_widths_pct": [50, 50], "merges": [[1,1,1,2]], "borders": "all|outer|horizontal|none", "header_repeat_across_pages": true,\n'
+    '       "description": "សម្រាប់ image_placeholder ប៉ុណ្ណោះ"}\n'
+    "    ]\n"
+    "  }\n"
+    "}"
+)
+
+
+def _call_gemini_ex_compat(caller: Any, **kwargs: Any) -> Tuple[bool, Dict[str, Any], str, str]:
+    """Calls either `_da._call_gemini_rest_json_ex` (4-tuple) or legacy 3-tuple mock `gemini_caller`."""
+    res = caller(**kwargs)
+    if isinstance(res, tuple) and len(res) == 4:
+        return bool(res[0]), (res[1] if isinstance(res[1], dict) else {}), str(res[2] or ""), str(res[3] or "")
+    if isinstance(res, tuple) and len(res) == 3:
+        return bool(res[0]), (res[1] if isinstance(res[1], dict) else {}), str(res[2] or ""), ""
+    return False, {}, "invalid_caller_return", ""
+
+
+def plan_replica_from_attachments(
+    prompt: str,
+    attachments: Sequence[Any],
+    progress_fn: Optional[Callable[[str], None]] = None,
+    stop_event: Any = None,
+    api_key: Optional[str] = None,
+    gemini_caller: Any = None,
+) -> Dict[str, Any]:
+    """
+    Multi-page chunked 1:1 VERBATIM `LayoutSpec` extractor for Word replicas:
+      - Reads PDFs in chunks of 1–2 pages (visual JPEG rendering preserves Limon/ABC fonts, borders, colors!).
+      - Auto-splits a 2-page chunk into 1-page retries whenever `finishReason == 'MAX_TOKENS'`.
+      - Checks `stop_event` before every chunk so user `⏹ បញ្ឈប់` cancels immediately.
+      - Inserts real `page_break` blocks between original PDF pages and computes completeness stats.
+    """
+    clean_prompt = unicodedata.normalize("NFC", str(prompt or "").strip()) or _aload.DEFAULT_ATTACHMENT_PROMPT
+    caller = gemini_caller or _da._call_gemini_rest_json_ex
+    page_hint = _aload.parse_page_range_from_prompt(clean_prompt)
+
+    merged_blocks: List[Dict[str, Any]] = []
+    page_setup_first: Optional[Dict[str, Any]] = None
+    reply_notes: List[str] = []
+    filename_hint = "replica_document"
+    pages_read = 0
+    pages_total = 0
+    max_tokens_hit = False
+
+    def _run_chunk(chunk_parts: List[Dict[str, Any]], label_txt: str, sub_pages: Optional[List[int]] = None, raw_pdf: Optional[bytes] = None) -> bool:
+        nonlocal page_setup_first, filename_hint, pages_read, max_tokens_hit
+        if stop_event is not None and bool(stop_event.is_set()):
+            raise _ha.TaskAbortedError("Stopped by user")
+        if progress_fn is not None:
+            try:
+                progress_fn(f"⏳ កំពុងអាន{label_txt} (ចម្លងពេញ 1:1)...")
+            except Exception:
+                pass
+        u_parts = list(chunk_parts) + [{
+            "text": (
+                f"[STRICT 1:1 VERBATIM REPLICA — {label_txt}]\n"
+                "Transcribe EVERY readable word, number, table cell, border, color, alignment, "
+                "and signature block faithfully. Do NOT summarize!\n"
+                f"[User Instruction]\n{clean_prompt}"
+            )
+        }]
+        try:
+            ok_c, parsed_c, err_c, fr_c = _call_gemini_ex_compat(
+                caller,
+                system_instruction=_REPLICA_SYSTEM_PROMPT,
+                user_parts=u_parts,
+                api_key=api_key,
+                max_output_tokens=16384,
+                temperature=0.05,
+                timeout_sec=(6.0, 55.0),
+                thinking_budget=1024,
+            )
+        except TypeError:
+            ok_c, parsed_c, err_c, fr_c = _call_gemini_ex_compat(
+                caller,
+                system_instruction=_REPLICA_SYSTEM_PROMPT,
+                user_parts=u_parts,
+                api_key=api_key,
+                max_output_tokens=16384,
+                temperature=0.05,
+            )
+
+        # Auto-split 2-page chunk into 1-page retries on MAX_TOKENS!
+        if (fr_c == "MAX_TOKENS" or "MAX_TOKENS" in err_c) and sub_pages and len(sub_pages) > 1 and raw_pdf is not None:
+            max_tokens_hit = True
+            for sp in sub_pages:
+                sp_parts, _sp_b, _sp_n, _sp_lim = _aload.prepare_pdf_page_chunk(raw_pdf, [sp])
+                if not _run_chunk(sp_parts, f"ទំព័រ {sp}/{pages_total}", sub_pages=[sp], raw_pdf=raw_pdf):
+                    return False
+            return True
+
+        if fr_c == "MAX_TOKENS" or "MAX_TOKENS" in err_c:
+            max_tokens_hit = True
+
+        if not ok_c or not isinstance(parsed_c, dict):
+            reply_notes.append(f"⚠️ មិនអាចអាន{label_txt}៖ {err_c[:120]}")
+            return False
+
+        p_nfc = _sanitize_utf8_mojibake_deep(parsed_c)
+        ls_raw = p_nfc.get("layout_spec") if isinstance(p_nfc.get("layout_spec"), dict) else {}
+        if not (ls_raw.get("blocks") or []) and isinstance(p_nfc.get("jobs"), list) and p_nfc["jobs"]:
+            j0 = p_nfc["jobs"][0] if isinstance(p_nfc["jobs"][0], dict) else {}
+            j0_spec = j0.get("spec") if isinstance(j0.get("spec"), dict) else {}
+            if isinstance(j0_spec.get("layout_spec"), dict) and j0_spec["layout_spec"].get("blocks"):
+                ls_raw = j0_spec["layout_spec"]
+            else:
+                # Backward-compatible conversion if model/caller returned legacy `title`/`sections`/`tables`
+                compat_blocks: List[Dict[str, Any]] = []
+                if j0_spec.get("title"):
+                    compat_blocks.append({"kind": "heading", "text": str(j0_spec["title"]), "alignment": "center", "bold": True, "color_hex": "#000000"})
+                if j0_spec.get("subtitle"):
+                    compat_blocks.append({"kind": "paragraph", "text": str(j0_spec["subtitle"]), "alignment": "center", "color_hex": "#000000"})
+                for sec in list(j0_spec.get("sections") or []):
+                    if not isinstance(sec, dict):
+                        continue
+                    if sec.get("heading"):
+                        compat_blocks.append({"kind": "heading", "text": str(sec["heading"]), "bold": True, "color_hex": "#000000"})
+                    for p_t in list(sec.get("paragraphs") or []):
+                        if str(p_t or "").strip():
+                            compat_blocks.append({"kind": "paragraph", "text": str(p_t), "color_hex": "#000000"})
+                    for b_t in list(sec.get("bullets") or []):
+                        if str(b_t or "").strip():
+                            compat_blocks.append({"kind": "list_item", "marker": "•", "text": str(b_t), "color_hex": "#000000"})
+                for tbl_s in list(j0_spec.get("tables") or []):
+                    if isinstance(tbl_s, dict):
+                        compat_blocks.append({"kind": "table", "headers": tbl_s.get("headers") or [], "rows": tbl_s.get("rows") or []})
+                if j0_spec.get("conclusion"):
+                    compat_blocks.append({"kind": "paragraph", "text": str(j0_spec["conclusion"]), "color_hex": "#000000"})
+                if compat_blocks:
+                    ls_raw = {"page_setup": {}, "blocks": compat_blocks}
+                    if not p_nfc.get("filename") and j0.get("filename"):
+                        p_nfc["filename"] = str(j0["filename"])
+        norm_ls = _lsr.normalize_layout_spec(ls_raw)
+        if page_setup_first is None:
+            page_setup_first = norm_ls["page_setup"]
+        if p_nfc.get("filename") and filename_hint == "replica_document":
+            filename_hint = str(p_nfc["filename"])
+        if merged_blocks and norm_ls["blocks"]:
+            merged_blocks.append({"kind": "page_break"})
+        merged_blocks.extend(norm_ls["blocks"])
+        pages_read += len(sub_pages) if sub_pages else max(1, len(chunk_parts))
+        if p_nfc.get("reply_kh"):
+            reply_notes.append(str(p_nfc["reply_kh"]).strip())
+        return True
+
+    image_items: List[Any] = []
+    pdf_items: List[Any] = []
+    prebuilt_items: List[Dict[str, Any]] = []
+    for item in attachments:
+        if isinstance(item, dict) and isinstance(item.get("inlineData"), dict):
+            prebuilt_items.append(item)
+        elif isinstance(item, dict) and str(item.get("kind") or "").lower() == "pdf":
+            pdf_items.append(item)
+        elif isinstance(item, dict) and str(item.get("path") or "").lower().endswith(".pdf"):
+            pdf_items.append(item)
+        else:
+            image_items.append(item)
+
+    if prebuilt_items:
+        pages_total += len(prebuilt_items)
+        _run_chunk(prebuilt_items, f"ឯកសារ ({len(prebuilt_items)} ទំព័រ)")
+
+    for p_item in pdf_items:
+        p_path = str(p_item.get("path") or "") if isinstance(p_item, dict) else str(p_item)
+        if not p_path or not os.path.isfile(p_path):
+            continue
+        with open(p_path, "rb") as fh:
+            raw_pdf = fh.read()
+        n_pg = _aload.get_pdf_page_count(raw_pdf)
+        target_pages = [p for p in page_hint if (n_pg <= 0 or p <= n_pg)] if page_hint else (list(range(1, n_pg + 1)) if n_pg > 0 else [])
+        pages_total += len(target_pages) if target_pages else max(1, n_pg)
+        if target_pages and len(target_pages) > 1:
+            chunks = _aload.split_pages_into_chunks(target_pages, chunk_size=2)
+            for ch in chunks:
+                ch_parts, _ch_b, _ch_n, _ch_lim = _aload.prepare_pdf_page_chunk(raw_pdf, ch)
+                lbl = f"ទំព័រ {ch[0]}-{ch[-1]}/{pages_total}" if len(ch) > 1 else f"ទំព័រ {ch[0]}/{pages_total}"
+                if not _run_chunk(ch_parts, lbl, sub_pages=ch, raw_pdf=raw_pdf):
+                    break
+        elif target_pages:
+            ch_parts, _ch_b, _ch_n, _ch_lim = _aload.prepare_pdf_page_chunk(raw_pdf, target_pages)
+            _run_chunk(ch_parts, f"ទំព័រ {target_pages[0]}/{pages_total}", sub_pages=target_pages, raw_pdf=raw_pdf)
+        else:
+            p_parts, _pb, _pn, _pl = _aload.prepare_pdf_parts(raw_pdf, pages_1based=None)
+            _run_chunk(p_parts, f"PDF {os.path.basename(p_path)}", sub_pages=[1], raw_pdf=raw_pdf)
+
+    if image_items:
+        img_parts, _isum = _aload.build_gemini_inline_parts(image_items, prompt=clean_prompt)
+        pages_total += len(img_parts)
+        for i in range(0, len(img_parts), 2):
+            sub = img_parts[i:i + 2]
+            lbl = f"រូបភាព {i + 1}-{i + len(sub)}/{pages_total}" if len(sub) > 1 else f"រូបភាព {i + 1}/{pages_total}"
+            _run_chunk(sub, lbl, sub_pages=list(range(i + 1, i + len(sub) + 1)))
+
+    if not merged_blocks:
+        return {
+            "ok": False,
+            "reply_kh": reply_notes[-1] if reply_notes else "⚠️ មិនអាចចម្លងខ្លឹមសារពី PDF/រូបភាពបានទេ",
+            "jobs": [],
+            "error": "replica_empty",
+        }
+
+    layout_spec = _lsr.normalize_layout_spec({
+        "page_setup": page_setup_first or {},
+        "blocks": merged_blocks,
+    })
+    stats = _lsr.count_layout_spec_stats(layout_spec)
+    safe_name = _op.sanitize_office_filename(filename_hint, default_stem="replica_word", ext=".docx")
+    meta = {
+        "attachment_mode": "replica",
+        "pages_read": pages_read,
+        "pages_total": max(pages_read, pages_total),
+        "paragraphs": stats["paragraphs"] + stats["headings"],
+        "tables": stats["tables"] + stats["signature_grids"],
+        "placeholders": stats["placeholders"],
+        "unclear_count": stats["unclear_count"],
+        "max_tokens_hit": max_tokens_hit,
+    }
+    status_line = (
+        f"បានចម្លងពេញលេញ — ទំព័រ {meta['pages_read']}/{meta['pages_total']} · "
+        f"កថាខណ្ឌ {meta['paragraphs']} · តារាង {meta['tables']}"
+    )
+    if meta["unclear_count"] > 0:
+        status_line += f" (មាន [មិនច្បាស់] {meta['unclear_count']})"
+    if meta["placeholders"] > 0:
+        status_line += f" (ឡូហ្គោ/ត្រា {meta['placeholders']})"
+
+    return {
+        "ok": True,
+        "reply_kh": status_line,
+        "meta": meta,
+        "jobs": [{
+            "app": "word",
+            "action": "word_create_rich",
+            "filename": safe_name,
+            "spec": {
+                "title": "",
+                "layout_spec": layout_spec,
+                "replica_meta": meta,
+            },
+        }],
+        "error": "",
+    }
+
+
 def plan_document_from_wish(
     prompt: str,
     target_app: str = "auto",
@@ -572,12 +852,16 @@ def plan_document_from_wish(
     api_key: Optional[str] = None,
     gemini_caller: Any = None,
     attachments: Optional[Sequence[Any]] = None,
+    attachment_mode: Optional[str] = None,
+    progress_fn: Optional[Callable[[str], None]] = None,
+    stop_event: Any = None,
 ) -> Dict[str, Any]:
     """
     Single-pass Gemini REST JSON planner turning a free-form Khmer/English wish
     (plus optional Image/PDF attachments) into one or more rich document jobs
-    (`word_create_rich`, `excel_create_rich`, `ppt_create_rich`). Applies Unicode NFC
-    normalization, filename sanitization, and dynamic Excel formula enforcement.
+    (`word_create_rich`, `excel_create_rich`, `ppt_create_rich`).
+    When attachments are attached and `attachment_mode` resolves to `'replica'` (DEFAULT!)
+    for Word, runs strict verbatim multi-page chunked `LayoutSpec` extraction!
     """
     clean_prompt = unicodedata.normalize("NFC", str(prompt or "").strip())
     if not clean_prompt and attachments:
@@ -592,6 +876,18 @@ def plan_document_from_wish(
 
     norm_app = normalize_office_app_name(target_app)
     inferred_apps = infer_target_app(clean_prompt, target_app=norm_app)
+    resolved_att_mode = _aload.resolve_attachment_mode(clean_prompt, explicit_mode=attachment_mode) if attachments else ""
+
+    # Strict 1:1 Verbatim Replica path (DEFAULT whenever PDF/image attached for Word!)
+    if attachments and resolved_att_mode == "replica" and inferred_apps[0] == "word":
+        return plan_replica_from_attachments(
+            prompt=clean_prompt,
+            attachments=attachments,
+            progress_fn=progress_fn,
+            stop_event=stop_event,
+            api_key=api_key,
+            gemini_caller=gemini_caller,
+        )
     norm_mode = "edit" if str(doc_mode or "new").strip().lower() == "edit" else "new"
     prefs = preferences if isinstance(preferences, dict) else {}
 

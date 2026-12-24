@@ -216,6 +216,8 @@ class StandaloneTextCommandDrawer:
         self._selected_doc_name = ""
         self._open_docs: List[str] = []
         self._attachments: List[Dict[str, Any]] = []
+        self._last_source_attachments: List[Dict[str, Any]] = []
+        self._attachment_mode: str = "replica"  # Default: strict 1:1 verbatim replica!
         self._att_strip: Any = None
         self._att_btn: Any = None
         self._drop_target: Any = None
@@ -317,7 +319,7 @@ class StandaloneTextCommandDrawer:
     def _drain_worker_ui_events(self) -> None:
         """Drops stale queued worker events while keeping lifecycle events (`quit`/`hide`/`show_focus`)."""
         keep: List[Tuple[str, Any]] = []
-        worker_kinds = {"status", "done", "sticky_doc", "tg_confirm", "office_confirm", "worker_done"}
+        worker_kinds = {"status", "done", "sticky_doc", "retain_source", "tg_confirm", "office_confirm", "worker_done"}
         while True:
             try:
                 item = self._ui_queue.get_nowait()
@@ -920,6 +922,31 @@ class StandaloneTextCommandDrawer:
         self._refresh_toggle_styles()
         self._set_status(f"✏️ ភ្ជាប់ជាមួយ៖ {self._selected_doc_name} — បញ្ជាបន្តនឹងធ្វើក្នុងឯកសារនេះ", "ready")
 
+    def _apply_sticky_doc_to_dropdown(self, app_key: str, doc_name: str) -> None:
+        """
+        Synchronously writes `{App}: {doc_name}` into the `ឯកសារ:` Combobox so it is
+        NEVER blank right after creating/appending to `Document1`!
+        """
+        dname = str(doc_name or "").strip()
+        if not dname:
+            return
+        label_prefix = str(app_key or "word").strip().capitalize()
+        target_lbl = f"{label_prefix}: {dname}"
+        combo = getattr(self, "_doc_combo", None)
+        var = getattr(self, "_doc_combo_var", None)
+        if combo is None or var is None:
+            return
+        try:
+            cur_vals = list(combo["values"] or [])
+            if "(ស្វ័យប្រវត្តិ)" not in cur_vals:
+                cur_vals.insert(0, "(ស្វ័យប្រវត្តិ)")
+            if target_lbl not in cur_vals:
+                cur_vals.append(target_lbl)
+            combo["values"] = cur_vals
+            var.set(target_lbl)
+        except Exception:
+            pass
+
     def _apply_open_docs_list(self, found: List[Tuple[str, str]]) -> None:
         self._open_docs = [nm for _k, nm in found]
         combo = getattr(self, "_doc_combo", None)
@@ -927,8 +954,12 @@ class StandaloneTextCommandDrawer:
         if combo is None or var is None:
             return
         labels = ["(ស្វ័យប្រវត្តិ)"] + [f"{k.capitalize()}: {nm}" for k, nm in found]
-        combo["values"] = labels
         preferred = self._selected_doc_name or self._last_doc_name
+        if preferred and not any(lbl.endswith(f": {preferred}") for lbl in labels[1:]):
+            # Keep last-known active document visible so dropdown NEVER turns blank!
+            pref_app = (self._last_target_app or "word").capitalize()
+            labels.append(f"{pref_app}: {preferred}")
+        combo["values"] = labels
         if preferred:
             for lbl in labels[1:]:
                 if lbl.endswith(f": {preferred}"):
@@ -1023,20 +1054,31 @@ class StandaloneTextCommandDrawer:
         self._doc_mode = new_mode
         self._hide_office_confirm_bar()
         self._refresh_toggle_styles()
+        self._rebuild_preset_chips(pick_khmer_font(self._root))
         if new_mode == "edit":
+            if self._last_doc_name:
+                self._apply_sticky_doc_to_dropdown(self._last_target_app or self._target_app or "word", self._last_doc_name)
             self._refresh_open_docs_async()
 
     def _rebuild_preset_chips(self, font_fam: str) -> None:
         import tkinter as tk
-        for w in self._presets_frame.winfo_children():
+        pf = getattr(self, "_presets_frame", None)
+        if pf is None:
+            return
+        for w in pf.winfo_children():
             w.destroy()
-        for lbl, tpl_text in _op.get_presets_for_app(self._target_app):
+        chips = (
+            _op.get_edit_quick_chips()
+            if (self._doc_mode == "edit" and self._target_app not in ("telegram", "pc"))
+            else _op.get_presets_for_app(self._target_app)
+        )
+        for lbl, tpl_text in chips:
             short_lbl = lbl[:24] + ("…" if len(lbl) > 24 else "")
             tk.Button(
-                self._presets_frame,
+                pf,
                 text=short_lbl,
                 bg="#1E293B",
-                fg="#BAE6FD",
+                fg="#BAE6FD" if self._doc_mode != "edit" else "#FDE68A",
                 activebackground="#0284C7",
                 activeforeground="#FFFFFF",
                 relief="flat",
@@ -1114,6 +1156,42 @@ class StandaloneTextCommandDrawer:
         """Returns a shallow copy of currently attached file metadata dicts."""
         return [dict(x) for x in self._attachments]
 
+    def get_last_source_attachments(self) -> List[Dict[str, Any]]:
+        """Returns a shallow copy of retained source PDF/image attachments for follow-up edits."""
+        return [dict(x) for x in self._last_source_attachments]
+
+    def get_attachment_mode(self) -> str:
+        return self._attachment_mode
+
+    def set_attachment_mode(self, mode: str) -> str:
+        self._attachment_mode = "summary" if str(mode or "").strip().lower() == "summary" else "replica"
+        self._rebuild_attachment_strip()
+        return self._attachment_mode
+
+    def toggle_attachment_mode(self) -> str:
+        return self.set_attachment_mode("summary" if self._attachment_mode == "replica" else "replica")
+
+    def retain_source_attachments(self, items: List[Dict[str, Any]]) -> None:
+        """Retains source attachments after successful replica creation so follow-up verification works."""
+        if not items:
+            return
+        # Clean up previous retained temp files only if they aren't reused
+        new_paths = {str(x.get("path") or "") for x in items}
+        stale = [x for x in self._last_source_attachments if str(x.get("path") or "") not in new_paths]
+        if stale:
+            _aload.cleanup_temp_attachments(stale)
+        self._last_source_attachments = [dict(x) for x in items]
+        self._rebuild_attachment_strip()
+
+    def clear_last_source_attachments(self) -> int:
+        old = list(self._last_source_attachments)
+        self._last_source_attachments = []
+        active_paths = {str(x.get("path") or "") for x in self._attachments}
+        removable = [x for x in old if str(x.get("path") or "") not in active_paths]
+        _aload.cleanup_temp_attachments(removable)
+        self._rebuild_attachment_strip()
+        return len(old)
+
     @staticmethod
     def resolve_submit_prompt(raw_text: str, attachments: Optional[List[Dict[str, Any]]] = None) -> Tuple[str, bool]:
         """
@@ -1169,10 +1247,12 @@ class StandaloneTextCommandDrawer:
         return True
 
     def clear_attachments(self, update_status: bool = False) -> int:
-        """Clears all attachments and deletes any temporary clipboard screenshot files."""
+        """Clears all active AND retained attachments and deletes any temporary clipboard files."""
         old = list(self._attachments)
+        old_src = list(self._last_source_attachments)
         self._attachments = []
-        _aload.cleanup_temp_attachments(old)
+        self._last_source_attachments = []
+        _aload.cleanup_temp_attachments(old + old_src)
         self._rebuild_attachment_strip()
         if update_status:
             self._set_status("🧹 បានលាងឯកសារភ្ជាប់រួច", "ready")
@@ -1186,43 +1266,73 @@ class StandaloneTextCommandDrawer:
             import tkinter as tk
             for w in strip.winfo_children():
                 w.destroy()
-            if not self._attachments:
+            if not self._attachments and not self._last_source_attachments:
                 strip.pack_forget()
                 return
             font_fam = pick_khmer_font(self._root)
-            for idx, item in enumerate(self._attachments):
-                chip = tk.Frame(
-                    strip,
-                    bg="#1E293B",
-                    highlightbackground="#38BDF8",
-                    highlightthickness=1,
-                    bd=0,
-                )
-                chip.pack(side="left", padx=(0, 5), pady=2)
-                lbl_txt = _aload.format_chip_label(item, max_len=20)
+            if self._attachments:
+                for idx, item in enumerate(self._attachments):
+                    chip = tk.Frame(
+                        strip,
+                        bg="#1E293B",
+                        highlightbackground="#38BDF8",
+                        highlightthickness=1,
+                        bd=0,
+                    )
+                    chip.pack(side="left", padx=(0, 5), pady=2)
+                    lbl_txt = _aload.format_chip_label(item, max_len=18)
+                    tk.Label(
+                        chip,
+                        text=lbl_txt,
+                        bg="#1E293B",
+                        fg="#E0F2FE",
+                        font=(font_fam, 8),
+                        padx=5,
+                        pady=1,
+                    ).pack(side="left")
+                    tk.Button(
+                        chip,
+                        text="×",
+                        bg="#1E293B",
+                        fg="#FCA5A5",
+                        activebackground="#7F1D1D",
+                        activeforeground="#FFFFFF",
+                        relief="flat",
+                        font=(font_fam, 8, "bold"),
+                        padx=4,
+                        pady=0,
+                        cursor="hand2",
+                        command=lambda i=idx: self.remove_attachment_at(i),
+                    ).pack(side="left")
+            elif self._last_source_attachments:
+                first_src = _aload.normalize_filename(str(self._last_source_attachments[0].get("name") or "source"))
+                if len(first_src) > 26:
+                    first_src = first_src[:25] + "…"
+                pin = tk.Frame(strip, bg="#172554", highlightbackground="#60A5FA", highlightthickness=1, bd=0)
+                pin.pack(side="left", padx=(0, 5), pady=2)
+                extra_cnt = f" +{len(self._last_source_attachments) - 1}" if len(self._last_source_attachments) > 1 else ""
                 tk.Label(
-                    chip,
-                    text=lbl_txt,
-                    bg="#1E293B",
-                    fg="#E0F2FE",
+                    pin,
+                    text=f"📌 គម្រូ៖ {first_src}{extra_cnt}",
+                    bg="#172554",
+                    fg="#BFDBFE",
                     font=(font_fam, 8),
-                    padx=5,
+                    padx=6,
                     pady=1,
                 ).pack(side="left")
                 tk.Button(
-                    chip,
+                    pin,
                     text="×",
-                    bg="#1E293B",
+                    bg="#172554",
                     fg="#FCA5A5",
-                    activebackground="#7F1D1D",
-                    activeforeground="#FFFFFF",
                     relief="flat",
                     font=(font_fam, 8, "bold"),
                     padx=4,
                     pady=0,
                     cursor="hand2",
-                    command=lambda i=idx: self.remove_attachment_at(i),
+                    command=self.clear_last_source_attachments,
                 ).pack(side="left")
+
             tk.Button(
                 strip,
                 text="🧹 លាង",
@@ -1236,6 +1346,23 @@ class StandaloneTextCommandDrawer:
                 cursor="hand2",
                 command=lambda: self.clear_attachments(update_status=True),
             ).pack(side="right", pady=2)
+
+            if self._attachments:
+                is_rep = (self._attachment_mode == "replica")
+                tk.Button(
+                    strip,
+                    text="📋 ចម្លងតាមគម្រូពេញ (1:1)" if is_rep else "📝 សង្ខេប",
+                    bg="#0284C7" if is_rep else "#B45309",
+                    fg="#FFFFFF",
+                    activebackground="#0369A1" if is_rep else "#92400E",
+                    relief="flat",
+                    font=(font_fam, 7, "bold"),
+                    padx=7,
+                    pady=1,
+                    cursor="hand2",
+                    command=self.toggle_attachment_mode,
+                ).pack(side="right", padx=(0, 6), pady=2)
+
             anchor = getattr(self, "_preset_wrap", None)
             if anchor is not None:
                 strip.pack(fill="x", side="top", after=anchor, pady=(0, 3))
@@ -1288,11 +1415,12 @@ class StandaloneTextCommandDrawer:
         self._set_status("🟡 កំពុងអានបញ្ជា...", "working")
         raw_full = self._input_text.get_text()
         atts_snapshot = self.get_attachments()
+        att_mode = self._attachment_mode
         raw, used_default = self.resolve_submit_prompt(raw_full, atts_snapshot)
         app_sel = self._target_app
         doc_mode = self._doc_mode
         speed_mode = self._speed_mode
-        att_log = f" {_aload.format_attachments_log(atts_snapshot)}" if atts_snapshot else ""
+        att_log = f" {_aload.format_attachments_log(atts_snapshot)} att_mode={att_mode}" if atts_snapshot else ""
         self._log(
             f"[TextCmd] trigger={trigger} raw_len={len(raw_full)} text_preview_len={len(raw)} "
             f"default_prompt={str(used_default).lower()} app={app_sel} doc_mode={doc_mode} speed={speed_mode}{att_log}"
@@ -1317,13 +1445,13 @@ class StandaloneTextCommandDrawer:
         self._restore_send_button(busy=True)
         # Keep typed text & keep drawer VISIBLE while working!
         self._set_status(
-            f"⏳ កំពុងអានឯកសារភ្ជាប់ ({len(atts_snapshot)}) & រៀបគម្រោង..." if atts_snapshot else "⏳ កំពុងរៀបគម្រោង...",
+            f"⏳ កំពុងអានឯកសារភ្ជាប់ ({len(atts_snapshot)}) [{ '1:1' if att_mode == 'replica' else 'សង្ខេប' }]..." if atts_snapshot else "⏳ កំពុងរៀបគម្រោង...",
             "working",
         )
 
         threading.Thread(
             target=self._run_request_worker,
-            args=(raw, app_sel, doc_mode, speed_mode, my_seq, self._selected_doc_name, atts_snapshot),
+            args=(raw, app_sel, doc_mode, speed_mode, my_seq, self._selected_doc_name, atts_snapshot, att_mode),
             name="dara_text_drawer_worker",
             daemon=True,
         ).start()
@@ -1337,6 +1465,7 @@ class StandaloneTextCommandDrawer:
         job_seq: Optional[int] = None,
         selected_doc_name: str = "",
         attachments: Optional[List[Dict[str, Any]]] = None,
+        attachment_mode: Optional[str] = None,
     ) -> None:
         com_inited = False
         pythoncom_mod = None
@@ -1449,8 +1578,9 @@ class StandaloneTextCommandDrawer:
                     return
                 self._emit_ui("status", f"⏳ កំពុងវិភាគបញ្ជាសម្រាប់ {dname}...", job_seq)
                 t_pl0 = time.monotonic()
-                if attachments:
-                    plan = _oce.plan_office_copilot_turn(user_text=prompt, context=ctx, attachments=attachments)
+                eff_edit_atts = attachments if attachments else list(self._last_source_attachments)
+                if eff_edit_atts:
+                    plan = _oce.plan_office_copilot_turn(user_text=prompt, context=ctx, attachments=eff_edit_atts)
                 else:
                     plan = _oce.plan_office_copilot_turn(user_text=prompt, context=ctx)
                 plan_ms_ed = int(round((time.monotonic() - t_pl0) * 1000))
@@ -1532,6 +1662,9 @@ class StandaloneTextCommandDrawer:
                     doc_mode="new",
                     preferences={"speed_mode": speed_mode},
                     attachments=attachments,
+                    attachment_mode=(attachment_mode or self._attachment_mode),
+                    progress_fn=lambda m: self._emit_ui("status", m, job_seq),
+                    stop_event=self._action_stop,
                 )
             else:
                 plan = _oce.plan_document_from_wish(
@@ -1594,7 +1727,20 @@ class StandaloneTextCommandDrawer:
                         self._emit_ui("sticky_doc", (app_name.lower(), doc_nm or os.path.basename(saved_fp)), job_seq)
                     summaries.append(label)
                 self._log(f"[TextCmd] exec_done ok=True route={route_used} saved={','.join(summaries)} err=")
-                self._emit_ui("done", (True, f"🟢 កំពុងភ្ជាប់៖ {', '.join(summaries)} — បញ្ជាបន្តនឹងធ្វើក្នុងឯកសារនេះ"), job_seq)
+                rep_meta = plan.get("meta") if isinstance(plan.get("meta"), dict) else None
+                if attachments:
+                    self._emit_ui("retain_source", list(attachments), job_seq)
+                if rep_meta and rep_meta.get("attachment_mode") == "replica":
+                    done_msg = (
+                        f"✅ ចម្លងពេញលេញ — ទំព័រ {rep_meta.get('pages_read', 1)}/{rep_meta.get('pages_total', 1)} · "
+                        f"កថាខណ្ឌ {rep_meta.get('paragraphs', 0)} · តារាង {rep_meta.get('tables', 0)} "
+                        f"({', '.join(summaries)})"
+                    )
+                    if int(rep_meta.get("unclear_count") or 0) > 0:
+                        done_msg += f" — មាន [មិនច្បាស់] {rep_meta['unclear_count']}"
+                else:
+                    done_msg = f"🟢 កំពុងភ្ជាប់៖ {', '.join(summaries)} — បញ្ជាបន្តនឹងធ្វើក្នុងឯកសារនេះ"
+                self._emit_ui("done", (True, done_msg), job_seq)
             finally:
                 self._exec_lock.release()
         except Exception as exc:
@@ -1665,8 +1811,12 @@ class StandaloneTextCommandDrawer:
                     self._last_doc_name = str(sk_name or "")
                     self._selected_doc_name = str(sk_name or "")
                     self._doc_mode = "edit"
+                    self._apply_sticky_doc_to_dropdown(self._last_target_app, self._last_doc_name)
                     self._refresh_toggle_styles()
+                    self._rebuild_preset_chips(pick_khmer_font(self._root))
                     self._refresh_open_docs_async()
+                elif kind == "retain_source":
+                    self.retain_source_attachments(list(payload or []))
                 elif kind == "tg_confirm":
                     c_title, p_txt, st_txt = payload
                     with self._state_lock:
@@ -1694,10 +1844,9 @@ class StandaloneTextCommandDrawer:
                             self._input_text.clear()
                         except Exception:
                             pass
-                        try:
-                            self.clear_attachments(update_status=False)
-                        except Exception:
-                            pass
+                        # Clear active attachment queue WITHOUT deleting retained `last_source_attachments`!
+                        self._attachments = []
+                        self._rebuild_attachment_strip()
         except queue.Empty:
             pass
         if self._root is not None:

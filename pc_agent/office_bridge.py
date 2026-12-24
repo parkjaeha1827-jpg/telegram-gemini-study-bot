@@ -26,8 +26,10 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tupl
 
 try:
     import human_actions as _ha
+    import layout_spec_renderer as _lsr
 except ImportError:
     from pc_agent import human_actions as _ha  # type: ignore
+    from pc_agent import layout_spec_renderer as _lsr  # type: ignore
 
 
 OFFICE_CLASS_MAP: Dict[str, str] = {
@@ -51,6 +53,9 @@ ALLOWED_ACTIONS = frozenset({
     "word_append_paragraph",
     "word_append_rich",
     "word_edit_section",
+    "word_find_replace",
+    "word_edit_table",
+    "word_reconcile_source",
     "word_reformat_doc",
     "word_replace_all_rich",
     "word_insert_table",
@@ -711,6 +716,10 @@ def check_action_safety(
         tgt_name = str(ctx.get("doc_name") or "ឯកសារនេះ")
         return True, True, f"ជំនួសអត្ថបទទាំងអស់ក្នុង {tgt_name}?"
 
+    if act == "word_reconcile_source" and bool(prms.get("replace_all")):
+        tgt_name = str(ctx.get("doc_name") or "ឯកសារនេះ")
+        return True, True, f"ផ្ទៀងផ្ទាត់ និងជំនួសអត្ថបទទាំងអស់ក្នុង {tgt_name} តាម PDF/រូបដើម?"
+
     if act == "word_replace_selection" and bool(prms.get("replace_entire_doc")):
         tgt_name = str(ctx.get("doc_name") or "ឯកសារនេះ")
         return True, True, f"ជំនួសអត្ថបទទាំងអស់ក្នុង {tgt_name}?"
@@ -923,6 +932,17 @@ def execute_office_action(
                 undo_rec = None
 
             def _write_rich_blocks(target_doc: Any, target_sel: Any, data: Dict[str, Any]) -> int:
+                # Exact LayoutSpec path (faithful 1:1 replica — NO forced blue headings or bullets!)
+                if isinstance(data.get("layout_spec"), dict) and (data["layout_spec"].get("blocks") or []):
+                    stats = _lsr.render_word_layout_spec(
+                        target_doc,
+                        target_sel,
+                        data["layout_spec"],
+                        apply_font_fn=apply_word_font,
+                        type_fn=lambda s_obj, txt: _type_into_word(s_obj, txt, norm_mode, stop_event),
+                        stop_event=stop_event,
+                    )
+                    return int(stats.get("blocks") or 0)
                 written_blocks = 0
                 t_val = str(data.get("title") or "").strip()
                 if t_val:
@@ -1073,21 +1093,65 @@ def execute_office_action(
                     _write_rich_blocks(doc, sel, prms)
                     return {"ok": True, "action": act, "doc_name": active_doc_name, "summary": f"Section not matched; appended to {active_doc_name}"}
 
+                if act == "word_find_replace":
+                    pairs = list(prms.get("pairs") or [])
+                    if not pairs and prms.get("find"):
+                        pairs = [{"find": str(prms.get("find")), "replace": str(prms.get("replace") or "")}]
+                    n_hits = _lsr.apply_word_find_replace(doc, pairs)
+                    return {"ok": True, "action": act, "doc_name": active_doc_name, "hits": n_hits, "summary": f"Replaced {n_hits} match(es) in {active_doc_name}"}
+
+                if act == "word_edit_table":
+                    t_res = _lsr.apply_word_table_edit(doc, prms, apply_font_fn=apply_word_font)
+                    if not t_res.get("ok"):
+                        return {"ok": False, "action": act, "doc_name": active_doc_name, "error": str(t_res.get("error") or "Table edit failed")}
+                    return {"ok": True, "action": act, "doc_name": active_doc_name, "summary": f"{t_res.get('summary')} ({active_doc_name})"}
+
+                if act == "word_reconcile_source":
+                    if prms.get("replace_all") and isinstance(prms.get("layout_spec"), dict):
+                        doc.Content.Text = ""
+                        sel = app_obj.Selection
+                        sel.SetRange(0, 0)
+                        n_blk = _write_rich_blocks(doc, sel, prms)
+                        return {"ok": True, "action": act, "doc_name": active_doc_name, "summary": f"Reconciled {active_doc_name} ({n_blk} block(s))"}
+                    rng = doc.Content
+                    rng.Collapse(0)
+                    sel.SetRange(rng.End, rng.End)
+                    com_call_retry(lambda: sel.TypeParagraph(), stop_event=stop_event)
+                    n_blk = _write_rich_blocks(doc, sel, prms)
+                    return {"ok": True, "action": act, "doc_name": active_doc_name, "summary": f"Added {n_blk} missing block(s) in {active_doc_name}"}
+
                 if act == "word_reformat_doc":
                     body_font = str(prms.get("body_font") or prms.get("font_name") or DEFAULT_KHMER_BODY_FONT).strip()
                     body_size = float(prms.get("body_size_pt") or prms.get("size_pt") or 11.5)
-                    title_font = str(prms.get("title_font") or DEFAULT_KHMER_HEADING_FONT).strip()
-                    title_size = float(prms.get("title_size_pt") or 17.0)
-                    apply_word_font(doc.Content.Font, body_font, size_pt=body_size, bold=False)
+                    title_font = str(prms.get("title_font") or body_font).strip()
+                    title_size = float(prms.get("title_size_pt") or body_size)
+                    color_rgb = _lsr.parse_hex_rgb(prms.get("color_hex"), default=(0, 0, 0)) if prms.get("color_hex") else None
+                    apply_word_font(doc.Content.Font, body_font, size_pt=body_size, bold=None, color_rgb=color_rgb)
+                    if prms.get("alignment"):
+                        align_val = _lsr.WD_ALIGN_MAP.get(str(prms["alignment"]).strip().lower())
+                        if align_val is not None:
+                            try:
+                                doc.Content.ParagraphFormat.Alignment = align_val
+                            except Exception:
+                                pass
+                    if prms.get("line_spacing_mult"):
+                        try:
+                            doc.Content.ParagraphFormat.LineSpacingRule = _lsr.WD_LINE_SPACING_MULTIPLE
+                            doc.Content.ParagraphFormat.LineSpacing = max(0.8, min(3.5, float(prms["line_spacing_mult"]))) * 12.0
+                        except Exception:
+                            pass
+                    if isinstance(prms.get("margins_cm"), dict):
+                        _lsr.apply_word_page_setup(doc, {"margins_cm": prms["margins_cm"]})
                     paras = getattr(doc, "Paragraphs", None)
                     p_cnt = int(getattr(paras, "Count", 0) or 0)
-                    if paras is not None and p_cnt >= 1:
-                        apply_word_font(paras(1).Range.Font, title_font, size_pt=title_size, bold=True, color_rgb=(0x1E, 0x3A, 0x8A))
-                        if prms.get("bold_headings", True):
-                            for pi in range(2, min(p_cnt, 60) + 1):
+                    if paras is not None and p_cnt >= 1 and (prms.get("title_font") or prms.get("title_size_pt")):
+                        t_col = _lsr.parse_hex_rgb(prms.get("title_color_hex"), default=(0, 0, 0)) if prms.get("title_color_hex") else color_rgb
+                        apply_word_font(paras(1).Range.Font, title_font, size_pt=title_size, bold=bool(prms.get("bold_headings", True)), color_rgb=t_col)
+                        if prms.get("bold_headings"):
+                            for pi in range(2, min(p_cnt, 80) + 1):
                                 p_t = _safe_str(getattr(paras(pi).Range, "Text", ""))
                                 if p_t and p_t.startswith(("១", "២", "៣", "៤", "៥", "៦", "៧", "៨", "សេចក្ដី")):
-                                    apply_word_font(paras(pi).Range.Font, title_font, size_pt=13.5, bold=True, color_rgb=(0x1D, 0x4E, 0xD8))
+                                    apply_word_font(paras(pi).Range.Font, title_font, size_pt=max(body_size, 12.0), bold=True, color_rgb=t_col)
                     return {"ok": True, "action": act, "doc_name": active_doc_name, "summary": f"Reformatted Khmer Bi fonts in {active_doc_name}"}
 
                 if act == "word_insert_table":
