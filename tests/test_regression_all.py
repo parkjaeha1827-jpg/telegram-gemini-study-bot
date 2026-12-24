@@ -8016,6 +8016,272 @@ class TestZeroRegressionAll(unittest.TestCase):
             self.assertEqual(status_deletes, [8801])
             self.assertEqual(len(pdf_sends), 1)
 
+    def test_52_pc_drawer_image_and_pdf_attachments(self):
+        import base64
+        import io
+        import tempfile
+        import threading
+        import unicodedata
+        from unittest.mock import patch
+        from PIL import Image
+
+        pc_dir = os.path.join(ROOT_DIR, "pc_agent")
+        if pc_dir not in sys.path:
+            sys.path.insert(0, pc_dir)
+
+        import attachment_loader as aload
+        import human_actions as ha
+        import office_bridge as ob
+        import office_copilot_engine as oce
+        import office_presets as op
+        import office_tools as ot
+        import telegram_desktop_controller as tdc
+        import text_composer_ui as tcu
+        import win32_unicode_input as wui
+
+        # 1) Zero-regression checks on pc_agent safety flags & shared helpers
+        self.assertTrue(hasattr(ha, "TaskAbortedError"))
+        self.assertTrue(callable(getattr(ot, "fetch_wikimedia_image", None)))
+        self.assertTrue(callable(getattr(ob, "apply_word_font", None)))
+        self.assertFalse(tdc.is_auto_send_enabled())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Build small PNG (<=2MB -> original bytes preserved!), WEBP (converted to JPEG), oversized PNG (>2MB -> resized JPEG)
+            png_path = os.path.join(tmp, unicodedata.normalize("NFD", "រូបភាពមេរៀន.png"))
+            img_small = Image.new("RGB", (320, 180), (240, 245, 255))
+            buf_png = io.BytesIO()
+            img_small.save(buf_png, format="PNG")
+            raw_png = buf_png.getvalue()
+            with open(png_path, "wb") as f:
+                f.write(raw_png)
+
+            prep_png, mime_png, conv_png = aload.prepare_image_bytes(raw_png, ".png")
+            self.assertFalse(conv_png)
+            self.assertEqual(mime_png, "image/png")
+            self.assertEqual(prep_png, raw_png)
+
+            webp_path = os.path.join(tmp, "table.webp")
+            img_small.save(webp_path, format="WEBP")
+            with open(webp_path, "rb") as f:
+                raw_webp = f.read()
+            prep_webp, mime_webp, conv_webp = aload.prepare_image_bytes(raw_webp, ".webp")
+            self.assertTrue(conv_webp)
+            self.assertEqual(mime_webp, "image/jpeg")
+            self.assertTrue(prep_webp.startswith(b"\xff\xd8"))
+
+            # Oversized (> 2MB) image resized <= 1600px JPEG
+            big_img = Image.new("RGB", (2200, 1400), (100, 150, 200))
+            fake_big_bytes = io.BytesIO()
+            big_img.save(fake_big_bytes, format="PNG")
+            big_raw = fake_big_bytes.getvalue() + (b"\x00" * (aload.IMAGE_PRESERVE_MAX_BYTES + 1024))
+            prep_big, mime_big, conv_big = aload.prepare_image_bytes(big_raw, ".png")
+            self.assertTrue(conv_big)
+            self.assertEqual(mime_big, "image/jpeg")
+            with Image.open(io.BytesIO(prep_big)) as check_im:
+                self.assertLessEqual(max(check_im.size), 1600)
+
+            # Build real 3-page PDF using pypdf
+            import pypdf
+            pdf_path = os.path.join(tmp, "lesson_3p.pdf")
+            writer = pypdf.PdfWriter()
+            for _ in range(3):
+                writer.add_blank_page(width=400, height=560)
+            with open(pdf_path, "wb") as f:
+                writer.write(f)
+            with open(pdf_path, "rb") as f:
+                raw_pdf = f.read()
+
+            # PDF <= 15MB without page hint -> inline application/pdf
+            p_parts, p_sz, _p_note, _p_lim = aload.prepare_pdf_parts(raw_pdf, pages_1based=None)
+            self.assertEqual(len(p_parts), 1)
+            self.assertEqual(p_parts[0]["inlineData"]["mimeType"], "application/pdf")
+            self.assertEqual(p_sz, len(raw_pdf))
+
+            # PDF with page range hint ('ទំព័រ 1-2' / 'ទំព័រ ១-២' / 'page 2') -> visual JPEG pages via pypdfium2
+            self.assertEqual(aload.parse_page_range_from_prompt("ទំព័រ 1-3"), [1, 2, 3])
+            self.assertEqual(aload.parse_page_range_from_prompt("ទំព័រ ១-២"), [1, 2])
+            self.assertEqual(aload.parse_page_range_from_prompt("page 2"), [2])
+            r_parts, _r_sz, _r_note, _r_lim = aload.prepare_pdf_parts(raw_pdf, pages_1based=[1, 2])
+            self.assertEqual(len(r_parts), 2)
+            self.assertEqual(r_parts[0]["inlineData"]["mimeType"], "image/jpeg")
+
+            # Limon/garbage vs real Khmer Unicode detection
+            self.assertTrue(aload.detect_limon_or_garbage_text("á\x9e¶á\x9e»á\x9e· broken text"))
+            self.assertTrue(aload.detect_limon_or_garbage_text("¨©ª«¬®¯°±²³´µ¶·¸¹º»¼½¾¿ abcdef"))
+            self.assertFalse(aload.detect_limon_or_garbage_text("សូមស្វាគមន៍មកកាន់ការសិក្សាភាសាខ្មែរ និងគណិតវិទ្យា។"))
+
+            # Count caps (max 5 images, max 2 PDFs) & NFC filename
+            many_imgs = []
+            for idx in range(7):
+                ip = os.path.join(tmp, f"img_{idx}.png")
+                img_small.save(ip, format="PNG")
+                many_imgs.append(ip)
+            kept_imgs, warns_imgs = aload.add_attachments([], many_imgs, source="file")
+            self.assertEqual(len(kept_imgs), aload.MAX_IMAGES)
+            self.assertTrue(warns_imgs)
+
+            many_pdfs = []
+            for idx in range(3):
+                pp = os.path.join(tmp, f"doc_{idx}.pdf")
+                with open(pp, "wb") as f:
+                    f.write(raw_pdf)
+                many_pdfs.append(pp)
+            kept_pdfs, warns_pdfs = aload.add_attachments([], many_pdfs, source="file")
+            self.assertEqual(len(kept_pdfs), aload.MAX_PDFS)
+            self.assertTrue(warns_pdfs)
+
+            # NFC filename + no base64 in metadata or log line
+            nfc_items, _ = aload.add_attachments([], [png_path, pdf_path], source="file")
+            self.assertEqual(nfc_items[0]["name"], unicodedata.normalize("NFC", "រូបភាពមេរៀន.png"))
+            meta_json = json.dumps(aload.sanitize_attachment_metadata(nfc_items), ensure_ascii=False)
+            b64_sample = base64.b64encode(raw_png).decode("ascii")[:24]
+            self.assertNotIn(b64_sample, meta_json)
+            self.assertNotIn("inlineData", meta_json)
+            log_line = aload.format_attachments_log(nfc_items)
+            self.assertIn("[Attachments] count=2", log_line)
+            self.assertIn("image:1,pdf:1", log_line)
+            self.assertNotIn(b64_sample, log_line)
+
+            # Clipboard mock: image screenshot (temp created & cleaned) + Explorer file list + empty
+            c_paths, c_temps, c_stat = aload.load_attachments_from_clipboard(grab_fn=lambda: img_small, temp_dir=tmp)
+            self.assertEqual(c_stat, "image")
+            self.assertEqual(len(c_paths), 1)
+            self.assertTrue(os.path.isfile(c_paths[0]))
+            c_items, _ = aload.add_attachments([], c_paths, source="clipboard", temp_paths=c_temps)
+            self.assertEqual(aload.cleanup_temp_attachments(c_items), 1)
+            self.assertFalse(os.path.exists(c_paths[0]))
+
+            f_paths, f_temps, f_stat = aload.load_attachments_from_clipboard(grab_fn=lambda: [png_path, pdf_path, __file__], temp_dir=tmp)
+            self.assertEqual(f_stat, "files")
+            self.assertEqual(len(f_paths), 2)
+            self.assertEqual(f_temps, [])
+
+            e_paths, _et, e_stat = aload.load_attachments_from_clipboard(grab_fn=lambda: None, temp_dir=tmp)
+            self.assertEqual(e_stat, "empty")
+            self.assertEqual(e_paths, [])
+
+            # 2) office_copilot_engine receives inlineData for Word, Excel, PowerPoint & edit mode!
+            calls_seen = []
+
+            def _mock_word_caller(**kw):
+                calls_seen.append(kw)
+                return True, {
+                    "reply_kh": "បានវាយចម្លងរួចរាល់ (មានកន្លែង [មិនច្បាស់] ១ កន្លែង)",
+                    "jobs": [{
+                        "app": "word",
+                        "action": "word_create_rich",
+                        "filename": "lesson.docx",
+                        "spec": {"title": "á\x9e\x80", "sections": [{"heading": "១. សេចក្ដីផ្ដើម", "paragraphs": ["សូមស្វាគមន៍ [មិនច្បាស់]"]}]},
+                    }],
+                }, ""
+
+            w_plan = oce.plan_document_from_wish("", target_app="word", doc_mode="new", attachments=nfc_items, gemini_caller=_mock_word_caller)
+            self.assertTrue(w_plan["ok"])
+            self.assertIn("[មិនច្បាស់]", w_plan["jobs"][0]["spec"]["sections"][0]["paragraphs"][0])
+            self.assertEqual(w_plan["jobs"][0]["spec"]["title"], "ក")  # UTF-8-as-Latin-1 mojibake repaired!
+            self.assertEqual(calls_seen[-1]["thinking_budget"], 1024)
+            self.assertTrue(any("inlineData" in p for p in calls_seen[-1]["user_parts"]))
+
+            # Excel dynamic formula alignment preserved
+            def _mock_excel_caller(**kw):
+                calls_seen.append(kw)
+                return True, {
+                    "reply_kh": "បានបង្កើតតារាង Excel",
+                    "jobs": [{
+                        "app": "excel",
+                        "action": "excel_create_rich",
+                        "filename": "sales.xlsx",
+                        "spec": {
+                            "headers": ["ល.រ", "ទំនិញ", "បរិមាណ", "តម្លៃ", "សរុប"],
+                            "rows": [[1, "ប៊ិច", 10, 5, "=C2*D2"]],
+                            "formulas": {"E2": "=C2*D2"},
+                        },
+                    }],
+                }, ""
+
+            x_plan = oce.plan_document_from_wish("បង្កើត Excel ពីរូប", target_app="excel", attachments=[nfc_items[0]], gemini_caller=_mock_excel_caller)
+            self.assertTrue(x_plan["ok"])
+            self.assertEqual(x_plan["jobs"][0]["spec"]["formulas"]["E2"], "=C2*D2")
+            self.assertTrue(x_plan["jobs"][0]["spec"]["summary_row"]["formulas"])
+
+            # PowerPoint plan with attachment
+            def _mock_ppt_caller(**kw):
+                calls_seen.append(kw)
+                return True, {
+                    "reply_kh": "បានបង្កើតស្លាយ PowerPoint",
+                    "jobs": [{
+                        "app": "powerpoint",
+                        "action": "ppt_create_rich",
+                        "filename": "slides.pptx",
+                        "spec": {"deck_title": "មេរៀន", "slides": [{"title": "សេចក្ដីផ្ដើម", "bullets": ["ចំណុច ១"], "notes": "កំណត់សម្គាល់"}]},
+                    }],
+                }, ""
+
+            p_plan = oce.plan_document_from_wish("បង្កើតស្លាយពី PDF", target_app="powerpoint", attachments=[nfc_items[1]], gemini_caller=_mock_ppt_caller)
+            self.assertTrue(p_plan["ok"])
+            self.assertEqual(p_plan["jobs"][0]["app"], "powerpoint")
+            self.assertTrue(any(p.get("inlineData", {}).get("mimeType") == "application/pdf" for p in calls_seen[-1]["user_parts"]))
+
+            # Edit mode on Document1 with attachment elevates thinking_budget to 1024
+            def _mock_edit_caller(**kw):
+                calls_seen.append(kw)
+                return True, {"reply_kh": "បានបន្ថែមអត្ថបទពីរូប", "action": "word_append_paragraph", "params": {"text": "អត្ថបទពីរូប"}, "needs_confirm": False}, ""
+
+            e_plan = oce.plan_office_copilot_turn("វាយបន្ថែមពីរូបនេះ", context={"ok": True, "kind": "word", "doc_name": "Document1"}, attachments=[nfc_items[0]], gemini_caller=_mock_edit_caller)
+            self.assertTrue(e_plan["ok"])
+            self.assertEqual(calls_seen[-1]["thinking_budget"], 1024)
+            self.assertTrue(any("inlineData" in p for p in calls_seen[-1]["user_parts"]))
+
+            # Telegram draft helper accepts attachments & keeps auto-send OFF
+            tg_seen = []
+            ok_tg, tg_msg, _ = tdc.draft_telegram_reply_kh(
+                "សង្ខេបរូបនេះ",
+                attachments=[nfc_items[0]],
+                gemini_caller=lambda **kw: (tg_seen.append(kw), (True, {"message": "សួស្ដី សង្ខេបពីរូបភាព"}, ""))[1],
+            )
+            self.assertTrue(ok_tg)
+            self.assertIn("សួស្ដី", tg_msg)
+            self.assertTrue(any("inlineData" in p for p in tg_seen[0]["user_parts"]))
+
+            # 3) Drawer UI logic: default prompt, chip remove/clear, history metadata-only, queue-safe Ctrl+V & HDROP cleanup
+            hist_path = os.path.join(tmp, "history.json")
+            drawer = tcu.StandaloneTextCommandDrawer(exec_lock=threading.Lock(), enabled=False, history_path=hist_path)
+            added, _ = drawer.attach_file_paths([png_path, pdf_path], source="file")
+            self.assertEqual(added, 2)
+            eff_prompt, used_def = drawer.resolve_submit_prompt("", drawer.get_attachments())
+            self.assertTrue(used_def)
+            self.assertEqual(eff_prompt, aload.DEFAULT_ATTACHMENT_PROMPT)
+
+            # History persists metadata ONLY (zero base64!)
+            op.append_command_history(eff_prompt, target_app="word", doc_mode="new", speed_mode="human", history_path=hist_path, attachments=aload.sanitize_attachment_metadata(drawer.get_attachments()))
+            with open(hist_path, "r", encoding="utf-8") as hf:
+                raw_hist = hf.read()
+            self.assertNotIn(b64_sample, raw_hist)
+            self.assertNotIn("inlineData", raw_hist)
+
+            # Smart Ctrl+V routes image->True, text/empty->False
+            self.assertTrue(drawer.handle_smart_paste_clipboard(grab_fn=lambda: img_small))
+            self.assertEqual(len(drawer.get_attachments()), 3)
+            self.assertFalse(drawer.handle_smart_paste_clipboard(grab_fn=lambda: None))
+
+            # Single chip remove & clear cleans temp files
+            self.assertTrue(drawer.remove_attachment_at(2))
+            self.assertEqual(len(drawer.get_attachments()), 2)
+            self.assertEqual(drawer.clear_attachments(), 2)
+            self.assertEqual(drawer.get_attachments(), [])
+
+            # Win32 extract_hdrop_paths always calls DragFinish safely
+            finished = []
+            class _FakeShell32:
+                def DragQueryFileW(self, hptr, idx, buf, sz):
+                    if idx == 0xFFFFFFFF:
+                        raise RuntimeError("boom")
+                    return 0
+                def DragFinish(self, hptr):
+                    finished.append(hptr)
+            self.assertEqual(wui.extract_hdrop_paths(_FakeShell32(), 12345), [])
+            self.assertEqual(len(finished), 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

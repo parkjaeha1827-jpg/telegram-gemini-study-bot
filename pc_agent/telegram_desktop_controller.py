@@ -274,16 +274,41 @@ def draft_telegram_reply_kh(
     instruction: str,
     recipient: str = "",
     gemini_caller: Any = None,
+    attachments: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[bool, str, str]:
-    """Drafts a concise natural Khmer NFC Telegram message via single-pass Gemini REST."""
+    """Drafts a concise natural Khmer NFC Telegram message via single-pass Gemini REST (supports optional Image/PDF attachments)."""
     caller = gemini_caller or _da._call_gemini_rest_json
+    user_parts: List[Dict[str, Any]] = []
+    if attachments:
+        try:
+            try:
+                import attachment_loader as _aload
+            except ImportError:
+                from pc_agent import attachment_loader as _aload  # type: ignore
+            att_parts, _att_sum = _aload.build_gemini_inline_parts(attachments, prompt=instruction)
+            user_parts.extend(att_parts)
+        except Exception:
+            pass
     user_txt = f"Recipient: {recipient or '(current chat)'}\nRequest: {instruction}"
-    ok, parsed, err = caller(
-        system_instruction=_DRAFT_SYSTEM_PROMPT,
-        user_parts=[{"text": user_txt}],
-        max_output_tokens=512,
-        temperature=0.3,
-    )
+    if user_parts:
+        user_txt += "\nSummarize or draft the message accurately from the attached image/PDF. Mark unreadable text as [មិនច្បាស់]."
+    user_parts.append({"text": user_txt})
+    to_val = (5.0, 35.0) if len(user_parts) > 1 else (4.0, 15.0)
+    try:
+        ok, parsed, err = caller(
+            system_instruction=_DRAFT_SYSTEM_PROMPT,
+            user_parts=user_parts,
+            max_output_tokens=768 if len(user_parts) > 1 else 512,
+            temperature=0.3,
+            timeout_sec=to_val,
+        )
+    except TypeError:
+        ok, parsed, err = caller(
+            system_instruction=_DRAFT_SYSTEM_PROMPT,
+            user_parts=user_parts,
+            max_output_tokens=512,
+            temperature=0.3,
+        )
     if not ok or not isinstance(parsed, dict):
         return False, "", str(err or "draft_failed")
     msg = unicodedata.normalize("NFC", str(parsed.get("message") or "").strip())
@@ -367,6 +392,7 @@ def run_telegram_desktop_task(
     pyautogui_mod: Any = None,
     pyperclip_mod: Any = None,
     sleep_fn: Optional[Callable[[float], None]] = None,
+    attachments: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     Runs safe human-step Telegram Desktop messaging flow:
@@ -410,14 +436,15 @@ def run_telegram_desktop_task(
         _emit_log(False, 0)
         return {"ok": False, "result": str(res_l.get("result") or "មិនអាចបើក Telegram Desktop បានទេ — សូមពិនិត្យថាបាន Login រួច")}
 
-    # Resolve message text (literal OR single-pass Gemini Khmer draft)
+    # Resolve message text (literal OR single-pass Gemini Khmer draft, grounded in attachments if provided!)
     msg_text = str(intent.get("message_text") or "").strip()
-    if intent.get("needs_draft") or not msg_text:
+    if intent.get("needs_draft") or not msg_text or attachments:
         _emit(progress_fn, "✍️ កំពុងព្រាងសារជាភាសាខ្មែរ...")
         ok_d, drafted, err_d = draft_telegram_reply_kh(
             instruction=prompt,
             recipient=intent.get("recipient") or "",
             gemini_caller=gemini_caller,
+            attachments=attachments,
         )
         if not ok_d or not drafted:
             _emit_log(False, 0)

@@ -24,6 +24,7 @@ import unicodedata
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:
+    import attachment_loader as _aload
     import live_office as _lo
     import office_bridge as _ob
     import office_copilot_engine as _oce
@@ -33,6 +34,7 @@ try:
     import voice_listener as _vl
     import win32_unicode_input as _wui
 except ImportError:
+    from pc_agent import attachment_loader as _aload  # type: ignore
     from pc_agent import live_office as _lo  # type: ignore
     from pc_agent import office_bridge as _ob  # type: ignore
     from pc_agent import office_copilot_engine as _oce  # type: ignore
@@ -213,6 +215,10 @@ class StandaloneTextCommandDrawer:
         self._last_target_app = ""
         self._selected_doc_name = ""
         self._open_docs: List[str] = []
+        self._attachments: List[Dict[str, Any]] = []
+        self._att_strip: Any = None
+        self._att_btn: Any = None
+        self._drop_target: Any = None
         self._pending_tg_confirm: Optional[Dict[str, Any]] = None
         self._pending_office_confirm: Optional[Dict[str, Any]] = None
         self._state_lock = threading.Lock()
@@ -272,6 +278,10 @@ class StandaloneTextCommandDrawer:
     def stop(self) -> None:
         self._stop_event.set()
         self._action_stop.set()
+        try:
+            self.clear_attachments()
+        except Exception:
+            pass
         if self._hotkey_mgr is not None:
             try:
                 self._hotkey_mgr.stop()
@@ -576,12 +586,32 @@ class StandaloneTextCommandDrawer:
         )
         self._speed_btn.pack(side="right")
 
-        # 3. Quick Khmer Presets Bar (click pre-fills ONLY, never auto-sends!)
+        # 3. Quick Khmer Presets Bar + Attach Image/PDF Button (click pre-fills ONLY, never auto-sends!)
         preset_wrap = tk.Frame(root, bg="#0F172A", padx=12)
-        preset_wrap.pack(fill="x", side="top", pady=(0, 5))
+        preset_wrap.pack(fill="x", side="top", pady=(0, 4))
+        self._preset_wrap = preset_wrap
         tk.Label(preset_wrap, text="គម្រូ៖", bg="#0F172A", fg="#94A3B8", font=f_small).pack(side="left", padx=(0, 6))
         self._presets_frame = tk.Frame(preset_wrap, bg="#0F172A")
         self._presets_frame.pack(side="left", fill="x", expand=True)
+        self._att_btn = tk.Button(
+            preset_wrap,
+            text="📎 ភ្ជាប់រូប/PDF",
+            bg="#1E293B",
+            fg="#7DD3FC",
+            activebackground="#0284C7",
+            activeforeground="#FFFFFF",
+            relief="flat",
+            padx=9,
+            pady=3,
+            font=f_small_b,
+            cursor="hand2",
+            command=self._on_attach_click,
+        )
+        self._att_btn.pack(side="right", padx=(6, 0))
+
+        # 3B. Attachment Chips Strip (hidden when empty; shown immediately when files attached!)
+        self._att_strip = tk.Frame(root, bg="#0F172A", padx=12)
+        # Packed dynamically by `_rebuild_attachment_strip()` right after `preset_wrap`
 
         # 4. Action Buttons Row — MUST be packed `side="bottom"` BEFORE `in_wrap` (`expand=True`) so Tk NEVER clips `➤`!
         btn_row = tk.Frame(root, bg="#0F172A", padx=12)
@@ -669,8 +699,21 @@ class StandaloneTextCommandDrawer:
             border_hex="#334155",
             height_px=96,
             on_error=lambda m: self._log(m),
+            on_paste_clipboard=self.handle_smart_paste_clipboard,
+            on_drop_files=lambda paths: self._on_drop_files(paths),
         )
         self._input_text.pack(fill="both", expand=True)
+
+        # Safe 64-bit Win32 Drag & Drop (`WM_DROPFILES`) on the Drawer window itself
+        try:
+            self._drop_target = _wui.Win32DropTarget(
+                root,
+                on_drop_files=lambda paths: self._on_drop_files(paths),
+                on_error=lambda m: self._log(m),
+            )
+        except Exception as exc:
+            self._log(f"[TextDrawer DropTarget Warn] {exc}")
+            self._drop_target = None
 
         # Hide only on Escape or X button (never kill pc_agent, never auto-hide on Enter!)
         root.bind("<Escape>", lambda _e: self.hide())
@@ -678,6 +721,7 @@ class StandaloneTextCommandDrawer:
 
         self._refresh_toggle_styles()
         self._rebuild_preset_chips(font_fam)
+        self._rebuild_attachment_strip()
         root.withdraw()
         root.after(70, self._poll_ui_queue)
         try:
@@ -686,6 +730,12 @@ class StandaloneTextCommandDrawer:
             import traceback
             self._log(f"[TextDrawer MainLoop Error] {type(exc).__name__}: {exc}\n{traceback.format_exc(limit=6)}")
         finally:
+            if self._drop_target is not None:
+                try:
+                    self._drop_target.destroy()
+                except Exception:
+                    pass
+                self._drop_target = None
             self._root = None
 
     def _on_tk_callback_exception(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
@@ -1056,6 +1106,178 @@ class StandaloneTextCommandDrawer:
         self._rebuild_preset_chips(pick_khmer_font(self._root))
         self._prefill_input(str(item.get("text") or ""))
 
+    # ------------------------------------------------------------------
+    # Image & PDF Attachment Helpers (file picker, Ctrl+V, Drag & Drop)
+    # ------------------------------------------------------------------
+
+    def get_attachments(self) -> List[Dict[str, Any]]:
+        """Returns a shallow copy of currently attached file metadata dicts."""
+        return [dict(x) for x in self._attachments]
+
+    @staticmethod
+    def resolve_submit_prompt(raw_text: str, attachments: Optional[List[Dict[str, Any]]] = None) -> Tuple[str, bool]:
+        """
+        Normalizes user prompt; if text is empty AND files are attached, substitutes the
+        faithful recreation default intent! Returns `(prompt_text, used_default)`.
+        """
+        clean = unicodedata.normalize("NFC", str(raw_text or "").strip())
+        if clean:
+            return clean, False
+        if attachments:
+            return _aload.DEFAULT_ATTACHMENT_PROMPT, True
+        return "", False
+
+    def attach_file_paths(
+        self,
+        paths: List[str],
+        source: str = "file",
+        temp_paths: Optional[List[str]] = None,
+    ) -> Tuple[int, List[str]]:
+        """Validates and appends image/PDF files to the Drawer attachment strip."""
+        before = len(self._attachments)
+        updated, warnings = _aload.add_attachments(
+            self._attachments,
+            paths,
+            source=source,
+            temp_paths=temp_paths,
+        )
+        self._attachments = updated
+        added = len(updated) - before
+        self._rebuild_attachment_strip()
+        if added > 0:
+            self._log(_aload.format_attachments_log(self._attachments))
+            notes = [str(x.get("note") or "") for x in updated[before:] if x.get("note")]
+            st_msg = f"📎 បានភ្ជាប់ {added} ឯកសារ (សរុប {len(updated)})"
+            if notes:
+                st_msg = f"{st_msg} — {notes[0]}"
+            self._set_status(st_msg, "ok")
+        elif warnings:
+            self._set_status(warnings[0], "error")
+        return added, warnings
+
+    def remove_attachment_at(self, index: int) -> bool:
+        """Removes one attachment by index (and deletes its temp file if clipboard-created)."""
+        if index < 0 or index >= len(self._attachments):
+            return False
+        removed = self._attachments.pop(index)
+        _aload.cleanup_temp_attachments([removed])
+        self._rebuild_attachment_strip()
+        if not self._attachments:
+            self._set_status("🧹 បានដកឯកសារភ្ជាប់ទាំងអស់", "ready")
+        else:
+            self._set_status(f"📎 នៅសល់ {len(self._attachments)} ឯកសារភ្ជាប់", "ready")
+        return True
+
+    def clear_attachments(self, update_status: bool = False) -> int:
+        """Clears all attachments and deletes any temporary clipboard screenshot files."""
+        old = list(self._attachments)
+        self._attachments = []
+        _aload.cleanup_temp_attachments(old)
+        self._rebuild_attachment_strip()
+        if update_status:
+            self._set_status("🧹 បានលាងឯកសារភ្ជាប់រួច", "ready")
+        return len(old)
+
+    def _rebuild_attachment_strip(self) -> None:
+        strip = getattr(self, "_att_strip", None)
+        if strip is None:
+            return
+        try:
+            import tkinter as tk
+            for w in strip.winfo_children():
+                w.destroy()
+            if not self._attachments:
+                strip.pack_forget()
+                return
+            font_fam = pick_khmer_font(self._root)
+            for idx, item in enumerate(self._attachments):
+                chip = tk.Frame(
+                    strip,
+                    bg="#1E293B",
+                    highlightbackground="#38BDF8",
+                    highlightthickness=1,
+                    bd=0,
+                )
+                chip.pack(side="left", padx=(0, 5), pady=2)
+                lbl_txt = _aload.format_chip_label(item, max_len=20)
+                tk.Label(
+                    chip,
+                    text=lbl_txt,
+                    bg="#1E293B",
+                    fg="#E0F2FE",
+                    font=(font_fam, 8),
+                    padx=5,
+                    pady=1,
+                ).pack(side="left")
+                tk.Button(
+                    chip,
+                    text="×",
+                    bg="#1E293B",
+                    fg="#FCA5A5",
+                    activebackground="#7F1D1D",
+                    activeforeground="#FFFFFF",
+                    relief="flat",
+                    font=(font_fam, 8, "bold"),
+                    padx=4,
+                    pady=0,
+                    cursor="hand2",
+                    command=lambda i=idx: self.remove_attachment_at(i),
+                ).pack(side="left")
+            tk.Button(
+                strip,
+                text="🧹 លាង",
+                bg="#334155",
+                fg="#E2E8F0",
+                activebackground="#475569",
+                relief="flat",
+                font=(font_fam, 8),
+                padx=7,
+                pady=1,
+                cursor="hand2",
+                command=lambda: self.clear_attachments(update_status=True),
+            ).pack(side="right", pady=2)
+            anchor = getattr(self, "_preset_wrap", None)
+            if anchor is not None:
+                strip.pack(fill="x", side="top", after=anchor, pady=(0, 3))
+            else:
+                strip.pack(fill="x", side="top", pady=(0, 3))
+        except Exception:
+            pass
+
+    def _on_attach_click(self) -> None:
+        try:
+            from tkinter import filedialog
+            paths = filedialog.askopenfilenames(
+                parent=self._root,
+                title="ជ្រើសរូបភាព ឬឯកសារ PDF",
+                filetypes=[
+                    ("Images & PDF", "*.png *.jpg *.jpeg *.webp *.bmp *.pdf"),
+                    ("Images", "*.png *.jpg *.jpeg *.webp *.bmp"),
+                    ("PDF Documents", "*.pdf"),
+                    ("All Files", "*.*"),
+                ],
+            )
+            if paths:
+                self.attach_file_paths(list(paths), source="file")
+        except Exception as exc:
+            self._set_status(f"❌ មិនអាចបើកឯកសារបានទេ៖ {str(exc)[:100]}", "error")
+
+    def handle_smart_paste_clipboard(self, grab_fn: Any = None) -> bool:
+        """
+        Smart `Ctrl+V` handler (runs ONLY on Tk main thread via event queue!):
+        attaches clipboard screenshot image or Explorer image/PDF paths and returns `True`;
+        returns `False` when clipboard holds ordinary text so normal paste proceeds.
+        """
+        paths, temp_paths, status = _aload.load_attachments_from_clipboard(grab_fn=grab_fn)
+        if status in ("files", "image") and paths:
+            self.attach_file_paths(paths, source="clipboard", temp_paths=temp_paths)
+            return True
+        return False
+
+    def _on_drop_files(self, paths: List[str]) -> None:
+        if paths:
+            self.attach_file_paths(paths, source="drop")
+
     def _on_send_click(self, trigger: str = "button") -> None:
         """Handles BOTH `Enter` and `➤ បង្កើត/ផ្ញើ` WITHOUT closing or hiding the drawer."""
         # Immediate visible feedback BEFORE get_text(), lock acquisition, or AI call!
@@ -1065,13 +1287,15 @@ class StandaloneTextCommandDrawer:
             return
         self._set_status("🟡 កំពុងអានបញ្ជា...", "working")
         raw_full = self._input_text.get_text()
-        raw = unicodedata.normalize("NFC", raw_full.strip())
+        atts_snapshot = self.get_attachments()
+        raw, used_default = self.resolve_submit_prompt(raw_full, atts_snapshot)
         app_sel = self._target_app
         doc_mode = self._doc_mode
         speed_mode = self._speed_mode
+        att_log = f" {_aload.format_attachments_log(atts_snapshot)}" if atts_snapshot else ""
         self._log(
             f"[TextCmd] trigger={trigger} raw_len={len(raw_full)} text_preview_len={len(raw)} "
-            f"app={app_sel} doc_mode={doc_mode} speed={speed_mode}"
+            f"default_prompt={str(used_default).lower()} app={app_sel} doc_mode={doc_mode} speed={speed_mode}{att_log}"
         )
         if not raw:
             self._set_status("⚠️ មិនអាចអានអត្ថបទបាន ឬប្រអប់ទទេ", "error")
@@ -1082,6 +1306,7 @@ class StandaloneTextCommandDrawer:
             doc_mode=doc_mode,
             speed_mode=speed_mode,
             history_path=self._history_path,
+            attachments=_aload.sanitize_attachment_metadata(atts_snapshot),
         )
         with self._state_lock:
             self._job_seq += 1
@@ -1091,11 +1316,14 @@ class StandaloneTextCommandDrawer:
         self._action_stop.clear()
         self._restore_send_button(busy=True)
         # Keep typed text & keep drawer VISIBLE while working!
-        self._set_status("⏳ កំពុងរៀបគម្រោង...", "working")
+        self._set_status(
+            f"⏳ កំពុងអានឯកសារភ្ជាប់ ({len(atts_snapshot)}) & រៀបគម្រោង..." if atts_snapshot else "⏳ កំពុងរៀបគម្រោង...",
+            "working",
+        )
 
         threading.Thread(
             target=self._run_request_worker,
-            args=(raw, app_sel, doc_mode, speed_mode, my_seq, self._selected_doc_name),
+            args=(raw, app_sel, doc_mode, speed_mode, my_seq, self._selected_doc_name, atts_snapshot),
             name="dara_text_drawer_worker",
             daemon=True,
         ).start()
@@ -1108,6 +1336,7 @@ class StandaloneTextCommandDrawer:
         speed_mode: str,
         job_seq: Optional[int] = None,
         selected_doc_name: str = "",
+        attachments: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         com_inited = False
         pythoncom_mod = None
@@ -1136,6 +1365,7 @@ class StandaloneTextCommandDrawer:
                         stop_event=self._action_stop,
                         progress_fn=lambda m: self._emit_ui("status", m, job_seq),
                         log_fn=self._log,
+                        attachments=attachments or None,
                     )
                     if tg_res.get("ok") and tg_res.get("needs_send_confirm"):
                         self._emit_ui("tg_confirm", (str(tg_res.get("chat_title") or ""), prompt, str(tg_res.get("result") or "")), job_seq)
@@ -1219,7 +1449,10 @@ class StandaloneTextCommandDrawer:
                     return
                 self._emit_ui("status", f"⏳ កំពុងវិភាគបញ្ជាសម្រាប់ {dname}...", job_seq)
                 t_pl0 = time.monotonic()
-                plan = _oce.plan_office_copilot_turn(user_text=prompt, context=ctx)
+                if attachments:
+                    plan = _oce.plan_office_copilot_turn(user_text=prompt, context=ctx, attachments=attachments)
+                else:
+                    plan = _oce.plan_office_copilot_turn(user_text=prompt, context=ctx)
                 plan_ms_ed = int(round((time.monotonic() - t_pl0) * 1000))
                 if not plan.get("ok"):
                     err_p = str(plan.get("reply_kh") or "Planning failed")
@@ -1292,12 +1525,21 @@ class StandaloneTextCommandDrawer:
             t0 = time.monotonic()
             self._log("[TextCmd] plan_start")
             self._emit_ui("status", "⏳ កំពុងរៀបគម្រោង...", job_seq)
-            plan = _oce.plan_document_from_wish(
-                prompt=prompt,
-                target_app=app_sel,
-                doc_mode="new",
-                preferences={"speed_mode": speed_mode},
-            )
+            if attachments:
+                plan = _oce.plan_document_from_wish(
+                    prompt=prompt,
+                    target_app=app_sel,
+                    doc_mode="new",
+                    preferences={"speed_mode": speed_mode},
+                    attachments=attachments,
+                )
+            else:
+                plan = _oce.plan_document_from_wish(
+                    prompt=prompt,
+                    target_app=app_sel,
+                    doc_mode="new",
+                    preferences={"speed_mode": speed_mode},
+                )
             plan_ms = int(round((time.monotonic() - t0) * 1000))
             if not plan.get("ok") or not plan.get("jobs"):
                 err_pl = str(plan.get("reply_kh") or "មិនអាចរៀបចំប្លង់បានទេ")
@@ -1450,6 +1692,10 @@ class StandaloneTextCommandDrawer:
                     if ok_d:
                         try:
                             self._input_text.clear()
+                        except Exception:
+                            pass
+                        try:
+                            self.clear_attachments(update_status=False)
                         except Exception:
                             pass
         except queue.Empty:

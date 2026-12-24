@@ -184,6 +184,7 @@ def load_command_history(history_path: Optional[str] = None) -> List[Dict[str, A
                 "doc_mode": "edit" if str(item.get("doc_mode") or "new").strip().lower() == "edit" else "new",
                 "speed_mode": "fast" if str(item.get("speed_mode") or "human").strip().lower() == "fast" else "human",
                 "ts": str(item.get("ts") or ""),
+                "attachments": list(item.get("attachments") or []) if isinstance(item.get("attachments"), list) else [],
             })
         return cleaned[:MAX_COMMAND_HISTORY]
     except Exception:
@@ -197,6 +198,7 @@ def append_command_history(
     speed_mode: str = "human",
     history_path: Optional[str] = None,
     max_items: int = MAX_COMMAND_HISTORY,
+    attachments: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """Prepends command to history, deduplicates identical text, caps at `max_items` (20)."""
     clean_txt = unicodedata.normalize("NFC", str(text or "").strip())
@@ -209,13 +211,31 @@ def append_command_history(
     norm_doc = "edit" if str(doc_mode or "new").strip().lower() == "edit" else "new"
     norm_speed = "fast" if str(speed_mode or "human").strip().lower() == "fast" else "human"
 
-    entry = {
+    safe_atts: List[Dict[str, Any]] = []
+    for att in list(attachments or [])[:7]:
+        if not isinstance(att, dict):
+            continue
+        name = unicodedata.normalize("NFC", os.path.basename(str(att.get("name") or att.get("path") or "")))
+        if not name:
+            continue
+        # STRICT: store metadata ONLY — NEVER base64 bytes or inlineData!
+        safe_atts.append({
+            "name": name,
+            "path": "" if att.get("is_temp") else str(att.get("path") or ""),
+            "kind": str(att.get("kind") or "file"),
+            "size_bytes": int(att.get("size_bytes") or 0),
+            "source": str(att.get("source") or "file"),
+        })
+
+    entry: Dict[str, Any] = {
         "text": clean_txt[:2000],
         "target_app": norm_app,
         "doc_mode": norm_doc,
         "speed_mode": norm_speed,
         "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
+    if safe_atts:
+        entry["attachments"] = safe_atts
     deduped = [entry] + [
         item for item in existing
         if not (

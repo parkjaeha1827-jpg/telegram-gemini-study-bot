@@ -16,11 +16,15 @@ import unicodedata
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 try:
+    import attachment_loader as _aload
     import desktop_agent as _da
+    import human_actions as _ha
     import office_bridge as _ob
     import office_presets as _op
 except ImportError:
+    from pc_agent import attachment_loader as _aload  # type: ignore
     from pc_agent import desktop_agent as _da  # type: ignore
+    from pc_agent import human_actions as _ha  # type: ignore
     from pc_agent import office_bridge as _ob  # type: ignore
     from pc_agent import office_presets as _op  # type: ignore
 
@@ -47,8 +51,69 @@ _SYSTEM_PROMPT = (
     "- Match response length proportionally to the request (1 short paragraph if asked for 1 short paragraph — never bloat!).\n"
     "- If the user asks a question ('ពន្យល់', 'តើ...ម៉េច?', 'explain', 'analyze', 'code', 'solve'), use action='answer'.\n"
     "- If the user asks to edit/insert/create inside the active Office file, use the matching action and give a short Khmer reply_kh.\n"
-    "- Set needs_confirm=true for destructive overwrites (full replace, deleting, overwriting populated Excel cells)."
+    "- Set needs_confirm=true for destructive overwrites (full replace, deleting, overwriting populated Excel cells).\n"
+    "- When IMAGE or PDF attachments are provided:\n"
+    "  * Faithfully transcribe ALL readable Khmer/English text, headers, numbers, bullets, and tables — DO NOT truncate or invent blurry words.\n"
+    "  * Write `[មិនច្បាស់]` for any unreadable/blurry text and mention it briefly in reply_kh.\n"
+    "  * For Excel: align numeric rows precisely and write dynamic Excel formulas (=SUM, =AVERAGE, =C{r}*D{r}) using exact target row numbers!\n"
+    "  * If the source has official stamps, seals, logos, or complex vector drawings that cannot be recreated identically as text/tables, briefly note that honestly in reply_kh."
 )
+
+
+def _prepare_attachment_parts(
+    attachments: Optional[Sequence[Any]],
+    prompt: str,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Accepts either `attachment_loader` metadata dicts (with `'path'`) OR pre-built Gemini
+    `{'inlineData': ...}` dicts (handy for offline unit tests!).
+    Returns `(inline_parts_list, summary_dict)`.
+    """
+    if not attachments:
+        return [], {"count": 0, "notes": [], "log_line": "", "limon_detected": False}
+    prebuilt: List[Dict[str, Any]] = []
+    file_items: List[Dict[str, Any]] = []
+    for item in attachments:
+        if isinstance(item, dict) and isinstance(item.get("inlineData"), dict):
+            prebuilt.append(item)
+        elif isinstance(item, dict) and item.get("path"):
+            file_items.append(item)
+        elif isinstance(item, str) and item.strip():
+            file_items.append({"path": item.strip(), "name": item.strip()})
+    parts: List[Dict[str, Any]] = list(prebuilt)
+    summary: Dict[str, Any] = {
+        "count": len(prebuilt),
+        "notes": [],
+        "log_line": f"[Attachments] count={len(prebuilt)} total_kb=0.0 types=prebuilt:{len(prebuilt)}" if prebuilt else "",
+        "limon_detected": False,
+    }
+    if file_items:
+        f_parts, f_sum = _aload.build_gemini_inline_parts(file_items, prompt=prompt)
+        parts.extend(f_parts)
+        summary = f_sum
+        if prebuilt:
+            summary["count"] = int(f_sum.get("count") or 0) + len(prebuilt)
+            summary["parts_count"] = len(parts)
+    return parts, summary
+
+
+def _sanitize_utf8_mojibake_deep(val: Any) -> Any:
+    """Repairs any stray UTF-8-as-Latin-1 mojibake (e.g. `á\\x9e¶`) and enforces Unicode NFC."""
+    if isinstance(val, str):
+        s = val
+        try:
+            if _ha.detect_utf8_latin1_mojibake(s):
+                s = s.encode("latin-1").decode("utf-8")
+        except Exception:
+            pass
+        return unicodedata.normalize("NFC", s)
+    if isinstance(val, list):
+        return [_sanitize_utf8_mojibake_deep(x) for x in val]
+    if isinstance(val, tuple):
+        return [_sanitize_utf8_mojibake_deep(x) for x in val]
+    if isinstance(val, dict):
+        return {unicodedata.normalize("NFC", str(k)): _sanitize_utf8_mojibake_deep(v) for k, v in val.items()}
+    return val
 
 
 def _format_context_summary(context: Optional[Dict[str, Any]]) -> str:
@@ -72,6 +137,7 @@ def plan_office_copilot_turn(
     screenshot_jpeg: Optional[bytes] = None,
     api_key: Optional[str] = None,
     gemini_caller: Any = None,
+    attachments: Optional[Sequence[Any]] = None,
 ) -> Dict[str, Any]:
     """
     Runs a single-pass Gemini call returning normalized:
@@ -108,9 +174,27 @@ def plan_office_copilot_turn(
                 "data": base64.b64encode(screenshot_jpeg).decode("ascii"),
             }
         })
+    att_parts, att_sum = _prepare_attachment_parts(attachments, clean_user)
+    if att_parts:
+        user_parts.extend(att_parts)
+    has_atts = bool(att_parts)
+    att_note = (
+        "\n\n[Attached File Rules]\n"
+        "- Reproduce ALL readable Khmer/English text, headings, numbers, and tables faithfully.\n"
+        "- Mark unreadable/blurry text as `[មិនច្បាស់]` and mention it honestly in `reply_kh`.\n"
+        "- Mention honestly in `reply_kh` if stamps/seals/logos/complex drawings cannot be recreated identically."
+        if has_atts
+        else ""
+    )
     user_parts.append({
-        "text": f"[Active Office Context]\n{ctx_block}{hist_block}\n\n[User Request]\n{clean_user}"
+        "text": f"[Active Office Context]\n{ctx_block}{hist_block}{att_note}\n\n[User Request]\n{clean_user}"
     })
+
+    # Keep fast defaults (`thinking_budget=0`, `timeout=15s`) when no attachments;
+    # elevate ONLY when reading attached images/PDFs!
+    tb_val = 1024 if has_atts else 0
+    to_val = (5.0, 42.0) if has_atts else (4.0, 15.0)
+    max_toks = 4096 if has_atts else 1600
 
     caller = gemini_caller or _da._call_gemini_rest_json
     try:
@@ -118,10 +202,10 @@ def plan_office_copilot_turn(
             system_instruction=_SYSTEM_PROMPT,
             user_parts=user_parts,
             api_key=api_key,
-            max_output_tokens=1600,
+            max_output_tokens=max_toks,
             temperature=0.2,
-            timeout_sec=(4.0, 15.0),
-            thinking_budget=0,
+            timeout_sec=to_val,
+            thinking_budget=tb_val,
         )
     except TypeError:
         try:
@@ -129,16 +213,16 @@ def plan_office_copilot_turn(
                 system_instruction=_SYSTEM_PROMPT,
                 user_parts=user_parts,
                 api_key=api_key,
-                max_output_tokens=1600,
+                max_output_tokens=max_toks,
                 temperature=0.2,
-                timeout_sec=(4.0, 15.0),
+                timeout_sec=to_val,
             )
         except TypeError:
             ok, parsed, err = caller(
                 system_instruction=_SYSTEM_PROMPT,
                 user_parts=user_parts,
                 api_key=api_key,
-                max_output_tokens=1600,
+                max_output_tokens=max_toks,
                 temperature=0.2,
             )
     if not ok or not isinstance(parsed, dict):
@@ -152,9 +236,14 @@ def plan_office_copilot_turn(
             "error": str(err or "gemini_failed"),
         }
 
+    parsed = _sanitize_utf8_mojibake_deep(parsed)
     action = str(parsed.get("action") or "answer").strip().lower()
     params = parsed.get("params") if isinstance(parsed.get("params"), dict) else {}
     reply_kh = unicodedata.normalize("NFC", str(parsed.get("reply_kh") or "").strip())
+    if att_sum.get("notes"):
+        note_joined = " | ".join(str(n) for n in att_sum["notes"][:2])
+        if note_joined and note_joined not in reply_kh:
+            reply_kh = f"{reply_kh} ({note_joined})".strip()
     ai_confirm = bool(parsed.get("needs_confirm", False))
     ai_confirm_txt = unicodedata.normalize("NFC", str(parsed.get("confirm_summary_kh") or "").strip())
 
@@ -257,21 +346,19 @@ _RICH_BLUEPRINT_SYSTEM_PROMPT = (
     '"right_column": {"heading": "...", "bullets": ["..."]}, '
     '"image_query": "short english wikipedia photo query", "notes": "Speaker notes in Khmer"}\n'
     "  ]}\n"
-    "  Use 6-9 varied slides with concise bullets, helpful English `image_query` phrases for real photos, and Khmer speaker notes."
+    "  Use 6-9 varied slides with concise bullets, helpful English `image_query` phrases for real photos, and Khmer speaker notes.\n\n"
+    "FAITHFUL ATTACHMENT RECREATION RULES (when IMAGE or PDF attachments are provided):\n"
+    "- Word: Extract ALL readable Khmer/English lines, letterhead/header, titles, numbered sections, bullets, AND full tables faithfully. "
+    "NEVER truncate or invent blurry words — write `[មិនច្បាស់]` for unreadable words and mention them briefly in `reply_kh`.\n"
+    "- Excel: Extract headers, rows, columns, and numbers accurately into the matching row/column. Use dynamic Excel formulas (`=SUM(...)`, `=AVERAGE(...)`, `=C{r}*D{r}`) matching the EXACT target row index `r` (headers row 1 -> data starts row 2; or if title/subtitle rows exist above headers, offset `r` accurately!).\n"
+    "- PowerPoint: Transform attachment content cleanly into varied `16:9` slides with Khmer speaker notes.\n"
+    "- Honest Note: If the source attachment contains official stamps, seals, logos, or complex vector graphics that cannot be drawn identically as text/tables, briefly note that in `reply_kh`."
 )
 
 
 def _normalize_nfc_deep(val: Any) -> Any:
-    """Recursively applies Unicode NFC normalization to all strings inside JSON structures."""
-    if isinstance(val, str):
-        return unicodedata.normalize("NFC", val)
-    if isinstance(val, list):
-        return [_normalize_nfc_deep(x) for x in val]
-    if isinstance(val, tuple):
-        return [_normalize_nfc_deep(x) for x in val]
-    if isinstance(val, dict):
-        return {unicodedata.normalize("NFC", str(k)): _normalize_nfc_deep(v) for k, v in val.items()}
-    return val
+    """Recursively repairs Latin-1 mojibake and applies Unicode NFC normalization."""
+    return _sanitize_utf8_mojibake_deep(val)
 
 
 def normalize_office_app_name(raw_app: str) -> str:
@@ -484,14 +571,17 @@ def plan_document_from_wish(
     context: Optional[Dict[str, Any]] = None,
     api_key: Optional[str] = None,
     gemini_caller: Any = None,
+    attachments: Optional[Sequence[Any]] = None,
 ) -> Dict[str, Any]:
     """
     Single-pass Gemini REST JSON planner turning a free-form Khmer/English wish
-    into one or more rich document jobs (`word_create_rich`, `excel_create_rich`,
-    `ppt_create_rich`). Applies Unicode NFC normalization, filename sanitization,
-    and dynamic Excel formula enforcement.
+    (plus optional Image/PDF attachments) into one or more rich document jobs
+    (`word_create_rich`, `excel_create_rich`, `ppt_create_rich`). Applies Unicode NFC
+    normalization, filename sanitization, and dynamic Excel formula enforcement.
     """
     clean_prompt = unicodedata.normalize("NFC", str(prompt or "").strip())
+    if not clean_prompt and attachments:
+        clean_prompt = _aload.DEFAULT_ATTACHMENT_PROMPT
     if not clean_prompt:
         return {
             "ok": False,
@@ -513,13 +603,31 @@ def plan_document_from_wish(
     }
     ctx_block = _format_context_summary(context) if norm_mode == "edit" else "Active Office: (creating brand-new document)"
 
-    user_parts = [{
+    att_parts, att_sum = _prepare_attachment_parts(attachments, clean_prompt)
+    has_atts = bool(att_parts)
+    user_parts: List[Dict[str, Any]] = list(att_parts)
+    att_note = (
+        "\n\n[Attachment Recreation Instructions]\n"
+        "- Carefully read EVERY attached image/PDF page.\n"
+        "- Recreate ALL readable Khmer/English text, headers, bullets, and tables completely.\n"
+        "- Use `[មិនច្បាស់]` for any unreadable/blurry text and mention it in `reply_kh`.\n"
+        "- If stamps/seals/logos/complex drawings appear, mention honestly in `reply_kh` that they cannot be recreated identically as text/tables."
+        if has_atts
+        else ""
+    )
+    user_parts.append({
         "text": (
             f"[Composer Options]\n{json.dumps(user_meta, ensure_ascii=False)}\n\n"
-            f"[Context]\n{ctx_block}\n\n"
+            f"[Context]\n{ctx_block}{att_note}\n\n"
             f"[User Wish]\n{clean_prompt}"
         )
-    }]
+    })
+
+    # Keep exact baseline defaults (`thinking_budget=512`, `timeout=22s`) when no attachments;
+    # elevate ONLY when reading attached images/PDFs!
+    tb_val = 1024 if has_atts else 512
+    to_val = (5.0, 44.0) if has_atts else (4.0, 22.0)
+    max_toks = 8192 if has_atts else 4096
 
     caller = gemini_caller or _da._call_gemini_rest_json
     try:
@@ -527,18 +635,18 @@ def plan_document_from_wish(
             system_instruction=_RICH_BLUEPRINT_SYSTEM_PROMPT,
             user_parts=user_parts,
             api_key=api_key,
-            max_output_tokens=4096,
-            temperature=0.2,
-            timeout_sec=(4.0, 22.0),
-            thinking_budget=512,
+            max_output_tokens=max_toks,
+            temperature=0.15 if has_atts else 0.2,
+            timeout_sec=to_val,
+            thinking_budget=tb_val,
         )
     except TypeError:
         ok, parsed, err = caller(
             system_instruction=_RICH_BLUEPRINT_SYSTEM_PROMPT,
             user_parts=user_parts,
             api_key=api_key,
-            max_output_tokens=4096,
-            temperature=0.2,
+            max_output_tokens=max_toks,
+            temperature=0.15 if has_atts else 0.2,
         )
     if not ok or not isinstance(parsed, dict):
         return {
@@ -589,6 +697,10 @@ def plan_document_from_wish(
     if not reply_kh:
         labels = ", ".join(j["filename"] for j in jobs_out)
         reply_kh = f"បានរៀបចំប្លង់ឯកសាររួចរាល់៖ {labels}"
+    if att_sum.get("notes"):
+        note_joined = " | ".join(str(n) for n in att_sum["notes"][:2])
+        if note_joined and note_joined not in reply_kh:
+            reply_kh = f"{reply_kh} ({note_joined})".strip()
 
     return {
         "ok": True,

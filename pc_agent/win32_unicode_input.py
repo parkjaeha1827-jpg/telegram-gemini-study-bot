@@ -25,7 +25,7 @@ import queue
 import sys
 import traceback
 import unicodedata
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
 # Win32 constants
@@ -50,6 +50,7 @@ WM_CONTEXTMENU = 0x007B
 WM_CUT = 0x0300
 WM_COPY = 0x0301
 WM_PASTE = 0x0302
+WM_DROPFILES = 0x0233
 WM_USER = 0x0400
 
 EM_SETSEL = 0x00B1
@@ -268,6 +269,22 @@ def _load_win32_api() -> Optional[Dict[str, Any]]:
         comctl32 = None
         has_subclass_api = False
 
+    # Optional shell32 safe drag-and-drop API (`WM_DROPFILES`, 64-bit HDROP = c_void_p)
+    shell32 = None
+    has_drop_api = False
+    try:
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        shell32.DragAcceptFiles.argtypes = [HWND, wintypes.BOOL]
+        shell32.DragAcceptFiles.restype = None
+        shell32.DragQueryFileW.argtypes = [ctypes.c_void_p, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT]
+        shell32.DragQueryFileW.restype = wintypes.UINT
+        shell32.DragFinish.argtypes = [ctypes.c_void_p]
+        shell32.DragFinish.restype = None
+        has_drop_api = True
+    except Exception:
+        shell32 = None
+        has_drop_api = False
+
     try:
         _MSFTEDIT_HANDLE = kernel32.LoadLibraryW("Msftedit.dll")
     except Exception:
@@ -279,6 +296,8 @@ def _load_win32_api() -> Optional[Dict[str, Any]]:
         "gdi32": gdi32,
         "comctl32": comctl32,
         "has_subclass_api": has_subclass_api,
+        "shell32": shell32,
+        "has_drop_api": has_drop_api,
         "set_window_long_ptr": set_ptr,
         "HWND": HWND,
         "WPARAM": WPARAM,
@@ -294,6 +313,184 @@ def _load_win32_api() -> Optional[Dict[str, Any]]:
         "POINT": wintypes.POINT,
     }
     return _W32
+
+
+def extract_hdrop_paths(shell32: Any, hdrop: Any) -> List[str]:
+    """64-bit safe extraction of dropped file paths from a Win32 `HDROP` handle (always calls `DragFinish`)."""
+    paths: List[str] = []
+    if shell32 is None or not hdrop:
+        return paths
+    h_ptr = ctypes.c_void_p(int(hdrop))
+    try:
+        count = int(shell32.DragQueryFileW(h_ptr, 0xFFFFFFFF, None, 0) or 0)
+        for idx in range(min(count, 32)):
+            needed = int(shell32.DragQueryFileW(h_ptr, idx, None, 0) or 0)
+            if needed <= 0:
+                continue
+            buf = ctypes.create_unicode_buffer(needed + 2)
+            shell32.DragQueryFileW(h_ptr, idx, buf, needed + 2)
+            val = unicodedata.normalize("NFC", buf.value.strip())
+            if val:
+                paths.append(val)
+    except Exception:
+        pass
+    finally:
+        try:
+            shell32.DragFinish(h_ptr)
+        except Exception:
+            pass
+    return paths
+
+
+class Win32DropTarget:
+    """
+    64-bit safe `WM_DROPFILES` listener attached to any Tk window (`root.winfo_id()`).
+    NEVER calls Tkinter inside `SUBCLASSPROC`; pushes dropped file paths into a callback on the main thread.
+    """
+
+    def __init__(self, tk_window: Any, on_drop_files: Callable[[List[str]], None], on_error: Optional[Callable[[str], None]] = None) -> None:
+        self._tk_window = tk_window
+        self._on_drop_files = on_drop_files
+        self._on_error = on_error
+        self._w32: Optional[Dict[str, Any]] = None
+        self._hwnd: int = 0
+        self._subclass_id: int = 0
+        self._orig_proc: int = 0
+        self._cb: Any = None
+        self._mode: str = ""
+        self._destroyed = False
+        self._queue: "queue.Queue[List[str]]" = queue.Queue()
+        self._after_id: Any = None
+        if sys.platform == "win32":
+            self._install()
+
+    @property
+    def active(self) -> bool:
+        return bool(self._hwnd)
+
+    def _install(self) -> None:
+        w32 = _load_win32_api()
+        if w32 is None or not w32.get("has_drop_api") or w32.get("shell32") is None:
+            return
+        shell32 = w32["shell32"]
+        user32 = w32["user32"]
+        try:
+            self._tk_window.update_idletasks()
+            hwnd = int(self._tk_window.winfo_id() or 0)
+            if not hwnd:
+                return
+            self._w32 = w32
+            self._hwnd = hwnd
+            shell32.DragAcceptFiles(hwnd, True)
+
+            if w32["has_subclass_api"] and w32["comctl32"] is not None:
+                comctl32 = w32["comctl32"]
+                SUBCLASSPROC = w32["SUBCLASSPROC"]
+                sub_id = _alloc_subclass_id()
+
+                def _drop_sub(h: Any, msg: int, wparam: int, lparam: int, _u: int, _r: int) -> int:
+                    try:
+                        if msg == WM_DROPFILES:
+                            dropped = extract_hdrop_paths(shell32, wparam)
+                            if dropped:
+                                self._queue.put_nowait(dropped)
+                            return 0
+                    except BaseException:
+                        pass
+                    try:
+                        return int(comctl32.DefSubclassProc(h, msg, wparam, lparam))
+                    except Exception:
+                        return 0
+
+                cb = SUBCLASSPROC(_drop_sub)
+                if comctl32.SetWindowSubclass(hwnd, cb, sub_id, 0):
+                    self._cb = cb
+                    self._subclass_id = sub_id
+                    self._mode = "comctl32"
+                    self._schedule_poll()
+                    return
+
+            set_ptr = w32["set_window_long_ptr"]
+            WNDPROC = w32["WNDPROC"]
+            LONG_PTR = w32["LONG_PTR"]
+
+            def _drop_wnd(h: Any, msg: int, wparam: int, lparam: int) -> int:
+                try:
+                    if msg == WM_DROPFILES:
+                        dropped = extract_hdrop_paths(shell32, wparam)
+                        if dropped:
+                            self._queue.put_nowait(dropped)
+                        return 0
+                except BaseException:
+                    pass
+                try:
+                    return int(user32.CallWindowProcW(self._orig_proc, h, msg, wparam, lparam))
+                except Exception:
+                    return 0
+
+            cb = WNDPROC(_drop_wnd)
+            self._cb = cb
+            cb_addr = ctypes.cast(cb, ctypes.c_void_p).value or 0
+            self._orig_proc = int(set_ptr(hwnd, GWLP_WNDPROC, LONG_PTR(cb_addr)) or 0)
+            self._mode = "gwlp"
+            self._schedule_poll()
+        except Exception as exc:
+            if self._on_error is not None:
+                try:
+                    self._on_error(f"[Win32DropTarget] {type(exc).__name__}: {exc}")
+                except Exception:
+                    pass
+
+    def _schedule_poll(self) -> None:
+        if self._destroyed:
+            return
+        try:
+            self._after_id = self._tk_window.after(60, self._poll)
+        except Exception:
+            self._after_id = None
+
+    def _poll(self) -> None:
+        self._after_id = None
+        if self._destroyed:
+            return
+        try:
+            while True:
+                paths = self._queue.get_nowait()
+                self._on_drop_files(paths)
+        except queue.Empty:
+            pass
+        except Exception as exc:
+            if self._on_error is not None:
+                try:
+                    self._on_error(f"[Win32DropTarget poll] {exc}")
+                except Exception:
+                    pass
+        self._schedule_poll()
+
+    def destroy(self) -> None:
+        if self._destroyed:
+            return
+        self._destroyed = True
+        if self._after_id is not None:
+            try:
+                self._tk_window.after_cancel(self._after_id)
+            except Exception:
+                pass
+            self._after_id = None
+        w32 = self._w32
+        if w32 is not None and self._hwnd:
+            try:
+                if w32["user32"].IsWindow(self._hwnd):
+                    if w32.get("shell32") is not None:
+                        w32["shell32"].DragAcceptFiles(self._hwnd, False)
+                    if self._mode == "comctl32" and self._cb is not None and self._subclass_id:
+                        w32["comctl32"].RemoveWindowSubclass(self._hwnd, self._cb, self._subclass_id)
+                    elif self._mode == "gwlp" and self._orig_proc:
+                        w32["set_window_long_ptr"](self._hwnd, GWLP_WNDPROC, w32["LONG_PTR"](self._orig_proc))
+            except Exception:
+                pass
+        self._hwnd = 0
+        self._cb = None
 
 
 class Win32UnicodeTextBox:
@@ -315,11 +512,16 @@ class Win32UnicodeTextBox:
         height_px: int = 92,
         force_tk_fallback: bool = False,
         on_error: Optional[Callable[[str], None]] = None,
+        on_paste_clipboard: Optional[Callable[[], bool]] = None,
+        on_drop_files: Optional[Callable[[List[str]], None]] = None,
     ) -> None:
         import tkinter as tk
 
         self._on_submit = on_submit
         self._on_error = on_error
+        self._on_paste_clipboard = on_paste_clipboard
+        self._on_drop_files = on_drop_files
+        self._bypass_paste_intercept = False
         self._font_family = str(font_family or "Khmer OS Battambang")
         self._font_size_pt = max(8, int(font_size_pt or 11))
         self._bg_hex = bg_hex
@@ -416,7 +618,7 @@ class Win32UnicodeTextBox:
         )
         menu.add_command(label="✂️ កាត់ (Cut)", command=lambda: self._send_edit_cmd(WM_CUT))
         menu.add_command(label="📋 ចម្លង (Copy)", command=lambda: self._send_edit_cmd(WM_COPY))
-        menu.add_command(label="📥 បិទភ្ជាប់ (Paste)", command=lambda: self._send_edit_cmd(WM_PASTE))
+        menu.add_command(label="📥 បិទភ្ជាប់ (Paste)", command=self._handle_smart_paste_on_main_thread)
         menu.add_separator()
         menu.add_command(label="☑️ ជ្រើសទាំងអស់ (Select All)", command=self.select_all)
         menu.add_command(label="↩️ ត្រឡប់ក្រោយ (Undo)", command=lambda: self._send_edit_cmd(EM_UNDO))
@@ -430,6 +632,23 @@ class Win32UnicodeTextBox:
         except Exception:
             self._poll_after_id = None
 
+    def _handle_smart_paste_on_main_thread(self) -> None:
+        """
+        Runs on the Tk main thread: lets `on_paste_clipboard` claim image/PDF clipboard data first;
+        otherwise falls through safely to normal text paste without re-entering interception!
+        """
+        if self._on_paste_clipboard is not None:
+            try:
+                if bool(self._on_paste_clipboard()):
+                    return
+            except Exception as exc:
+                self._report_error("on_paste_clipboard", exc)
+        self._bypass_paste_intercept = True
+        try:
+            self._send_edit_cmd(WM_PASTE)
+        finally:
+            self._bypass_paste_intercept = False
+
     def poll_pending_events_now(self) -> int:
         """Drains queued Win32 input events safely on the Tk main thread."""
         handled = 0
@@ -439,6 +658,14 @@ class Win32UnicodeTextBox:
                 handled += 1
                 if evt == "submit":
                     self._safe_submit()
+                elif evt == "paste_clipboard":
+                    self._handle_smart_paste_on_main_thread()
+                elif evt == "drop_files":
+                    if self._on_drop_files is not None and payload:
+                        try:
+                            self._on_drop_files(list(payload))
+                        except Exception as exc:
+                            self._report_error("on_drop_files", exc)
                 elif evt == "ctx_menu":
                     x, y = payload
                     self._show_ctx_menu(int(x), int(y))
@@ -532,6 +759,11 @@ class Win32UnicodeTextBox:
             user32.SendMessageW(hwnd, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, margins)
 
             self._install_ctrl_subclass()
+            if self._on_drop_files is not None and w32.get("has_drop_api") and w32.get("shell32") is not None:
+                try:
+                    w32["shell32"].DragAcceptFiles(hwnd, True)
+                except Exception:
+                    pass
             self.frame.bind("<Configure>", lambda _e: self._resize_native())
             self.frame.bind("<Destroy>", self._on_frame_destroy, add="+")
             return True
@@ -572,7 +804,10 @@ class Win32UnicodeTextBox:
                 if vk == 0x43:  # Ctrl+C
                     user32.SendMessageW(hwnd, WM_COPY, 0, 0)
                     return True, 0
-                if vk == 0x56:  # Ctrl+V
+                if vk == 0x56:  # Ctrl+V (queue-safe smart image/PDF paste when handler attached!)
+                    if self._on_paste_clipboard is not None and not self._bypass_paste_intercept:
+                        self._event_queue.put_nowait(("paste_clipboard", None))
+                        return True, 0
                     user32.SendMessageW(hwnd, WM_PASTE, 0, 0)
                     return True, 0
                 if vk == 0x58:  # Ctrl+X
@@ -581,6 +816,16 @@ class Win32UnicodeTextBox:
                 if vk == 0x5A:  # Ctrl+Z
                     user32.SendMessageW(hwnd, EM_UNDO, 0, 0)
                     return True, 0
+        elif msg == WM_PASTE:
+            if self._on_paste_clipboard is not None and not self._bypass_paste_intercept:
+                self._event_queue.put_nowait(("paste_clipboard", None))
+                return True, 0
+        elif msg == WM_DROPFILES:
+            if self._on_drop_files is not None and w32.get("shell32") is not None:
+                dropped = extract_hdrop_paths(w32["shell32"], wparam)
+                if dropped:
+                    self._event_queue.put_nowait(("drop_files", dropped))
+                return True, 0
         elif msg == WM_CHAR:
             if int(wparam) in (0x0D, 0x0A):
                 shift_down = bool(user32.GetKeyState(VK_SHIFT) & 0x8000)
@@ -727,6 +972,12 @@ class Win32UnicodeTextBox:
         txt.bind("<Return>", _on_ret)
         txt.bind("<Control-a>", lambda _e: (txt.tag_add("sel", "1.0", "end-1c"), "break")[1])
         txt.bind("<Control-A>", lambda _e: (txt.tag_add("sel", "1.0", "end-1c"), "break")[1])
+        if self._on_paste_clipboard is not None:
+            def _on_tk_paste(_e: Any) -> str:
+                self._event_queue.put_nowait(("paste_clipboard", None))
+                return "break"
+            txt.bind("<Control-v>", _on_tk_paste)
+            txt.bind("<Control-V>", _on_tk_paste)
         txt.bind("<Button-3>", lambda e: self._show_ctx_menu(e.x_root, e.y_root))
         self._tk_text = txt
 
