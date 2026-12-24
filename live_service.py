@@ -436,18 +436,9 @@ def create_live_ephemeral_token(
     expire_time = (now_utc + datetime.timedelta(minutes=25)).strftime("%Y-%m-%dT%H:%M:%SZ")
     new_session_expire = (now_utc + datetime.timedelta(minutes=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    # Note: v1beta/auth_tokens requires AIza (AI Studio) keys; skip remote auth_tokens call for AQ. keys quickly
-    aiza_keys = [k for k in ordered_keys if not k.strip().startswith("AQ.")]
-    if not aiza_keys:
-        _log_live_voice("rest", primary_model, 0, "auto", "ok", "vertex_aq_key_no_ephemeral")
-        return 200, _build_rest_fallback_payload(
-            primary_model=primary_model,
-            models_list=models_list,
-            healthy_count=len(healthy_keys),
-            total_keys=len(all_keys),
-            reason="ephemeral_requires_aiza_key",
-        )
-
+    # Root-cause fix: verified live that `AQ.` keys CAN mint v1beta/auth_tokens (HTTP 200) on
+    # generativelanguage.googleapis.com, so NEVER skip them (skipping forced robotic REST fallback).
+    aiza_keys = list(ordered_keys)
     key = aiza_keys[0]
 
     # 1. Try google-genai SDK if installed
@@ -886,6 +877,116 @@ def _build_hd_khmer_turn_prompt(
     )
 
 
+LIVE_GEMINI_TTS_MODELS: Tuple[str, ...] = ("gemini-2.5-flash-preview-tts", "gemini-2.5-pro-preview-tts")
+_GEMINI_TTS_VOICES = {"female": "Aoede", "male": "Charon"}
+
+
+def parse_pcm_rate_from_mime(mime: str, default: int = 24000) -> int:
+    """Parses sample rate from e.g. `audio/L16;codec=pcm;rate=24000` (never hardcodes wrong rate)."""
+    m = re.search(r"rate\s*=\s*(\d{4,6})", mime or "", flags=re.IGNORECASE)
+    if m:
+        try:
+            val = int(m.group(1))
+            if 8000 <= val <= 96000:
+                return val
+        except ValueError:
+            pass
+    return int(default)
+
+
+def _pcm16_to_wav_bytes(pcm: bytes, rate: int) -> bytes:
+    import struct
+    data_len = len(pcm) - (len(pcm) % 2)
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF", 36 + data_len, b"WAVE", b"fmt ", 16, 1, 1, rate, rate * 2, 2, 16, b"data", data_len,
+    )
+    return header + pcm[:data_len]
+
+
+def _synthesize_gemini_native_tts(
+    text: str,
+    lang_bcp47: str,
+    voice_gender: str,
+    api_keys: List[str],
+    deadline_sec: float = 6.5,
+) -> Tuple[str, str, str, str, int]:
+    """
+    Natural human-like Gemini native audio output (`responseModalities: ["AUDIO"]`).
+    Returns `(wav_b64, "audio/wav", engine, err, out_hz)`; empty b64 on failure.
+    Never sends thinkingConfig; reports 403/404 into per-(model,key) cooldown.
+    """
+    import gemini_key_manager as _gkm
+
+    clean = (text or "").strip()[:900]
+    if not clean or not api_keys:
+        return "", "", "", "no_text_or_key", 0
+    voice_name = _GEMINI_TTS_VOICES.get((voice_gender or "female").strip().lower(), "Aoede")
+    if (lang_bcp47 or "").lower().startswith("km"):
+        spoken = (
+            "Read the following aloud in warm, natural, conversational Cambodian Khmer (km-KH) "
+            "with native Cambodian pronunciation (never a Thai accent):\n" + clean
+        )
+    else:
+        spoken = "Read the following aloud naturally and warmly, like a friendly person talking:\n" + clean
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": spoken}]}],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice_name}}},
+        },
+    }
+    t_end = time.monotonic() + deadline_sec
+    last_err = ""
+    for model_name in LIVE_GEMINI_TTS_MODELS:
+        for api_key in api_keys[:2]:
+            if time.monotonic() >= t_end - 0.8:
+                return "", "", "", last_err or "tts_deadline", 0
+            if hasattr(_gkm, "is_model_key_in_cooldown") and _gkm.is_model_key_in_cooldown(model_name, api_key):
+                last_err = f"{model_name}:CooldownSkip"
+                continue
+            url = f"{GEMINI_API_BASE_V1BETA}/models/{model_name}:generateContent?key={api_key.strip()}"
+            try:
+                rem = max(2.0, t_end - time.monotonic())
+                resp = _post_with_keepalive(
+                    url,
+                    json=payload,
+                    headers={"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": api_key},
+                    timeout=(3.0, rem),
+                )
+                if resp.status_code != 200:
+                    code = resp.status_code
+                    last_err = f"{model_name}:HTTP{code}"
+                    if code in (403, 404, 429) and hasattr(_gkm, "report_model_key_error"):
+                        _gkm.report_model_key_error(model_name, api_key, status_code=code, error_text=(resp.text or "")[:100], cooldown_sec=300.0)
+                    continue
+                raw_content = getattr(resp, "content", None)
+                data = json.loads(raw_content.decode("utf-8", errors="replace")) if isinstance(raw_content, (bytes, bytearray)) else (resp.json() or {})
+                for cand in (data or {}).get("candidates") or []:
+                    for part in ((cand.get("content") or {}).get("parts") or []):
+                        inline = (part or {}).get("inlineData") or {}
+                        b64 = inline.get("data") or ""
+                        if not b64:
+                            continue
+                        pcm = base64.b64decode(b64)
+                        if len(pcm) < 4800:
+                            continue
+                        rate = parse_pcm_rate_from_mime(str(inline.get("mimeType") or ""), 24000)
+                        wav = _pcm16_to_wav_bytes(pcm, rate)
+                        return base64.b64encode(wav).decode("ascii"), "audio/wav", f"gemini-tts:{model_name}:{voice_name}", "", rate
+                last_err = f"{model_name}:NoAudio"
+            except Exception as exc:
+                last_err = f"{model_name}:{type(exc).__name__}"
+    return "", "", "", last_err, 0
+
+
+def _gtts_allowed_for(base_lang: str) -> bool:
+    """gTTS sounds robotic; never used for Khmer unless explicitly re-enabled via env."""
+    if base_lang != "km":
+        return True
+    return (os.environ.get("LIVE_ALLOW_GTTS_KHMER") or "").strip().lower() in ("1", "true", "yes")
+
+
 def _synthesize_hd_tts_safe(reply_text: str, voice_gender: str, lang_hint: str = "km-KH") -> Tuple[str, str, str, str]:
     """
     Fast bounded multilingual neural TTS (defaults to Cambodian `km-KH-SreymomNeural` /
@@ -909,6 +1010,23 @@ def _synthesize_hd_tts_safe(reply_text: str, voice_gender: str, lang_hint: str =
         cleaned = _vrs.clean_text_for_tts(safe_txt)
         if not cleaned:
             return "", "", "", "empty_tts_text"
+
+        # Priority 1: natural Gemini native audio voice (human-like, 24kHz PCM wrapped as WAV)
+        if (os.environ.get("LIVE_GEMINI_TTS_ENABLED") or "true").strip().lower() not in ("false", "0", "off", "no"):
+            try:
+                import gemini_key_manager as _gkm_t
+                t_keys = _gkm_t.filter_healthy_keys(_gkm_t.get_all_gemini_keys(), advance_rotation=False)
+                g_b64, g_mime, g_eng, _g_err, _g_hz = _synthesize_gemini_native_tts(
+                    (enforce_pure_khmer(reply_text) if base_lang == "km" else safe_txt),
+                    voice_cfg["bcp47"],
+                    voice_gender,
+                    t_keys,
+                )
+                if g_b64:
+                    return g_b64, g_mime, g_eng, ""
+            except Exception:
+                pass
+        allow_gtts = _gtts_allowed_for(base_lang)
 
         chunks, _trunc = _vrs.split_text_for_voice_chunks(cleaned, max_chars=360, max_chunks=4)
         if not chunks:
@@ -955,7 +1073,7 @@ def _synthesize_hd_tts_safe(reply_text: str, voice_gender: str, lang_hint: str =
                         else:
                             edge_dead = True
                             last_err = e_err
-                    if not part_b:
+                    if not part_b and allow_gtts:
                         g_b, g_err = await asyncio.to_thread(_vrs._synthesize_gtts_chunk, ch, gtts_lang)
                         if g_b:
                             part_b = g_b
@@ -1021,8 +1139,24 @@ def process_live_tts(req_data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
         tts_b64, tts_mime, tts_engine, tts_err = _synthesize_hd_tts_safe(spoken_text, voice_gender)
 
     tts_ms = int(round((time.monotonic() - t0) * 1000))
+    eng_low = str(tts_engine or "").lower()
+    diag_mode = "gemini_audio" if eng_low.startswith("gemini-tts") else ("neural_tts" if eng_low.startswith("edge") else "fallback")
+    try:
+        mic_hz = int(req_data.get("mic_hz") or 0)
+        underruns = int(req_data.get("underruns") or 0)
+    except (TypeError, ValueError):
+        mic_hz, underruns = 0, 0
+    out_hz = 24000 if diag_mode == "gemini_audio" else (24000 if diag_mode == "neural_tts" else 0)
+    safe_err = re.sub(r"(AIza|AQ\.)[A-Za-z0-9_\-\.]+", "***", str(tts_err or "none"))[:60].replace(" ", "_")
+    print(
+        f"[LiveDiag] mode={diag_mode} model={eng_low.split(':')[1] if eng_low.count(':') >= 1 else (eng_low or 'none')} "
+        f"mic_hz={mic_hz} out_hz={out_hz} voice={(eng_low.split(':')[-1] if eng_low else 'none')} "
+        f"first_audio_ms={tts_ms} underruns={underruns} thai_guard={'triggered' if contains_thai_script(text) else 'ok'} err={safe_err}",
+        flush=True,
+    )
     return 200, {
         "ok": bool(tts_b64),
+        "mode": diag_mode,
         "audio_base64": tts_b64,
         "audio_mime": tts_mime,
         "tts_engine": tts_engine,
@@ -1748,171 +1882,129 @@ def process_live_think(req_data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
 
 def get_gemini_live_html() -> str:
     """
-    Ultra-clean Gemini Live-style Multilingual Voice Chat Mini App (/live).
-    - Center: Glowing Animated Orb + compact mode badge + detected language badge.
-    - Bottom: 3 big touch-friendly buttons ONLY: Mic/Mute, Captions (CC), End (✕),
-      plus conditional `🌐 បើកក្នុង Browser` shown ONLY when WebView denies mic.
-    - Primary: Ephemeral-Token Direct WebSocket (16kHz PCM16 AudioWorklet + 24kHz streaming queue + barge-in).
-    - Fallback: Cross-platform MediaRecorder (`audio/webm;codecs=opus` -> `audio/webm` -> `audio/mp4` -> 16kHz WAV)
-      over SSE `/api/live-khmer-turn` + sentence-by-sentence `/api/live-tts` + adaptive `/api/live/think`.
+    Clean Gemini Live-style Multilingual Voice Chat Mini App (/live).
+    - Khmer-safe typography: Kantumruy Pro + Noto Sans Khmer (400/500/600/700), letter-spacing 0,
+      font-synthesis none, weight 600 (no fake bold breaking ើ / ្ប / ្ដ).
+    - Mic: AudioWorklet (ScriptProcessor fallback) reads the REAL AudioContext sampleRate and
+      resamples (stateful box filter) to exact 16kHz mono Int16LE in 40ms chunks.
+    - Adaptive VAD: 350ms pre-roll, ambient calibration, 1.1s hangover, 250ms min speech,
+      half-duplex echo guard (unless 🎧 headphones mode).
+    - Playback: gapless scheduled AudioBufferSourceNodes with 100ms jitter pre-buffer, sample
+      rate parsed from mimeType, instant stop on barge-in / end.
+    - Voices: ⚡ Native WS (Gemini Live native audio) -> 🎙 Neural Audio (Gemini TTS / neural)
+      -> ⚠️ Fallback (browser speechSynthesis, last resort, clearly labelled).
     - SECURITY: ZERO raw Gemini API keys embedded or returned!
     """
     return r"""<!DOCTYPE html>
 <html lang="km">
 <head>
-<meta charset="UTF-8">
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <title>Live Voice Chat</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Kantumruy+Pro:wght@400;500;600;700&family=Noto+Sans+Khmer:wght@400;500;600;700&display=swap" rel="stylesheet">
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
   :root {
-    --bg: #05070f;
     --surface: rgba(255,255,255,0.07);
     --border: rgba(255,255,255,0.12);
     --text: #f3f6ff;
     --muted: #9aa7c7;
-    --blue: #4f8cff;
-    --cyan: #22d3ee;
-    --violet: #8b5cf6;
     --green: #34d399;
+    --cyan: #22d3ee;
     --amber: #fbbf24;
     --red: #ef4444;
   }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body, button, input, div, span, label {
+    font-family: "Kantumruy Pro", "Noto Sans Khmer", "Khmer OS Battambang", "Leelawadee UI", sans-serif;
+    letter-spacing: 0 !important;
+    font-synthesis: none;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+  }
   html, body {
     margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
     background: radial-gradient(circle at 50% 42%, #111b3b 0%, #070b18 52%, #04060c 100%);
     color: var(--text);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Khmer OS Battambang", "Noto Sans Khmer", sans-serif;
   }
   .app {
     display: flex; flex-direction: column; justify-content: space-between; align-items: center;
-    height: 100dvh; max-height: 100dvh; width: 100%;
+    height: 100dvh; width: 100%;
     padding: max(18px, env(safe-area-inset-top)) 20px max(26px, env(safe-area-inset-bottom));
   }
-  .top-bar {
-    display: flex; align-items: center; gap: 10px; justify-content: center; flex-wrap: wrap;
-    min-height: 36px; z-index: 2;
-  }
+  .top-bar { display: flex; align-items: center; gap: 10px; justify-content: center; flex-wrap: wrap; min-height: 36px; position: relative; width: 100%; }
   .pill {
-    display: inline-flex; align-items: center; gap: 6px;
-    padding: 6px 13px; border-radius: 999px;
+    display: inline-flex; align-items: center; gap: 6px; padding: 6px 13px; border-radius: 999px;
     background: var(--surface); border: 1px solid var(--border);
-    font-size: 12.5px; font-weight: 600; color: #dbeafe;
-    backdrop-filter: blur(12px);
-    letter-spacing: 0.2px;
+    font-size: 13px; font-weight: 500; color: #dbeafe; line-height: 1.5;
   }
   .pill-lang { color: #a5f3fc; }
-  .pill-dot {
-    width: 7px; height: 7px; border-radius: 50%; background: var(--green);
-    box-shadow: 0 0 8px var(--green);
-  }
+  .pill-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
   .pill-dot.ws { background: var(--cyan); box-shadow: 0 0 10px var(--cyan); }
-  .pill-dot.err { background: var(--red); box-shadow: 0 0 8px var(--red); }
+  .pill-dot.neural { background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .pill-dot.fallback { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
+  .menu-btn {
+    position: absolute; right: 0; top: 0; width: 36px; height: 36px; border-radius: 50%;
+    border: 1px solid var(--border); background: var(--surface); color: var(--text); font-size: 18px; cursor: pointer;
+  }
+  .menu-pop {
+    display: none; position: absolute; right: 0; top: 44px; z-index: 5; padding: 12px 14px; border-radius: 14px;
+    background: rgba(15,23,42,0.96); border: 1px solid var(--border); font-size: 14px; line-height: 1.7; font-weight: 400;
+  }
+  .menu-pop.show { display: block; }
+  .menu-pop label { display: flex; align-items: center; gap: 8px; cursor: pointer; }
 
-  .stage {
-    flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
-    width: 100%; max-width: 440px; gap: 28px; position: relative;
-  }
-  .orb-wrap {
-    position: relative; width: 210px; height: 210px;
-    display: flex; align-items: center; justify-content: center;
-    cursor: pointer; user-select: none;
-  }
+  .stage { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; width: 100%; max-width: 440px; gap: 26px; }
+  .orb-wrap { position: relative; width: 210px; height: 210px; display: flex; align-items: center; justify-content: center; cursor: pointer; user-select: none; }
   .orb-halo {
     position: absolute; inset: -18px; border-radius: 50%;
     background: radial-gradient(circle, rgba(79,140,255,0.28) 0%, rgba(139,92,246,0.12) 45%, transparent 72%);
-    filter: blur(18px);
-    transition: transform 0.14s ease-out, opacity 0.3s ease;
-    animation: breathe 3.8s ease-in-out infinite;
+    filter: blur(18px); transition: transform 0.08s linear;
   }
   .orb {
     position: relative; width: 158px; height: 158px; border-radius: 50%;
     background: radial-gradient(circle at 34% 30%, #93c5fd 0%, #4f8cff 34%, #6366f1 68%, #1e1b4b 100%);
-    box-shadow:
-      0 0 42px rgba(79,140,255,0.45),
-      inset 0 0 28px rgba(255,255,255,0.22);
-    transition: transform 0.12s ease-out, background 0.4s ease, box-shadow 0.4s ease;
+    box-shadow: 0 0 42px rgba(79,140,255,0.45), inset 0 0 28px rgba(255,255,255,0.22);
+    transition: transform 0.08s linear, background 0.4s ease, box-shadow 0.4s ease;
   }
-  .stage[data-state="listening"] .orb {
-    background: radial-gradient(circle at 34% 30%, #a5f3fc 0%, #22d3ee 36%, #3b82f6 72%, #172554 100%);
-    box-shadow: 0 0 54px rgba(34,211,238,0.55), inset 0 0 28px rgba(255,255,255,0.26);
-  }
-  .stage[data-state="thinking"] .orb {
-    background: radial-gradient(circle at 34% 30%, #fde68a 0%, #a78bfa 40%, #6366f1 75%, #1e1b4b 100%);
-    box-shadow: 0 0 52px rgba(167,139,250,0.55), inset 0 0 26px rgba(255,255,255,0.24);
-    animation: pulseThink 1.3s ease-in-out infinite;
-  }
-  .stage[data-state="speaking"] .orb {
-    background: radial-gradient(circle at 34% 30%, #a7f3d0 0%, #34d399 36%, #3b82f6 74%, #0f172a 100%);
-    box-shadow: 0 0 60px rgba(52,211,153,0.6), inset 0 0 30px rgba(255,255,255,0.3);
-  }
-  .stage[data-state="muted"] .orb {
-    background: radial-gradient(circle at 34% 30%, #64748b 0%, #334155 58%, #0f172a 100%);
-    box-shadow: 0 0 20px rgba(100,116,139,0.25), inset 0 0 18px rgba(255,255,255,0.08);
-  }
-  @keyframes breathe {
-    0%, 100% { transform: scale(0.96); opacity: 0.72; }
-    50% { transform: scale(1.08); opacity: 1; }
-  }
-  @keyframes pulseThink {
-    0%, 100% { transform: scale(0.95); }
-    50% { transform: scale(1.06); }
-  }
+  .stage[data-state="listening"] .orb { background: radial-gradient(circle at 34% 30%, #a5f3fc 0%, #22d3ee 36%, #3b82f6 72%, #172554 100%); }
+  .stage[data-state="thinking"] .orb { background: radial-gradient(circle at 34% 30%, #fde68a 0%, #a78bfa 40%, #6366f1 75%, #1e1b4b 100%); animation: pulseThink 1.3s ease-in-out infinite; }
+  .stage[data-state="speaking"] .orb { background: radial-gradient(circle at 34% 30%, #a7f3d0 0%, #34d399 36%, #3b82f6 74%, #0f172a 100%); }
+  .stage[data-state="muted"] .orb { background: radial-gradient(circle at 34% 30%, #64748b 0%, #334155 58%, #0f172a 100%); }
+  @keyframes pulseThink { 0%, 100% { transform: scale(0.95); } 50% { transform: scale(1.06); } }
 
-  .state-label {
-    font-size: 18px; font-weight: 600; color: #f8fafc;
-    text-align: center; min-height: 28px; letter-spacing: 0.1px;
-  }
+  .state-label { font-size: 19px; font-weight: 600; line-height: 1.8; color: #f8fafc; text-align: center; min-height: 34px; padding: 2px 6px; }
   .caption-box {
-    width: 100%; min-height: 52px; max-height: 68px;
-    padding: 8px 16px; border-radius: 16px;
+    width: 100%; min-height: 56px; max-height: 76px; padding: 10px 16px; border-radius: 16px;
     background: rgba(15,23,42,0.52); border: 1px solid rgba(255,255,255,0.08);
-    backdrop-filter: blur(10px);
-    text-align: center;
-    font-size: 14.5px; line-height: 1.48; color: #e2e8f0;
-    overflow: hidden;
-    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
-    transition: opacity 0.25s ease;
+    text-align: center; font-size: 15px; font-weight: 400; line-height: 1.75; color: #e2e8f0; overflow: hidden;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; transition: opacity 0.25s ease;
   }
-  .caption-box.hidden { opacity: 0; pointer-events: none; visibility: hidden; }
-  .caption-box.empty { color: var(--muted); font-size: 13px; }
+  .caption-box.hidden { opacity: 0; visibility: hidden; }
+  .caption-box.empty { color: var(--muted); font-size: 14px; }
 
-  .controls-wrap {
-    display: flex; flex-direction: column; align-items: center; gap: 14px; width: 100%; z-index: 2;
-  }
+  .controls-wrap { display: flex; flex-direction: column; align-items: center; gap: 14px; width: 100%; }
   .btn-browser-fallback {
-    display: none; align-items: center; justify-content: center; gap: 8px;
-    padding: 10px 20px; border-radius: 999px; border: 1px solid rgba(56,189,248,0.45);
-    background: rgba(14,116,144,0.35); color: #e0f2fe;
-    font-size: 14px; font-weight: 600; cursor: pointer;
+    display: none; align-items: center; gap: 8px; padding: 10px 20px; border-radius: 999px;
+    border: 1px solid rgba(56,189,248,0.45); background: rgba(14,116,144,0.35); color: #e0f2fe; font-size: 14px; font-weight: 500; cursor: pointer;
   }
   .btn-browser-fallback.show { display: inline-flex; }
-
-  .controls {
-    display: flex; align-items: center; justify-content: center; gap: 24px;
-  }
+  .controls { display: flex; align-items: flex-start; justify-content: center; gap: 22px; }
+  .ctrl-col { display: flex; flex-direction: column; align-items: center; padding: 0 4px; }
   .ctrl-btn {
-    width: 68px; height: 68px; border-radius: 50%; border: 1px solid var(--border);
-    background: rgba(255,255,255,0.09); color: var(--text);
-    display: flex; align-items: center; justify-content: center;
-    font-size: 24px; font-weight: 700; cursor: pointer;
-    backdrop-filter: blur(14px);
-    transition: transform 0.12s ease, background 0.2s ease, border-color 0.2s ease;
+    width: 68px; height: 68px; border-radius: 50%; border: 1px solid var(--border); background: rgba(255,255,255,0.09);
+    color: var(--text); display: flex; align-items: center; justify-content: center; font-size: 24px; font-weight: 600; cursor: pointer;
+    transition: transform 0.12s ease, background 0.2s ease;
   }
   .ctrl-btn:active { transform: scale(0.92); }
   .ctrl-btn.active { background: rgba(52,211,153,0.22); border-color: rgba(52,211,153,0.65); }
-  .ctrl-btn.muted { background: rgba(251,191,36,0.2); border-color: rgba(251,191,36,0.6); color: #fef08a; }
-  .ctrl-btn.cc-btn { font-size: 17px; letter-spacing: 0.6px; }
+  .ctrl-btn.muted { background: rgba(251,191,36,0.2); border-color: rgba(251,191,36,0.6); }
+  .ctrl-btn.cc-btn { font-size: 17px; }
   .ctrl-btn.cc-btn.off { opacity: 0.55; }
-  .ctrl-btn.end-btn {
-    background: rgba(239,68,68,0.88); border-color: rgba(248,113,113,0.9); color: #fff;
-    box-shadow: 0 6px 22px rgba(239,68,68,0.38);
-  }
-  .ctrl-label {
-    font-size: 11px; color: var(--muted); text-align: center; margin-top: 6px;
-  }
-  .ctrl-col { display: flex; flex-direction: column; align-items: center; }
+  .ctrl-btn.end-btn { background: rgba(239,68,68,0.88); border-color: rgba(248,113,113,0.9); color: #fff; }
+  .ctrl-label { font-size: 13px; font-weight: 500; line-height: 1.7; color: var(--muted); text-align: center; margin-top: 6px; padding: 0 6px; }
 </style>
 </head>
 <body>
@@ -1920,6 +2012,10 @@ def get_gemini_live_html() -> str:
   <div class="top-bar">
     <div id="mode-pill" class="pill"><span id="mode-dot" class="pill-dot"></span><span id="mode-text">Live Voice</span></div>
     <div id="lang-pill" class="pill pill-lang">Auto</div>
+    <button id="btn-menu" class="menu-btn" type="button" aria-label="Menu">⋮</button>
+    <div id="menu-pop" class="menu-pop">
+      <label><input id="chk-headphones" type="checkbox"> 🎧 របៀបកាស (និយាយកាត់បានគ្រប់ពេល)</label>
+    </div>
   </div>
 
   <div id="stage" class="stage" data-state="idle">
@@ -1957,25 +2053,15 @@ def get_gemini_live_html() -> str:
   'use strict';
 
   const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
-  if (tg) {
-    try { tg.ready(); tg.expand(); } catch (_) {}
-  }
+  if (tg) { try { tg.ready(); tg.expand(); } catch (_) {} }
 
-  const stageEl = document.getElementById('stage');
-  const orbEl = document.getElementById('orb');
-  const orbHaloEl = document.getElementById('orb-halo');
-  const orbWrapEl = document.getElementById('orb-wrap');
-  const stateLabelEl = document.getElementById('state-label');
-  const captionEl = document.getElementById('caption-box');
-  const modeDotEl = document.getElementById('mode-dot');
-  const modeTextEl = document.getElementById('mode-text');
-  const langPillEl = document.getElementById('lang-pill');
-  const btnMic = document.getElementById('btn-mic');
-  const lblMic = document.getElementById('lbl-mic');
-  const btnCc = document.getElementById('btn-cc');
-  const btnEnd = document.getElementById('btn-end');
-  const btnBrowser = document.getElementById('btn-open-browser');
-  const ttsAudio = document.getElementById('tts-audio');
+  const $ = (id) => document.getElementById(id);
+  const stageEl = $('stage'), orbEl = $('orb'), orbHaloEl = $('orb-halo'), orbWrapEl = $('orb-wrap');
+  const stateLabelEl = $('state-label'), captionEl = $('caption-box');
+  const modeDotEl = $('mode-dot'), modeTextEl = $('mode-text'), langPillEl = $('lang-pill');
+  const btnMic = $('btn-mic'), lblMic = $('lbl-mic'), btnCc = $('btn-cc'), btnEnd = $('btn-end');
+  const btnBrowser = $('btn-open-browser'), ttsAudio = $('tts-audio');
+  const btnMenu = $('btn-menu'), menuPop = $('menu-pop'), chkHeadphones = $('chk-headphones');
 
   const STATE_TEXT = {
     idle: 'ចុចដើម្បីចាប់ផ្ដើម',
@@ -1985,186 +2071,181 @@ def get_gemini_live_html() -> str:
     speaking: 'កំពុងនិយាយ...',
     muted: 'បានបិទមីក្រូ',
   };
-
-  const LANG_LABELS = {
-    'km': 'ភាសាខ្មែរ', 'en': 'English', 'zh': '中文', 'ja': '日本語',
-    'ko': '한국어', 'fr': 'Français', 'vi': 'Tiếng Việt', 'th': 'ไทย',
-    'es': 'Español', 'de': 'Deutsch',
-  };
+  const LANG_LABELS = { km: 'ភាសាខ្មែរ', en: 'English', zh: '中文', ja: '日本語', ko: '한국어', fr: 'Français', vi: 'Tiếng Việt', th: 'ไทย', es: 'Español', de: 'Deutsch' };
 
   const THAI_SCRIPT_RE = /[\u0E00-\u0E7F]/g;
   const KHMER_SCRIPT_RE = /[\u1780-\u17FF]/;
   const COMPLEX_QUERY_RE = /(?:\d+\s*[+\-*/×÷^]\s*\d+|sqrt|calculate|គណនា|វិភាគ|ប្រៀបធៀប|ហេតុអ្វីបានជា|ពន្យល់លម្អិត|why\s+does|compare|explain\s+in\s+detail|step\s+by\s+step|proof|derive)/i;
 
-  let activeMode = 'idle'; // 'ws' | 'rest' | 'idle'
-  let sessionActive = false;
-  let isMuted = false;
-  let ccEnabled = true;
-  let currentLang = 'km-KH';
-  let historyTurns = [];
-  let activeSessionId = 0;
+  // Audio pipeline constants
+  const TARGET_MIC_HZ = 16000;
+  const CHUNK_16K = 640;               // 40ms @ 16kHz
+  const CHUNK_MS = 40;
+  const PREROLL_MS = 350;
+  const CALIBRATION_MS = 400;
+  const HANGOVER_MS = 1100;
+  const MIN_SPEECH_MS = 250;
+  const MAX_UTTER_MS = 15000;
+  const BARGE_SUSTAIN_MS = 240;
+  const PLAYBACK_PREBUFFER_SEC = 0.10;
 
-  // AudioContext (single shared instance for iOS/Android stability)
+  let activeMode = 'idle';
+  let sessionActive = false, isMuted = false, ccEnabled = true;
+  let currentLang = 'km-KH', historyTurns = [], activeSessionId = 0, curVisualState = 'idle';
+  let headphonesMode = false;
+  try { headphonesMode = localStorage.getItem('live_headphones') === '1'; } catch (_) {}
+  chkHeadphones.checked = headphonesMode;
+
+  // Single shared AudioContext (iOS/Android stability). Do NOT force sampleRate: read the real one.
   const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-  let audioCtx = null;
-  let micStream = null;
-  let micSource = null;
-  let workletNode = null;
-  let scriptNode = null;
-  let silentGain = null;
+  let audioCtx = null, micStream = null, micSource = null, workletNode = null, scriptNode = null, silentGain = null;
+  let micHz = 0, pcmPipelineOk = false;
 
-  // Live WS state
-  let ws = null;
-  let wsModels = [];
-  let wsModelIdx = 0;
-  let wsSessionToken = null;
-  let wsUrlCurrent = null;
-  let wsSystemInstruction = '';
-  let wsResumeHandle = null;
-  let wsReconnectTimer = null;
-  let wsReady = false;
-  let wsAiPlayingUntil = 0;
-  let wsNextPlayTime = 0;
-  let wsActiveSources = [];
-  let wsCaptionBuf = '';
+  // Gapless playback state
+  let activeSources = [], nextPlayTime = 0, underruns = 0, firstAudioTs = 0, turnStartTs = 0;
 
-  // REST Fallback state
-  let mediaRecorder = null;
-  let recChunks = [];
-  let recMime = '';
-  let recStartTs = 0;
-  let lastSpeechTs = 0;
-  let recHadSpeech = false;
-  let isRecordingUtterance = false;
-  let isProcessingTurn = false;
-  let useWavFallback = false;
-  let wavPcmChunks = [];
-  let activeAbortCtrl = null;
-  let ttsQueue = [];
-  let ttsPlaying = false;
-  let ttsAborted = false;
-  let lastUserSpeechMs = 0;
-  let lastBargeTs = 0;
-  let curVisualState = 'idle';
+  // VAD state
+  let noiseFloor = 0.006, calibStartTs = 0, calibSum = 0, calibCount = 0;
+  let preRoll = [], utterChunks = [], isRecordingUtterance = false, recStartTs = 0, lastSpeechTs = 0;
+  let speechMs = 0, onsetMs = 0, bargeMs = 0, isProcessingTurn = false;
+
+  // WS state
+  let ws = null, wsModels = [], wsModelIdx = 0, wsUrlCurrent = null, wsSystemInstruction = '';
+  let wsResumeHandle = null, wsReconnectTimer = null, wsReady = false, wsCaptionBuf = '';
+
+  // REST state
+  let activeAbortCtrl = null, ttsQueue = [], ttsPlaying = false, ttsAborted = false, ttsGen = 0;
 
   function buildAuthHeaders(extra) {
     const h = Object.assign({ 'Content-Type': 'application/json' }, extra || {});
-    if (tg && tg.initData) {
-      h['X-Telegram-Init-Data'] = tg.initData;
-    }
+    if (tg && tg.initData) h['X-Telegram-Init-Data'] = tg.initData;
     return h;
   }
-
   function withQueryAuth(path) {
     const q = window.location.search || '';
-    if (!q) return path;
-    return path + (path.indexOf('?') >= 0 ? '&' : '?') + q.slice(1);
+    return q ? path + (path.indexOf('?') >= 0 ? '&' : '?') + q.slice(1) : path;
   }
 
   function setState(st, customLabel) {
     curVisualState = st;
     stageEl.setAttribute('data-state', st);
-    stateLabelEl.textContent = customLabel || STATE_TEXT[st] || '';
+    stateLabelEl.textContent = (customLabel || STATE_TEXT[st] || '').normalize('NFC');
   }
-
-  function setModeBadge(mode, text) {
+  // Honest mode badge: never claims Native WS while in fallback.
+  function setModeBadge(mode) {
     activeMode = mode;
-    modeTextEl.textContent = text;
-    modeDotEl.className = 'pill-dot' + (mode === 'ws' ? ' ws' : (mode === 'err' ? ' err' : ''));
+    const map = {
+      ws: ['ws', '⚡ Native WS'],
+      neural: ['neural', '🎙 Neural Audio'],
+      fallback: ['fallback', '⚠️ Fallback'],
+      idle: ['', 'Live Voice'],
+    };
+    const v = map[mode] || map.idle;
+    modeDotEl.className = 'pill-dot' + (v[0] ? ' ' + v[0] : '');
+    modeTextEl.textContent = v[1];
   }
-
+  function isRestMode() { return activeMode === 'neural' || activeMode === 'fallback'; }
   function setLangBadge(bcp47) {
     if (!bcp47) return;
     currentLang = bcp47;
     const base = bcp47.split('-')[0].toLowerCase();
     langPillEl.textContent = LANG_LABELS[base] || bcp47;
   }
-
   function sanitizeCaption(txt) {
     let s = String(txt || '').replace(/\*\*|\*|#|`/g, '').replace(/\s+/g, ' ').trim();
-    if (!currentLang.toLowerCase().startsWith('th')) {
-      s = s.replace(THAI_SCRIPT_RE, '');
-    }
-    return s.trim();
+    if (!currentLang.toLowerCase().startsWith('th')) s = s.replace(THAI_SCRIPT_RE, '');
+    return s.trim().normalize('NFC');
   }
-
   function setCaption(txt, isPlaceholder) {
-    const clean = isPlaceholder ? String(txt || '') : sanitizeCaption(txt);
+    const clean = isPlaceholder ? String(txt || '').normalize('NFC') : sanitizeCaption(txt);
     captionEl.textContent = clean;
     captionEl.classList.toggle('empty', Boolean(isPlaceholder || !clean));
   }
-
   function pulseOrb(rms) {
-    const amp = Math.min(1, Math.max(0, rms * 5.2));
-    const s = 1 + amp * 0.24;
-    orbEl.style.transform = 'scale(' + s.toFixed(3) + ')';
-    orbHaloEl.style.transform = 'scale(' + (1 + amp * 0.35).toFixed(3) + ')';
+    const amp = Math.min(1, Math.max(0, rms * 6.0));
+    orbEl.style.transform = 'scale(' + (1 + amp * 0.24).toFixed(3) + ')';
+    orbHaloEl.style.transform = 'scale(' + (1 + amp * 0.38).toFixed(3) + ')';
   }
 
   function ensureAudioCtx() {
-    if (!audioCtx && AudioContextClass) {
-      audioCtx = new AudioContextClass({ latencyHint: 'interactive' });
-    }
-    if (audioCtx && audioCtx.state === 'suspended') {
-      try { audioCtx.resume().catch(() => {}); } catch (_) {}
-    }
+    if (!audioCtx && AudioContextClass) audioCtx = new AudioContextClass({ latencyHint: 'interactive' });
+    if (audioCtx && audioCtx.state === 'suspended') { try { audioCtx.resume().catch(() => {}); } catch (_) {} }
     return audioCtx;
   }
-
   function unlockMediaElements() {
     ensureAudioCtx();
     try {
-      if (ttsAudio && ttsAudio.paused && !ttsAudio.src) {
+      if (ttsAudio && !ttsAudio.src) {
         ttsAudio.muted = true;
         const p = ttsAudio.play();
-        if (p && typeof p.then === 'function') {
-          p.then(() => { ttsAudio.pause(); ttsAudio.muted = false; }).catch(() => { ttsAudio.muted = false; });
-        } else {
-          ttsAudio.muted = false;
-        }
+        if (p && p.then) p.then(() => { ttsAudio.pause(); ttsAudio.muted = false; }).catch(() => { ttsAudio.muted = false; });
       }
     } catch (_) {}
   }
 
+  // Stateful box-filter resampler: any input rate (44100/48000/...) -> exact outRate Int16LE.
+  function createPcm16Resampler(inRate, outRate) {
+    const ratio = inRate / outRate;
+    let carry = new Float32Array(0);
+    let pos = 0;
+    return function (chunk) {
+      const merged = new Float32Array(carry.length + chunk.length);
+      merged.set(carry, 0);
+      merged.set(chunk, carry.length);
+      const outLen = Math.max(0, Math.floor((merged.length - pos) / ratio));
+      const out = new Int16Array(outLen);
+      for (let i = 0; i < outLen; i++) {
+        const s = Math.floor(pos);
+        const e = Math.max(s + 1, Math.min(merged.length, Math.floor(pos + ratio)));
+        let sum = 0;
+        for (let j = s; j < e; j++) sum += merged[j];
+        let v = sum / (e - s);
+        v = v > 1 ? 1 : (v < -1 ? -1 : v);
+        out[i] = v < 0 ? v * 0x8000 : v * 0x7FFF;
+        pos += ratio;
+      }
+      const consumed = Math.min(merged.length, Math.floor(pos));
+      carry = merged.slice(consumed);
+      pos -= consumed;
+      return out;
+    };
+  }
+
+  // Legacy one-shot helper (kept for compatibility/tests).
   function downsampleFloat32ToInt16(float32Buf, inRate, outRate) {
     if (!float32Buf || !float32Buf.length) return new Int16Array(0);
-    if (inRate === outRate) {
-      const out = new Int16Array(float32Buf.length);
-      for (let i = 0; i < float32Buf.length; i++) {
-        const s = Math.max(-1, Math.min(1, float32Buf[i]));
-        out[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
-      }
-      return out;
-    }
-    const ratio = inRate / outRate;
-    const outLen = Math.max(1, Math.floor(float32Buf.length / ratio));
-    const out = new Int16Array(outLen);
-    for (let i = 0; i < outLen; i++) {
-      const start = Math.floor(i * ratio);
-      const end = Math.min(float32Buf.length, Math.floor((i + 1) * ratio));
-      let sum = 0;
-      let cnt = 0;
-      for (let j = start; j < end; j++) { sum += float32Buf[j]; cnt++; }
-      const val = Math.max(-1, Math.min(1, cnt > 0 ? sum / cnt : float32Buf[start] || 0));
-      out[i] = val < 0 ? val * 0x8000 : val * 0x7FFF;
-    }
+    return createPcm16Resampler(inRate, outRate)(float32Buf);
+  }
+
+  function parsePcmRateFromMime(mime, fallback) {
+    const m = /rate\s*=\s*(\d{4,6})/i.exec(String(mime || ''));
+    const v = m ? parseInt(m[1], 10) : 0;
+    return (v >= 8000 && v <= 96000) ? v : (fallback || 24000);
+  }
+  function decodePcm16LeToFloat32(bytes) {
+    const len = Math.floor(bytes.byteLength / 2);
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, len * 2);
+    const out = new Float32Array(len);
+    for (let i = 0; i < len; i++) out[i] = dv.getInt16(i * 2, true) / 32768.0;
     return out;
   }
 
   function bytesToBase64(bytes) {
     let bin = '';
     const chunk = 0x8000;
-    for (let i = 0; i < bytes.length; i += chunk) {
-      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
-    }
+    for (let i = 0; i < bytes.length; i += chunk) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
     return btoa(bin);
   }
-
   function base64ToUint8(b64) {
     const bin = atob(b64);
     const out = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
     return out;
+  }
+  function int16RmsLevel(int16) {
+    let s = 0;
+    for (let i = 0; i < int16.length; i++) { const f = int16[i] / 32768; s += f * f; }
+    return Math.sqrt(s / Math.max(1, int16.length));
   }
 
   function encodeWav16k(int16Chunks) {
@@ -2172,55 +2253,68 @@ def get_gemini_live_html() -> str:
     for (const c of int16Chunks) total += c.length;
     const buf = new ArrayBuffer(44 + total * 2);
     const v = new DataView(buf);
-    const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); };
-    writeStr(0, 'RIFF');
-    v.setUint32(4, 36 + total * 2, true);
-    writeStr(8, 'WAVE');
-    writeStr(12, 'fmt ');
-    v.setUint32(16, 16, true);
-    v.setUint16(20, 1, true);
-    v.setUint16(22, 1, true);
-    v.setUint32(24, 16000, true);
-    v.setUint32(28, 32000, true);
-    v.setUint16(32, 2, true);
-    v.setUint16(34, 16, true);
-    writeStr(36, 'data');
-    v.setUint32(40, total * 2, true);
-    let offset = 44;
-    for (const c of int16Chunks) {
-      for (let i = 0; i < c.length; i++) {
-        v.setInt16(offset, c[i], true);
-        offset += 2;
-      }
-    }
+    const ws_ = (off, s) => { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); };
+    ws_(0, 'RIFF'); v.setUint32(4, 36 + total * 2, true); ws_(8, 'WAVE'); ws_(12, 'fmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, 16000, true); v.setUint32(28, 32000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+    ws_(36, 'data'); v.setUint32(40, total * 2, true);
+    let off = 44;
+    for (const c of int16Chunks) for (let i = 0; i < c.length; i++) { v.setInt16(off, c[i], true); off += 2; }
     return new Uint8Array(buf);
   }
 
+  // Diagnostic only (primary capture is exact 16kHz PCM -> WAV, which keeps the pre-roll).
   function pickRecorderMime() {
     if (typeof MediaRecorder === 'undefined' || !MediaRecorder.isTypeSupported) return '';
-    const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'];
-    for (const m of candidates) {
+    for (const m of ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4']) {
       try { if (MediaRecorder.isTypeSupported(m)) return m; } catch (_) {}
     }
     return '';
   }
 
+  // ---------- Gapless playback ----------
+  function scheduleAudioBuffer(audioBuf) {
+    const ctx = ensureAudioCtx();
+    const src = ctx.createBufferSource();
+    src.buffer = audioBuf;
+    src.connect(ctx.destination);
+    if (nextPlayTime < ctx.currentTime) {
+      if (activeSources.length > 0) underruns++;
+      nextPlayTime = ctx.currentTime + PLAYBACK_PREBUFFER_SEC;
+    }
+    src.start(nextPlayTime);
+    nextPlayTime += audioBuf.duration;
+    activeSources.push(src);
+    if (!firstAudioTs && turnStartTs) firstAudioTs = Date.now();
+    src.onended = () => {
+      activeSources = activeSources.filter(s => s !== src);
+      try { src.disconnect(); } catch (_) {}
+      if (activeSources.length === 0 && sessionActive && !isMuted && !ttsPlaying && !isProcessingTurn) setState('listening');
+    };
+  }
+  function schedulePcmBase64(b64, mime) {
+    const ctx = ensureAudioCtx();
+    if (!ctx) return;
+    const floats = decodePcm16LeToFloat32(base64ToUint8(b64));
+    if (!floats.length) return;
+    const rate = parsePcmRateFromMime(mime, 24000);
+    const buf = ctx.createBuffer(1, floats.length, rate);
+    buf.copyToChannel(floats, 0);
+    scheduleAudioBuffer(buf);
+  }
+  function isAiAudioActive() {
+    return ttsPlaying || activeSources.length > 0 || Boolean(audioCtx && nextPlayTime > audioCtx.currentTime + 0.02);
+  }
   function stopAiAudioPlayback() {
     ttsAborted = true;
+    ttsGen++;
     ttsQueue = [];
     ttsPlaying = false;
-    try {
-      if (ttsAudio) { ttsAudio.pause(); ttsAudio.currentTime = 0; }
-    } catch (_) {}
-    try {
-      if (window.speechSynthesis) window.speechSynthesis.cancel();
-    } catch (_) {}
-    for (const src of wsActiveSources) {
-      try { src.stop(0); src.disconnect(); } catch (_) {}
-    }
-    wsActiveSources = [];
-    wsNextPlayTime = 0;
-    wsAiPlayingUntil = 0;
+    try { if (ttsAudio) { ttsAudio.pause(); ttsAudio.currentTime = 0; } } catch (_) {}
+    try { if (window.speechSynthesis) window.speechSynthesis.cancel(); } catch (_) {}
+    for (const src of activeSources) { try { src.stop(0); src.disconnect(); } catch (_) {} }
+    activeSources = [];
+    nextPlayTime = 0;
   }
 
   function cleanupSession() {
@@ -2230,33 +2324,22 @@ def get_gemini_live_html() -> str:
     if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
     if (activeAbortCtrl) { try { activeAbortCtrl.abort(); } catch (_) {} activeAbortCtrl = null; }
     stopAiAudioPlayback();
-    stopMediaRecorderClean();
-    if (ws) {
-      try { ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null; ws.close(); } catch (_) {}
-      ws = null;
-    }
-    if (workletNode) { try { workletNode.disconnect(); } catch (_) {} workletNode = null; }
+    if (ws) { try { ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null; ws.close(); } catch (_) {} ws = null; }
+    if (workletNode) { try { workletNode.port.onmessage = null; workletNode.disconnect(); } catch (_) {} workletNode = null; }
     if (scriptNode) { try { scriptNode.onaudioprocess = null; scriptNode.disconnect(); } catch (_) {} scriptNode = null; }
     if (micSource) { try { micSource.disconnect(); } catch (_) {} micSource = null; }
     if (silentGain) { try { silentGain.disconnect(); } catch (_) {} silentGain = null; }
-    if (micStream) {
-      try { micStream.getTracks().forEach(t => t.stop()); } catch (_) {}
-      micStream = null;
-    }
+    if (micStream) { try { micStream.getTracks().forEach(t => t.stop()); } catch (_) {} micStream = null; }
     pulseOrb(0);
-    isRecordingUtterance = false;
-    isProcessingTurn = false;
+    preRoll = []; utterChunks = [];
+    isRecordingUtterance = false; isProcessingTurn = false;
   }
 
   function showBrowserFallbackButton() {
     btnBrowser.classList.add('show');
     btnBrowser.onclick = () => {
       const url = window.location.href;
-      if (tg && typeof tg.openLink === 'function') {
-        tg.openLink(url);
-      } else {
-        window.open(url, '_blank');
-      }
+      if (tg && typeof tg.openLink === 'function') tg.openLink(url); else window.open(url, '_blank');
     };
   }
 
@@ -2268,226 +2351,173 @@ def get_gemini_live_html() -> str:
     }
     try {
       micStream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-          channelCount: 1,
-        },
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
         video: false,
       });
-      btnBrowser.classList.remove('show');
-      return micStream;
     } catch (err) {
-      showBrowserFallbackButton();
-      setCaption('សូមអនុញ្ញាតមីក្រូហ្វូន ឬចុច «បើកក្នុង Browser»', true);
-      throw err;
-    }
-  }
-
-  function schedulePcm24kChunk(b64Data) {
-    const ctx = ensureAudioCtx();
-    if (!ctx) return;
-    const u8 = base64ToUint8(b64Data);
-    const len = Math.floor(u8.byteLength / 2);
-    if (len <= 0) return;
-    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
-    const floatBuf = new Float32Array(len);
-    for (let i = 0; i < len; i++) floatBuf[i] = dv.getInt16(i * 2, true) / 32768.0;
-    const audioBuf = ctx.createBuffer(1, len, 24000);
-    audioBuf.copyToChannel(floatBuf, 0);
-    const src = ctx.createBufferSource();
-    src.buffer = audioBuf;
-    src.connect(ctx.destination);
-    const now = ctx.currentTime;
-    if (wsNextPlayTime < now + 0.04) wsNextPlayTime = now + 0.06;
-    src.start(wsNextPlayTime);
-    wsNextPlayTime += audioBuf.duration;
-    wsAiPlayingUntil = Math.max(wsAiPlayingUntil, wsNextPlayTime);
-    wsActiveSources.push(src);
-    src.onended = () => {
-      wsActiveSources = wsActiveSources.filter(s => s !== src);
-      if (wsActiveSources.length === 0 && sessionActive && !isMuted && activeMode === 'ws') {
-        setState('listening');
+      const name = err && err.name;
+      if (name === 'NotAllowedError' || name === 'SecurityError') {
+        showBrowserFallbackButton();
+        setCaption('សូមអនុញ្ញាតមីក្រូហ្វូន ឬចុច «បើកក្នុង Browser»', true);
+        throw err;
       }
-    };
+      try {
+        micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      } catch (err2) {
+        showBrowserFallbackButton();
+        setCaption('សូមអនុញ្ញាតមីក្រូហ្វូន ឬចុច «បើកក្នុង Browser»', true);
+        throw err2;
+      }
+    }
+    btnBrowser.classList.remove('show');
+    return micStream;
   }
 
-  async function attachMicPipeline(onFrame) {
+  async function attachMicPipeline(onChunk16k) {
     const ctx = ensureAudioCtx();
+    micHz = ctx.sampleRate;
     micSource = ctx.createMediaStreamSource(micStream);
     silentGain = ctx.createGain();
     silentGain.gain.value = 0.00001;
     silentGain.connect(ctx.destination);
 
-    // Primary: AudioWorkletNode via inline Blob URL
     if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
       try {
-        const workletCode = [
-          'class LiveMicProc extends AudioWorkletProcessor {',
-          '  process(inputs) {',
-          '    const inp = inputs[0];',
-          '    if (inp && inp[0] && inp[0].length) {',
-          '      this.port.postMessage(inp[0].slice(0));',
-          '    }',
-          '    return true;',
-          '  }',
-          '}',
-          'registerProcessor("live-mic-proc", LiveMicProc);',
-        ].join('\n');
+        const workletCode = createPcm16Resampler.toString() + `
+class LiveMicProc extends AudioWorkletProcessor {
+  constructor() { super(); this.rs = createPcm16Resampler(sampleRate, 16000); this.acc = []; this.accLen = 0; }
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0];
+    if (ch && ch.length) {
+      const o = this.rs(ch);
+      if (o.length) {
+        this.acc.push(o); this.accLen += o.length;
+        if (this.accLen >= 640) {
+          const m = new Int16Array(this.accLen); let off = 0;
+          for (const a of this.acc) { m.set(a, off); off += a.length; }
+          this.acc = []; this.accLen = 0;
+          this.port.postMessage(m, [m.buffer]);
+        }
+      }
+    }
+    return true;
+  }
+}
+registerProcessor('live-mic-proc', LiveMicProc);`;
         const blobUrl = URL.createObjectURL(new Blob([workletCode], { type: 'application/javascript' }));
         await ctx.audioWorklet.addModule(blobUrl);
         URL.revokeObjectURL(blobUrl);
         workletNode = new AudioWorkletNode(ctx, 'live-mic-proc');
-        workletNode.port.onmessage = (ev) => {
-          if (ev.data && ev.data.length) onFrame(ev.data, ctx.sampleRate);
-        };
+        workletNode.port.onmessage = (ev) => { if (ev.data && ev.data.length) onChunk16k(ev.data); };
         micSource.connect(workletNode);
         workletNode.connect(silentGain);
+        pcmPipelineOk = true;
         return;
-      } catch (_) {
-        workletNode = null;
-      }
+      } catch (_) { workletNode = null; }
     }
-    // Fallback: ScriptProcessorNode
     if (ctx.createScriptProcessor) {
+      const rs = createPcm16Resampler(ctx.sampleRate, TARGET_MIC_HZ);
+      let acc = [], accLen = 0;
       scriptNode = ctx.createScriptProcessor(2048, 1, 1);
       scriptNode.onaudioprocess = (ev) => {
-        const ch = ev.inputBuffer.getChannelData(0);
-        if (ch && ch.length) onFrame(new Float32Array(ch), ctx.sampleRate);
+        const o = rs(ev.inputBuffer.getChannelData(0));
+        if (!o.length) return;
+        acc.push(o); accLen += o.length;
+        if (accLen >= CHUNK_16K) {
+          const m = new Int16Array(accLen); let off = 0;
+          for (const a of acc) { m.set(a, off); off += a.length; }
+          acc = []; accLen = 0;
+          onChunk16k(m);
+        }
       };
       micSource.connect(scriptNode);
       scriptNode.connect(silentGain);
+      pcmPipelineOk = true;
     }
   }
 
-  function handleMicFrame(float32Chunk, sampleRate) {
-    if (!sessionActive || isMuted) {
-      pulseOrb(0);
-      return;
-    }
-    let sumSq = 0;
-    for (let i = 0; i < float32Chunk.length; i++) sumSq += float32Chunk[i] * float32Chunk[i];
-    const rms = Math.sqrt(sumSq / Math.max(1, float32Chunk.length));
+  // ---------- Adaptive VAD + half-duplex echo guard ----------
+  function handleMicChunk(int16) {
+    if (!sessionActive || isMuted) { pulseOrb(0); return; }
+    const rms = int16RmsLevel(int16);
     pulseOrb(rms);
+    const now = Date.now();
+    const chunkMs = (int16.length / TARGET_MIC_HZ) * 1000 || CHUNK_MS;
 
-    const nowMs = Date.now();
-    const isSpeakingVoice = rms > 0.022;
-    if (isSpeakingVoice) lastUserSpeechMs = nowMs;
+    if (calibStartTs && now - calibStartTs < CALIBRATION_MS) {
+      calibSum += rms; calibCount++;
+      if (activeMode !== 'ws') { preRoll.push(int16); trimPreRoll(); return; }
+    } else if (calibStartTs) {
+      if (calibCount > 0) noiseFloor = Math.min(0.03, Math.max(0.002, calibSum / calibCount));
+      calibStartTs = 0;
+    }
+    const speechThr = Math.max(0.012, noiseFloor * 2.8);
+    const aiActive = isAiAudioActive();
 
-    // Live WS path
+    // Echo guard: while AI speaks (speakers), require a much louder sustained voice to barge in.
+    if (aiActive) {
+      const bargeThr = headphonesMode ? speechThr : Math.max(0.05, speechThr * 3.2);
+      if (rms > bargeThr) bargeMs += chunkMs; else bargeMs = 0;
+      if (bargeMs >= BARGE_SUSTAIN_MS) {
+        bargeMs = 0;
+        bargeInInterrupt();
+      } else if (!headphonesMode) {
+        return; // half-duplex: do not feed speaker echo into the model / VAD
+      }
+    }
+
     if (activeMode === 'ws' && ws && ws.readyState === WebSocket.OPEN && wsReady) {
-      if (isSpeakingVoice && wsActiveSources.length > 0 && (nowMs - lastBargeTs) > 500) {
-        lastBargeTs = nowMs;
-        stopAiAudioPlayback();
-        setState('listening');
-      }
-      const pcm16 = downsampleFloat32ToInt16(float32Chunk, sampleRate, 16000);
-      if (pcm16.length > 0) {
-        if (ws.bufferedAmount < 65536) {
-          const b64 = bytesToBase64(new Uint8Array(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength));
-          try {
-            ws.send(JSON.stringify({
-              realtimeInput: { mediaChunks: [{ mimeType: 'audio/pcm;rate=16000', data: b64 }] },
-            }));
-          } catch (_) {}
-        }
+      if (ws.bufferedAmount < 65536) {
+        const b64 = bytesToBase64(new Uint8Array(int16.buffer, int16.byteOffset, int16.byteLength));
+        try { ws.send(JSON.stringify({ realtimeInput: { audio: { mimeType: 'audio/pcm;rate=16000', data: b64 } } })); } catch (_) {}
       }
       return;
     }
 
-    // REST Fallback path (VAD utterance capture)
-    if (activeMode === 'rest') {
-      if (ttsPlaying || curVisualState === 'speaking') {
-        if (rms > 0.048 && (nowMs - lastBargeTs) > 700) {
-          lastBargeTs = nowMs;
-          bargeInInterrupt();
-        }
-        return;
-      }
-      if (isProcessingTurn) return;
+    if (!isRestMode() || isProcessingTurn) return;
 
-      if (useWavFallback && isRecordingUtterance) {
-        const pcm16 = downsampleFloat32ToInt16(float32Chunk, sampleRate, 16000);
-        if (pcm16.length > 0) wavPcmChunks.push(pcm16);
-      }
-
-      if (!isRecordingUtterance) {
-        if (isSpeakingVoice) {
-          startUtteranceCapture();
-        }
+    if (!isRecordingUtterance) {
+      preRoll.push(int16); trimPreRoll();
+      if (rms > speechThr) {
+        onsetMs += chunkMs;
+        if (onsetMs >= 80) startUtterance(now);
       } else {
-        if (rms > 0.017) {
-          lastSpeechTs = nowMs;
-          recHadSpeech = true;
-        }
-        const dur = nowMs - recStartTs;
-        const quietDur = nowMs - lastSpeechTs;
-        if ((recHadSpeech && quietDur >= 900 && dur >= 400) || dur >= 14000) {
-          finishUtteranceCapture(true);
-        }
+        onsetMs = 0;
+        noiseFloor = Math.min(0.03, noiseFloor * 0.97 + rms * 0.03);
       }
+      return;
+    }
+
+    utterChunks.push(int16);
+    if (rms > speechThr * 0.7) { lastSpeechTs = now; speechMs += chunkMs; }
+    const quiet = now - lastSpeechTs;
+    const dur = now - recStartTs;
+    if (dur >= MAX_UTTER_MS || (quiet >= HANGOVER_MS && speechMs >= MIN_SPEECH_MS)) {
+      finishUtterance(true);
+    } else if (quiet >= HANGOVER_MS) {
+      finishUtterance(false);
     }
   }
-
-  function startUtteranceCapture() {
-    if (isRecordingUtterance || isProcessingTurn || !micStream) return;
+  function trimPreRoll() {
+    const maxChunks = Math.ceil(PREROLL_MS / CHUNK_MS);
+    while (preRoll.length > maxChunks) preRoll.shift();
+  }
+  function startUtterance(now) {
     isRecordingUtterance = true;
-    recStartTs = Date.now();
-    lastSpeechTs = recStartTs;
-    recHadSpeech = true;
-    recChunks = [];
-    wavPcmChunks = [];
+    recStartTs = now; lastSpeechTs = now;
+    speechMs = onsetMs; onsetMs = 0;
+    utterChunks = preRoll.slice();   // keep first syllable (pre-roll ~350ms)
+    preRoll = [];
     setState('listening');
-
-    if (!useWavFallback && recMime) {
-      try {
-        mediaRecorder = new MediaRecorder(micStream, { mimeType: recMime });
-        mediaRecorder.ondataavailable = (ev) => {
-          if (ev.data && ev.data.size > 0) recChunks.push(ev.data);
-        };
-        mediaRecorder.onstop = () => {
-          const blob = new Blob(recChunks, { type: recMime.split(';')[0] || 'audio/webm' });
-          recChunks = [];
-          if (sessionActive && !isMuted) sendUtteranceBlob(blob, blob.type || 'audio/webm');
-        };
-        mediaRecorder.start(250);
-        return;
-      } catch (_) {
-        useWavFallback = true;
-      }
-    }
   }
-
-  function stopMediaRecorderClean() {
-    if (mediaRecorder) {
-      try {
-        mediaRecorder.ondataavailable = null;
-        mediaRecorder.onstop = null;
-        if (mediaRecorder.state !== 'inactive') mediaRecorder.stop();
-      } catch (_) {}
-      mediaRecorder = null;
-    }
-  }
-
-  function finishUtteranceCapture(shouldSend) {
-    if (!isRecordingUtterance) return;
+  function finishUtterance(shouldSend) {
     isRecordingUtterance = false;
-    const dur = Date.now() - recStartTs;
-    if (!shouldSend || dur < 320 || !recHadSpeech) {
-      stopMediaRecorderClean();
-      wavPcmChunks = [];
-      return;
-    }
-    if (!useWavFallback && mediaRecorder && mediaRecorder.state !== 'inactive') {
-      try { mediaRecorder.stop(); } catch (_) { stopMediaRecorderClean(); }
-      return;
-    }
-    const wavBytes = encodeWav16k(wavPcmChunks);
-    wavPcmChunks = [];
-    if (wavBytes.length > 1600) {
-      sendUtteranceBytes(wavBytes, 'audio/wav');
-    }
+    const chunks = utterChunks;
+    utterChunks = [];
+    speechMs = 0;
+    if (!shouldSend) return;
+    const wavBytes = encodeWav16k(chunks);
+    if (wavBytes.length > 6400) sendUtteranceBytes(wavBytes, 'audio/wav');
   }
 
   function bargeInInterrupt() {
@@ -2497,27 +2527,16 @@ def get_gemini_live_html() -> str:
     if (sessionActive && !isMuted) setState('listening');
   }
 
-  async function sendUtteranceBlob(blob, mime) {
-    try {
-      const ab = await blob.arrayBuffer();
-      if (ab.byteLength < 600) return;
-      await sendUtteranceBytes(new Uint8Array(ab), mime);
-    } catch (_) {}
-  }
-
+  // ---------- REST (Neural Audio) turn ----------
   async function sendUtteranceBytes(bytes, mime) {
     if (!sessionActive || isProcessingTurn) return;
     const mySess = activeSessionId;
     isProcessingTurn = true;
     ttsAborted = false;
+    turnStartTs = Date.now(); firstAudioTs = 0;
     setState('thinking');
-    const b64 = bytesToBase64(bytes);
-
     activeAbortCtrl = new AbortController();
-    let fullReply = '';
-    let heardTxt = '';
-    let sentSentenceLen = 0;
-    let replyLang = currentLang;
+    let fullReply = '', heardTxt = '', sentLen = 0, replyLang = currentLang;
 
     try {
       const resp = await fetch(withQueryAuth('/api/live-khmer-turn'), {
@@ -2525,21 +2544,14 @@ def get_gemini_live_html() -> str:
         headers: buildAuthHeaders(),
         signal: activeAbortCtrl.signal,
         body: JSON.stringify({
-          audio_base64: b64,
-          mime_type: mime,
-          stream: true,
-          multilingual: true,
-          skip_tts: true,
-          depth: 'fast',
-          history: historyTurns.slice(-6),
+          audio_base64: bytesToBase64(bytes), mime_type: mime, stream: true, multilingual: true,
+          skip_tts: true, depth: 'fast', history: historyTurns.slice(-6),
         }),
       });
       if (!resp.ok || !resp.body) throw new Error('HTTP ' + resp.status);
-
       const reader = resp.body.getReader();
       const decoder = new TextDecoder('utf-8');
       let sseBuf = '';
-
       while (true) {
         const { done, value } = await reader.read();
         if (done || mySess !== activeSessionId) break;
@@ -2553,16 +2565,13 @@ def get_gemini_live_html() -> str:
           let evt = null;
           try { evt = JSON.parse(raw); } catch (_) { continue; }
           if (!evt) continue;
-
           if (evt.type === 'heard' && evt.heard_khmer) {
             heardTxt = evt.heard_khmer;
             if (COMPLEX_QUERY_RE.test(heardTxt)) {
               try { activeAbortCtrl.abort(); } catch (_) {}
               activeAbortCtrl = null;
               const isKmQ = KHMER_SCRIPT_RE.test(heardTxt);
-              const ack = isKmQ
-                ? 'សូមរង់ចាំបន្តិច ខ្ញុំកំពុងពិនិត្យឱ្យច្បាស់។'
-                : 'Let me check that carefully.';
+              const ack = isKmQ ? 'សូមរង់ចាំបន្តិច ខ្ញុំកំពុងពិនិត្យឱ្យច្បាស់។' : 'Let me check that carefully.';
               setCaption(ack);
               enqueueTtsSentence(ack, isKmQ ? 'km-KH' : 'en-US');
               await runAdaptiveThink(heardTxt, mySess);
@@ -2571,18 +2580,21 @@ def get_gemini_live_html() -> str:
           } else if (evt.type === 'delta' && evt.reply_khmer) {
             fullReply = evt.reply_khmer;
             setCaption(fullReply);
-            const slice = fullReply.slice(sentSentenceLen);
-            const m = slice.match(/^([\s\S]*?[។!?\.])\s+/);
-            if (m && m[1].trim().length >= 8) {
+            // Sentence-chunked streaming: start speaking sentence 1 immediately.
+            let slice = fullReply.slice(sentLen);
+            let m = slice.match(/^([\s\S]*?[។!?\.])\s+/);
+            while (m && m[1].trim().length >= 6) {
               enqueueTtsSentence(m[1].trim(), evt.lang || replyLang);
-              sentSentenceLen += m[0].length;
+              sentLen += m[0].length;
+              slice = fullReply.slice(sentLen);
+              m = slice.match(/^([\s\S]*?[។!?\.])\s+/);
             }
           } else if (evt.type === 'done') {
             fullReply = evt.reply_khmer || fullReply;
             heardTxt = evt.heard_khmer || heardTxt;
             if (evt.lang) { replyLang = evt.lang; setLangBadge(replyLang); }
             setCaption(fullReply);
-            const tail = fullReply.slice(sentSentenceLen).trim();
+            const tail = fullReply.slice(sentLen).trim();
             if (tail) enqueueTtsSentence(tail, replyLang);
             if (heardTxt || fullReply) {
               historyTurns.push({ user: heardTxt, ai: fullReply });
@@ -2594,16 +2606,12 @@ def get_gemini_live_html() -> str:
         }
       }
     } catch (err) {
-      if (err && err.name !== 'AbortError' && mySess === activeSessionId) {
-        setCaption('បណ្ដាញរអាក់រអួល — សូមនិយាយម្ដងទៀត', true);
-      }
+      if (err && err.name !== 'AbortError' && mySess === activeSessionId) setCaption('បណ្ដាញរអាក់រអួល — សូមនិយាយម្ដងទៀត', true);
     } finally {
       if (mySess === activeSessionId) {
         activeAbortCtrl = null;
         isProcessingTurn = false;
-        if (!ttsPlaying && ttsQueue.length === 0 && !isMuted) {
-          setState('listening');
-        }
+        if (!isAiAudioActive() && ttsQueue.length === 0 && !isMuted) setState('listening');
       }
     }
   }
@@ -2611,9 +2619,7 @@ def get_gemini_live_html() -> str:
   async function runAdaptiveThink(question, mySess) {
     try {
       const resp = await fetch(withQueryAuth('/api/live/think'), {
-        method: 'POST',
-        headers: buildAuthHeaders(),
-        body: JSON.stringify({ question, lang: currentLang }),
+        method: 'POST', headers: buildAuthHeaders(), body: JSON.stringify({ question, lang: currentLang }),
       });
       if (!resp.ok || mySess !== activeSessionId) return;
       const data = await resp.json();
@@ -2627,67 +2633,82 @@ def get_gemini_live_html() -> str:
     } catch (_) {}
   }
 
+  // Prefetch TTS for every sentence immediately; play them back-to-back gaplessly.
+  function fetchTts(text, lang) {
+    return fetch(withQueryAuth('/api/live-tts'), {
+      method: 'POST', headers: buildAuthHeaders(),
+      body: JSON.stringify({ text, lang, voice: 'Aoede', mic_hz: micHz, underruns }),
+    }).then(r => (r.ok ? r.json() : null)).catch(() => null);
+  }
   function enqueueTtsSentence(text, lang) {
     const clean = sanitizeCaption(text);
     if (!clean) return;
-    ttsQueue.push({ text: clean, lang: lang || currentLang });
+    ttsAborted = false;
+    ttsQueue.push({ text: clean, lang: lang || currentLang, promise: fetchTts(clean, lang || currentLang) });
     pumpTtsQueue();
   }
-
   async function pumpTtsQueue() {
-    if (ttsPlaying || ttsQueue.length === 0 || !sessionActive || ttsAborted) return;
+    if (ttsPlaying || ttsQueue.length === 0 || !sessionActive) return;
     ttsPlaying = true;
+    const myGen = ttsGen;
     setState('speaking');
-    const item = ttsQueue.shift();
-
-    try {
-      const resp = await fetch(withQueryAuth('/api/live-tts'), {
-        method: 'POST',
-        headers: buildAuthHeaders(),
-        body: JSON.stringify({ text: item.text, lang: item.lang, voice: 'Aoede' }),
-      });
-      if (resp.ok && !ttsAborted) {
-        const data = await resp.json();
-        if (data && data.ok && data.audio_base64 && !ttsAborted) {
-          await playAudioBase64(data.audio_base64, data.audio_mime || 'audio/mpeg');
-        } else if (!ttsAborted) {
-          await playWebSpeechBackup(item.text, item.lang);
-        }
+    while (ttsQueue.length > 0 && myGen === ttsGen && sessionActive) {
+      const item = ttsQueue.shift();
+      const data = await item.promise;
+      if (myGen !== ttsGen) break;
+      let played = false;
+      if (data && data.ok && data.audio_base64) {
+        played = await scheduleEncodedAudio(data.audio_base64, data.audio_mime || 'audio/mpeg');
+        if (played && activeMode === 'fallback') setModeBadge('neural');
       }
-    } catch (_) {
-      if (!ttsAborted) await playWebSpeechBackup(item.text, item.lang);
-    } finally {
-      ttsPlaying = false;
-      if (ttsQueue.length > 0 && sessionActive && !ttsAborted) {
-        pumpTtsQueue();
-      } else if (sessionActive && !isMuted && !isProcessingTurn) {
-        setState('listening');
+      if (!played && myGen === ttsGen) {
+        await waitPlaybackDrain(myGen);
+        await playWebSpeechBackup(item.text, item.lang);
       }
     }
+    await waitPlaybackDrain(myGen);
+    if (myGen === ttsGen) {
+      ttsPlaying = false;
+      if (sessionActive && !isMuted && !isProcessingTurn) setState('listening');
+    }
   }
-
-  function playAudioBase64(b64, mime) {
+  async function scheduleEncodedAudio(b64, mime) {
+    const ctx = ensureAudioCtx();
+    if (!ctx) return false;
+    try {
+      if (/pcm|L16/i.test(mime)) { schedulePcmBase64(b64, mime); return true; }
+      const u8 = base64ToUint8(b64);
+      const ab = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+      const audioBuf = await new Promise((res, rej) => {
+        const p = ctx.decodeAudioData(ab, res, rej);
+        if (p && p.then) p.then(res, rej);
+      });
+      scheduleAudioBuffer(audioBuf);
+      return true;
+    } catch (_) { return false; }
+  }
+  function waitPlaybackDrain(myGen) {
     return new Promise((resolve) => {
-      try {
-        ttsAudio.src = 'data:' + mime + ';base64,' + b64;
-        ttsAudio.onended = () => resolve();
-        ttsAudio.onerror = () => resolve();
-        const p = ttsAudio.play();
-        if (p && typeof p.catch === 'function') p.catch(() => resolve());
-      } catch (_) { resolve(); }
+      const tick = () => {
+        if (myGen !== ttsGen || !audioCtx || audioCtx.currentTime >= nextPlayTime - 0.01) return resolve();
+        setTimeout(tick, 60);
+      };
+      tick();
     });
   }
-
+  // Last-resort emergency voice (clearly labelled ⚠️ Fallback). Never uses a Thai voice for Khmer.
   function playWebSpeechBackup(text, bcp47) {
     return new Promise((resolve) => {
       if (!window.speechSynthesis) return resolve();
       try {
-        const u = new SpeechSynthesisUtterance(text);
-        const target = (KHMER_SCRIPT_RE.test(text) || String(bcp47).startsWith('km')) ? 'km-KH' : (bcp47 || 'en-US');
-        u.lang = target;
+        const isKm = KHMER_SCRIPT_RE.test(text) || String(bcp47).startsWith('km');
+        const target = isKm ? 'km-KH' : (bcp47 || 'en-US');
         const voices = window.speechSynthesis.getVoices() || [];
-        // NEVER pick th-TH voice for Khmer text!
-        const match = voices.find(v => v.lang && v.lang.toLowerCase().startsWith(target.split('-')[0].toLowerCase()) && !(target.startsWith('km') && v.lang.toLowerCase().startsWith('th')));
+        const match = voices.find(v => v.lang && v.lang.toLowerCase().startsWith(target.split('-')[0].toLowerCase()) && !v.lang.toLowerCase().startsWith('th'));
+        if (isKm && !match) return resolve(); // no real Khmer voice: captions only, never a foreign accent
+        setModeBadge('fallback');
+        const u = new SpeechSynthesisUtterance(text);
+        u.lang = target;
         if (match) u.voice = match;
         u.onend = () => resolve();
         u.onerror = () => resolve();
@@ -2696,28 +2717,15 @@ def get_gemini_live_html() -> str:
     });
   }
 
+  // ---------- Native Live WebSocket ----------
   function connectLiveWebSocket(mySess) {
-    if (!wsUrlCurrent || mySess !== activeSessionId) {
-      switchToRestFallback();
-      return;
-    }
+    if (!wsUrlCurrent || mySess !== activeSessionId) { switchToRestFallback(); return; }
     const modelName = wsModels[wsModelIdx] || wsModels[0] || 'gemini-2.5-flash-native-audio-preview-12-2025';
-    setModeBadge('ws', '⚡ Live WS');
     setState('connecting');
-
-    try {
-      ws = new WebSocket(wsUrlCurrent);
-    } catch (_) {
-      switchToRestFallback();
-      return;
-    }
-
+    try { ws = new WebSocket(wsUrlCurrent); } catch (_) { switchToRestFallback(); return; }
     const openTimer = setTimeout(() => {
-      if (!wsReady && mySess === activeSessionId) {
-        try { if (ws) ws.close(); } catch (_) {}
-        switchToRestFallback();
-      }
-    }, 5000);
+      if (!wsReady && mySess === activeSessionId) { try { if (ws) ws.close(); } catch (_) {} switchToRestFallback(); }
+    }, 6000);
 
     ws.onopen = () => {
       if (mySess !== activeSessionId) return;
@@ -2726,20 +2734,17 @@ def get_gemini_live_html() -> str:
           model: 'models/' + modelName,
           generationConfig: {
             responseModalities: ['AUDIO'],
-            speechConfig: {
-              voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Aoede' } },
-            },
+            speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Aoede' } } },
           },
-          systemInstruction: {
-            parts: [{ text: wsSystemInstruction }],
+          systemInstruction: { parts: [{ text: wsSystemInstruction }] },
+          realtimeInputConfig: {
+            automaticActivityDetection: { prefixPaddingMs: 300, silenceDurationMs: 900 },
           },
           inputAudioTranscription: {},
           outputAudioTranscription: {},
         },
       };
-      if (wsResumeHandle) {
-        setupPayload.setup.sessionResumption = { handle: wsResumeHandle };
-      }
+      if (wsResumeHandle) setupPayload.setup.sessionResumption = { handle: wsResumeHandle };
       try { ws.send(JSON.stringify(setupPayload)); } catch (_) {}
     };
 
@@ -2749,31 +2754,21 @@ def get_gemini_live_html() -> str:
       if (raw instanceof Blob) raw = await raw.text();
       let msg = null;
       try { msg = JSON.parse(raw); } catch (_) { return; }
-
       if (msg.setupComplete) {
         clearTimeout(openTimer);
         wsReady = true;
+        setModeBadge('ws');   // only claim Native WS once the server confirmed setup
         setState(isMuted ? 'muted' : 'listening');
         return;
       }
-      if (msg.sessionResumptionUpdate && msg.sessionResumptionUpdate.newHandle) {
-        wsResumeHandle = msg.sessionResumptionUpdate.newHandle;
-      }
+      if (msg.sessionResumptionUpdate && msg.sessionResumptionUpdate.newHandle) wsResumeHandle = msg.sessionResumptionUpdate.newHandle;
       if (msg.goAway) {
-        wsReconnectTimer = setTimeout(() => {
-          if (sessionActive && mySess === activeSessionId) connectLiveWebSocket(mySess);
-        }, 250);
+        wsReconnectTimer = setTimeout(() => { if (sessionActive && mySess === activeSessionId) connectLiveWebSocket(mySess); }, 250);
         return;
       }
       const sc = msg.serverContent;
       if (!sc) return;
-
-      if (sc.interrupted) {
-        stopAiAudioPlayback();
-        wsCaptionBuf = '';
-        setState(isMuted ? 'muted' : 'listening');
-        return;
-      }
+      if (sc.interrupted) { stopAiAudioPlayback(); wsCaptionBuf = ''; setState(isMuted ? 'muted' : 'listening'); return; }
       if (sc.inputTranscription && sc.inputTranscription.text) {
         const uTxt = sc.inputTranscription.text;
         if (KHMER_SCRIPT_RE.test(uTxt)) setLangBadge('km-KH');
@@ -2782,31 +2777,19 @@ def get_gemini_live_html() -> str:
         else if (/[\u4E00-\u9FFF]/.test(uTxt)) setLangBadge('zh-CN');
         else if (/[A-Za-z]{3,}/.test(uTxt)) setLangBadge('en-US');
       }
-      if (sc.outputTranscription && sc.outputTranscription.text) {
-        wsCaptionBuf += sc.outputTranscription.text;
-        setCaption(wsCaptionBuf);
-      }
+      if (sc.outputTranscription && sc.outputTranscription.text) { wsCaptionBuf += sc.outputTranscription.text; setCaption(wsCaptionBuf); }
       if (sc.modelTurn && Array.isArray(sc.modelTurn.parts)) {
         for (const p of sc.modelTurn.parts) {
           if (p.thought === true) continue;
           if (p.inlineData && p.inlineData.data) {
             if (curVisualState !== 'speaking') setState('speaking');
-            schedulePcm24kChunk(p.inlineData.data);
-          } else if (p.text && !sc.outputTranscription) {
-            wsCaptionBuf += p.text;
-            setCaption(wsCaptionBuf);
+            schedulePcmBase64(p.inlineData.data, p.inlineData.mimeType || 'audio/pcm;rate=24000');
           }
         }
       }
-      if (sc.turnComplete) {
-        wsCaptionBuf = '';
-      }
+      if (sc.turnComplete) wsCaptionBuf = '';
     };
-
-    ws.onerror = () => {
-      clearTimeout(openTimer);
-    };
-
+    ws.onerror = () => { clearTimeout(openTimer); };
     ws.onclose = (ev) => {
       clearTimeout(openTimer);
       if (mySess !== activeSessionId || !sessionActive) return;
@@ -2821,11 +2804,10 @@ def get_gemini_live_html() -> str:
   }
 
   function switchToRestFallback() {
-    if (ws) { try { ws.close(); } catch (_) {} ws = null; }
+    if (ws) { try { ws.onclose = null; ws.close(); } catch (_) {} ws = null; }
     wsReady = false;
-    recMime = pickRecorderMime();
-    useWavFallback = !recMime;
-    setModeBadge('rest', '🔄 Fast');
+    pickRecorderMime();
+    setModeBadge('neural');
     if (sessionActive) setState(isMuted ? 'muted' : 'listening');
   }
 
@@ -2833,41 +2815,29 @@ def get_gemini_live_html() -> str:
     if (sessionActive) return;
     unlockMediaElements();
     const mySess = ++activeSessionId;
-    sessionActive = true;
-    isMuted = false;
-    btnMic.classList.add('active');
-    btnMic.classList.remove('muted');
-    btnMic.textContent = '🎤';
-    lblMic.textContent = 'បិទមីក្រូ';
+    sessionActive = true; isMuted = false;
+    btnMic.classList.add('active'); btnMic.classList.remove('muted');
+    btnMic.textContent = '🎤'; lblMic.textContent = 'បិទមីក្រូ';
     setState('connecting');
     setCaption('កំពុងតភ្ជាប់...', true);
-
     try {
       await openMicrophone();
       if (mySess !== activeSessionId) return;
-      await attachMicPipeline(handleMicFrame);
+      calibStartTs = Date.now(); calibSum = 0; calibCount = 0;
+      await attachMicPipeline(handleMicChunk);
       if (mySess !== activeSessionId) return;
-
-      const tokResp = await fetch(withQueryAuth('/api/live/token'), {
-        method: 'POST',
-        headers: buildAuthHeaders(),
-        body: JSON.stringify({}),
-      });
+      const tokResp = await fetch(withQueryAuth('/api/live/token'), { method: 'POST', headers: buildAuthHeaders(), body: JSON.stringify({}) });
       if (!tokResp.ok) {
         setCaption('សូមដោះសោ Live Chat ជាមុន', true);
-        cleanupSession();
-        setState('idle');
+        cleanupSession(); setState('idle');
         return;
       }
       const tokData = await tokResp.json();
       if (mySess !== activeSessionId) return;
-
       wsSystemInstruction = tokData.systemInstruction || '';
       wsModels = Array.isArray(tokData.fallbackModels) ? tokData.fallbackModels : [];
       wsModelIdx = 0;
-
       if (tokData.ephemeral === true && tokData.wsEnabled === true && tokData.wsUrl) {
-        wsSessionToken = tokData.token;
         wsUrlCurrent = tokData.wsUrl;
         connectLiveWebSocket(mySess);
       } else {
@@ -2875,40 +2845,25 @@ def get_gemini_live_html() -> str:
       }
       setCaption('និយាយភាសាណាក៏បាន — ឆ្លើយតបភ្លាមៗ', true);
     } catch (_) {
-      if (mySess === activeSessionId) {
-        cleanupSession();
-        setState('idle');
-      }
+      if (mySess === activeSessionId) { cleanupSession(); setState('idle'); }
     }
   }
 
   function toggleMic() {
-    if (!sessionActive) {
-      startSession();
-      return;
-    }
+    if (!sessionActive) { startSession(); return; }
     isMuted = !isMuted;
     btnMic.classList.toggle('muted', isMuted);
     btnMic.classList.toggle('active', !isMuted);
     btnMic.textContent = isMuted ? '🔇' : '🎤';
     lblMic.textContent = isMuted ? 'បើកមីក្រូ' : 'បិទមីក្រូ';
-    if (isMuted) {
-      finishUtteranceCapture(false);
-      setState('muted');
-    } else {
-      setState('listening');
-    }
+    if (isMuted) { if (isRecordingUtterance) finishUtterance(false); setState('muted'); } else setState('listening');
   }
 
   btnMic.addEventListener('click', toggleMic);
   orbWrapEl.addEventListener('click', () => {
-    if (!sessionActive) {
-      startSession();
-    } else if (curVisualState === 'speaking' || ttsPlaying || wsActiveSources.length > 0) {
-      bargeInInterrupt();
-    } else {
-      toggleMic();
-    }
+    if (!sessionActive) startSession();
+    else if (isAiAudioActive()) bargeInInterrupt();
+    else toggleMic();
   });
   btnCc.addEventListener('click', () => {
     ccEnabled = !ccEnabled;
@@ -2916,17 +2871,18 @@ def get_gemini_live_html() -> str:
     btnCc.classList.toggle('active', ccEnabled);
     captionEl.classList.toggle('hidden', !ccEnabled);
   });
+  btnMenu.addEventListener('click', () => menuPop.classList.toggle('show'));
+  chkHeadphones.addEventListener('change', () => {
+    headphonesMode = chkHeadphones.checked;
+    try { localStorage.setItem('live_headphones', headphonesMode ? '1' : '0'); } catch (_) {}
+  });
   btnEnd.addEventListener('click', () => {
     cleanupSession();
     btnMic.classList.remove('active', 'muted');
-    btnMic.textContent = '🎤';
-    lblMic.textContent = 'និយាយ';
-    setModeBadge('idle', 'Live Voice');
-    setState('idle');
+    btnMic.textContent = '🎤'; lblMic.textContent = 'និយាយ';
+    setModeBadge('idle'); setState('idle');
     setCaption('បានបិទការសន្ទនា', true);
-    if (tg && typeof tg.close === 'function') {
-      try { tg.close(); } catch (_) {}
-    }
+    if (tg && typeof tg.close === 'function') { try { tg.close(); } catch (_) {} }
   });
 })();
 </script>

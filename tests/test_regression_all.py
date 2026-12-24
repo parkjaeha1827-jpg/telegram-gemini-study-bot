@@ -976,6 +976,10 @@ class TestZeroRegressionAll(unittest.TestCase):
         import subprocess
 
         html_txt = live_service.get_gemini_live_html()
+        m_rs = re.search(
+            r"function createPcm16Resampler\(inRate,\s*outRate\)\s*\{[\s\S]*?\n {2}\}",
+            html_txt,
+        )
         m_ds = re.search(
             r"function downsampleFloat32ToInt16\(float32Buf,\s*inRate,\s*outRate\)\s*\{[\s\S]*?\n {2}\}",
             html_txt,
@@ -984,6 +988,7 @@ class TestZeroRegressionAll(unittest.TestCase):
             r"function bytesToBase64\(bytes\)\s*\{[\s\S]*?\n {2}\}",
             html_txt,
         )
+        self.assertIsNotNone(m_rs, "createPcm16Resampler missing from /live HTML")
         self.assertIsNotNone(m_ds, "downsampleFloat32ToInt16 missing from /live HTML")
         self.assertIsNotNone(m_b64, "bytesToBase64 missing from /live HTML")
 
@@ -993,7 +998,9 @@ class TestZeroRegressionAll(unittest.TestCase):
         for in_rate in (48000, 44100):
             total_in = int(in_rate * 0.5)  # 0.5s test signal
             js_code = (
-                m_ds.group(0)
+                m_rs.group(0)
+                + "\n"
+                + m_ds.group(0)
                 + "\n"
                 + m_b64.group(0)
                 + f"\nconst inRate = {in_rate}, totalIn = {total_in};\n"
@@ -7138,10 +7145,10 @@ class TestZeroRegressionAll(unittest.TestCase):
         owner_uid = "777888999"
         stranger_uid = "111222333"
 
-        # 1) ZERO raw API key leak in /api/live/token even when auth_tokens fails or key is AQ. (Vertex Express)
+        # 1) ZERO raw API key leak in /api/live/token when auth_tokens fails (both AQ. and AIza)
         gkm.clear_key_cooldowns(remove_disk_file=False)
         for test_key, expect_reason in (
-            ("AQ.Ab8RN6FakeVertexKey123456", "ephemeral_requires_aiza_key"),
+            ("AQ.Ab8RN6FakeVertexKey123456", "auth_tokens_http_403"),
             ("AIzaFakeStudioKeyFailure999", "auth_tokens_http_403"),
         ):
             class _FailTokResp:
@@ -7281,6 +7288,128 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertIn("audio/mp4", html_ui)
         self.assertNotIn("liveCameraVideo", html_ui)
         self.assertNotIn("AIza", html_ui)
+
+    def test_48_live_khmer_shaping_neural_voice_resampler_gapless(self):
+        import base64
+        import shutil
+        import struct
+        import subprocess
+        import unicodedata
+        import gemini_key_manager as gkm
+        import live_service as ls
+
+        # 1) Exact Khmer NFC codepoints + Kantumruy Pro / Noto Sans Khmer typography (no synthetic bold)
+        html_ui = ls.get_gemini_live_html()
+        self.assertIn('<html lang="km">', html_ui)
+        self.assertIn('<meta charset="utf-8">', html_ui)
+        self.assertIn("Kantumruy+Pro", html_ui)
+        self.assertIn("Noto+Sans+Khmer", html_ui)
+        self.assertIn("letter-spacing: 0 !important", html_ui)
+        self.assertIn("font-synthesis: none", html_ui)
+        self.assertIn("text-rendering: optimizeLegibility", html_ui)
+        self.assertIn("font-weight: 600", html_ui)
+        self.assertNotIn("font-weight: 800", html_ui)
+        self.assertNotIn("font-weight: 900", html_ui)
+        self.assertEqual(html_ui, unicodedata.normalize("NFC", html_ui))
+        for phrase in ("ចុចដើម្បីចាប់ផ្ដើម", "និយាយភាសាណាក៏បាន — ឆ្លើយតបភ្លាមៗ", "និយាយ", "អក្សររត់", "បិទ"):
+            self.assertIn(unicodedata.normalize("NFC", phrase), html_ui)
+
+        # 2) Honest mode badges + speechSynthesis is last-resort only + no fake Native WS before setupComplete
+        self.assertIn("⚡ Native WS", html_ui)
+        self.assertIn("🎙 Neural Audio", html_ui)
+        self.assertIn("⚠️ Fallback", html_ui)
+        self.assertIn("if (msg.setupComplete)", html_ui)
+        self.assertIn("PLAYBACK_PREBUFFER_SEC = 0.10", html_ui)
+        self.assertIn("PREROLL_MS = 350", html_ui)
+        self.assertIn("HANGOVER_MS = 1100", html_ui)
+        self.assertIn("MIN_SPEECH_MS = 250", html_ui)
+        self.assertIn("chk-headphones", html_ui)
+        self.assertNotIn("AQ.", html_ui)
+        self.assertNotIn("AIza", html_ui)
+
+        # 3) AQ. keys ARE allowed to mint ephemeral tokens (root-cause fix verified against live endpoint)
+        gkm.clear_key_cooldowns(remove_disk_file=False)
+        aq_key = "AQ.Ab8RN6FakeLiveTokenAllowed123"
+        eph_name = "auth_tokens/aq_ephemeral_ok_999"
+
+        class _OkAqTok:
+            status_code = 200
+            content = json.dumps({"name": eph_name}).encode("utf-8")
+            text = ""
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": aq_key, "GEMINI_API_KEYS": aq_key, "LIVE_NATIVE_WS_ENABLED": "true"}, clear=False):
+            with patch("live_service.requests.post", return_value=_OkAqTok()):
+                st_aq, data_aq = ls.create_live_ephemeral_token()
+                self.assertEqual(st_aq, 200)
+                self.assertTrue(data_aq.get("ephemeral"))
+                self.assertTrue(data_aq.get("wsEnabled"))
+                self.assertEqual(data_aq.get("token"), eph_name)
+                self.assertNotIn(aq_key, json.dumps(data_aq))
+
+        # 4) Gemini Native TTS (`responseModalities: ["AUDIO"]`) parses dynamic sample rate + wraps WAV + blocks gTTS for Khmer
+        self.assertEqual(ls.parse_pcm_rate_from_mime("audio/L16;codec=pcm;rate=24000"), 24000)
+        self.assertEqual(ls.parse_pcm_rate_from_mime("audio/pcm;rate=16000"), 16000)
+        self.assertEqual(ls.parse_pcm_rate_from_mime("audio/pcm"), 24000)
+        with patch.dict(os.environ, {"LIVE_ALLOW_GTTS_KHMER": ""}, clear=False):
+            self.assertFalse(ls._gtts_allowed_for("km"))
+            self.assertTrue(ls._gtts_allowed_for("en"))
+
+        fake_pcm = struct.pack("<3000h", *[int(12000 * (1 if i % 20 < 10 else -1)) for i in range(3000)])
+
+        class _OkGeminiTts:
+            status_code = 200
+            content = json.dumps({
+                "candidates": [{"content": {"parts": [{"inlineData": {
+                    "mimeType": "audio/L16;codec=pcm;rate=24000",
+                    "data": base64.b64encode(fake_pcm).decode("ascii"),
+                }}]}}]
+            }).encode("utf-8")
+            text = ""
+
+        with patch("live_service.requests.post", return_value=_OkGeminiTts()):
+            g_b64, g_mime, g_eng, g_err, g_hz = ls._synthesize_gemini_native_tts("សួស្ដី", "km-KH", "female", [aq_key])
+            self.assertTrue(g_b64)
+            self.assertEqual(g_mime, "audio/wav")
+            self.assertTrue(g_eng.startswith("gemini-tts:"))
+            self.assertEqual(g_hz, 24000)
+            wav_raw = base64.b64decode(g_b64)
+            self.assertEqual(wav_raw[:4], b"RIFF")
+            self.assertEqual(struct.unpack("<I", wav_raw[24:28])[0], 24000)
+
+        # 5) Node verification of gapless PCM16LE decoder + dynamic mimeType rate parser + stateful chunked resampler
+        node_exe = shutil.which("node")
+        self.assertIsNotNone(node_exe)
+        m_rate = re.search(r"function parsePcmRateFromMime\(mime,\s*fallback\)\s*\{[\s\S]*?\n {2}\}", html_ui)
+        m_dec = re.search(r"function decodePcm16LeToFloat32\(bytes\)\s*\{[\s\S]*?\n {2}\}", html_ui)
+        m_rs = re.search(r"function createPcm16Resampler\(inRate,\s*outRate\)\s*\{[\s\S]*?\n {2}\}", html_ui)
+        self.assertIsNotNone(m_rate)
+        self.assertIsNotNone(m_dec)
+        self.assertIsNotNone(m_rs)
+        js_verify = (
+            m_rate.group(0) + "\n" + m_dec.group(0) + "\n" + m_rs.group(0) + "\n"
+            + "const r1 = parsePcmRateFromMime('audio/L16;codec=pcm;rate=24000', 16000);\n"
+            + "const r2 = parsePcmRateFromMime('audio/pcm;rate=16000', 24000);\n"
+            + "const buf = new ArrayBuffer(8); const dv = new DataView(buf);\n"
+            + "dv.setInt16(0, 0, true); dv.setInt16(2, 16384, true); dv.setInt16(4, -16384, true); dv.setInt16(6, 32767, true);\n"
+            + "const fl = decodePcm16LeToFloat32(new Uint8Array(buf));\n"
+            + "const rs = createPcm16Resampler(48000, 16000);\n"
+            + "let totalOut = 0; for (let k = 0; k < 20; k++) { totalOut += rs(new Float32Array(240)).length; }\n"
+            + "console.log(JSON.stringify({ r1, r2, f0: fl[0], f1: fl[1], f2: fl[2], totalOut }));\n"
+        )
+        proc = subprocess.run([node_exe, "-e", js_verify], capture_output=True, text=True, check=True)
+        out = json.loads(proc.stdout.strip())
+        self.assertEqual(out["r1"], 24000)
+        self.assertEqual(out["r2"], 16000)
+        self.assertAlmostEqual(out["f0"], 0.0, places=4)
+        self.assertAlmostEqual(out["f1"], 0.5, places=4)
+        self.assertAlmostEqual(out["f2"], -0.5, places=4)
+        self.assertEqual(out["totalOut"], 1600)
+
+        # 6) JS syntax check on full /live script block
+        scripts = re.findall(r"<script(?:\s+[^>]*)?>([\s\S]*?)</script>", html_ui, flags=re.IGNORECASE)
+        js_all = "\n;\n".join(s for s in scripts if s.strip())
+        proc_chk = subprocess.run([node_exe, "--check"], input=js_all.encode("utf-8"), capture_output=True)
+        self.assertEqual(proc_chk.returncode, 0, proc_chk.stderr.decode("utf-8", errors="replace")[:300])
 
 
 if __name__ == "__main__":
