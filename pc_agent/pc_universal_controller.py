@@ -366,9 +366,15 @@ def infer_is_pc_command(prompt: str) -> bool:
         "បង្រួម", "ពង្រីក", "cpu", "ram", "disk", "ថ្ម", "ព័ត៌មានម៉ាស៊ីន",
         "បង្កើតថត", "បង្កើត folder", "លុបឯកសារ", "លុប file", "delete file",
         "open chrome", "open edge", "open notepad", "open calculator", "open vscode",
+        "open word", "open excel", "open powerpoint", "launch word", "launch excel", "launch powerpoint",
         "បើក chrome", "បើក edge", "បើក notepad", "បើក calculator", "បើក vs code",
+        "បើក word", "បើក excel", "បើក powerpoint", "បើកកម្មវិធី word", "បើកកម្មវិធី excel", "បើកកម្មវិធី powerpoint",
         "បើកកម្មវិធី", "បើកវេបសាយ", "ស្វែងរក youtube", "play music", "pause",
     )
+    # Do NOT hijack genuine writing commands into PC open_app!
+    if any(w in low for w in ("សរសេរ", "វាយ", "តែងសេចក្ដី", "និពន្ធ", "អំពី", "write ", "type ", "essay", "story")):
+        if not any(k in low for k in ("powershell:", "cmd:", "terminal:", "https://", "http://", "www.")):
+            return False
     return any(k in low for k in pc_kw)
 
 

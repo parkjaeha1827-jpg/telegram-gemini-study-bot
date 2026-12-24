@@ -88,29 +88,33 @@ def _stream_word_commands(
     api_key: Optional[str] = None,
     stop_event: Any = None,
     abort_check_fn: Optional[Callable[[], bool]] = None,
+    include_conclusion: bool = False,
 ) -> Tuple[bool, str, str]:
     """
     Streams structured Word document lines (`[TITLE]`, `[SUBTITLE]`, `[INTRO]`, `[H2]`,
-    `[P]`, `[B]`, `[TH]`, `[TR]`) in real time via Gemini SSE so Word begins typing immediately.
+    `[P]`, `[B]`, `[TH]`, `[TR]`, optional `[CONCLUSION]`) in real time via Gemini SSE so Word begins typing immediately.
     """
     import desktop_agent as _da
 
+    conc_block = (
+        "[CONCLUSION] សេចក្ដីសន្និដ្ឋាន\n"
+        if include_conclusion
+        else "ហាមដាច់ខាតកុំដាក់ [CONCLUSION] ឬ សេចក្ដីសន្និដ្ឋាន!\n"
+    )
     sys_prompt = (
         "អ្នកគឺជាអ្នកនិពន្ធឯកសារ Word អាជីពជាភាសាខ្មែរ/អង់គ្លេស។\n"
         "ចូរសរសេរអត្ថបទតាមទម្រង់ Line-by-Line Tags ខាងក្រោម (១ បន្ទាត់ ១ Tag, ហាមដាក់ ``` ឬ Markdown ផ្សេង)៖\n"
         "[TITLE] ចំណងជើងធំ\n"
         "[SUBTITLE] ចំណងជើងរងខ្លី\n"
-        "[INTRO] កថាខណ្ឌសេចក្ដីផ្ដើម 2-4 ប្រយោគ\n"
+        "[INTRO] កថាខណ្ឌសេចក្ដីផ្ដើម\n"
         "[H2] ១. ចំណងជើងផ្នែកទី ១\n"
         "[P] កថាខណ្ឌពន្យល់ក្បោះក្បាយ\n"
         "[B] ចំណុចសំខាន់ ១\n"
-        "[H2] ២. ចំណងជើងផ្នែកទី ២\n"
-        "[P] ...\n"
         "[TH] ចំណុច | ការពិពណ៌នា\n"
         "[TR] ទិន្នន័យ ១ | ការបកស្រាយ ១\n"
-        "[TR] ទិន្នន័យ ២ | ការបកស្រាយ ២\n"
-        "[CONCLUSION] សេចក្ដីសន្និដ្ឋាន\n"
-        "ត្រូវសរសេរ 3-4 ផ្នែកស្អាតត្រឹមត្រូវ ជាភាសាខ្មែរ (ឬអង់គ្លេសបើអ្នកប្រើសុំជាអង់គ្លេស)។"
+        f"{conc_block}"
+        "ហាមប្រឌិតតួលេខ/កាលបរិច្ឆេទ/ឈ្មោះគ្មានប្រភពពិត (ដាក់ [គួរផ្ទៀងផ្ទាត់៖ ...] បើមិនច្បាស់)។\n"
+        "សរសេរជាភាសាខ្មែរ (ឬអង់គ្លេសបើអ្នកប្រើសុំជាអង់គ្លេស) ឱ្យបានពេញលេញតាមប្រវែងដែលអ្នកប្រើសុំ។"
     )
     user_parts = [{"text": f"ប្រធានបទអត្ថបទ Word៖ {topic}"}]
     title_seen = {"v": ""}
@@ -137,7 +141,7 @@ def _stream_word_commands(
         user_parts=user_parts,
         on_line=_handle_line,
         api_key=api_key,
-        max_output_tokens=2800,
+        max_output_tokens=8192,
         temperature=0.3,
         stop_event=stop_event,
         abort_check_fn=abort_check_fn,

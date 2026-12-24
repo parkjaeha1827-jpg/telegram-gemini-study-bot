@@ -1558,7 +1558,7 @@ class LocalVoiceOrchestrator:
 
             if intent_type == "noise" or (not goal and not quick_action):
                 if not from_hands_free:
-                    self.widget.set_status("ready", "ស្ដាប់មិនច្បាស់ — សូមសាកម្ដងទៀត", auto_hide=True)
+                    self.widget.set_status("ready", "⚠️ ស្ដាប់មិនច្បាស់ — សូមនិយាយម្ដងទៀត", auto_hide=True)
                 return "ignored", "noise"
 
             agent_log(
@@ -1595,6 +1595,25 @@ class LocalVoiceOrchestrator:
                 _vl.play_sound_chime("stop", enabled=self._sounds_on)
                 self.widget.set_chat_subtitle("muted", user_text=heard_text, ai_text="⏹ បានបញ្ឈប់តាមសំឡេង", auto_hide=True)
                 return "aborted", "stopped"
+
+            # Strict `open_app` guard for voice: NEVER type text when user just says "បើកកម្មវិធី Word"!
+            try:
+                import deep_writer as _dw_v
+                _dw_cls = _dw_v.classify_word_or_app_intent(heard_text, app_sel="auto")
+                if _dw_cls.get("intent") == "open_app" and not self.dry_run:
+                    tgt_app = str(_dw_cls.get("app") or "word")
+                    res_open = _al.focus_or_launch_app(tgt_app)
+                    ok_open = bool(res_open.get("ok"))
+                    open_msg = (
+                        f"✅ បានបើកកម្មវិធី {tgt_app.capitalize()} រួចរាល់ (មិនបានវាយអត្ថបទ)"
+                        if ok_open
+                        else f"❌ មិនអាចបើកកម្មវិធី {tgt_app.capitalize()} បានទេ"
+                    )
+                    _vl.play_sound_chime("done" if ok_open else "error", enabled=self._sounds_on)
+                    self.widget.set_chat_subtitle("ready", user_text=heard_text, ai_text=open_msg, auto_hide=True)
+                    return ("done" if ok_open else "failed"), open_msg
+            except Exception:
+                pass
 
             # Universal PC Tier 2 fast-path for spoken OS/Window/URL/File/System commands
             if not from_hands_free and not self.dry_run and intent_type != "quick_action" and _puc.infer_is_pc_command(heard_text):

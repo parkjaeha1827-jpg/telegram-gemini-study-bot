@@ -24,7 +24,9 @@ import unicodedata
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:
+    import app_launcher as _al
     import attachment_loader as _aload
+    import deep_writer as _dw
     import live_office as _lo
     import office_bridge as _ob
     import office_copilot_engine as _oce
@@ -35,7 +37,9 @@ try:
     import voice_listener as _vl
     import win32_unicode_input as _wui
 except ImportError:
+    from pc_agent import app_launcher as _al  # type: ignore
     from pc_agent import attachment_loader as _aload  # type: ignore
+    from pc_agent import deep_writer as _dw  # type: ignore
     from pc_agent import live_office as _lo  # type: ignore
     from pc_agent import office_bridge as _ob  # type: ignore
     from pc_agent import office_copilot_engine as _oce  # type: ignore
@@ -223,6 +227,10 @@ class StandaloneTextCommandDrawer:
         self._pdf_word_mode: str = "auto"       # "auto" | "word_native" | "ai_1to1" | "summary"
         self._pdf_excel_mode: str = "excel_tables"  # "excel_tables" | "summary"
         self._pdf_ppt_mode: str = "ppt_image"       # "ppt_image" | "ppt_editable"
+        self._quality_mode: str = "deep"            # "deep" (🧠 គិតជ្រៅ & ពិត) | "fast"
+        self._include_conclusion: bool = False      # Default OFF — NEVER force conclusion!
+        self._quality_btn: Any = None
+        self._conc_var: Any = None
         self._pending_pdf_conflict: Optional[Dict[str, Any]] = None
         self._pdf_conflict_bar: Any = None
         self._pdf_conflict_lbl: Any = None
@@ -649,13 +657,42 @@ class StandaloneTextCommandDrawer:
             activebackground="#0284C7",
             activeforeground="#FFFFFF",
             relief="flat",
-            padx=9,
-            pady=3,
+            padx=7,
+            pady=2,
             font=f_small_b,
             cursor="hand2",
             command=self._on_attach_click,
         )
-        self._att_btn.pack(side="right", padx=(6, 0))
+        self._att_btn.pack(side="right", padx=(4, 0))
+
+        self._conc_var = tk.BooleanVar(value=self._include_conclusion)
+        tk.Checkbutton(
+            preset_wrap,
+            text="ដាក់សន្និដ្ឋាន",
+            variable=self._conc_var,
+            bg="#0F172A",
+            fg="#CBD5E1",
+            selectcolor="#1E293B",
+            activebackground="#0F172A",
+            activeforeground="#FFFFFF",
+            font=(font_fam, 7),
+            command=self._on_toggle_conclusion_cb,
+        ).pack(side="right", padx=(2, 2))
+
+        self._quality_btn = tk.Button(
+            preset_wrap,
+            text="🧠 គិតជ្រៅ & ពិត" if self._quality_mode == "deep" else "⚡ លឿន",
+            bg="#1D4ED8" if self._quality_mode == "deep" else "#334155",
+            fg="#FFFFFF",
+            activebackground="#1E40AF",
+            relief="flat",
+            padx=6,
+            pady=2,
+            font=(font_fam, 7, "bold"),
+            cursor="hand2",
+            command=self._toggle_quality_mode,
+        )
+        self._quality_btn.pack(side="right", padx=(4, 2))
 
         # 3B. Attachment Chips Strip (hidden when empty; shown immediately when files attached!)
         self._att_strip = tk.Frame(root, bg="#0F172A", padx=12)
@@ -1508,6 +1545,26 @@ class StandaloneTextCommandDrawer:
             return True
         return False
 
+    def _toggle_quality_mode(self) -> None:
+        self._quality_mode = "fast" if self._quality_mode == "deep" else "deep"
+        btn = getattr(self, "_quality_btn", None)
+        if btn is not None:
+            try:
+                if self._quality_mode == "deep":
+                    btn.configure(text="🧠 គិតជ្រៅ & ពិត", bg="#1D4ED8", fg="#FFFFFF")
+                else:
+                    btn.configure(text="⚡ លឿន", bg="#334155", fg="#FACC15")
+            except Exception:
+                pass
+
+    def _on_toggle_conclusion_cb(self) -> None:
+        var = getattr(self, "_conc_var", None)
+        if var is not None:
+            try:
+                self._include_conclusion = bool(var.get())
+            except Exception:
+                self._include_conclusion = False
+
     def _set_pdf_word_mode(self, mode: str) -> None:
         self._pdf_word_mode = str(mode or "auto")
         self._attachment_mode = "summary" if mode == "summary" else "replica"
@@ -1672,6 +1729,111 @@ class StandaloneTextCommandDrawer:
                 com_inited = False
         route_used = ""
         try:
+            # 0) Strict 4-way Intent Guard (`open_app` ≠ `dictate_exact` ≠ `continue_append` ≠ `generate_deep`)!
+            dw_intent = _dw.classify_word_or_app_intent(prompt, app_sel=app_sel)
+            if dw_intent.get("intent") == "open_app" and not attachments:
+                tgt_open = str(dw_intent.get("app") or (app_sel if app_sel in ("word", "excel", "powerpoint") else "word"))
+                self._emit_ui("status", f"🚀 កំពុងបើកកម្មវិធី {tgt_open.capitalize()}...", job_seq)
+                res_o = _al.focus_or_launch_app(tgt_open)
+                if res_o.get("ok"):
+                    self._emit_ui("done", (True, f"✅ បានបើកកម្មវិធី {tgt_open.capitalize()} រួចរាល់ (មិនបានវាយអត្ថបទ)"), job_seq)
+                else:
+                    self._emit_ui("done", (False, f"❌ មិនអាចបើកកម្មវិធី {tgt_open.capitalize()} បានទេ"), job_seq)
+                return
+
+            if dw_intent.get("intent") == "dictate_exact" and not attachments and app_sel in ("auto", "word"):
+                exact_txt = str(dw_intent.get("text") or "")
+                if not self._exec_lock.acquire(timeout=1.5):
+                    self._emit_ui("done", (False, "⚠️ មានការងារផ្សេងកំពុងដំណើរការ"), job_seq)
+                    return
+                try:
+                    ctx_d = _ob.read_office_context("word", doc_name=str(selected_doc_name or self._selected_doc_name or ""))
+                    if ctx_d.get("ok"):
+                        r_d = _ob.execute_office_action("word", "word_append_paragraph", {"text": exact_txt}, mode=speed_mode, stop_event=self._action_stop, doc_name=str(ctx_d.get("doc_name") or ""))
+                        dn = str(r_d.get("doc_name") or ctx_d.get("doc_name") or "Document1")
+                    else:
+                        import win32com.client  # type: ignore
+                        w_app = win32com.client.Dispatch("Word.Application")
+                        w_app.Visible = True
+                        doc_new = w_app.Documents.Add()
+                        dn = str(getattr(doc_new, "Name", "") or "Document1")
+                        _ob.apply_word_font(w_app.Selection.Font, "Khmer OS Battambang", size_pt=11.5, bold=False, color_rgb=(0, 0, 0))
+                        _ob._type_into_word(w_app.Selection, exact_txt, speed_mode, self._action_stop)
+                    self._emit_ui("sticky_doc", ("word", dn), job_seq)
+                    self._emit_ui("done", (True, f"✅ បានវាយតាមពាក្យពិត ១០០% ក្នុង {dn}"), job_seq)
+                    return
+                finally:
+                    self._exec_lock.release()
+
+            # 0B) Multi-pass long-form deep writing / seamless `continue_append` (no forced conclusion!)
+            len_info = _dw.parse_requested_length(prompt)
+            conc_mode = "on" if self._include_conclusion else "off"
+            if (
+                not attachments
+                and app_sel in ("auto", "word")
+                and (
+                    dw_intent.get("intent") == "continue_append"
+                    or (len_info.get("is_long_form") and _oce.infer_target_app(prompt, target_app=app_sel)[0] == "word")
+                )
+            ):
+                is_cont = (dw_intent.get("intent") == "continue_append")
+                ctx_c = _ob.read_office_context("word", doc_name=str(selected_doc_name or self._selected_doc_name or ""))
+                tail_txt = str(ctx_c.get("preview_text") or "")[-800:] if (is_cont and ctx_c.get("ok")) else ""
+                dw_res = _dw.generate_deep_document_parts(
+                    prompt=prompt,
+                    quality_mode=self._quality_mode,
+                    include_conclusion=("off" if is_cont else conc_mode),
+                    existing_tail_text=tail_txt,
+                    is_continue=is_cont,
+                    progress_fn=lambda m: self._emit_ui("status", m, job_seq),
+                    stop_event=self._action_stop,
+                )
+                if not dw_res.get("ok"):
+                    self._emit_ui("done", (False, str(dw_res.get("reply_kh") or "មិនអាចសរសេរអត្ថបទបានទេ")), job_seq)
+                    return
+                if not self._exec_lock.acquire(timeout=1.5):
+                    self._emit_ui("done", (False, "⚠️ មានការងារផ្សេងកំពុងដំណើរការ"), job_seq)
+                    return
+                try:
+                    import win32com.client  # type: ignore
+                    w_app = win32com.client.Dispatch("Word.Application")
+                    w_app.Visible = True
+                    target_doc = w_app.ActiveDocument if (is_cont and ctx_c.get("ok")) else w_app.Documents.Add()
+                    dn_out = str(getattr(target_doc, "Name", "") or "Document1")
+                    sel_w = w_app.Selection
+                    if is_cont and ctx_c.get("ok"):
+                        rng_end = target_doc.Content
+                        rng_end.Collapse(0)
+                        sel_w.SetRange(rng_end.End, rng_end.End)
+                        sel_w.TypeParagraph()
+                    undo_r = getattr(w_app, "UndoRecord", None)
+                    if undo_r is not None:
+                        try:
+                            undo_r.StartCustomRecord("DARA Deep Writer")
+                        except Exception:
+                            undo_r = None
+                    try:
+                        for sec in dw_res["sections"]:
+                            if sec.get("heading"):
+                                _ob.apply_word_font(sel_w.Font, "Khmer OS Moul Light", size_pt=13.0, bold=True, color_rgb=(0, 0, 0))
+                                _ob._type_into_word(sel_w, str(sec["heading"]), speed_mode, self._action_stop)
+                                sel_w.TypeParagraph()
+                            for p_t in sec.get("paragraphs") or []:
+                                _ob.apply_word_font(sel_w.Font, "Khmer OS Battambang", size_pt=11.5, bold=False, color_rgb=(0, 0, 0))
+                                _ob._type_into_word(sel_w, str(p_t), speed_mode, self._action_stop)
+                                sel_w.TypeParagraph()
+                    finally:
+                        if undo_r is not None:
+                            try:
+                                undo_r.EndCustomRecord()
+                            except Exception:
+                                pass
+                    self._emit_ui("sticky_doc", ("word", dn_out), job_seq)
+                    self._emit_ui("done", (True, f"{dw_res['reply_kh']} ({dn_out})"), job_seq)
+                    return
+                finally:
+                    self._exec_lock.release()
+
             # 1) Telegram Desktop direct human-step messaging (`✈️ Telegram` pill OR `Auto` intent!)
             if app_sel == "telegram" or (app_sel == "auto" and _tg.infer_is_telegram_prompt(prompt)):
                 self._log(f"[TextCmd] route_select=telegram mode={doc_mode}")
@@ -1989,6 +2151,9 @@ class StandaloneTextCommandDrawer:
                         self._emit_ui("done", (False, "⏹ បានបញ្ឈប់តាមសំណើ"), job_seq)
                         return
                     app_name = str(job.get("app") or "word").capitalize()
+                    if app_name.lower() == "word" and _dw.resolve_include_conclusion(prompt, toggle_mode=("on" if self._include_conclusion else "off")) == "off":
+                        if isinstance(job.get("spec"), dict):
+                            job["spec"].pop("conclusion", None)
                     self._log(f"[TextCmd] exec_start route={speed_mode} app={app_name.lower()} idx={idx}/{len(jobs)}")
                     self._emit_ui("status", f"📘 [{idx}/{len(jobs)}] កំពុងបើក {app_name}...", job_seq)
                     res = _lo.run_office_create_job(

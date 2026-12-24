@@ -8914,6 +8914,127 @@ class TestZeroRegressionAll(unittest.TestCase):
                 tcu_src = tf.read()
             self.assertIn("winfo_reqwidth", tcu_src)
 
+    def test_55_intent_routing_long_form_no_conclusion_and_grounding(self):
+        import json as _json
+        import tempfile
+        import threading
+        from unittest.mock import patch
+
+        pc_dir = os.path.join(ROOT_DIR, "pc_agent")
+        if pc_dir not in sys.path:
+            sys.path.insert(0, pc_dir)
+
+        import deep_writer as dw
+        import human_actions as ha
+        import office_tools as ot
+        import pc_universal_controller as puc
+        import pdf_importer as pdfi
+        import telegram_desktop_controller as tdc
+        import text_composer_ui as tcu
+
+        # 1) Strict 4-way intent routing (`open_app` ≠ `dictate_exact` ≠ `continue_append` ≠ `generate_deep`)
+        self.assertEqual(dw.classify_word_or_app_intent("បើកកម្មវិធី Word", app_sel="auto")["intent"], "open_app")
+        self.assertEqual(dw.classify_word_or_app_intent("បើក Word", app_sel="word")["intent"], "open_app")
+        self.assertEqual(dw.classify_word_or_app_intent("open excel", app_sel="auto")["intent"], "open_app")
+        self.assertEqual(dw.classify_word_or_app_intent("បើកកម្មវិធី Word")["app"], "word")
+        # Genuine writing command is NOT mistaken for open_app!
+        self.assertEqual(dw.classify_word_or_app_intent("សរសេរ 100 ល្បះ អំពីប្រវត្តិសាស្ត្រខ្មែរ")["intent"], "generate_deep")
+        self.assertTrue(puc.infer_is_pc_command("បើក Word"))
+        self.assertFalse(puc.infer_is_pc_command("សរសេរអត្ថបទអំពី Word"))
+
+        # Exact verbatim dictation (`dictate_exact`)
+        d_res = dw.classify_word_or_app_intent('វាយពាក្យថា "សួស្ដីកម្ពុជា"')
+        self.assertEqual(d_res["intent"], "dictate_exact")
+        self.assertEqual(d_res["text"], "សួស្ដីកម្ពុជា")
+
+        # Continue append (`continue_append`)
+        self.assertEqual(dw.classify_word_or_app_intent("សរសេរបន្ត កុំទាន់បញ្ចប់")["intent"], "continue_append")
+
+        # Drawer `open_app` worker NEVER calls `plan_document_from_wish` or types text!
+        drawer = tcu.StandaloneTextCommandDrawer(exec_lock=threading.Lock(), enabled=False)
+        msgs = []
+        with patch("app_launcher.focus_or_launch_app", return_value={"ok": True, "result": "opened"}) as m_launch, \
+             patch("office_copilot_engine.plan_document_from_wish") as m_plan:
+            drawer._emit_ui = lambda kind, payload, _seq=None: msgs.append((kind, payload)) or True
+            drawer._run_request_worker("បើកកម្មវិធី Word", "word", "new", "human", job_seq=1)
+        m_launch.assert_called_once_with("word")
+        m_plan.assert_not_called()
+        self.assertTrue(any("មិនបានវាយអត្ថបទ" in str(p[1]) for k, p in msgs if k == "done"))
+
+        # 2) Length parser & sentence counter (decimals ignored!)
+        self.assertEqual(dw.parse_requested_length("សរសេរ 100 ល្បះ អំពីប្រវត្តិសាស្ត្រខ្មែរ")["target_sentences"], 100)
+        self.assertTrue(dw.parse_requested_length("សរសេរ 100 ល្បះ អំពីប្រវត្តិសាស្ត្រខ្មែរ")["is_long_form"])
+        self.assertEqual(dw.parse_requested_length("សរសេរ ១៥០ ប្រយោគ")["target_sentences"], 150)
+        self.assertEqual(dw.count_sentences("តម្លៃ 3.14 ពិត។ នេះជាល្បះទីពីរ។ ល្បះទីបី!"), 3)
+
+        # 3) Conclusion control (`off` default & explicit prohibition strips ANY forced conclusion!)
+        self.assertEqual(dw.resolve_include_conclusion("សរសេរ 100 ល្បះ អំពីខ្មែរ កុំដាក់សន្និដ្ឋាន", toggle_mode="on"), "off")
+        self.assertEqual(dw.resolve_include_conclusion("សរសេរអត្ថបទ", toggle_mode="off"), "off")
+        self.assertEqual(dw.resolve_include_conclusion("សរសេរអត្ថបទ ដាក់សន្និដ្ឋាន", toggle_mode="off"), "on")
+        cleaned_nc = dw.strip_forced_conclusion_text("កថាខណ្ឌទី ១។\nសេចក្ដីសន្និដ្ឋាន\nសរុបមកល្អ។")
+        self.assertNotIn("សន្និដ្ឋាន", cleaned_nc)
+
+        # 4) Self-check sanitizer strips Thai `\u0E00-\u0E7F`, repairs mojibake, dedups lines, NFC!
+        san = dw.sanitize_generated_khmer("សួស្ដីไทย។\nសួស្ដី។\nសួស្ដី។\ná\x9e\x80")
+        self.assertIsNone(__import__("re").search(r"[\u0E00-\u0E7F]", san))
+        self.assertIn("ក", san)
+        self.assertEqual(san.splitlines().count("សួស្ដី។"), 1)
+
+        # 5) Multi-pass long-form writer reaches ~100 sentences, ZERO forced conclusion,
+        #    high thinkingBudget=2048, temp=0.25, grounding from local_kb + Wikipedia!
+        with tempfile.TemporaryDirectory() as tmp:
+            kb_fp = os.path.join(tmp, "local_kb.json")
+            with open(kb_fp, "w", encoding="utf-8") as kf:
+                _json.dump([{"title": "ប្រវត្តិសាស្ត្រខ្មែរ", "content": "អាណាចក្រអង្គររុងរឿងក្នុងសតវត្សទី៩ ដល់ទី១៥។"}], kf, ensure_ascii=False)
+
+            calls = []
+            def _fake_deep_caller(**kw):
+                calls.append(kw)
+                idx = len(calls)
+                # Emit 35 distinct Khmer sentences per pass (3 passes -> 105 sentences >= 100!)
+                sents = " ".join(f"ល្បះទី{idx}_{j} និយាយអំពីប្រវត្តិសាស្ត្រខ្មែរ។" for j in range(1, 36))
+                paras = [sents]
+                if idx == 3:
+                    # Inject a rogue conclusion to prove deterministic stripping when `off`!
+                    paras.append("សេចក្ដីសន្និដ្ឋាន\nនេះមិនគួរលេចឡើងទេ។")
+                return True, {"heading": f"ភាគទី {idx}" if idx > 1 else "ប្រវត្តិសាស្ត្រខ្មែរ", "paragraphs": paras}, ""
+
+            wiki_hits = []
+            def _fake_wiki(topic):
+                wiki_hits.append(topic)
+                return {"source": "km.wikipedia.org", "title": "កម្ពុជា", "text": "ព្រះរាជាណាចក្រកម្ពុជាមានប្រវត្តិសាស្ត្រយូរលង់ណាស់មកហើយ។"}
+
+            dw_res = dw.generate_deep_document_parts(
+                "សរសេរ 100 ល្បះ អំពីប្រវត្តិសាស្ត្រខ្មែរ កុំដាក់សន្និដ្ឋាន",
+                quality_mode="deep",
+                include_conclusion="off",
+                kb_path=kb_fp,
+                wiki_fetcher=_fake_wiki,
+                gemini_caller=_fake_deep_caller,
+            )
+            self.assertTrue(dw_res["ok"])
+            self.assertGreaterEqual(dw_res["sentences"], 100)
+            self.assertEqual(dw_res["thinking_budget_used"], 2048)
+            self.assertLessEqual(dw_res["temperature_used"], 0.3)
+            self.assertTrue(wiki_hits)
+            # Grounding text & anti-hallucination rule passed to Gemini!
+            self.assertIn("km.wikipedia.org", calls[0]["user_parts"][0]["text"])
+            self.assertIn("local_kb:", calls[0]["user_parts"][0]["text"])
+            self.assertIn("[គួរផ្ទៀងផ្ទាត់៖", calls[0]["system_instruction"])
+            # ZERO conclusion headings or rogue conclusion text!
+            all_text = "\n".join(p for s in dw_res["sections"] for p in s["paragraphs"])
+            self.assertNotIn("សេចក្ដីសន្និដ្ឋាន", all_text)
+            self.assertNotIn("នេះមិនគួរលេចឡើងទេ", all_text)
+
+        # 6) Zero-regression checks on pc_agent helpers & defaults
+        self.assertFalse(tdc.is_auto_send_enabled())
+        self.assertTrue(hasattr(ha, "TaskAbortedError"))
+        self.assertTrue(callable(getattr(ot, "fetch_wikimedia_image", None)))
+        self.assertTrue(callable(getattr(pdfi, "inspect_pdf", None)))
+        # Default drawer controls: deep quality ON, conclusion checkbox OFF!
+        self.assertEqual(drawer._quality_mode, "deep")
+        self.assertFalse(drawer._include_conclusion)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
