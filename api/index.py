@@ -32,6 +32,7 @@ _LAZY_EXPORTS = {
     "get_solution_html": "renderer",
     "load_solution_card": "solution_template",
     "render_solution_html": "solution_template",
+    "generate_solution_pdf_bytes": "solution_template",
     "PreviewStore": "preview_service",
     "render_preview_not_found_html": "preview_service",
     "create_live_ephemeral_token": "live_service",
@@ -641,7 +642,62 @@ class handler(BaseHTTPRequestHandler):
             self.wfile.write(not_found_html.encode("utf-8"))
             return
 
-        # 4. Handle KaTeX solution HTML render route
+        # 4. Handle KaTeX solution HTML render route & Single-Source-of-Truth PDF endpoint (`/api/solution/<id>/pdf`)
+        is_solution_pdf = (
+            query_params.get("route") == ["solution-pdf"]
+            or parsed.path.startswith("/api/solution/") and parsed.path.rstrip("/").endswith("/pdf")
+        )
+        if is_solution_pdf:
+            sol_id = (query_params.get("id") or [""])[0].strip().lower()
+            if not sol_id:
+                for cand_p in (
+                    parsed.path,
+                    self.headers.get("x-forwarded-uri", ""),
+                    self.headers.get("x-matched-path", ""),
+                ):
+                    clean_sp = urllib.parse.urlparse(cand_p or "").path.strip("/")
+                    if clean_sp.startswith("api/solution/") and clean_sp.endswith("/pdf"):
+                        sol_id = clean_sp[len("api/solution/"):-len("/pdf")].strip("/").lower()
+                        break
+            try:
+                import access_control as _ac_pdf
+                if _ac_pdf.is_access_lock_enabled():
+                    ok_p, _rp, _up = _ac_pdf.authorize_live_request(self.headers, query_params)
+                    if not ok_p:
+                        self.send_response(403)
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                        self.end_headers()
+                        self.wfile.write(json.dumps({"ok": False, "error": "locked"}, ensure_ascii=False).encode("utf-8"))
+                        return
+            except Exception:
+                self.send_response(403)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b'{"ok":false,"error":"auth_check_failed"}')
+                return
+            card_data = _lazy("load_solution_card")(sol_id) if sol_id else None
+            if not card_data:
+                self.send_response(404)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b'{"ok":false,"error":"not_found"}')
+                return
+            pdf_bytes = _lazy("generate_solution_pdf_bytes")(card_data)
+            if not pdf_bytes:
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b'{"ok":false,"error":"pdf_unavailable"}')
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/pdf")
+            self.send_header("Content-Disposition", f'attachment; filename="solution_{sol_id[:8]}.pdf"')
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.end_headers()
+            self.wfile.write(pdf_bytes)
+            return
+
         is_solution = (
             parsed.path in ("/solution", "/api/solution")
             or parsed.path.startswith("/solution")
@@ -687,7 +743,7 @@ class handler(BaseHTTPRequestHandler):
                     return
                 card_data = _lazy("load_solution_card")(sol_id)
                 if card_data:
-                    card_html = _lazy("render_solution_html")(card_data)
+                    card_html = _lazy("render_solution_html")(card_data, sol_id=sol_id, query_string=parsed.query)
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.send_header("Cache-Control", STATIC_HTML_CACHE_HEADER)

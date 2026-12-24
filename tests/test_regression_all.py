@@ -7524,7 +7524,7 @@ class TestZeroRegressionAll(unittest.TestCase):
                             user_id=1001,
                         )
 
-        self.assertEqual([f[1] for f in seen_filters], ["", "IV", "1-3", "III, IV"])
+        self.assertEqual([f[1] for f in seen_filters if not f[2]], ["", "IV", "1-3", "III, IV"])
         self.assertTrue(sent_msgs)
         last_html = sent_msgs[-1][1]
         last_kw = sent_msgs[-1][2]
@@ -7627,7 +7627,7 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertEqual(len(sent_docs), 1)
         self.assertTrue(sent_docs[0][1].startswith(b"%PDF-"))
         self.assertGreater(len(sent_docs[0][1]), 5000)
-        self.assertEqual(sent_docs[0][2], "solution_math_grade9.pdf")
+        self.assertEqual(sent_docs[0][2], "solution_math_grade9_full.pdf")
         # Private chat uses in-app `web_app` button (NO external arrow `↗`!)
         doc_btns = [b for row in sent_docs[0][4]["reply_markup"]["inline_keyboard"] for b in row]
         self.assertIn("web_app", doc_btns[0])
@@ -7682,6 +7682,149 @@ class TestZeroRegressionAll(unittest.TestCase):
             v_req = rf.read().lower()
         for heavy in ("playwright", "chromium", "pycairo", "weasyprint", "torch"):
             self.assertNotIn(heavy, v_req)
+
+    def test_50_solve_card_auto_complete_locked_meta_and_anticlip_pdf(self):
+        import io
+        import threading
+        import urllib.error
+        import urllib.request
+        from http.server import HTTPServer
+        from pypdf import PdfReader
+        import api.index as api_index
+        import solution_template as st
+
+        # 1) Grade normalization ('ទី៩', 'ទី9', '9', 'Grade 9' -> 'ថ្នាក់ទី៩', blank stays blank)
+        self.assertEqual(st.normalize_grade_kh("ទី៩"), "ថ្នាក់ទី៩")
+        self.assertEqual(st.normalize_grade_kh("ទី9"), "ថ្នាក់ទី៩")
+        self.assertEqual(st.normalize_grade_kh("9"), "ថ្នាក់ទី៩")
+        self.assertEqual(st.normalize_grade_kh("Grade 9"), "ថ្នាក់ទី៩")
+        self.assertEqual(st.normalize_grade_kh(""), "")
+
+        # 2) Auto-Complete Solver Loop runs 2 internal batches, locks grade_kh="ថ្នាក់ទី៩", keeps VII (ទី២), dedupes labels, sends 1 FULL PDF + 1 web_app button (NO solve_next!)
+        batch1 = {
+            "subject_kh": "គណិតវិទ្យា",
+            "grade_kh": "ទី៩",
+            "subtitle_kh": "ដំណោះស្រាយវិញ្ញាសា",
+            "problems": [
+                {"label_kh": "I.1", "problem_kh": "គណនា $2+3$", "steps": [{"lead_kh": "តាមបម្រាប់៖", "lines": [{"kind": "math", "content": "2+3=5", "label": "(1)"}]}], "final_content": "5", "final_is_math": True},
+                {"label_kh": "II.ក", "problem_kh": "ស្រាយបញ្ជាក់ $\\frac{\\sqrt{2+\\sqrt{3}}}{2} = \\frac{\\sqrt{6}+\\sqrt{2}}{4}$", "steps": [{"lead_kh": "តាមបម្រាប់៖", "lines": [{"kind": "math", "content": "LHS^2 = RHS^2 = \\frac{2+\\sqrt{3}}{4}", "label": "(2)"}]}], "final_content": "\\text{សមភាពពិត}", "final_suffix_kh": "(ពិត)"},
+                {"label_kh": "VII.ក", "problem_kh": "លំហាត់ VII ក", "steps": [], "final_content": "a"},
+            ],
+            "has_more": True,
+            "remaining_sections": ["VII.ខ", "VII (ទី២).ក", "VII (ទី២).ខ"],
+        }
+        batch2 = {
+            "subject_kh": "គណិតវិទ្យា",
+            "grade_kh": "",  # drifts blank in batch 2 -> MUST stay locked as ថ្នាក់ទី៩!
+            "problems": [
+                {"label_kh": "VII.ក", "problem_kh": "duplicate should drop", "steps": [], "final_content": "DUP"},
+                {"label_kh": "VII.ខ", "problem_kh": "លំហាត់ VII ខ", "steps": [], "final_content": "b"},
+                {"label_kh": "VII (ទី២).ក", "problem_kh": "ធរណីមាត្ររង្វង់ ក", "steps": [], "final_content": "c"},
+                {"label_kh": "VII (ទី២).ខ", "problem_kh": "ធរណីមាត្ររង្វង់ ខ", "steps": [], "final_content": "d"},
+            ],
+            "has_more": False,
+            "remaining_sections": [],
+        }
+
+        calls = []
+        def _two_batch_mock(**kw):
+            calls.append(kw.get("remaining_sections"))
+            return True, st.normalize_solution_payload(batch1 if len(calls) == 1 else batch2), ""
+
+        sent_docs = []
+        status_edits = []
+        deleted_mids = []
+
+        class _AutoBot:
+            def send_message(self, cid, text, **kw):
+                return {"message_id": 777}
+            def edit_message_text(self, cid, mid, text, **kw):
+                status_edits.append((mid, text))
+                return True
+            def delete_message(self, cid, mid):
+                deleted_mids.append(mid)
+                return True
+            def send_document(self, cid, data, filename="", caption="", **kw):
+                sent_docs.append((cid, data, filename, caption, kw))
+                return True
+            def send_chat_action(self, *a, **k):
+                return True
+            def get_file_bytes(self, fid):
+                return b"\xff\xd8\xff\xe0EXAM_FULL"
+
+        abot = _AutoBot()
+        with patch.dict(os.environ, {"UNIFIED_SOLUTION_TEMPLATE": "true", "BOT_ACCESS_LOCK_ENABLED": "false", "TELEGRAM_BOT_TOKEN": "111:TOK"}, clear=False):
+            with patch("solution_template.solve_to_unified_payload", side_effect=_two_batch_mock):
+                st.dispatch_solve_card_command(
+                    abot, chat_id=5050, message_id=10, raw_text="/solve_card",
+                    photo=[{"file_id": "fid_full_9"}], user_id=5050,
+                )
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(deleted_mids, [777])
+        self.assertEqual(len(sent_docs), 1)
+        fname, cap, kw = sent_docs[0][2], sent_docs[0][3], sent_docs[0][4]
+        self.assertEqual(fname, "solution_math_grade9_full.pdf")
+        self.assertIn("ថ្នាក់ទី៩", cap)
+        self.assertIn("6 លំហាត់", cap)
+        self.assertIn("ពេញលេញ", cap)
+        btns = [b for row in kw["reply_markup"]["inline_keyboard"] for b in row]
+        self.assertEqual(len(btns), 1)
+        self.assertIn("web_app", btns[0])
+        self.assertFalse(any("solve_next" in str(b) for b in btns))
+
+        # 3) PDF validity + page count >= 1 + `/api/solution/<id>/pdf` serves same payload & blocks locked non-owner
+        pdf_bytes = sent_docs[0][1]
+        self.assertTrue(pdf_bytes.startswith(b"%PDF-"))
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        self.assertGreaterEqual(len(reader.pages), 1)
+        self.assertAlmostEqual(float(reader.pages[0].mediabox.width), 595.28, delta=2.0)  # A4 210mm
+        self.assertAlmostEqual(float(reader.pages[0].mediabox.height), 841.89, delta=2.0)  # A4 297mm
+
+        merged_sol = st.merge_solution_batches([batch1, batch2])
+        self.assertEqual(merged_sol["grade_kh"], "ថ្នាក់ទី៩")
+        labels = [p["label_kh"] for p in merged_sol["problems"]]
+        self.assertEqual(labels, ["I.1", "II.ក", "VII.ក", "VII.ខ", "VII (ទី២).ក", "VII (ទី២).ខ"])
+        self.assertNotIn("VIII", labels)
+
+        sol_id = st.save_solution_card(merged_sol)
+        srv = HTTPServer(("127.0.0.1", 0), api_index.handler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with patch.dict(os.environ, {"BOT_ACCESS_LOCK_ENABLED": "false"}, clear=False):
+                with opener.open(f"http://127.0.0.1:{port}/api/solution/{sol_id}/pdf", timeout=8) as r_pdf:
+                    self.assertEqual(r_pdf.status, 200)
+                    self.assertIn("application/pdf", r_pdf.headers.get("Content-Type", ""))
+                    ep_pdf = r_pdf.read()
+                    self.assertTrue(ep_pdf.startswith(b"%PDF-"))
+                with opener.open(f"http://127.0.0.1:{port}/solution/{sol_id}", timeout=5) as r_html:
+                    card_html = r_html.read().decode("utf-8")
+                    self.assertIn(f"/api/solution/{sol_id}/pdf", card_html)
+                    self.assertIn("⬇️ ទាញយក PDF", card_html)
+                    self.assertIn("🖨 Print (KaTeX)", card_html)
+            with patch.dict(os.environ, {"BOT_ACCESS_LOCK_ENABLED": "true", "PC_OWNER_TELEGRAM_ID": "777888999", "TELEGRAM_BOT_TOKEN": "111:TOK"}, clear=False):
+                with self.assertRaises(urllib.error.HTTPError) as ctx_403:
+                    opener.open(f"http://127.0.0.1:{port}/api/solution/{sol_id}/pdf", timeout=5)
+                self.assertEqual(ctx_403.exception.code, 403)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 4) Anti-clipping CSS rules & SSRF guard on optional PDF_RENDER_URL
+        html_chk = st.render_solution_html(merged_sol, sol_id=sol_id)
+        for tok in (
+            "@page", "14mm 12mm 16mm 12mm", "break-inside: avoid", "page-break-inside: avoid",
+            "line-height: 1.95", "letter-spacing: 0 !important", "font-synthesis: none",
+            "overflow: visible", "Kantumruy+Pro", "Noto+Sans+Khmer",
+        ):
+            self.assertIn(tok, html_chk, f"Missing anti-clipping token: {tok}")
+        self.assertFalse(st._is_safe_external_pdf_url("http://127.0.0.1:8080/pdf"))
+        self.assertFalse(st._is_safe_external_pdf_url("https://localhost/pdf"))
+        self.assertFalse(st._is_safe_external_pdf_url("https://192.168.1.5/pdf"))
+        self.assertTrue(st._is_safe_external_pdf_url("https://pdf.example.org/render"))
 
 
 if __name__ == "__main__":

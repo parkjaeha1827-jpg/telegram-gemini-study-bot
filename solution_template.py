@@ -386,8 +386,9 @@ def build_solution_system_prompt(section_filter: str = "", remaining_sections: O
         "  * For 1–5 problems: solve ALL of them completely in problems[] with has_more=false.\n"
         "  * For long exam sheets (> 5–6 sub-problems): solve the FIRST batch (4–6 sub-problems) thoroughly, "
         "set has_more=true, and list EVERY remaining section/sub-problem label in remaining_sections[].\n"
-        "  * DUPLICATE SECTION LABELS (e.g., 'VII.' appearing TWICE on the same exam sheet): NEVER skip either! "
-        "Label them distinctly such as 'VII.ក', 'VII.ខ' and 'VII (ទី២).ក', 'VII (ទី២).ខ', 'VII (ទី២).ឃ'.\n"
+        "  * DUPLICATE SECTION LABELS (e.g., 'VII.' appearing TWICE on the same exam sheet): NEVER skip either and "
+        "NEVER invent 'VIII.' when the sheet only has 'VII.' twice! Label them distinctly as 'VII.ក', 'VII.ខ' and "
+        "'VII (ទី២).ក', 'VII (ទី២).ខ', 'VII (ទី២).គ'.\n"
         "- Subject adaptation (keep the exact same • bullet + ដូចនេះ៖ structure across ALL subjects!):\n"
         "  * គណិតវិទ្យា: តាមបម្រាប់៖ -> តាមលក្ខណៈ/រូបមន្ត៖ -> ដោយសារ... គេបាន៖ -> នាំឱ្យយើងទាញបាន៖, label equations (1), (2), set final_suffix_kh='(ពិត)' for proofs (empty for numeric/MCQ answers).\n"
         "  * រូបវិទ្យា / គីមីវិទ្យា: តាមបម្រាប់៖ (data + SI units) -> តាមរូបមន្ត៖ -> ជំនួសលេខ/គណនា៖ -> ដូចនេះ៖ (final value + unit).\n"
@@ -442,6 +443,84 @@ def _normalize_single_problem(src: Dict[str, Any], default_label: str = "") -> D
     }
 
 
+def normalize_grade_kh(raw: Any) -> str:
+    """
+    Normalizes Khmer/Arabic grade labels consistently (e.g. 'ទី៩', 'ទី9', '9', 'Grade 9' -> 'ថ្នាក់ទី៩').
+    Leaves empty strings EMPTY (never guesses a grade!).
+    """
+    s = _nfc(raw)
+    if not s:
+        return ""
+    kh_map = str.maketrans("0123456789", "០១២៣៤៥៦៧៨៩")
+    ar_map = str.maketrans("០១២៣៤៥៦៧៨៩", "0123456789")
+    m = re.search(r"(?:ថ្នាក់\s*ទី|ថ្នាក់|ទី|grade|gr\.?)\s*([0-9០-៩]{1,2})", s, flags=re.IGNORECASE)
+    if m:
+        num = m.group(1).translate(ar_map)
+        if 1 <= int(num) <= 12:
+            return f"ថ្នាក់ទី{num.translate(kh_map)}"
+    m_num = re.fullmatch(r"([0-9០-៩]{1,2})", s)
+    if m_num:
+        num = m_num.group(1).translate(ar_map)
+        if 1 <= int(num) <= 12:
+            return f"ថ្នាក់ទី{num.translate(kh_map)}"
+    return s[:24]
+
+
+def _prob_dedupe_key(prob: Dict[str, Any]) -> str:
+    lbl = re.sub(r"\s+", "", _nfc(prob.get("label_kh") or "").lower())
+    if lbl:
+        return f"lbl:{lbl}"
+    txt = re.sub(r"\s+", "", _nfc(prob.get("problem_kh") or "").lower())[:60]
+    return f"txt:{txt}"
+
+
+def merge_solution_batches(
+    batches: Sequence[Dict[str, Any]],
+    locked_meta: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """
+    Merges multiple batch payloads into ONE unified payload:
+      - Locks `subject_kh`, `grade_kh`, `subtitle_kh` from Batch 1 (or `locked_meta`).
+      - Deduplicates `problems[]` strictly by normalized `label_kh` (preserving duplicate exam
+        labels that were explicitly distinguished like `VII.ក` vs `VII (ទី២).ក`).
+    """
+    meta = dict(locked_meta or {})
+    merged_probs: List[Dict[str, Any]] = []
+    seen_keys = set()
+    last_has_more = False
+    last_rem: List[str] = []
+
+    for b in batches:
+        if not isinstance(b, dict):
+            continue
+        nb = normalize_solution_payload(b)
+        if not meta.get("subject_kh") and nb.get("subject_kh"):
+            meta["subject_kh"] = nb["subject_kh"]
+        if not meta.get("grade_kh") and nb.get("grade_kh"):
+            meta["grade_kh"] = nb["grade_kh"]
+        if not meta.get("subtitle_kh") and nb.get("subtitle_kh"):
+            meta["subtitle_kh"] = nb["subtitle_kh"]
+
+        for p in nb.get("problems") or []:
+            k = _prob_dedupe_key(p)
+            if k in seen_keys:
+                continue
+            seen_keys.add(k)
+            merged_probs.append(p)
+
+        last_has_more = bool(nb.get("has_more"))
+        last_rem = list(nb.get("remaining_sections") or [])
+
+    return normalize_solution_payload({
+        "subject_kh": meta.get("subject_kh") or "គណិតវិទ្យា",
+        "grade_kh": meta.get("grade_kh") or "",
+        "subtitle_kh": meta.get("subtitle_kh") or "ដំណោះស្រាយលំហាត់",
+        "problems": merged_probs,
+        "has_more": last_has_more and bool(last_rem),
+        "remaining_sections": last_rem if last_has_more else [],
+    })
+
+
 def normalize_solution_payload(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """
     Normalizes both NEW multi-problem JSON (`problems[]`) and LEGACY single-problem JSON
@@ -450,25 +529,21 @@ def normalize_solution_payload(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """
     src = raw if isinstance(raw, dict) else {}
     subject_kh = _nfc(src.get("subject_kh") or "គណិតវិទ្យា")[:40] or "គណិតវិទ្យា"
-    grade_kh = _nfc(src.get("grade_kh") or "")[:24]
+    grade_kh = normalize_grade_kh(src.get("grade_kh") or "")
     subtitle_kh = _nfc(src.get("subtitle_kh") or "ដំណោះស្រាយលំហាត់")[:60] or "ដំណោះស្រាយលំហាត់"
 
     raw_problems = src.get("problems")
     norm_problems: List[Dict[str, Any]] = []
     if isinstance(raw_problems, list) and raw_problems:
-        for idx, item in enumerate(raw_problems[:24], start=1):
+        for idx, item in enumerate(raw_problems[:32], start=1):
             if isinstance(item, dict):
                 norm_problems.append(_normalize_single_problem(item, default_label=str(idx)))
     if not norm_problems:
         # Backward compatibility: single-problem JSON at root
         norm_problems.append(_normalize_single_problem(src, default_label=""))
 
-    remaining_sections = [
-        _nfc(x)[:48]
-        for x in (src.get("remaining_sections") or [])
-        if _nfc(x)
-    ][:30]
-    has_more = bool(src.get("has_more", False) or remaining_sections)
+    remaining_sections = _norm_remaining_sections(src.get("remaining_sections"))
+    has_more = bool(src.get("has_more", False) and remaining_sections)
 
     first = norm_problems[0]
     return {
@@ -643,10 +718,12 @@ def _render_problem_block_html(prob: Dict[str, Any], idx: int, show_badge: bool)
     )
 
 
-def render_solution_html(payload: Dict[str, Any]) -> str:
+def render_solution_html(payload: Dict[str, Any], sol_id: str = "", query_string: str = "") -> str:
     """
     Renders a self-contained HTML/CSS/SVG + KaTeX solution card matching the exact
-    Cambodian parchment study-sheet layout for 1 or many problems. 100% XSS-safe.
+    Cambodian parchment study-sheet layout with anti-clipping Khmer typography & `@page` rules.
+    When `sol_id` is given, the primary `⬇️ ទាញយក PDF` button downloads the EXACT SAME
+    `/api/solution/<sol_id>/pdf` bytes sent into Telegram!
     """
     data = normalize_solution_payload(payload)
     subject = data["subject_kh"]
@@ -655,6 +732,11 @@ def render_solution_html(payload: Dict[str, Any]) -> str:
     title_line2 = data["subtitle_kh"] or "ដំណោះស្រាយលំហាត់"
     problems = data["problems"]
     multi = len(problems) >= 2
+
+    pdf_dl_href = ""
+    if sol_id and _ID_RE.match(str(sol_id).strip().lower()):
+        qs_clean = f"?{query_string}" if query_string else ""
+        pdf_dl_href = f"/api/solution/{sol_id.strip().lower()}/pdf{qs_clean}"
 
     toc_html = ""
     if multi:
@@ -672,7 +754,19 @@ def render_solution_html(payload: Dict[str, Any]) -> str:
     more_note = ""
     if data["has_more"] and data["remaining_sections"]:
         rem_txt = ", ".join(_html.escape(x, quote=True) for x in data["remaining_sections"][:12])
-        more_note = f'<div class="more-note">➡️ ផ្នែកនៅសល់ (ចុច «ដោះស្រាយផ្នែកបន្ទាប់» ក្នុង Telegram)៖ {rem_txt}</div>'
+        more_note = f'<div class="more-note">➡️ ផ្នែកនៅសល់៖ {rem_txt}</div>'
+
+    dl_btn_html = (
+        f'<a class="btn-print btn-primary" href="{_html.escape(pdf_dl_href, quote=True)}">⬇️ ទាញយក PDF</a>'
+        '<button class="btn-print" onclick="window.print()">🖨 Print (KaTeX)</button>'
+        if pdf_dl_href
+        else '<button class="btn-print btn-primary" onclick="window.print()">⬇️ ទាញយក PDF (A4)</button>'
+    )
+    auto_dl_js = (
+        f'if (new URLSearchParams(window.location.search).get("download") === "1") {{ window.location.href = {json.dumps(pdf_dl_href)}; }}'
+        if pdf_dl_href
+        else 'if (new URLSearchParams(window.location.search).get("download") === "1") { setTimeout(function () { try { window.print(); } catch (_) {} }, 700); }'
+    )
 
     return f"""<!DOCTYPE html>
 <html lang="km">
@@ -682,94 +776,99 @@ def render_solution_html(payload: Dict[str, Any]) -> str:
   <title>{_html.escape(title_line1)} - {_html.escape(title_line2)}</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Kantumruy+Pro:wght@400;500;600;700&family=Moul&family=Noto+Serif+Khmer:wght@400;600;700&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Kantumruy+Pro:wght@400;500;600;700&family=Moul&family=Noto+Sans+Khmer:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
   <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
   <style>
+    @page {{ size: A4 portrait; margin: 14mm 12mm 16mm 12mm; }}
     * {{ box-sizing: border-box; }}
     html, body {{
       margin: 0; padding: 0; background: #E8E2D5; color: #1F1F1F;
-      font-family: "Khmer OS Bokor", "Kantumruy Pro", "Noto Serif Khmer", serif;
-      letter-spacing: 0; font-synthesis: none; -webkit-font-smoothing: antialiased;
+      font-family: "Kantumruy Pro", "Noto Sans Khmer", "Khmer OS Battambang", sans-serif;
+      letter-spacing: 0 !important; font-synthesis: none; text-rendering: optimizeLegibility;
+      -webkit-font-smoothing: antialiased;
     }}
     .page-wrap {{ padding: 18px 10px 28px; display: flex; flex-direction: column; align-items: center; gap: 12px; }}
     #solution-card {{
       width: 100%; max-width: 860px; background: #F8F4EA; border: 1px solid #D5CCB8;
-      border-radius: 6px; padding: 22px 26px 28px; box-shadow: 0 8px 28px rgba(45, 38, 25, 0.14);
+      border-radius: 6px; padding: 24px 26px 30px; box-shadow: 0 8px 28px rgba(45, 38, 25, 0.14);
+      overflow: visible;
     }}
-    .header-banner {{ display: flex; align-items: center; justify-content: center; gap: 10px; margin: 0 auto 18px; max-width: 720px; }}
-    .header-frame {{ flex: 1; border: 2px solid #2D2D2D; border-radius: 44px; padding: 4px; background: #FAF6EC; }}
-    .header-inner {{ border: 1.2px solid #2D2D2D; border-radius: 38px; padding: 12px 24px; text-align: center; background: #F8F4EA; }}
-    .header-title {{ font-family: "Khmer OS Moul Light", "Moul", "Noto Serif Khmer", serif; font-size: 27px; line-height: 1.6; color: #1A1A1A; margin: 0; font-weight: 400; }}
-    .header-subtitle {{ font-family: "Khmer OS Moul Light", "Moul", "Noto Serif Khmer", serif; font-size: 22px; line-height: 1.6; color: #242424; margin: 2px 0 0; font-weight: 400; }}
-    .kbach {{ width: 68px; height: 82px; flex-shrink: 0; }}
+    .header-banner {{ display: flex; align-items: center; justify-content: center; gap: 10px; margin: 0 auto 20px; max-width: 720px; break-inside: avoid; page-break-inside: avoid; overflow: visible; }}
+    .header-frame {{ flex: 1; border: 2px solid #2D2D2D; border-radius: 44px; padding: 4px; background: #FAF6EC; overflow: visible; }}
+    .header-inner {{ border: 1.2px solid #2D2D2D; border-radius: 38px; padding: 14px 24px 16px; text-align: center; background: #F8F4EA; overflow: visible; }}
+    .header-title {{ font-family: "Khmer OS Moul Light", "Moul", "Noto Sans Khmer", sans-serif; font-size: 26px; line-height: 1.95; color: #1A1A1A; margin: 0; padding: 4px 0 6px; font-weight: 400; }}
+    .header-subtitle {{ font-family: "Khmer OS Moul Light", "Moul", "Noto Sans Khmer", sans-serif; font-size: 21px; line-height: 1.95; color: #242424; margin: 2px 0 0; padding: 2px 0 4px; font-weight: 400; }}
+    .kbach {{ width: 68px; height: 82px; flex-shrink: 0; overflow: visible; }}
     .kbach-right {{ transform: scaleX(-1); }}
-    .toc-bar {{ display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin: 0 0 18px; }}
+    .toc-bar {{ display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin: 0 0 20px; }}
     .toc-pill {{
       text-decoration: none; color: #1F1F1F; background: #FDFBF5; border: 1.2px solid #3A3A3A;
-      border-radius: 999px; padding: 3px 12px; font-size: 14px; font-weight: 600;
+      border-radius: 999px; padding: 4px 13px 6px; font-size: 14px; font-weight: 600; line-height: 1.85;
     }}
-    .prob-item {{ margin-bottom: 28px; scroll-margin-top: 16px; }}
+    .prob-item {{ margin-bottom: 30px; scroll-margin-top: 16px; break-inside: avoid; page-break-inside: avoid; overflow: visible; }}
     .prob-item:last-of-type {{ margin-bottom: 10px; }}
     .sec-badge {{
-      display: inline-block; margin-right: 8px; padding: 1px 10px; border-radius: 8px;
-      background: #2D2D2D; color: #F8F4EA; font-size: 15px; font-weight: 600; vertical-align: middle;
+      display: inline-block; margin-right: 8px; padding: 4px 10px 6px; border-radius: 8px;
+      background: #2D2D2D; color: #F8F4EA; font-size: 14px; font-weight: 600; line-height: 1.5; vertical-align: middle;
     }}
-    .question-box {{ border: 1.5px solid #3A3A3A; border-radius: 14px; background: #FDFBF5; padding: 14px 20px; margin-bottom: 22px; font-size: 19px; line-height: 1.85; }}
-    .q-label {{ font-family: "Khmer OS Moul Light", "Moul", "Noto Serif Khmer", serif; font-size: 18px; font-weight: 400; margin-right: 6px; color: #1A1A1A; }}
-    .solution-section {{ position: relative; margin-top: 16px; }}
+    .question-box {{ border: 1.5px solid #3A3A3A; border-radius: 14px; background: #FDFBF5; padding: 16px 20px 18px; margin-bottom: 24px; font-size: 18px; line-height: 2.0; break-inside: avoid; page-break-inside: avoid; overflow: visible; }}
+    .q-label {{ font-family: "Khmer OS Moul Light", "Moul", "Noto Sans Khmer", sans-serif; font-size: 17px; font-weight: 400; margin-right: 6px; color: #1A1A1A; padding-top: 4px; padding-bottom: 6px; }}
+    .solution-section {{ position: relative; margin-top: 16px; overflow: visible; }}
     .solution-tab {{
-      display: inline-block; position: relative; z-index: 2; margin-left: 16px; margin-bottom: -17px;
-      padding: 4px 18px; background: #FAF6EC; border: 1.5px solid #3A3A3A; border-radius: 14px;
-      font-family: "Khmer OS Moul Light", "Moul", "Noto Serif Khmer", serif; font-size: 16px; color: #1E1E1E; line-height: 1.55;
+      display: inline-block; position: relative; z-index: 2; margin-left: 16px; margin-bottom: -18px;
+      padding: 6px 18px 8px; background: #FAF6EC; border: 1.5px solid #3A3A3A; border-radius: 14px;
+      font-family: "Khmer OS Moul Light", "Moul", "Noto Sans Khmer", sans-serif; font-size: 15px; color: #1E1E1E; line-height: 1.85;
     }}
     .graph-box {{
       border: 1.5px solid #3A3A3A; border-radius: 14px; background-color: #FCF9F2;
       background-image: linear-gradient(to right, rgba(140, 130, 110, 0.18) 1px, transparent 1px),
                         linear-gradient(to bottom, rgba(140, 130, 110, 0.18) 1px, transparent 1px);
-      background-size: 24px 24px; padding: 30px 26px 26px; min-height: 180px;
+      background-size: 24px 24px; padding: 34px 26px 28px; min-height: 180px; overflow: visible;
     }}
-    .step-block {{ margin-bottom: 14px; }}
-    .step-lead {{ display: flex; align-items: baseline; gap: 8px; font-size: 19px; line-height: 1.75; color: #1E1E1E; margin-bottom: 4px; font-weight: 600; }}
-    .bullet {{ font-size: 21px; line-height: 1; color: #262626; flex-shrink: 0; }}
-    .step-lines {{ padding-left: 24px; }}
-    .step-line {{ display: flex; align-items: center; justify-content: space-between; gap: 14px; margin: 6px 0; font-size: 18px; line-height: 1.85; }}
-    .math-display {{ flex: 1; overflow-x: auto; }}
+    .step-block {{ margin-bottom: 16px; break-inside: avoid; page-break-inside: avoid; overflow: visible; }}
+    .step-lead {{ display: flex; align-items: baseline; gap: 8px; font-size: 18px; line-height: 1.95; color: #1E1E1E; margin-bottom: 4px; padding: 4px 0 6px; font-weight: 600; }}
+    .bullet {{ font-size: 20px; line-height: 1; color: #262626; flex-shrink: 0; }}
+    .step-lines {{ padding-left: 24px; overflow: visible; }}
+    .step-line {{ display: flex; align-items: center; justify-content: space-between; gap: 14px; margin: 6px 0; padding: 4px 0 6px; font-size: 18px; line-height: 2.0; break-inside: avoid; page-break-inside: avoid; }}
+    .math-display {{ flex: 1; overflow-x: auto; max-width: 100%; }}
     .math-display .katex-display {{ margin: 4px 0; text-align: left; }}
-    .step-text {{ flex: 1; word-break: break-word; }}
-    .eq-label {{ flex-shrink: 0; min-width: 40px; text-align: right; font-size: 18px; font-weight: 600; color: #222222; font-family: "Noto Serif Khmer", "Times New Roman", serif; }}
+    .step-text {{ flex: 1; word-break: break-word; overflow: visible; }}
+    .eq-label {{ flex-shrink: 0; min-width: 40px; text-align: right; font-size: 17px; font-weight: 600; color: #222222; }}
     .eq-label-empty {{ display: none; }}
-    .final-wrap {{ margin-top: 20px; display: flex; justify-content: center; }}
+    .final-wrap {{ margin-top: 22px; display: flex; justify-content: center; break-inside: avoid; page-break-inside: avoid; }}
     .final-box {{
       display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 10px;
       border: 2px solid #2F2F2F; outline: 1px solid #2F2F2F; outline-offset: -5px;
-      background: #FDFBF5; padding: 14px 28px; font-size: 20px; line-height: 1.7; max-width: 100%;
+      background: #FDFBF5; padding: 16px 28px 18px; font-size: 19px; line-height: 1.95; max-width: 100%; overflow: visible;
     }}
-    .final-prefix {{ font-family: "Khmer OS Moul Light", "Moul", "Noto Serif Khmer", serif; font-size: 18px; color: #1A1A1A; }}
+    .final-prefix {{ font-family: "Khmer OS Moul Light", "Moul", "Noto Sans Khmer", sans-serif; font-size: 17px; color: #1A1A1A; }}
     .final-math .katex-display {{ display: inline-block; margin: 0; }}
     .final-suffix {{ font-weight: 600; color: #1F1F1F; }}
     .more-note {{ margin-top: 16px; padding: 10px 14px; border: 1px dashed #6B5F47; border-radius: 10px; background: #FFFDF7; font-size: 15px; text-align: center; }}
-    .actions-bar {{ display: flex; gap: 10px; justify-content: center; margin-top: 4px; }}
+    .actions-bar {{ display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; margin-top: 6px; }}
     .btn-print {{
-      border: 1.5px solid #2D2D2D; background: #FDFBF5; color: #1E1E1E;
-      font-family: "Kantumruy Pro", "Noto Serif Khmer", serif; font-size: 14px; padding: 7px 16px; border-radius: 10px; cursor: pointer;
+      text-decoration: none; border: 1.5px solid #2D2D2D; background: #FDFBF5; color: #1E1E1E;
+      font-family: "Kantumruy Pro", "Noto Sans Khmer", sans-serif; font-size: 14px; font-weight: 600;
+      padding: 8px 18px; border-radius: 10px; cursor: pointer; display: inline-block;
     }}
+    .btn-primary {{ background: #2D2D2D; color: #F8F4EA; }}
     @media (max-width: 600px) {{
-      #solution-card {{ padding: 14px 12px 20px; }}
+      #solution-card {{ padding: 16px 12px 22px; }}
       .header-title {{ font-size: 20px; }}
-      .header-subtitle {{ font-size: 17px; }}
+      .header-subtitle {{ font-size: 16px; }}
       .kbach {{ width: 42px; height: 52px; }}
       .question-box, .step-lead, .step-line {{ font-size: 16px; }}
-      .graph-box {{ padding: 26px 14px 18px; }}
-      .final-box {{ padding: 12px 16px; font-size: 17px; }}
+      .graph-box {{ padding: 30px 14px 20px; }}
+      .final-box {{ padding: 12px 16px 14px; font-size: 17px; }}
     }}
     @media print {{
       html, body {{ background: #FFFFFF; }}
       .page-wrap {{ padding: 0; }}
       #solution-card {{ box-shadow: none; border: none; max-width: 100%; }}
       .actions-bar, .toc-bar {{ display: none !important; }}
-      .prob-item {{ page-break-inside: avoid; }}
+      .prob-item, .step-block, .question-box, .final-wrap {{ break-inside: avoid; page-break-inside: avoid; }}
     }}
   </style>
 </head>
@@ -791,7 +890,7 @@ def render_solution_html(payload: Dict[str, Any]) -> str:
       {more_note}
     </div>
     <div class="actions-bar">
-      <button class="btn-print" onclick="window.print()">⬇️ ទាញយកជា File PDF (A4)</button>
+      {dl_btn_html}
     </div>
   </div>
   <script>
@@ -807,9 +906,7 @@ def render_solution_html(payload: Dict[str, Any]) -> str:
           throwOnError: false
         }});
       }}
-      if (new URLSearchParams(window.location.search).get("download") === "1") {{
-        setTimeout(function () {{ try {{ window.print(); }} catch (_) {{}} }}, 700);
-      }}
+      {auto_dl_js}
     }});
   </script>
 </body>
@@ -1037,15 +1134,63 @@ def _bundled_khmer_font_paths() -> Dict[str, str]:
     return {k: (v if os.path.isfile(v) else "") for k, v in paths.items()}
 
 
+def _is_safe_external_pdf_url(raw_url: str) -> bool:
+    """SSRF guard for optional `PDF_RENDER_URL` (HTTPS only, blocks loopback/private/link-local)."""
+    import ipaddress
+    import socket
+    try:
+        u = urllib.parse.urlparse((raw_url or "").strip())
+        if u.scheme != "https" or not u.hostname:
+            return False
+        host = u.hostname.lower()
+        if host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local"):
+            return False
+        try:
+            ip = ipaddress.ip_address(host)
+            return not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved)
+        except ValueError:
+            return True
+    except Exception:
+        return False
+
+
+def _render_pdf_via_external_service(html_str: str) -> Optional[bytes]:
+    """Optional pixel-identical HTML->PDF hook via `PDF_RENDER_URL` env var (SSRF-guarded)."""
+    endpoint = (os.environ.get("PDF_RENDER_URL") or "").strip()
+    if not endpoint or not _is_safe_external_pdf_url(endpoint):
+        return None
+    try:
+        import requests
+        resp = requests.post(
+            endpoint,
+            data=html_str.encode("utf-8"),
+            headers={"Content-Type": "text/html; charset=utf-8"},
+            timeout=(4.0, 20.0),
+        )
+        if resp.status_code == 200 and resp.content and resp.content.startswith(b"%PDF-"):
+            return resp.content
+    except Exception as exc:
+        print(f"[ExternalPdf Fallback] {type(exc).__name__}", flush=True)
+    return None
+
+
 def generate_solution_pdf_bytes(payload: Dict[str, Any]) -> Optional[bytes]:
     """
-    Renders a crisp A4 portrait parchment PDF using the repo's bundled zero-binary stack:
-    `fpdf2` + `uharfbuzz` (`set_text_shaping(True)`) + `assets/fonts/KhmerOSBattambang.ttf`
-    & `KhmerOSMoulLight.ttf`.
-    Matches reference card: parchment `#F8F4EA`, double-bordered header, `លំហាត់៖`,
-    `ដំណោះស្រាយ (Solution)` over drawn graph-paper grid, `•` steps + right-aligned `(1)/(2)`,
-    and double-bordered `ដូចនេះ៖` box. Zero `□□□` boxes!
+    Single-Source-of-Truth A4 portrait parchment PDF generator:
+      1) If `PDF_RENDER_URL` (HTTPS, SSRF-safe) is configured -> pixel-identical HTML->PDF via `render_solution_html`.
+      2) Otherwise -> anti-clipping pure-Python `fpdf2` + `uharfbuzz` (`set_text_shaping(True)`) with bundled
+         `KhmerOSBattambang.ttf` & `KhmerOSMoulLight.ttf`.
+         Enforces A4 margins (`14mm top`, `16mm bottom`, `12mm left/right`), footer `ទំព័រ X / Y` outside
+         content area, generous Khmer line height (`1.65–1.85× font_size`), and strict pre-draw height checks
+         so ZERO boxes, lines, or Khmer stacked glyphs ever clip across page boundaries!
     """
+    data = normalize_solution_payload(payload)
+    # Priority 1: optional external HTML->PDF service for pixel-identical KaTeX/SVG parity
+    if (os.environ.get("PDF_RENDER_URL") or "").strip():
+        ext_pdf = _render_pdf_via_external_service(render_solution_html(data))
+        if ext_pdf:
+            return ext_pdf
+
     try:
         from fpdf import FPDF
 
@@ -1053,37 +1198,48 @@ def generate_solution_pdf_bytes(payload: Dict[str, Any]) -> Optional[bytes]:
         if not fonts["regular"]:
             return None
 
-        data = normalize_solution_payload(payload)
         subject = data["subject_kh"]
         grade = data["grade_kh"]
         title_line1 = f"លំហាត់{subject}" + (f" {grade}" if grade else "")
         title_line2 = data["subtitle_kh"] or "ដំណោះស្រាយលំហាត់"
 
+        TOP_M = 14.0
+        BOT_M = 16.0
+        SIDE_M = 12.0
+
         class _SolPDF(FPDF):
             def header(self):
-                # Warm parchment background on every page
                 self.set_fill_color(248, 244, 234)
                 self.rect(0, 0, self.w, self.h, style="F")
 
+            def footer(self):
+                # Safe footer placed well outside the content area (y = 285mm on 297mm A4)
+                self.set_y(-11.0)
+                self.set_font("KhBat", "", 8.5)
+                self.set_text_color(100, 92, 78)
+                self.cell(0, 6.0, f"ទំព័រ {self.page_no()} / {{nb}}", align="C")
+
         pdf = _SolPDF(orientation="P", unit="mm", format="A4")
-        pdf.set_auto_page_break(auto=True, margin=16)
+        pdf.alias_nb_pages()
+        pdf.set_margins(SIDE_M, TOP_M, SIDE_M)
+        pdf.set_auto_page_break(auto=False, margin=BOT_M)
         pdf.set_text_shaping(True)
         pdf.add_font("KhBat", "", fonts["regular"])
         pdf.add_font("KhMoul", "", fonts["moul_light"] or fonts["moul"] or fonts["regular"])
         pdf.add_page()
 
-        content_w = pdf.w - 28  # 14mm margins
-        left_x = 14.0
+        content_w = pdf.w - 2 * SIDE_M  # 186mm safe width
+        left_x = SIDE_M
+        max_content_y = pdf.h - BOT_M  # 281mm safe bottom limit
 
-        # Double-bordered rounded header banner + decorative kbach side accents
-        banner_x, banner_y, banner_w, banner_h = 34.0, 14.0, pdf.w - 68.0, 26.0
+        # Double-bordered rounded header banner + symmetrical kbach vector accents
+        banner_x, banner_y, banner_w, banner_h = 30.0, TOP_M, pdf.w - 60.0, 29.0
         pdf.set_draw_color(45, 45, 45)
         pdf.set_fill_color(250, 246, 236)
         pdf.set_line_width(0.6)
         pdf.rect(banner_x, banner_y, banner_w, banner_h, style="DF", round_corners=True, corner_radius=9)
         pdf.set_line_width(0.3)
         pdf.rect(banner_x + 1.5, banner_y + 1.5, banner_w - 3.0, banner_h - 3.0, style="D", round_corners=True, corner_radius=7.5)
-        # Symmetrical kbach flourishes (vector arcs/diamonds)
         for side in (-1, 1):
             cx = (banner_x - 7) if side == -1 else (banner_x + banner_w + 7)
             cy = banner_y + banner_h / 2.0
@@ -1093,138 +1249,168 @@ def generate_solution_pdf_bytes(payload: Dict[str, Any]) -> Optional[bytes]:
             pdf.line(cx - (5.5 if side == 1 else 10), cy, cx + (10 if side == 1 else 5.5), cy)
 
         pdf.set_text_color(26, 26, 26)
-        pdf.set_font("KhMoul", "", 15)
-        pdf.set_xy(banner_x + 4, banner_y + 4)
-        pdf.cell(banner_w - 8, 9, _pdf_safe_math_text(title_line1), align="C")
-        pdf.set_font("KhMoul", "", 12)
-        pdf.set_xy(banner_x + 4, banner_y + 13.5)
-        pdf.cell(banner_w - 8, 8, _pdf_safe_math_text(title_line2), align="C")
-        pdf.set_y(banner_y + banner_h + 7)
+        pdf.set_font("KhMoul", "", 14.5)
+        pdf.set_xy(banner_x + 4, banner_y + 4.5)
+        pdf.cell(banner_w - 8, 10.0, _pdf_safe_math_text(title_line1), align="C")
+        pdf.set_font("KhMoul", "", 11.5)
+        pdf.set_xy(banner_x + 4, banner_y + 15.0)
+        pdf.cell(banner_w - 8, 9.5, _pdf_safe_math_text(title_line2), align="C")
+        pdf.set_y(banner_y + banner_h + 7.0)
+
+        def _lh(font_pt: float) -> float:
+            # Generous Khmer stacked-glyph line height (~1.82x font size in mm)
+            return round(font_pt * 0.3528 * 1.82, 2)
+
+        def _draw_graph_box(x0: float, y0: float, w0: float, h0: float, tab_text: Optional[str]) -> None:
+            pdf.set_fill_color(252, 249, 242)
+            pdf.set_draw_color(58, 58, 58)
+            pdf.set_line_width(0.45)
+            pdf.rect(x0, y0, w0, h0, style="DF", round_corners=True, corner_radius=3)
+            pdf.set_draw_color(222, 216, 202)
+            pdf.set_line_width(0.15)
+            gx = x0 + 6.0
+            while gx < x0 + w0 - 1.0:
+                pdf.line(gx, y0 + 1.0, gx, y0 + h0 - 1.0)
+                gx += 6.0
+            gy = y0 + 6.0
+            while gy < y0 + h0 - 1.0:
+                pdf.line(x0 + 1.0, gy, x0 + w0 - 1.0, gy)
+                gy += 6.0
+            pdf.set_draw_color(58, 58, 58)
+            pdf.set_line_width(0.45)
+            pdf.rect(x0, y0, w0, h0, style="D", round_corners=True, corner_radius=3)
+            if tab_text:
+                tab_w = min(w0 - 16.0, 68.0)
+                pdf.set_fill_color(250, 246, 236)
+                pdf.rect(x0 + 5.0, y0 - 4.8, tab_w, 9.0, style="DF", round_corners=True, corner_radius=2.5)
+                pdf.set_font("KhMoul", "", 9.2)
+                pdf.set_text_color(30, 30, 30)
+                pdf.set_xy(x0 + 5.0, y0 - 4.3)
+                pdf.cell(tab_w, 8.0, tab_text, align="C")
 
         for prob in data["problems"]:
-            if pdf.get_y() > 235:
-                pdf.add_page()
-                pdf.set_y(16)
-
             lbl = _pdf_safe_math_text(prob.get("label_kh") or "")
             q_text = _pdf_safe_math_text(prob.get("problem_kh") or "")
             prefix_lbl = f"[{lbl}] " if lbl else ""
 
-            # Measure & draw Question Box
-            pdf.set_font("KhBat", "", 11)
+            # Measure question box + step blocks + conclusion box BEFORE drawing
+            q_lh = _lh(10.5)
+            pdf.set_font("KhBat", "", 10.5)
             q_full = f"{prefix_lbl}លំហាត់៖ {q_text}" if q_text else f"{prefix_lbl}លំហាត់៖"
-            q_lines = max(1, len(pdf.multi_cell(content_w - 10, 6.8, q_full, dry_run=True, output="LINES")))
-            q_box_h = max(14.0, q_lines * 6.8 + 7.0)
+            q_lines = max(1, len(pdf.multi_cell(content_w - 10.0, q_lh, q_full, dry_run=True, output="LINES")))
+            q_box_h = max(15.0, q_lines * q_lh + 8.0)
+
+            s_lh = _lh(10.0)
+            pdf.set_font("KhBat", "", 10.0)
+            step_blocks: List[Tuple[List[Tuple[str, str, str, float]], float]] = []
+            for st in prob.get("steps") or []:
+                items: List[Tuple[str, str, str, float]] = []
+                b_h = 2.0
+                lead = _pdf_safe_math_text(st.get("lead_kh") or "")
+                if lead:
+                    n_ln = max(1, len(pdf.multi_cell(content_w - 12.0, s_lh, f"• {lead}", dry_run=True, output="LINES")))
+                    hh = n_ln * s_lh + 1.5
+                    items.append(("lead", f"• {lead}", "", hh))
+                    b_h += hh
+                for ln in st.get("lines") or []:
+                    raw_c = _strip_math_delims(ln.get("content") or "") if ln.get("kind") == "math" else (ln.get("content") or "")
+                    txt = _pdf_safe_math_text(raw_c)
+                    eq_lbl = _pdf_safe_math_text(ln.get("label") or "")
+                    n_ln = max(1, len(pdf.multi_cell(content_w - 30.0, s_lh, txt, dry_run=True, output="LINES")))
+                    hh = n_ln * s_lh + 1.5
+                    items.append(("line", txt, eq_lbl, hh))
+                    b_h += hh
+                if items:
+                    step_blocks.append((items, b_h))
+
+            f_lh = _lh(10.5)
+            pdf.set_font("KhBat", "", 10.5)
+            f_raw = _strip_math_delims(prob.get("final_content") or "") if prob.get("final_is_math") else (prob.get("final_content") or "")
+            f_sfx = f" {_pdf_safe_math_text(prob.get('final_suffix_kh') or '')}" if prob.get("final_suffix_kh") else ""
+            f_txt = f"{_pdf_safe_math_text(prob.get('final_prefix_kh') or 'ដូចនេះ៖')} {_pdf_safe_math_text(f_raw)}{f_sfx}".strip()
+            f_lines = max(1, len(pdf.multi_cell(content_w - 32.0, f_lh, f_txt, dry_run=True, output="LINES")))
+            f_box_h = f_lines * f_lh + 8.5
+
+            total_steps_h = sum(bh for _, bh in step_blocks)
+            total_graph_h = 10.0 + total_steps_h + f_box_h + 7.5
+            total_prob_h = q_box_h + 6.5 + 4.5 + total_graph_h + 7.0
+
+            # Anti-clipping rule: start a new page BEFORE drawing if entire problem card fits on one fresh page
+            if pdf.get_y() + total_prob_h > max_content_y and total_prob_h <= (max_content_y - TOP_M):
+                pdf.add_page()
+                pdf.set_y(TOP_M)
+            elif pdf.get_y() + q_box_h + 28.0 > max_content_y:
+                pdf.add_page()
+                pdf.set_y(TOP_M)
+
+            # Draw Question Box
             q_y = pdf.get_y()
             pdf.set_fill_color(253, 251, 245)
             pdf.set_draw_color(58, 58, 58)
             pdf.set_line_width(0.45)
             pdf.rect(left_x, q_y, content_w, q_box_h, style="DF", round_corners=True, corner_radius=3)
-            pdf.set_xy(left_x + 5, q_y + 3.5)
-            pdf.multi_cell(content_w - 10, 6.8, q_full, align="L")
-            pdf.set_y(q_y + q_box_h + 6)
-
-            # Collect step lines first to size the graph-paper box cleanly
-            rendered_items: List[Tuple[str, str, str]] = []
-            for st in prob.get("steps") or []:
-                lead = _pdf_safe_math_text(st.get("lead_kh") or "")
-                if lead:
-                    rendered_items.append(("lead", f"• {lead}", ""))
-                for ln in st.get("lines") or []:
-                    raw_c = _strip_math_delims(ln.get("content") or "") if ln.get("kind") == "math" else (ln.get("content") or "")
-                    rendered_items.append(("line", _pdf_safe_math_text(raw_c), _pdf_safe_math_text(ln.get("label") or "")))
-
-            # Estimate height for graph box on current page (paginate if tall)
-            body_h = 10.0
-            line_heights: List[Tuple[str, str, str, float]] = []
-            pdf.set_font("KhBat", "", 10.5)
-            for kind, txt, eq_lbl in rendered_items:
-                w_use = content_w - (12 if kind == "lead" else 28)
-                n_ln = max(1, len(pdf.multi_cell(w_use, 6.4, txt, dry_run=True, output="LINES")))
-                h_it = n_ln * 6.4 + (1.8 if kind == "lead" else 1.2)
-                body_h += h_it
-                line_heights.append((kind, txt, eq_lbl, h_it))
-
-            f_raw = _strip_math_delims(prob.get("final_content") or "") if prob.get("final_is_math") else (prob.get("final_content") or "")
-            f_sfx = f" {_pdf_safe_math_text(prob.get('final_suffix_kh') or '')}" if prob.get("final_suffix_kh") else ""
-            f_txt = f"{_pdf_safe_math_text(prob.get('final_prefix_kh') or 'ដូចនេះ៖')} {_pdf_safe_math_text(f_raw)}{f_sfx}".strip()
-            f_lines = max(1, len(pdf.multi_cell(content_w - 30, 7.0, f_txt, dry_run=True, output="LINES")))
-            f_box_h = f_lines * 7.0 + 7.5
-            total_box_h = body_h + f_box_h + 10.0
-
-            if pdf.get_y() + min(total_box_h, 90.0) > pdf.h - 18:
-                pdf.add_page()
-                pdf.set_y(16)
-
-            box_top_y = pdf.get_y() + 4.0
-            avail_h = max(35.0, min(total_box_h, pdf.h - 16 - box_top_y))
-
-            def _draw_graph_box(x0: float, y0: float, w0: float, h0: float, draw_tab: bool) -> None:
-                pdf.set_fill_color(252, 249, 242)
-                pdf.set_draw_color(58, 58, 58)
-                pdf.set_line_width(0.45)
-                pdf.rect(x0, y0, w0, h0, style="DF", round_corners=True, corner_radius=3)
-                # Subtle square graph-paper grid (6mm step)
-                pdf.set_draw_color(222, 216, 202)
-                pdf.set_line_width(0.15)
-                gx = x0 + 6.0
-                while gx < x0 + w0 - 1.0:
-                    pdf.line(gx, y0 + 1.0, gx, y0 + h0 - 1.0)
-                    gx += 6.0
-                gy = y0 + 6.0
-                while gy < y0 + h0 - 1.0:
-                    pdf.line(x0 + 1.0, gy, x0 + w0 - 1.0, gy)
-                    gy += 6.0
-                # Re-stroke border on top of grid
-                pdf.set_draw_color(58, 58, 58)
-                pdf.set_line_width(0.45)
-                pdf.rect(x0, y0, w0, h0, style="D", round_corners=True, corner_radius=3)
-                if draw_tab:
-                    tab_w = 62.0
-                    pdf.set_fill_color(250, 246, 236)
-                    pdf.rect(x0 + 5.0, y0 - 4.5, tab_w, 8.2, style="DF", round_corners=True, corner_radius=2.5)
-                    pdf.set_font("KhMoul", "", 9.5)
-                    pdf.set_text_color(30, 30, 30)
-                    pdf.set_xy(x0 + 5.0, y0 - 4.2)
-                    pdf.cell(tab_w, 7.6, "ដំណោះស្រាយ (Solution)", align="C")
-
-            _draw_graph_box(left_x, box_top_y, content_w, avail_h, draw_tab=True)
-            cur_y = box_top_y + 7.5
             pdf.set_font("KhBat", "", 10.5)
             pdf.set_text_color(31, 31, 31)
+            pdf.set_xy(left_x + 5.0, q_y + 4.0)
+            pdf.multi_cell(content_w - 10.0, q_lh, q_full, align="L")
+            pdf.set_y(q_y + q_box_h + 7.0)
 
-            for kind, txt, eq_lbl, h_it in line_heights:
-                if cur_y + h_it > pdf.h - 20:
-                    pdf.add_page()
-                    box_top_y = 16.0
-                    _draw_graph_box(left_x, box_top_y, content_w, pdf.h - 32.0, draw_tab=False)
-                    cur_y = box_top_y + 5.0
-                x_pad = left_x + (5.0 if kind == "lead" else 11.0)
-                w_use = content_w - (12.0 if kind == "lead" else 28.0)
-                pdf.set_xy(x_pad, cur_y)
-                pdf.multi_cell(w_use, 6.4, txt, align="L")
-                if eq_lbl:
-                    pdf.set_xy(left_x + content_w - 19.0, cur_y)
-                    pdf.cell(14.0, 6.4, eq_lbl, align="R")
-                cur_y += h_it
+            # Chunk step_blocks into page-fitting graph boxes so NO step block or conclusion box splits mid-line!
+            remaining_blocks = list(step_blocks)
+            first_slice = True
+            while True:
+                box_top_y = pdf.get_y() + 4.0
+                avail_h = max_content_y - box_top_y
+                slice_blocks: List[Tuple[List[Tuple[str, str, str, float]], float]] = []
+                used_h = 9.0
+                while remaining_blocks:
+                    blk_h = remaining_blocks[0][1]
+                    reserve_end = (f_box_h + 7.0) if len(remaining_blocks) == 1 else 6.0
+                    if slice_blocks and (used_h + blk_h + reserve_end > avail_h):
+                        break
+                    slice_blocks.append(remaining_blocks.pop(0))
+                    used_h += blk_h
+                include_final = (not remaining_blocks) and (used_h + f_box_h + 7.0 <= avail_h or not slice_blocks)
+                box_h = used_h + (f_box_h + 7.0 if include_final else 4.0)
+                box_h = min(box_h, max_content_y - box_top_y)
 
-            # Double-bordered centered conclusion box (`ដូចនេះ៖`)
-            if cur_y + f_box_h + 6 > pdf.h - 18:
+                tab_lbl = "ដំណោះស្រាយ (Solution)" if first_slice else (f"ដំណោះស្រាយ ({lbl} — ត)" if lbl else "ដំណោះស្រាយ (ត)")
+                _draw_graph_box(left_x, box_top_y, content_w, max(26.0, box_h), tab_lbl)
+                cur_y = box_top_y + 7.5
+                pdf.set_font("KhBat", "", 10.0)
+                pdf.set_text_color(31, 31, 31)
+                for items, _bh in slice_blocks:
+                    for kind, txt, eq_lbl, hh in items:
+                        x_pad = left_x + (5.0 if kind == "lead" else 11.0)
+                        w_use = content_w - (12.0 if kind == "lead" else 30.0)
+                        pdf.set_xy(x_pad, cur_y)
+                        pdf.multi_cell(w_use, s_lh, txt, align="L")
+                        if eq_lbl:
+                            pdf.set_xy(left_x + content_w - 20.0, cur_y)
+                            pdf.cell(15.0, s_lh, eq_lbl, align="R")
+                        cur_y += hh
+                    cur_y += 1.5
+
+                if include_final:
+                    fb_w = min(content_w - 16.0, max(76.0, pdf.get_string_width(f_txt) + 22.0))
+                    fb_x = left_x + (content_w - fb_w) / 2.0
+                    fb_y = cur_y + 2.0
+                    pdf.set_fill_color(253, 251, 245)
+                    pdf.set_draw_color(45, 45, 45)
+                    pdf.set_line_width(0.55)
+                    pdf.rect(fb_x, fb_y, fb_w, f_box_h, style="DF")
+                    pdf.set_line_width(0.25)
+                    pdf.rect(fb_x + 1.2, fb_y + 1.2, fb_w - 2.4, f_box_h - 2.4, style="D")
+                    pdf.set_xy(fb_x + 4.0, fb_y + 4.0)
+                    pdf.set_font("KhBat", "", 10.5)
+                    pdf.multi_cell(fb_w - 8.0, f_lh, f_txt, align="C")
+                    pdf.set_y(box_top_y + max(26.0, box_h) + 7.0)
+                    break
+
+                # Continue cleanly onto next page without slicing any step or border!
+                first_slice = False
                 pdf.add_page()
-                cur_y = 20.0
-            fb_w = min(content_w - 16.0, max(72.0, pdf.get_string_width(f_txt) + 20.0))
-            fb_x = left_x + (content_w - fb_w) / 2.0
-            fb_y = cur_y + 2.5
-            pdf.set_fill_color(253, 251, 245)
-            pdf.set_draw_color(45, 45, 45)
-            pdf.set_line_width(0.55)
-            pdf.rect(fb_x, fb_y, fb_w, f_box_h, style="DF")
-            pdf.set_line_width(0.25)
-            pdf.rect(fb_x + 1.2, fb_y + 1.2, fb_w - 2.4, f_box_h - 2.4, style="D")
-            pdf.set_xy(fb_x + 4.0, fb_y + 3.5)
-            pdf.set_font("KhBat", "", 11)
-            pdf.multi_cell(fb_w - 8.0, 7.0, f_txt, align="C")
-            pdf.set_y(max(fb_y + f_box_h + 8.0, box_top_y + avail_h + 7.0 if box_top_y + avail_h < pdf.h - 16 else fb_y + f_box_h + 8.0))
+                pdf.set_y(TOP_M)
 
         out = bytes(pdf.output())
         return out if out.startswith(b"%PDF-") and len(out) > 200 else None
@@ -1368,7 +1554,7 @@ def solve_to_unified_payload(
         is_lite = "-lite" in model
         gen_cfg: Dict[str, Any] = {
             "temperature": 0.1,
-            "maxOutputTokens": 8192 if not is_lite else 4096,
+            "maxOutputTokens": 16384 if not is_lite else 8192,
             "responseMimeType": "application/json",
         }
         if not is_lite:
@@ -1442,7 +1628,7 @@ def _make_card_open_button(card_url: str, chat_id: int) -> Dict[str, Any]:
     return {"text": "📄 បើកកាត & ទាញយក PDF", "url": card_url}
 
 
-def _safe_pdf_filename(subject_kh: str, grade_kh: str = "") -> str:
+def _safe_pdf_filename(subject_kh: str, grade_kh: str = "", is_full: bool = False) -> str:
     subj_map = {
         "គណិតវិទ្យា": "math", "រូបវិទ្យា": "physics", "គីមីវិទ្យា": "chemistry",
         "ជីវវិទ្យា": "biology", "ភាសាខ្មែរ": "khmer", "ភាសាអង់គ្លេស": "english",
@@ -1450,7 +1636,112 @@ def _safe_pdf_filename(subject_kh: str, grade_kh: str = "") -> str:
     }
     s_slug = subj_map.get(_nfc(subject_kh), "solution")
     digits = re.sub(r"[^0-9]", "", _nfc(grade_kh).translate(str.maketrans("០១២៣៤៥៦៧៨៩", "0123456789")))
-    return f"solution_{s_slug}_grade{digits}.pdf" if digits else f"solution_{s_slug}.pdf"
+    suffix = "_full" if is_full else ""
+    return f"solution_{s_slug}_grade{digits}{suffix}.pdf" if digits else f"solution_{s_slug}{suffix}.pdf"
+
+
+def _solve_all_problems_auto(
+    prompt: str = "",
+    image_bytes: Optional[bytes] = None,
+    image_mime: str = "image/jpeg",
+    section_filter: str = "",
+    initial_remaining: Optional[List[str]] = None,
+    initial_solved: Optional[List[Dict[str, Any]]] = None,
+    locked_meta: Optional[Dict[str, str]] = None,
+    on_progress: Optional[Callable[[int, List[str]], None]] = None,
+    max_wall_sec: float = 44.0,
+    max_batches: int = 5,
+) -> Tuple[bool, Dict[str, Any], str]:
+    """
+    Auto-Complete Solver Loop (1 single PDF + 1 card in a single turn whenever possible!):
+      - Calls `solve_to_unified_payload` starting with full sheet (or remaining sections).
+      - If `has_more=true` and wall-clock budget allows, continues internally without forcing
+        the user to tap `solve_next` repeatedly!
+      - Locks `subject_kh`, `grade_kh` (normalized!), and deduplicates `problems[]` by `label_kh`.
+    """
+    t_end = time.monotonic() + max_wall_sec
+    batches: List[Dict[str, Any]] = []
+    meta = dict(locked_meta or {})
+    if initial_solved:
+        batches.append({
+            "subject_kh": meta.get("subject_kh") or "គណិតវិទ្យា",
+            "grade_kh": meta.get("grade_kh") or "",
+            "subtitle_kh": meta.get("subtitle_kh") or "ដំណោះស្រាយលំហាត់",
+            "problems": list(initial_solved),
+            "has_more": bool(initial_remaining),
+            "remaining_sections": list(initial_remaining or []),
+        })
+
+    rem = _norm_remaining_sections(initial_remaining) if initial_remaining else None
+    last_err = ""
+
+    for batch_idx in range(max_batches):
+        if batch_idx > 0 and time.monotonic() >= t_end - 8.0:
+            break
+        ok, payload, err = solve_to_unified_payload(
+            prompt=prompt,
+            image_bytes=image_bytes,
+            image_mime=image_mime,
+            section_filter=(section_filter if batch_idx == 0 and not rem else ""),
+            remaining_sections=rem,
+        )
+        if not ok:
+            last_err = err
+            # If user explicitly tapped `solve_next` and even the first new call failed, surface the error + retry button!
+            if batch_idx == 0 and initial_solved:
+                return False, {}, err
+            if batches:
+                break
+            return False, {}, err
+
+        batches.append(payload)
+        merged = merge_solution_batches(batches, locked_meta=meta)
+        # Lock canonical metadata from Batch 1
+        meta["subject_kh"] = merged["subject_kh"]
+        meta["grade_kh"] = merged["grade_kh"]
+        meta["subtitle_kh"] = merged["subtitle_kh"]
+
+        if not merged.get("has_more") or not merged.get("remaining_sections"):
+            return True, merged, ""
+
+        new_rem = _norm_remaining_sections(merged["remaining_sections"])
+        # Guard against stuck loops returning identical remaining list
+        if rem is not None and new_rem == rem:
+            return True, merged, ""
+        rem = new_rem
+
+        if on_progress is not None:
+            try:
+                on_progress(len(merged["problems"]), rem)
+            except Exception:
+                pass
+
+    if batches:
+        return True, merge_solution_batches(batches, locked_meta=meta), last_err
+    return False, {}, last_err or "solve_failed"
+
+
+def _send_or_update_status(bot: Any, chat_id: int, message_id: Optional[int], status_msg_id: Optional[int], text: str) -> Optional[int]:
+    try:
+        if status_msg_id and hasattr(bot, "edit_message_text"):
+            bot.edit_message_text(chat_id, status_msg_id, text, parse_mode="HTML")
+            return status_msg_id
+        res = bot.send_message(chat_id, text, reply_to_message_id=message_id, parse_mode="HTML")
+        if isinstance(res, dict):
+            return res.get("message_id")
+    except Exception:
+        pass
+    return status_msg_id
+
+
+def _delete_status_quietly(bot: Any, chat_id: int, status_msg_id: Optional[int]) -> None:
+    if not status_msg_id:
+        return
+    try:
+        if hasattr(bot, "delete_message"):
+            bot.delete_message(chat_id, status_msg_id)
+    except Exception:
+        pass
 
 
 def send_unified_solution_reply(
@@ -1510,9 +1801,10 @@ def send_unified_solution_reply(
     if send_pdf and hasattr(bot, "send_document"):
         pdf_bytes = generate_solution_pdf_bytes(data)
         if pdf_bytes:
-            fname = _safe_pdf_filename(data["subject_kh"], data["grade_kh"])
+            is_full = not (data["has_more"] and data["remaining_sections"])
+            fname = _safe_pdf_filename(data["subject_kh"], data["grade_kh"], is_full=is_full)
             n_probs = len(data["problems"])
-            cap = f"📐 <b>{_html.escape(title_line)}</b> — {n_probs} លំហាត់ (PDF ក្រឡាការ៉ូ)"
+            cap = f"📐 <b>{_html.escape(title_line)}</b> — {n_probs} លំហាត់ ({'ពេញលេញ' if is_full else 'ផ្នែក'})"
             if data["has_more"] and data["remaining_sections"]:
                 cap += f"\n➡️ <i>ផ្នែកនៅសល់៖</i> {_html.escape(', '.join(data['remaining_sections'][:8]))}"
             try:
@@ -1628,12 +1920,27 @@ def dispatch_solve_card_command(
         except Exception:
             pass
 
-        ok, payload, err = solve_to_unified_payload(
+        status_mid_box: List[Optional[int]] = [None]
+
+        def _on_prog(done_cnt: int, rem_list: List[str]) -> None:
+            tot_est = done_cnt + len(rem_list)
+            status_mid_box[0] = _send_or_update_status(
+                bot,
+                chat_id,
+                message_id,
+                status_mid_box[0],
+                f"⏳ កំពុងដោះស្រាយលំហាត់ទាំងអស់... (បាន <b>{done_cnt}/{tot_est}</b>)",
+            )
+
+        ok, payload, err = _solve_all_problems_auto(
             prompt=clean_prompt,
             image_bytes=img_bytes,
             image_mime=img_mime,
             section_filter=section_filter,
+            on_progress=_on_prog,
+            max_wall_sec=44.0,
         )
+        _delete_status_quietly(bot, chat_id, status_mid_box[0])
         if not ok:
             print(f"[SolutionTemplateFallback] err={err}")
             bot.send_message(
@@ -1740,12 +2047,34 @@ def handle_solve_next_callback(
             )
             return True
 
-        ok, payload, err = solve_to_unified_payload(
+        locked_meta = {
+            "subject_kh": str(job.get("subject_hint") or ""),
+            "grade_kh": str(job.get("grade_kh") or ""),
+            "subtitle_kh": str(job.get("subtitle_kh") or "ដំណោះស្រាយលំហាត់"),
+        }
+        status_mid_box: List[Optional[int]] = [None]
+
+        def _on_prog_cb(done_cnt: int, rem_list: List[str]) -> None:
+            tot_est = done_cnt + len(rem_list)
+            status_mid_box[0] = _send_or_update_status(
+                bot,
+                chat_id,
+                message_id,
+                status_mid_box[0],
+                f"⏳ កំពុងដោះស្រាយផ្នែកបន្ទាប់... (បាន <b>{done_cnt}/{tot_est}</b>)",
+            )
+
+        ok, combined_payload, err = _solve_all_problems_auto(
             prompt=str(job.get("prompt_text") or ""),
             image_bytes=img_bytes,
             image_mime=str(job.get("image_mime") or "image/jpeg"),
-            remaining_sections=rem,
+            initial_remaining=rem,
+            initial_solved=list(job.get("solved_problems") or []),
+            locked_meta=locked_meta,
+            on_progress=_on_prog_cb,
+            max_wall_sec=44.0,
         )
+        _delete_status_quietly(bot, chat_id, status_mid_box[0])
         if not ok:
             bot.send_message(
                 chat_id,
@@ -1756,16 +2085,7 @@ def handle_solve_next_callback(
             )
             return True
 
-        # Combine previously solved problems + new batch into ONE unified full card/PDF!
-        prev_probs = list(job.get("solved_problems") or [])
-        new_probs = list(payload.get("problems") or [])
-        combined_probs = (prev_probs + new_probs)[:32]
-        combined_payload = dict(payload)
-        combined_payload["problems"] = combined_probs
-        if not combined_payload.get("grade_kh") and job.get("grade_kh"):
-            combined_payload["grade_kh"] = job["grade_kh"]
-        if not combined_payload.get("subject_kh") and job.get("subject_hint"):
-            combined_payload["subject_kh"] = job["subject_hint"]
+        combined_probs = list(combined_payload.get("problems") or [])
 
         next_job_id = None
         if combined_payload.get("has_more") and combined_payload.get("remaining_sections"):
