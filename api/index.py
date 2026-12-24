@@ -33,6 +33,8 @@ _LAZY_EXPORTS = {
     "load_solution_card": "solution_template",
     "render_solution_html": "solution_template",
     "generate_solution_pdf_bytes": "solution_template",
+    "verify_solution_request": "solution_template",
+    "render_solution_locked_html": "solution_template",
     "PreviewStore": "preview_service",
     "render_preview_not_found_html": "preview_service",
     "create_live_ephemeral_token": "live_service",
@@ -659,24 +661,15 @@ class handler(BaseHTTPRequestHandler):
                     if clean_sp.startswith("api/solution/") and clean_sp.endswith("/pdf"):
                         sol_id = clean_sp[len("api/solution/"):-len("/pdf")].strip("/").lower()
                         break
-            try:
-                import access_control as _ac_pdf
-                if _ac_pdf.is_access_lock_enabled():
-                    ok_p, _rp, _up = _ac_pdf.authorize_live_request(self.headers, query_params)
-                    if not ok_p:
-                        self.send_response(403)
-                        self.send_header("Content-Type", "application/json; charset=utf-8")
-                        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
-                        self.end_headers()
-                        self.wfile.write(json.dumps({"ok": False, "error": "locked"}, ensure_ascii=False).encode("utf-8"))
-                        return
-            except Exception:
+            card_data = _lazy("load_solution_card")(sol_id) if sol_id else None
+            ok_p, r_p, _up = _lazy("verify_solution_request")(sol_id, self.headers, query_params, card_data=card_data)
+            if not ok_p:
                 self.send_response(403)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
                 self.end_headers()
-                self.wfile.write(b'{"ok":false,"error":"auth_check_failed"}')
+                self.wfile.write(json.dumps({"ok": False, "error": "locked", "reason": r_p}, ensure_ascii=False).encode("utf-8"))
                 return
-            card_data = _lazy("load_solution_card")(sol_id) if sol_id else None
             if not card_data:
                 self.send_response(404)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -723,25 +716,15 @@ class handler(BaseHTTPRequestHandler):
                         sol_id = clean_sp[len("solution/"):].split("/")[0].strip().lower()
                         break
             if sol_id:
-                try:
-                    import access_control as _ac_sol
-                    if _ac_sol.is_access_lock_enabled():
-                        ok_sol, _r_sol, _u_sol = _ac_sol.authorize_live_request(self.headers, query_params)
-                        if not ok_sol:
-                            self.send_response(403)
-                            self.send_header("Content-Type", "text/html; charset=utf-8")
-                            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
-                            self.end_headers()
-                            self.wfile.write("<html><meta charset='utf-8'><body style='background:#F8F4EA;color:#1F1F1F;font-family:sans-serif;text-align:center;padding:40px'><h3>🔒 កាតដំណោះស្រាយនេះត្រូវបានចាក់សោ — សូមវាយ /unlock ក្នុង Bot ជាមុន។</h3></body></html>".encode("utf-8"))
-                            return
-                except Exception:
+                card_data = _lazy("load_solution_card")(sol_id)
+                ok_sol, r_sol, _u_sol = _lazy("verify_solution_request")(sol_id, self.headers, query_params, card_data=card_data)
+                if not ok_sol:
                     self.send_response(403)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
                     self.end_headers()
-                    self.wfile.write("<html><meta charset='utf-8'><body><h3>🔒 មិនអាចផ្ទៀងផ្ទាត់សិទ្ធិបានទេ</h3></body></html>".encode("utf-8"))
+                    self.wfile.write(_lazy("render_solution_locked_html")(r_sol).encode("utf-8"))
                     return
-                card_data = _lazy("load_solution_card")(sol_id)
                 if card_data:
                     card_html = _lazy("render_solution_html")(card_data, sol_id=sol_id, query_string=parsed.query)
                     self.send_response(200)

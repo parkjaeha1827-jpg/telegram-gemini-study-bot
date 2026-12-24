@@ -7499,18 +7499,18 @@ class TestZeroRegressionAll(unittest.TestCase):
             with patch("solution_template.solve_to_unified_payload", side_effect=_fake_solve):
                 with patch("solution_template.render_solution_card_to_png", return_value=None):
                     with patch("solution_template.generate_solution_pdf_bytes", return_value=None):
-                        for extra in ("", "IV", "1-3"):
+                        for idx, extra in enumerate(("", "IV", "1-3")):
                             fr.dispatch_photo_or_doc_caption_or_reply(
                                 mbot,
                                 chat_id=1001,
-                                message_id=50,
+                                message_id=50 + idx,
                                 caption=f"/solve_card {extra}".strip(),
                                 photo=[{"file_id": "tg_fid_exam_9"}],
                                 img_doc=None,
                                 reply_to_msg={},
                                 first_token="/solve_card",
                                 extra_args=extra,
-                                update_id=9001,
+                                update_id=9001 + idx,
                                 user_id=1001,
                             )
                         # Reply-to-photo with direct filter
@@ -7825,6 +7825,196 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertFalse(st._is_safe_external_pdf_url("https://localhost/pdf"))
         self.assertFalse(st._is_safe_external_pdf_url("https://192.168.1.5/pdf"))
         self.assertTrue(st._is_safe_external_pdf_url("https://pdf.example.org/render"))
+
+    def test_51_solution_cross_instance_auth_and_single_status_lifecycle(self):
+        import contextlib
+        import io
+        import threading
+        import time
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+        from http.server import HTTPServer
+        import access_control as ac
+        import api.index as api_index
+        import pc_queue_adapter as pqa
+        import solution_template as st
+
+        owner_uid = "777888999"
+        approved_uid = "222333444"
+        stranger_uid = "555666777"
+        bot_tok = "999888:CROSS_INST_TEST_TOK"
+
+        # Shared mock Upstash Redis pipeline across simulated Vercel cold-start instances A & B
+        fake_redis = {}
+
+        def _fake_upstash_pipeline(cmds):
+            out = []
+            for cmd in cmds:
+                op = str(cmd[0]).upper()
+                if op == "SET":
+                    key, val = str(cmd[1]), str(cmd[2])
+                    is_nx = ("NX" in [str(x).upper() for x in cmd[3:]])
+                    if is_nx and key in fake_redis:
+                        out.append(None)
+                    else:
+                        fake_redis[key] = val
+                        out.append("OK")
+                elif op == "GET":
+                    out.append(fake_redis.get(str(cmd[1])))
+                elif op == "MGET":
+                    out.append([fake_redis.get(str(k)) for k in cmd[1:]])
+                elif op == "DEL":
+                    out.append(1 if fake_redis.pop(str(cmd[1]), None) is not None else 0)
+                else:
+                    out.append(None)
+            return out
+
+        env_cfg = {
+            "PC_QUEUE_BACKEND": "upstash",
+            "UPSTASH_REDIS_REST_URL": "https://mock.upstash.invalid",
+            "UPSTASH_REDIS_REST_TOKEN": "mock_tok",
+            "PC_OWNER_TELEGRAM_ID": owner_uid,
+            "TELEGRAM_BOT_TOKEN": bot_tok,
+            "BOT_ACCESS_LOCK_ENABLED": "true",
+        }
+
+        with patch.dict(os.environ, env_cfg, clear=False), patch.object(pqa, "_upstash_pipeline", side_effect=_fake_upstash_pipeline):
+            ac.approve_user(approved_uid, full_name="Approved Student")
+
+            # --- Instance A creates Card 1 (single) & Card 2 (16-problem multi-batch) ---
+            p1 = {"subject_kh": "គណិតវិទ្យា", "grade_kh": "ថ្នាក់ទី៩", "problems": [{"label_kh": "I.1", "problem_kh": "2+2", "steps": [], "final_content": "4"}]}
+            p2 = {
+                "subject_kh": "គណិតវិទ្យា",
+                "grade_kh": "ថ្នាក់ទី៩",
+                "problems": [{"label_kh": f"P{i}", "problem_kh": f"លំហាត់ {i}", "steps": [], "final_content": str(i)} for i in range(1, 17)],
+            }
+            id1 = st.save_solution_card(p1, owner_user_id=owner_uid)
+            id2 = st.save_solution_card(p2, owner_user_id=approved_uid)
+            url1_owner = st.build_solution_card_url(id1, user_id=owner_uid)
+            url2_app = st.build_solution_card_url(id2, user_id=approved_uid)
+
+            # Simulate FULL Vercel cold start (Instance B has empty RAM caches!)
+            st._clear_solution_ram_caches()
+
+            srv = HTTPServer(("127.0.0.1", 0), api_index.handler)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                # 1) Owner opens Card 1 HTML + PDF -> 200 OK
+                q1 = urllib.parse.urlparse(url1_owner).query
+                with opener.open(f"http://127.0.0.1:{port}/solution/{id1}?{q1}", timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                with opener.open(f"http://127.0.0.1:{port}/api/solution/{id1}/pdf?{q1}", timeout=8) as r:
+                    self.assertEqual(r.status, 200)
+                    self.assertTrue(r.read().startswith(b"%PDF-"))
+
+                # 2) Approved user opens Card 2 (16 problems!) HTML + PDF -> 200 OK
+                q2 = urllib.parse.urlparse(url2_app).query
+                with opener.open(f"http://127.0.0.1:{port}/solution/{id2}?{q2}", timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                with opener.open(f"http://127.0.0.1:{port}/api/solution/{id2}/pdf?{q2}", timeout=10) as r:
+                    self.assertEqual(r.status, 200)
+                    self.assertTrue(r.read().startswith(b"%PDF-"))
+
+                # 3) Negative security tests -> ALL 403!
+                log_buf = io.StringIO()
+                with contextlib.redirect_stdout(log_buf):
+                    # Missing signature
+                    with self.assertRaises(urllib.error.HTTPError) as c_miss:
+                        opener.open(f"http://127.0.0.1:{port}/solution/{id1}", timeout=5)
+                    self.assertEqual(c_miss.exception.code, 403)
+                    # Tampered signature
+                    with self.assertRaises(urllib.error.HTTPError) as c_bad:
+                        opener.open(f"http://127.0.0.1:{port}/solution/{id1}?u={owner_uid}&exp={int(time.time())+3600}&sig=deadbeef", timeout=5)
+                    self.assertEqual(c_bad.exception.code, 403)
+                    # Expired signature
+                    old_exp = int(time.time()) - 10
+                    with self.assertRaises(urllib.error.HTTPError) as c_exp:
+                        opener.open(f"http://127.0.0.1:{port}/solution/{id1}?u={owner_uid}&exp={old_exp}&sig=0000", timeout=5)
+                    self.assertEqual(c_exp.exception.code, 403)
+                    # Unapproved / stranger with valid HMAC for stranger_uid
+                    q_str = urllib.parse.urlencode(st.sign_solution_card_params(id1, stranger_uid))
+                    with self.assertRaises(urllib.error.HTTPError) as c_str:
+                        opener.open(f"http://127.0.0.1:{port}/solution/{id1}?{q_str}", timeout=5)
+                    self.assertEqual(c_str.exception.code, 403)
+                    # Approved user trying to open Owner's Card 1 (user_mismatch!)
+                    q_mm = urllib.parse.urlencode(st.sign_solution_card_params(id1, approved_uid))
+                    with self.assertRaises(urllib.error.HTTPError) as c_mm:
+                        opener.open(f"http://127.0.0.1:{port}/solution/{id1}?{q_mm}", timeout=5)
+                    self.assertEqual(c_mm.exception.code, 403)
+                deny_logs = log_buf.getvalue()
+                self.assertIn("[SolutionAuthDeny]", deny_logs)
+                self.assertIn("reason=missing_sig", deny_logs)
+                self.assertIn("reason=expired", deny_logs)
+                self.assertIn("reason=not_approved", deny_logs)
+                self.assertIn("reason=user_mismatch", deny_logs)
+                self.assertNotIn(bot_tok, deny_logs)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # 4) Duplicate update_id replay (3x) + single status message edited (swallowing "message is not modified") & deleted!
+            status_sends = []
+            status_edits = []
+            status_deletes = []
+            pdf_sends = []
+
+            class _LifecycleBot:
+                def send_message(self, cid, text, **kw):
+                    # Matches real TelegramBot.send_message returning bool!
+                    status_sends.append((cid, text))
+                    return True
+                def send_message_with_id(self, cid, text, **kw):
+                    status_sends.append((cid, text))
+                    return 8801
+                def edit_message_text(self, cid, mid, text, **kw):
+                    status_edits.append((mid, text))
+                    if len(status_edits) == 1:
+                        raise RuntimeError("Bad Request: message is not modified")
+                    return True
+                def delete_message(self, cid, mid):
+                    status_deletes.append(mid)
+                    return True
+                def send_document(self, cid, data, filename="", caption="", **kw):
+                    pdf_sends.append((cid, filename, len(data)))
+                    return True
+                def send_chat_action(self, *a, **k):
+                    return True
+                def get_file_bytes(self, fid):
+                    return b"\xff\xd8\xff\xe0EXAM"
+
+            batch_seq = [
+                {"subject_kh": "គណិតវិទ្យា", "grade_kh": "ថ្នាក់ទី៩", "problems": [{"label_kh": "I", "problem_kh": "a", "steps": [], "final_content": "1"}], "has_more": True, "remaining_sections": ["II", "III"]},
+                {"subject_kh": "គណិតវិទ្យា", "grade_kh": "ថ្នាក់ទី៩", "problems": [{"label_kh": "II", "problem_kh": "b", "steps": [], "final_content": "2"}], "has_more": True, "remaining_sections": ["III"]},
+                {"subject_kh": "គណិតវិទ្យា", "grade_kh": "ថ្នាក់ទី៩", "problems": [{"label_kh": "III", "problem_kh": "c", "steps": [], "final_content": "3"}], "has_more": False, "remaining_sections": []},
+            ]
+            b_idx = [0]
+
+            def _seq_solve(**kw):
+                item = batch_seq[min(b_idx[0], len(batch_seq) - 1)]
+                b_idx[0] += 1
+                return True, st.normalize_solution_payload(item), ""
+
+            lbot = _LifecycleBot()
+            with patch("solution_template.solve_to_unified_payload", side_effect=_seq_solve):
+                for _ in range(3):
+                    st.dispatch_solve_card_command(
+                        lbot,
+                        chat_id=int(owner_uid),
+                        message_id=10,
+                        raw_text="/solve_card",
+                        photo=[{"file_id": "fid_dup"}],
+                        update_id=424242,
+                        user_id=int(owner_uid),
+                    )
+
+            self.assertEqual(len(status_sends), 1, f"Expected 1 waiting msg, got {status_sends}")
+            self.assertEqual(status_edits[0][0], 8801)
+            self.assertEqual(status_deletes, [8801])
+            self.assertEqual(len(pdf_sends), 1)
 
 
 if __name__ == "__main__":

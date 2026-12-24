@@ -1583,7 +1583,7 @@ class TelegramBot:
                 if _st.is_unified_solution_enabled():
                     st_payload = _st.parse_markdown_to_solution_payload(answer, user_prompt=user_prompt)
                     if st_payload.get("steps") or st_payload.get("final_content"):
-                        _st.send_unified_solution_reply(self, chat_id, st_payload, message_id=message_id)
+                        _st.send_unified_solution_reply(self, chat_id, st_payload, message_id=message_id, user_id=chat_id)
                         return
             except Exception as exc:
                 print(f"[SolutionTemplateFallback] err={exc}")

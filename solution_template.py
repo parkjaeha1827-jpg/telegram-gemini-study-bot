@@ -24,6 +24,8 @@ Vercel-Safe Multi-Problem Batch Continuation:
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import html as _html
 import json
 import os
@@ -969,19 +971,31 @@ def _kv_set_json(key: str, data: Dict[str, Any], ttl_sec: int, ram_map: Dict[str
             ram_map.pop(next(iter(ram_map)), None)
         ram_map[key] = (time.time() + ttl_sec, data)
 
-    kv_url, kv_tok = _kv_creds()
-    if kv_url and kv_tok:
-        try:
-            import requests
-            requests.post(
-                f"{kv_url}/set/{key}",
-                headers={"Authorization": f"Bearer {kv_tok}", "Content-Type": "text/plain; charset=utf-8"},
-                params={"EX": str(int(ttl_sec))},
-                data=raw_json.encode("utf-8"),
-                timeout=4.0,
-            )
-        except Exception:
-            pass
+    # Prefer pc_queue_adapter's proven Upstash pipeline (handles large multi-problem JSON cleanly!)
+    wrote_redis = False
+    try:
+        import pc_queue_adapter as _pqa
+        if _pqa.resolve_queue_backend() == "upstash":
+            res = _pqa._upstash_pipeline([["SET", key, raw_json, "EX", max(60, int(ttl_sec))]])
+            if res is not None and res[0] == "OK":
+                wrote_redis = True
+    except Exception:
+        pass
+
+    if not wrote_redis:
+        kv_url, kv_tok = _kv_creds()
+        if kv_url and kv_tok:
+            try:
+                import requests
+                requests.post(
+                    f"{kv_url}/set/{key}",
+                    headers={"Authorization": f"Bearer {kv_tok}", "Content-Type": "text/plain; charset=utf-8"},
+                    params={"EX": str(int(ttl_sec))},
+                    data=raw_json.encode("utf-8"),
+                    timeout=5.0,
+                )
+            except Exception:
+                pass
 
     try:
         safe_name = key.replace(":", "_")
@@ -998,6 +1012,18 @@ def _kv_get_json(key: str, ram_map: Dict[str, Tuple[float, Dict[str, Any]]], fil
         if hit and now < hit[0]:
             return dict(hit[1])
 
+    try:
+        import pc_queue_adapter as _pqa
+        if _pqa.resolve_queue_backend() == "upstash":
+            res = _pqa._upstash_pipeline([["GET", key]])
+            raw_val = res[0] if (res and isinstance(res[0], str)) else None
+            if raw_val:
+                parsed = json.loads(raw_val)
+                if isinstance(parsed, dict):
+                    return parsed
+    except Exception:
+        pass
+
     kv_url, kv_tok = _kv_creds()
     if kv_url and kv_tok:
         try:
@@ -1005,7 +1031,7 @@ def _kv_get_json(key: str, ram_map: Dict[str, Tuple[float, Dict[str, Any]]], fil
             resp = requests.get(
                 f"{kv_url}/get/{key}",
                 headers={"Authorization": f"Bearer {kv_tok}"},
-                timeout=4.0,
+                timeout=5.0,
             )
             if resp.status_code == 200:
                 body = json.loads((resp.content or b"{}").decode("utf-8", errors="replace"))
@@ -1026,8 +1052,180 @@ def _kv_get_json(key: str, ram_map: Dict[str, Tuple[float, Dict[str, Any]]], fil
     return None
 
 
-def save_solution_card(payload: Dict[str, Any], ttl_sec: int = SOLUTION_TTL_SEC) -> str:
+def _clear_solution_ram_caches() -> None:
+    """Clears module-level in-memory caches (used by cold-start cross-instance unit tests)."""
+    with _RAM_LOCK:
+        _RAM_STORE.clear()
+        _JOB_RAM_STORE.clear()
+
+
+def _solution_signing_secret() -> bytes:
+    """
+    Deterministic server-side HMAC signing secret (consistent across ALL Vercel cold-start instances!).
+    Priority: `SOLUTION_SIGNING_SECRET` -> `sha256("dara-solution-v1:" + TELEGRAM_BOT_TOKEN)`.
+    NEVER uses random per-process secrets and NEVER exposes secret bytes to the client!
+    """
+    explicit = (os.environ.get("SOLUTION_SIGNING_SECRET") or "").strip()
+    if explicit:
+        return explicit.encode("utf-8")
+    tok = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+    if not tok:
+        return b""
+    return hashlib.sha256(f"dara-solution-v1:{tok}".encode("utf-8")).digest()
+
+
+def sign_solution_card_params(sol_id: str, user_id: Any, ttl_sec: int = SOLUTION_TTL_SEC) -> Dict[str, str]:
+    """Signs `sol:{sol_id}:{str(user_id)}:{exp}` with HMAC-SHA256 using deterministic server secret."""
+    clean_id = str(sol_id or "").strip().lower()
+    uid = str(user_id if user_id is not None else "").strip()
+    secret = _solution_signing_secret()
+    if not clean_id or not uid or uid.lower() == "none" or not secret:
+        return {}
+    exp = str(int(time.time()) + max(60, int(ttl_sec)))
+    msg = f"sol:{clean_id}:{uid}:{exp}".encode("utf-8")
+    sig = hmac.new(secret, msg, hashlib.sha256).hexdigest()[:32]
+    return {"u": uid, "exp": exp, "sig": sig}
+
+
+def verify_solution_request(
+    sol_id: str,
+    headers: Optional[Any] = None,
+    query_params: Optional[Dict[str, List[str]]] = None,
+    card_data: Optional[Dict[str, Any]] = None,
+) -> Tuple[bool, str, str]:
+    """
+    Unified fail-closed auth verifier for `/solution/<id>` AND `/api/solution/<id>/pdf`:
+      - Allows Owner (`PC_OWNER_TELEGRAM_ID`) and Approved users (`access_control.is_user_approved`).
+      - Validates card-bound HMAC signature (`sol:{id}:{uid}:{exp}` via `hmac.compare_digest`),
+        legacy `live:` signature, OR verified Telegram WebApp `initData`.
+      - Enforces `card_data.owner_user_id` match (Owner can view any card).
+      - Logs sanitized `[SolutionAuthDeny]` line on every rejection (zero secrets/tokens!).
+    """
+    import access_control as _ac
+
+    def _deny(reason: str, uid_seen: str = "") -> Tuple[bool, str, str]:
+        kv_u, kv_t = _kv_creds()
+        has_redis = bool(kv_u and kv_t)
+        owner_match = bool(uid_seen and _ac.is_owner(uid_seen))
+        print(
+            f"[SolutionAuthDeny] card={str(sol_id or '')[:8]} reason={reason} "
+            f"redis={has_redis} owner_match={owner_match}",
+            flush=True,
+        )
+        return False, reason, uid_seen
+
+    if not _ac.is_access_lock_enabled():
+        return True, "lock_disabled", ""
+    if not _ac.get_owner_ids():
+        return True, "owner_unconfigured", ""
+
+    clean_id = str(sol_id or "").strip().lower()
+    hdrs = headers or {}
+    qp = query_params or {}
+
+    def _get_hdr(name: str) -> str:
+        if hasattr(hdrs, "get"):
+            v = hdrs.get(name) or hdrs.get(name.lower())
+            if v:
+                return str(v).strip()
+        return ""
+
+    def _get_qp(name: str) -> str:
+        vals = qp.get(name) or []
+        return str(vals[0]).strip() if vals else ""
+
+    verified_uid = ""
+    deny_reason = "missing_sig"
+
+    u_val = _get_hdr("X-Live-Auth-U") or _get_qp("u")
+    exp_val = _get_hdr("X-Live-Auth-Exp") or _get_qp("exp")
+    sig_val = (_get_hdr("X-Live-Auth-Sig") or _get_qp("sig")).lower()
+
+    if u_val and exp_val and sig_val:
+        secret = _solution_signing_secret()
+        try:
+            exp_int = int(exp_val)
+        except (TypeError, ValueError):
+            return _deny("bad_sig", u_val)
+        if exp_int < int(time.time()):
+            deny_reason = "expired"
+        else:
+            if secret:
+                expected = hmac.new(
+                    secret,
+                    f"sol:{clean_id}:{str(u_val).strip()}:{exp_val}".encode("utf-8"),
+                    hashlib.sha256,
+                ).hexdigest()[:32].lower()
+                if hmac.compare_digest(sig_val, expected):
+                    verified_uid = str(u_val).strip()
+            # Backward compatibility for links signed previously with `live:` HMAC
+            if not verified_uid:
+                leg_uid = _ac.verify_live_access_params(u_val, exp_val, sig_val)
+                if leg_uid:
+                    verified_uid = str(leg_uid).strip()
+            if not verified_uid:
+                deny_reason = "bad_sig"
+
+    if not verified_uid:
+        init_data = _get_hdr("X-Telegram-Init-Data") or _get_qp("init_data")
+        if init_data:
+            w_uid = _ac.verify_telegram_webapp_init_data(init_data)
+            if w_uid:
+                verified_uid = str(w_uid).strip()
+            elif deny_reason == "missing_sig":
+                deny_reason = "bad_sig"
+
+    if not verified_uid:
+        return _deny(deny_reason, u_val)
+
+    if not (_ac.is_owner(verified_uid) or _ac.is_user_approved(verified_uid)):
+        return _deny("not_approved", verified_uid)
+
+    if isinstance(card_data, dict):
+        card_owner = str(card_data.get("owner_user_id") or "").strip()
+        if card_owner and card_owner != verified_uid and not _ac.is_owner(verified_uid):
+            return _deny("user_mismatch", verified_uid)
+
+    return True, "authorized", verified_uid
+
+
+def render_solution_locked_html(reason: str = "missing_sig") -> str:
+    """Clean Khmer-shaped 403 lock page (Kantumruy Pro / Noto Sans Khmer, zero secret leaks)."""
+    reason_map = {
+        "expired": "តំណភ្ជាប់កាតនេះបានផុតកំណត់ (២៤ ម៉ោង) — សូមផ្ញើលំហាត់ម្ដងទៀត។",
+        "bad_sig": "តំណភ្ជាប់មិនត្រឹមត្រូវ ឬត្រូវបានកែប្រែ។",
+        "user_mismatch": "កាតនេះជារបស់អ្នកប្រើផ្សេង — មិនអាចបើកបានទេ។",
+        "not_approved": "សូមវាយ /unlock ក្នុង Bot រួចរង់ចាំម្ចាស់ Bot យល់ព្រមជាមុន។",
+        "missing_card": "មិនមានកាតដំណោះស្រាយនេះទេ ឬបានផុតកំណត់។",
+    }
+    msg = _html.escape(reason_map.get(reason, "សូមវាយ /unlock ក្នុង Bot ឬបើកកាតពីប៊ូតុងក្នុង Telegram ផ្ទាល់។"))
+    return (
+        "<!DOCTYPE html><html lang='km'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>Solution Locked</title>"
+        "<link href='https://fonts.googleapis.com/css2?family=Kantumruy+Pro:wght@400;600&family=Noto+Sans+Khmer:wght@400;600&display=swap' rel='stylesheet'>"
+        "<style>"
+        "*{box-sizing:border-box;}body{margin:0;background:#F8F4EA;color:#1F1F1F;"
+        "font-family:'Kantumruy Pro','Noto Sans Khmer',sans-serif;letter-spacing:0;font-synthesis:none;"
+        "display:flex;align-items:center;justify-content:center;min-height:100vh;padding:20px;}"
+        ".card{max-width:400px;background:#FDFBF5;border:1.5px solid #3A3A3A;border-radius:16px;"
+        "padding:28px 24px;text-align:center;box-shadow:0 8px 24px rgba(45,38,25,.12);line-height:1.9;}"
+        "h2{margin:0 0 10px;font-size:20px;font-weight:600;}p{margin:0;font-size:15px;color:#444;}"
+        "</style></head><body><div class='card'>"
+        "<h2>🔒 កាតដំណោះស្រាយនេះត្រូវបានចាក់សោ</h2>"
+        f"<p>{msg}</p></div></body></html>"
+    )
+
+
+def save_solution_card(
+    payload: Dict[str, Any],
+    ttl_sec: int = SOLUTION_TTL_SEC,
+    owner_user_id: Optional[Any] = None,
+) -> str:
     data = normalize_solution_payload(payload)
+    if owner_user_id is not None and str(owner_user_id).strip():
+        data["owner_user_id"] = str(owner_user_id).strip()
+    data["created_at"] = int(time.time())
     sol_id = uuid.uuid4().hex[:16]
     _kv_set_json(f"solcard:{sol_id}", data, ttl_sec, _RAM_STORE, "solcard")
     return sol_id
@@ -1038,7 +1236,14 @@ def load_solution_card(sol_id: str) -> Optional[Dict[str, Any]]:
     if not _ID_RE.match(clean_id):
         return None
     obj = _kv_get_json(f"solcard:{clean_id}", _RAM_STORE, "solcard")
-    return normalize_solution_payload(obj) if isinstance(obj, dict) else None
+    if not isinstance(obj, dict):
+        return None
+    out = normalize_solution_payload(obj)
+    if obj.get("owner_user_id"):
+        out["owner_user_id"] = str(obj["owner_user_id"]).strip()
+    if obj.get("created_at"):
+        out["created_at"] = int(obj["created_at"])
+    return out
 
 
 def _norm_remaining_sections(val: Any) -> List[str]:
@@ -1108,13 +1313,9 @@ def build_solution_card_url(
     if download:
         params["download"] = "1"
     if user_id is not None and str(user_id).strip():
-        try:
-            import access_control as _ac
-            sig_p = _ac.sign_live_access_params(user_id)
-            if sig_p:
-                params.update({k: str(v) for k, v in sig_p.items()})
-        except Exception:
-            pass
+        sig_p = sign_solution_card_params(sol_id, user_id, ttl_sec=SOLUTION_TTL_SEC)
+        if sig_p:
+            params.update(sig_p)
     qs = urllib.parse.urlencode(params)
     return f"{base}/solution/{sol_id}" + (f"?{qs}" if qs else "")
 
@@ -1722,16 +1923,35 @@ def _solve_all_problems_auto(
 
 
 def _send_or_update_status(bot: Any, chat_id: int, message_id: Optional[int], status_msg_id: Optional[int], text: str) -> Optional[int]:
-    try:
-        if status_msg_id and hasattr(bot, "edit_message_text"):
+    """
+    Single status message lifecycle:
+      - First call sends ONE waiting message using `send_message_with_id` (since `TelegramBot.send_message` returns bool!).
+      - Subsequent calls edit THAT exact message in place via `editMessageText`.
+      - Quietly ignores "message is not modified" and NEVER falls back to `sendMessage` on edit failure!
+    """
+    if status_msg_id and hasattr(bot, "edit_message_text"):
+        try:
             bot.edit_message_text(chat_id, status_msg_id, text, parse_mode="HTML")
-            return status_msg_id
+        except Exception as exc:
+            if "message is not modified" not in str(exc).lower():
+                print(f"[SolveStatusEdit Warn] {type(exc).__name__}", flush=True)
+        return status_msg_id
+    if status_msg_id:
+        return status_msg_id
+    try:
+        if hasattr(bot, "send_message_with_id"):
+            mid = bot.send_message_with_id(chat_id, text, reply_to_message_id=message_id, parse_mode="HTML")
+            if isinstance(mid, int) and mid > 0:
+                return mid
+            return None
         res = bot.send_message(chat_id, text, reply_to_message_id=message_id, parse_mode="HTML")
-        if isinstance(res, dict):
-            return res.get("message_id")
+        if isinstance(res, dict) and isinstance(res.get("message_id"), int):
+            return res["message_id"]
+        if isinstance(res, int) and not isinstance(res, bool) and res > 0:
+            return res
     except Exception:
         pass
-    return status_msg_id
+    return None
 
 
 def _delete_status_quietly(bot: Any, chat_id: int, status_msg_id: Optional[int]) -> None:
@@ -1763,8 +1983,8 @@ def send_unified_solution_reply(
       - Falls back cleanly to readable Unicode Telegram HTML text (NO raw LaTeX!) if PDF unavailable.
     """
     data = normalize_solution_payload(payload)
-    sol_id = save_solution_card(data)
-    card_url = build_solution_card_url(sol_id, user_id=user_id)
+    sol_id = save_solution_card(data, owner_user_id=(user_id if user_id is not None else chat_id))
+    card_url = build_solution_card_url(sol_id, user_id=(user_id if user_id is not None else chat_id))
 
     buttons: List[List[Dict[str, Any]]] = [
         [_make_card_open_button(card_url, chat_id)]
@@ -1875,6 +2095,16 @@ def dispatch_solve_card_command(
         bot.send_message(chat_id, "ℹ️ មុខងារ Unified Solution Template ត្រូវបានបិទបណ្ដោះអាសន្ន។", reply_to_message_id=message_id)
         return True
 
+    # Atomic `update_id` guard (distinct key `tg:solve_upd:{id}` so bot_core's outer dedup never self-blocks!)
+    if update_id is not None:
+        try:
+            import pc_queue_adapter as _pqa_d
+            if not _pqa_d.claim_telegram_update_once(f"solve_upd:{update_id}", ttl_sec=300):
+                print(f"[SolveCard Dedup] Skipping duplicate update_id={update_id}", flush=True)
+                return True
+        except Exception:
+            pass
+
     try:
         cmd_body = re.sub(r"^/(?:solve_card|card|solve)(?:@\w+)?\s*", "", _nfc(raw_text), flags=re.IGNORECASE).strip()
         arg_source = _nfc(extra_args) if _nfc(extra_args) else cmd_body
@@ -1921,15 +2151,16 @@ def dispatch_solve_card_command(
             pass
 
         status_mid_box: List[Optional[int]] = [None]
+        status_sent_once: List[bool] = [False]
 
         def _on_prog(done_cnt: int, rem_list: List[str]) -> None:
             tot_est = done_cnt + len(rem_list)
+            msg_txt = f"⏳ កំពុងដោះស្រាយលំហាត់ទាំងអស់... (បាន <b>{done_cnt}/{tot_est}</b>)"
+            if status_sent_once[0] and not status_mid_box[0]:
+                return
+            status_sent_once[0] = True
             status_mid_box[0] = _send_or_update_status(
-                bot,
-                chat_id,
-                message_id,
-                status_mid_box[0],
-                f"⏳ កំពុងដោះស្រាយលំហាត់ទាំងអស់... (បាន <b>{done_cnt}/{tot_est}</b>)",
+                bot, chat_id, message_id, status_mid_box[0], msg_txt,
             )
 
         ok, payload, err = _solve_all_problems_auto(
@@ -2053,15 +2284,16 @@ def handle_solve_next_callback(
             "subtitle_kh": str(job.get("subtitle_kh") or "ដំណោះស្រាយលំហាត់"),
         }
         status_mid_box: List[Optional[int]] = [None]
+        status_sent_once_cb: List[bool] = [False]
 
         def _on_prog_cb(done_cnt: int, rem_list: List[str]) -> None:
             tot_est = done_cnt + len(rem_list)
+            msg_txt = f"⏳ កំពុងដោះស្រាយផ្នែកបន្ទាប់... (បាន <b>{done_cnt}/{tot_est}</b>)"
+            if status_sent_once_cb[0] and not status_mid_box[0]:
+                return
+            status_sent_once_cb[0] = True
             status_mid_box[0] = _send_or_update_status(
-                bot,
-                chat_id,
-                message_id,
-                status_mid_box[0],
-                f"⏳ កំពុងដោះស្រាយផ្នែកបន្ទាប់... (បាន <b>{done_cnt}/{tot_est}</b>)",
+                bot, chat_id, message_id, status_mid_box[0], msg_txt,
             )
 
         ok, combined_payload, err = _solve_all_problems_auto(
