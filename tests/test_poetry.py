@@ -633,13 +633,14 @@ class TestPoetryRoutingAndQuality(unittest.TestCase):
              patch("http_client.http_post", side_effect=_mock_think_post):
             ok_t, _, _ = pe._call_gemini_text_once("sys", "usr", temperature=0.70)
         self.assertTrue(ok_t)
-        self.assertEqual(posted[0][1].get("thinkingConfig"), {"thinkingBudget": 4096})
-        self.assertEqual(posted[1][1].get("thinkingConfig"), {"thinkingBudget": 4096})
+        self.assertEqual(posted[0][1].get("thinkingConfig"), {"thinkingBudget": 2048})
+        self.assertEqual(posted[1][1].get("thinkingConfig"), {"thinkingBudget": 2048})
         self.assertNotIn("responseMimeType", posted[0][1])
         self.assertNotIn("responseMimeType", posted[1][1])
-        self.assertGreaterEqual(posted[0][1].get("maxOutputTokens", 0), 6144)
-        self.assertGreaterEqual(posted[1][1].get("maxOutputTokens", 0), 6144)
-        self.assertEqual(pe._LAST_DIAG_SCORE["last_thinking_budget"], 4096)
+        self.assertGreaterEqual(posted[0][1].get("maxOutputTokens", 0), 4096)
+        self.assertGreaterEqual(posted[1][1].get("maxOutputTokens", 0), 4096)
+        self.assertEqual(pe._LAST_DIAG_SCORE["last_thinking_budget"], 2048)
+        self.assertEqual(pe._LAST_DIAG_SCORE["last_fallback_trace"], "pro:429->flash:ok")
 
         # 5) Repair trigger test: Call 1 returns broken 6:36 PM poem -> Call 2 receives exact errors -> returns good poem!
         good_st = pe.parse_poem_stanzas(pe.KAKAKATI_MOTHER_BENCHMARK)
@@ -709,11 +710,12 @@ class TestPoetryRoutingAndQuality(unittest.TestCase):
             _dispatch_text(bot, "/poemdiag", msg_id=61)
         self.assertGreaterEqual(len(posted_cfgs), 1)
         self.assertNotIn("responseMimeType", posted_cfgs[0])
-        self.assertGreaterEqual(posted_cfgs[0].get("maxOutputTokens", 0), 6144)
+        self.assertGreaterEqual(posted_cfgs[0].get("maxOutputTokens", 0), 4096)
         self.assertIn("<blockquote>", bot._edited[-1][2])
         diag = sent[-1][1]
         self.assertIn("last_model_used=gemini-2.5-pro", diag)
-        self.assertIn("last_thinking_budget=4096", diag)
+        self.assertIn("last_thinking_budget=2048", diag)
+        self.assertIn("last_fallback_trace=pro:ok", diag)
         self.assertIn("last_validation_errors_count=0", diag)
         self.assertNotIn("AIzaWebKey", diag)
 
@@ -822,25 +824,26 @@ class TestPoetryRoutingAndQuality(unittest.TestCase):
 
         self.assertTrue(ok_c)
         self.assertIn("មាតាបីបម", out_txt)
-        # First 4 calls MUST be `gemini-2.5-pro` across all 4 keys with thinkingBudget=4096, maxOutputTokens=6144, no JSON mime
+        # First 4 calls MUST be `gemini-2.5-pro` across all 4 keys with thinkingBudget=2048, maxOutputTokens=4096, no JSON mime
         self.assertEqual([x[0] for x in attempt_trace[:4]], ["gemini-2.5-pro"] * 4)
         self.assertEqual({x[1] for x in attempt_trace[:4]}, set(four_keys))
         for _m, _k, cfg in attempt_trace[:4]:
-            self.assertEqual(cfg.get("thinkingConfig"), {"thinkingBudget": 4096})
-            self.assertEqual(cfg.get("maxOutputTokens"), 6144)
+            self.assertEqual(cfg.get("thinkingConfig"), {"thinkingBudget": 2048})
+            self.assertEqual(cfg.get("maxOutputTokens"), 4096)
             self.assertEqual(cfg.get("temperature"), 0.70)
             self.assertNotIn("responseMimeType", cfg)
-        # Next 4 calls MUST be `gemini-2.5-flash` across all 4 keys with thinkingBudget=4096, maxOutputTokens=6144, no JSON mime
+        # Next 4 calls MUST be `gemini-2.5-flash` across all 4 keys with thinkingBudget=2048, maxOutputTokens=4096, no JSON mime
         self.assertEqual([x[0] for x in attempt_trace[4:8]], ["gemini-2.5-flash"] * 4)
         self.assertEqual({x[1] for x in attempt_trace[4:8]}, set(four_keys))
         for _m, _k, cfg in attempt_trace[4:8]:
-            self.assertEqual(cfg.get("thinkingConfig"), {"thinkingBudget": 4096})
-            self.assertEqual(cfg.get("maxOutputTokens"), 6144)
+            self.assertEqual(cfg.get("thinkingConfig"), {"thinkingBudget": 2048})
+            self.assertEqual(cfg.get("maxOutputTokens"), 4096)
             self.assertEqual(cfg.get("temperature"), 0.70)
             self.assertNotIn("responseMimeType", cfg)
         # Only on attempt #9 does it hit `gemini-2.5-flash-lite` (with NO thinkingConfig!)
         self.assertEqual(attempt_trace[8][0], "gemini-2.5-flash-lite")
         self.assertNotIn("thinkingConfig", attempt_trace[8][2])
+        self.assertEqual(pe._LAST_DIAG_SCORE["last_fallback_trace"], "pro:429->flash:429->lite:ok")
 
         # 4) Editor Call 2 test: Call 1 returns broken `7:11 PM` poem -> Call 2 receives exact Python errors
         #    + meaning-review instructions (`រាយមាយ`, `កូនត្រូវទំនេរ`) at temp=0.30 -> selects 0-error Draft 2!
@@ -866,6 +869,107 @@ class TestPoetryRoutingAndQuality(unittest.TestCase):
         self.assertIn("កូនត្រូវទំនេរ", ed_prompt)
         self.assertEqual(res_ed["score"]["validation"]["errors"], [])
         self.assertEqual(pe._LAST_DIAG_SCORE["last_validation_errors_count"], 0)
+
+    def test_807pm_teacher_poem_hemistich_doubling_rhyme_and_fallback_trace(self):
+        import gemini_key_manager as gkm
+        gkm.clear_key_cooldowns()
+
+        # 1) All 36 multi-syllable Khmer words exact count verification
+        expected_word_counts = {
+            "ចំណេះ": 2, "វិសេស": 2, "បង្រៀន": 2, "ប្រកប": 2, "តម្រង់": 2, "សិស្សា": 2,
+            "មាគ៌ា": 2, "ទូន្មាន": 2, "កង្វល់": 2, "អត្ថន័យ": 3, "កល្យាណ": 2, "កេរ្តិ៍ឈ្មោះ": 2,
+            "សីលធម៌": 2, "សម្ដី": 2, "ជោគជ័យ": 2, "ហឫទ័យ": 3, "ប្រពៃ": 2, "ពន្លឺ": 2,
+            "បង្ហាត់": 2, "ជីវិត": 2, "សុខសាន្ត": 2, "ថ្កើងថ្កាន": 2, "តបស្នង": 2, "កតញ្ញូ": 3,
+            "វិជ្ជា": 2, "សិក្សា": 2, "អប់រំ": 2, "គុណគ្រូ": 2, "លោកគ្រូ": 2, "ឧស្សាហ៍": 2,
+            "ប្រសើរ": 2, "កសាង": 2, "ប្រជា": 2, "មនុស្ស": 2, "អនាគត": 3, "វឌ្ឍនភាព": 4,
+            "ទាំង": 1, "សិស្ស": 1, "ដិតជាប់": 2,
+        }
+        for w, exp_cnt in expected_word_counts.items():
+            self.assertEqual(pe.count_khmer_syllables(w), exp_cnt, f"Wrong syllable count for {w}: {pe.split_khmer_syllables(w)}")
+
+        # 2) Bad poem from 8:07 PM (`image_afe1a3.png`) -> `ok == False` + catches ALL 8 hemistich errors + `សព្វសាយសាយ` + strict `-ី` vs `-័យ` vs `-ៃ`
+        bad_807 = (
+            "លោកគ្រូផ្ដល់ចំណេះ វិសេសឆ្ងាយ\n"
+            "បង្រៀនកាយប្រកប សព្វសាយសាយ\n"
+            "តម្រង់ផ្លូវសិស្សា មាគ៌ាស្រាយ\n"
+            "ទូន្មានកាយកង្វល់ យល់អត្ថន័យ ។\n\n"
+            "អប់រំចិត្តកល្យាណ កេរ្តិ៍ឈ្មោះថ្មី\n"
+            "សីលធម៌ថ្លៃដិតជាប់ ស្ដាប់សម្ដី\n"
+            "កូនសិស្សចាំតបស្នង ជោគជ័យ\n"
+            "ចងចាំក្នុងហឫទ័យ ថ្លៃប្រពៃ ។"
+        )
+        v_bad = pe.validate_poem("peak_bram_pi", bad_807, topic="គុណគ្រូ")
+        self.assertFalse(v_bad["ok"])
+        self.assertEqual(len(v_bad["hemistich_errors"]), 8, f"Expected all 8 lines flagged for hemistich: {v_bad['hemistich_errors']}")
+        joined_h = " | ".join(v_bad["hemistich_errors"])
+        self.assertIn("[5, 3]", joined_h)
+        self.assertIn("[5, 2]", joined_h)
+        self.assertIn("[6, 3]", joined_h)
+        # Forced doubling catches glued `សព្វសាយសាយ` -> `សាយសាយ`, while allowing genuine Khmer words
+        dbl_hits = pe.has_forced_word_doubling(["បង្រៀនកាយប្រកប សព្វសាយសាយ"])
+        self.assertIn("សាយសាយ", dbl_hits)
+        self.assertEqual(pe.has_forced_word_doubling(["ពពកបាំងថ្ងៃ", "ងងឹតសូន្យឈឹង", "កកតតនន"]), [])
+        # Strict `-ី` vs `-័យ` (o) vs `-ៃ` (a) separation
+        self.assertFalse(pe.rhymes_match("អត្ថន័យ", "សម្ដី"))
+        self.assertFalse(pe.rhymes_match("អត្ថន័យ", "ថ្មី"))
+        self.assertFalse(pe.rhymes_match("សម្ដី", "ជោគជ័យ"))
+        self.assertFalse(pe.rhymes_match("ដី", "ន័យ"))
+        self.assertFalse(pe.rhymes_match("ជោគជ័យ", "ប្រពៃ"))
+        self.assertFalse(pe.rhymes_match("ថ្ងៃ", "ជ័យ"))
+        self.assertTrue(pe.rhymes_match("ថ្លៃ", "ប្រពៃ"))
+        self.assertTrue(pe.rhymes_match("អត្ថន័យ", "ជោគជ័យ"))
+        self.assertTrue(pe.rhymes_match("ជោគជ័យ", "ហឫទ័យ"))
+
+        # 3) Good «គុណគ្រូ» benchmark (`PEAK_BRAM_PI_TEACHER_BENCHMARK`) -> `ok == True`, 0 errors, all `[4, 3]` pass, craft features detected!
+        good_st = pe.parse_poem_stanzas(pe.PEAK_BRAM_PI_TEACHER_BENCHMARK)
+        v_good = pe.validate_poem("peak_bram_pi", good_st, topic="គុណគ្រូ")
+        self.assertTrue(v_good["ok"], f"Good teacher benchmark failed: {v_good}")
+        self.assertEqual(v_good["errors"], [])
+        self.assertEqual(v_good["hemistich_errors"], [])
+        for st in good_st:
+            for li, ln in enumerate(st):
+                self.assertIsNone(pe.validate_hemistich_segments("peak_bram_pi", ln, line_idx=li))
+        sc_good = pe.score_poetic_craft(good_st, "peak_bram_pi", topic="គុណគ្រូ")
+        self.assertGreaterEqual(sc_good["internal_rhymes"], 2)  # `កាយ↔ស្ដាយ`, `ត្រិះ↔រិះ`
+        self.assertGreaterEqual(sc_good["alliterations"], 3)
+        self.assertGreaterEqual(sc_good["parallel_repetitions"], 2)  # `ទាំង...ទាំង`, `រៀន...រៀន`
+
+        # 4) Per-model timeouts (25s pro, 20s flash) + `/poemdiag` displays `last_fallback_trace` & zero secret leak!
+        seen_timeouts = []
+
+        class _MockResp807:
+            def __init__(self, code, txt=""):
+                self.status_code = code
+                self.text = '{"error":{"message":"Quota exceeded PerMinute"}}' if code != 200 else ""
+                self._txt = txt
+            def json(self):
+                return {"candidates": [{"content": {"parts": [{"text": self._txt}]}}]}
+
+        tagged_teacher = f"<title>គុណគ្រូ</title>\n<poem>\n{pe.PEAK_BRAM_PI_TEACHER_BENCHMARK}\n</poem>"
+
+        def _post_807(url, **kw):
+            mdl = url.split("/models/", 1)[1].split(":", 1)[0]
+            seen_timeouts.append((mdl, kw.get("timeout")))
+            if mdl == "gemini-2.5-pro":
+                return _MockResp807(429)
+            return _MockResp807(200, txt=tagged_teacher)
+
+        bot, sent, _ans, _sc = _make_test_bot()
+        with patch.dict(os.environ, {"BOT_ACCESS_LOCK_ENABLED": "false", "POETRY_MODELS": "", "GEMINI_API_KEY": "", "GEMINI_API_KEYS": "AIzaDiagSecretKey999999"}), \
+             patch("http_client.http_post", side_effect=_post_807):
+            _dispatch_text(bot, "តែងកំណាព្យបទពាក្យ ៧ រឿងគុណគ្រូ ២ វគ្គ", msg_id=80)
+            _dispatch_text(bot, "/poemdiag", msg_id=81)
+        pro_to = next(t for m, t in seen_timeouts if m == "gemini-2.5-pro")
+        flash_to = next(t for m, t in seen_timeouts if m == "gemini-2.5-flash")
+        self.assertLessEqual(pro_to[1], 25.0)
+        self.assertLessEqual(flash_to[1], 20.0)
+        diag_out = sent[-1][1]
+        self.assertIn("last_model_used=gemini-2.5-flash", diag_out)
+        self.assertIn("last_thinking_budget=2048", diag_out)
+        self.assertEqual(pe._LAST_DIAG_SCORE["last_fallback_trace"], "pro:429->flash:ok")
+        self.assertIn("last_fallback_trace=pro:429-&gt;flash:ok", diag_out)
+        self.assertIn("last_validation_errors_count=0", diag_out)
+        self.assertNotIn("AIzaDiagSecretKey", diag_out)
 
 
 if __name__ == "__main__":
