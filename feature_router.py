@@ -735,8 +735,8 @@ def dispatch_slash_command(
             _safe_send_err(bot, chat_id, message_id, "⚠️ មិនអាចប្ដូរការកំណត់ភាសាបានទេ។")
         return True
 
-    # 18. Khmer Master Poetry Engine (`/poem`, `/poetry`, `/kumnap`, `/konap`, `/poemrules`, `/addpoem`)
-    if cmd in ("/poem", "/poetry", "/kumnap", "/konap", "/poemrules", "/poem_meters", "/meters", "/addpoem"):
+    # 18. Khmer Master Poetry Engine (`/poem`, `/poems`, `/poemlist`, `/poemdiag`, `/poetry`, `/kumnap`, `/konap`, `/poemrules`, `/addpoem`)
+    if cmd in ("/poem", "/poems", "/poemlist", "/poemdiag", "/poetry", "/kumnap", "/konap", "/poemrules", "/poem_meters", "/meters", "/addpoem"):
         try:
             po_mod = importlib.import_module("poetry_engine")
             po_mod.dispatch_poem_command(
@@ -1161,6 +1161,59 @@ def dispatch_force_reply_text(
             print(f"[PoetryEngine Natural Trigger Error] {e}")
 
     return False
+
+
+def clean_incoming_text(text: str) -> str:
+    """Fast zero-overhead outer wrapper stripper (backticks, fences, quotes, guillemets)."""
+    s = (text or "").strip()
+    if not s:
+        return s
+    # Fast path: only import poetry_engine if message starts with a wrapper char or zero-width char
+    if s[0] not in ("`", '"', "'", "“", "‘", "«", "\u200b", "\u200c", "\u200d", "\ufeff"):
+        return s
+    try:
+        po_mod = importlib.import_module("poetry_engine")
+        return po_mod.clean_incoming_text(s)
+    except Exception:
+        return s.strip("`").strip()
+
+
+def dispatch_priority_poetry(
+    bot: Any,
+    chat_id: int,
+    message_id: Optional[int],
+    text: str,
+    reply_to_msg: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """
+    Top-priority Khmer Poetry Router executed BEFORE image/video/essay/general chat LLM.
+    Returns True when claimed (caller MUST return immediately).
+    """
+    cleaned = clean_incoming_text(text)
+    if not cleaned:
+        return False
+    # Fast keyword gate so normal chat doesn't import poetry_engine on every message
+    _poetry_hints = (
+        "/poem", "កំណាព្យ", "កាព្យ", "កាកគតិ", "ពាក្យ", "ភុជង្គ", "បឋ្យាវត្ត", "បន្ទោលកាក", "ពំនោល",
+    )
+    is_poem_reply = False
+    if reply_to_msg:
+        rt_txt = str(reply_to_msg.get("text") or "")
+        is_poem_reply = ("សូមវាយប្រធានបទកំណាព្យ" in rt_txt) or ("/addpoem" in rt_txt)
+    if not is_poem_reply and not any(h in cleaned.lower() for h in _poetry_hints):
+        return False
+    try:
+        po_mod = importlib.import_module("poetry_engine")
+        if is_poem_reply and po_mod.is_poem_force_reply(reply_to_msg):
+            return bool(po_mod.dispatch_poem_command(bot, chat_id=chat_id, message_id=message_id, raw_text=cleaned, reply_to_msg=reply_to_msg))
+        if cleaned.startswith("/"):
+            cmd = cleaned.split()[0].lower().split("@", 1)[0]
+            if cmd in ("/poem", "/poems", "/poemlist", "/poemdiag", "/poetry", "/kumnap", "/konap", "/poemrules", "/poem_meters", "/meters", "/addpoem"):
+                return bool(po_mod.dispatch_poem_command(bot, chat_id=chat_id, message_id=message_id, raw_text=cleaned, reply_to_msg=reply_to_msg))
+        return bool(po_mod.try_dispatch_natural_poetry(bot, chat_id=chat_id, message_id=message_id, text=cleaned))
+    except Exception as e:
+        print(f"[PoetryEngine Priority Route Error] {e}")
+        return False
 
 
 def audit_route_integrity() -> Dict[str, Any]:

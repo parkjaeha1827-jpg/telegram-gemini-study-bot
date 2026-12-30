@@ -4084,6 +4084,16 @@ class TelegramBot:
         last_name = (from_user.get("last_name") or "").strip()
         full_name = f"{first_name} {last_name}".strip() if last_name else first_name
 
+        # Sanitize outer copy-paste wrappers (e.g. `` `/poems` `` or `` `តែងកំណាព្យ...` ``) before routing
+        if text and text.lstrip()[:1] in ("`", '"', "'", "“", "‘", "«", "\u200b", "\u200c", "\u200d", "\ufeff"):
+            try:
+                import feature_router as _fr_san
+                san_text = _fr_san.clean_incoming_text(text)
+                if san_text:
+                    text = san_text
+            except Exception:
+                pass
+
         # 2-Step Passcode + Owner Approval Access Gate (strictly checks `from.id`, never `chat.id`)
         try:
             import access_control as _ac
@@ -4803,8 +4813,22 @@ class TelegramBot:
             self._send_rendered_solution_or_text(chat_id, answer, message_id, force_photo=True)
             return
 
-        # Handle Text (Reply Read-Aloud / AI Image / AI Video / App Builder / Math / Science / Emotional Chat)
+        # Handle Text (Top-Priority Poetry / Reply Read-Aloud / AI Image / AI Video / App Builder / Math / Science / Emotional Chat)
         if text:
+            # 0. Top-Priority Khmer Poetry Router (MUST run BEFORE image/video/essay/general chat LLM!)
+            try:
+                import feature_router as _feature_router
+                if _feature_router.dispatch_priority_poetry(
+                    self,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=text,
+                    reply_to_msg=reply_to_msg,
+                ):
+                    return
+            except Exception as e:
+                print(f"[PoetryEngine TopPriority Error] {e}")
+
             # 0a. Reply Torn Paper Restore: user replied "ផ្គុំក្រដាស" / "/restore" to a Photo or Image Document
             if reply_to_msg and (reply_to_msg.get("photo") or reply_to_msg.get("document")):
                 try:

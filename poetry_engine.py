@@ -53,13 +53,23 @@ BOT_CAPABILITIES = [
     },
     {
         "category": "ai",
-        "command": "/poemrules",
-        "aliases": ["/poem_meters", "/meters"],
-        "short_desc": "មើលក្បួន និងគម្រូកំណាព្យខ្មែរទាំង ១០+ បទ",
-        "usage": "/poemrules [ឈ្មោះបទ]",
-        "example": "/poemrules កាកគតិ",
+        "command": "/poems",
+        "aliases": ["/poemlist", "/poemrules", "/poem_meters", "/meters"],
+        "short_desc": "មើលបញ្ជី ក្បួន និងគម្រូកំណាព្យខ្មែរទាំង ១០+ បទ",
+        "usage": "/poems ឬ /poemrules [ឈ្មោះបទ]",
+        "example": "/poems",
         "menu_visible": True,
         "priority": 26,
+    },
+    {
+        "category": "ai",
+        "command": "/poemdiag",
+        "aliases": [],
+        "short_desc": "ពិនិត្យស្ថានភាព Khmer Poetry Engine",
+        "usage": "/poemdiag",
+        "example": "/poemdiag",
+        "menu_visible": False,
+        "priority": 28,
     },
     {
         "category": "ai",
@@ -352,6 +362,39 @@ def has_unexpected_script(text: str) -> bool:
     return bool(_LAO_THAI_MYANMAR_RE.search(text or ""))
 
 
+def clean_incoming_text(text: str) -> str:
+    """
+    Strips outer copy-paste wrappers around an incoming Telegram message BEFORE
+    slash-command and natural-poetry intent detection:
+    - `` `/poems` `` -> `/poems`
+    - ```...``` -> ...
+    - `"..."`, `'...'`, `“...”`, `‘...’`, `«...»` -> ...
+    Does NOT strip inline backticks inside normal multi-sentence messages.
+    """
+    s = _ZW_RE.sub("", str(text or "")).strip()
+    if not s:
+        return ""
+    for _ in range(4):
+        prev = s
+        if len(s) >= 6 and s.startswith("```") and s.endswith("```"):
+            inner = s[3:-3].strip()
+            # Drop optional single language tag line on fenced block
+            if inner and "\n" in inner:
+                first_ln, rest = inner.split("\n", 1)
+                if re.fullmatch(r"[a-zA-Z0-9_-]{1,16}", first_ln.strip()):
+                    inner = rest.strip()
+            s = inner
+        elif len(s) >= 2 and s[0] == "`" and s[-1] == "`":
+            s = s[1:-1].strip()
+        elif len(s) >= 2 and (s[0], s[-1]) in (
+            ('"', '"'), ("'", "'"), ("“", "”"), ("‘", "’"), ("«", "»"),
+        ):
+            s = s[1:-1].strip()
+        if s == prev:
+            break
+    return s
+
+
 def strip_syllable_markers(text: str) -> str:
     """Removes any accidental `|` markers and zero-width artifacts before Telegram delivery."""
     cleaned = _ZW_RE.sub("", str(text or ""))
@@ -368,6 +411,71 @@ def strip_syllable_markers(text: str) -> str:
 
 def _strip_khmer_word(word: str) -> str:
     return _PUNCT_STRIP_RE.sub("", _ZW_RE.sub("", word or "")).strip()
+
+
+def apply_rhythm_spacing(line: str, rhythm_spec: str) -> str:
+    """
+    Ensures poetic rhythm spacing (e.g. `4-3`, `3-2-3`, `4-4`, `2-2-2`, `3-3-3`)
+    when the line's syllable count matches the meter. Preserves trailing `។`.
+    Never emits `|`.
+    """
+    clean = strip_syllable_markers(line).strip()
+    if not clean:
+        return ""
+    has_khan = clean.endswith("។")
+    body = re.sub(r"\s*។+\s*$", "", clean).strip()
+    if not rhythm_spec or "-" not in rhythm_spec:
+        return f"{body} ។" if has_khan else body
+
+    try:
+        groups = [int(g) for g in rhythm_spec.split("-") if g.strip().isdigit()]
+    except Exception:
+        return f"{body} ។" if has_khan else body
+    if len(groups) <= 1:
+        return f"{body} ។" if has_khan else body
+
+    syls = split_khmer_syllables(body)
+    if len(syls) != sum(groups):
+        return f"{body} ។" if has_khan else body
+
+    # If already spaced into exact number of groups with matching syllable counts, keep author's spacing
+    parts = [p for p in body.split() if p]
+    if len(parts) == len(groups) and [count_khmer_syllables(p) for p in parts] == groups:
+        return f"{' '.join(parts)} ។" if has_khan else " ".join(parts)
+
+    # Otherwise rebuild cleanly using rhythm caesuras
+    spaced_groups: List[str] = []
+    pos = 0
+    for g in groups:
+        spaced_groups.append("".join(syls[pos:pos + g]))
+        pos += g
+    spaced = " ".join(spaced_groups)
+    return f"{spaced} ។" if has_khan else spaced
+
+
+def normalize_stanza_punctuation(stanzas: List[List[str]], meter_key: Optional[str] = None) -> List[List[str]]:
+    """
+    Applies exact rhythm spacing per line and ensures every stanza ends with ` ។`
+    while intermediate lines have no dangling `។` or duplicate `។ ។`.
+    """
+    meter = POETRY_METERS.get(meter_key or "") if meter_key else None
+    rhythms: List[str] = list(meter.get("rhythm", [])) if meter else []
+    out: List[List[str]] = []
+    for st in stanzas:
+        cleaned_st: List[str] = []
+        valid_lines = [strip_syllable_markers(ln) for ln in st if strip_syllable_markers(ln)]
+        for idx, ln in enumerate(valid_lines):
+            base = re.sub(r"\s*។+\s*$", "", ln).strip()
+            r_spec = rhythms[idx] if idx < len(rhythms) else ""
+            formatted = apply_rhythm_spacing(base, r_spec) if r_spec else base
+            if idx == len(valid_lines) - 1:
+                formatted = re.sub(r"\s*។+\s*$", "", formatted).strip() + " ។"
+            else:
+                formatted = re.sub(r"\s*។+\s*$", "", formatted).strip()
+            cleaned_st.append(formatted)
+        if cleaned_st:
+            out.append(cleaned_st)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1245,6 +1353,11 @@ def parse_poem_stanzas(raw_text: str) -> List[List[str]]:
 
 
 _STUDY_LEAK_WORDS = ("សិក្សា", "វិជ្ជា", "គ្រូផ្ដាំ", "គ្រូផ្តាំ", "សៀវភៅ", "រៀនសូត្រ", "ចំណេះ")
+_CHAT_QUESTION_IN_POEM_RE = re.compile(
+    r"([?？]|តើ\s*(?:បង|អ្នក|អូន|មិត្ត|យើង|ចង់|ធ្លាប់)|ធ្លាប់.*ទេ|ចង់.*ទេ|មែនទេ|យល់ទេ|អត់\s*$)",
+    re.IGNORECASE,
+)
+_DOUBLED_WORD_TYPO_RE = re.compile(r"([\u1780-\u17FF]{4,})\1")
 
 
 def validate_poem(
@@ -1256,6 +1369,8 @@ def validate_poem(
     """
     Validates syllable counts, intra-stanza rhymes, cross-stanza rhymes, weak endings,
     identical rhyme words, forced word-chaining, unexpected scripts (Lao/Thai/Myanmar),
+    chat-question leakage (`?` / `តើបងធ្លាប់...ទេ?`), spelling/anachronism traps
+    (`ព័ត៌`, `ផ្ជាប់ផ្ជាប់`, `វាលខ្សាច់` in farm poems), stanza-level craft floor,
     and topic leakage from study exemplars.
     """
     meter = POETRY_METERS.get(meter_key) or POETRY_METERS["peak_bram_pi"]
@@ -1275,6 +1390,7 @@ def validate_poem(
             "craft_warnings": [],
             "script_ok": True,
             "topic_leak": False,
+            "has_chat_question": False,
         }
 
     full_text = "\n".join(ln for st in stanzas for ln in st)
@@ -1282,7 +1398,21 @@ def validate_poem(
     if not script_ok:
         errors.append("មានអក្សរឡាវ ថៃ ឬភូមាលាយចូល")
 
+    has_chat_question = bool(_CHAT_QUESTION_IN_POEM_RE.search(full_text))
+    if has_chat_question:
+        errors.append("ហាមដាក់សំណួរ chat ឬសញ្ញា «?» ចូលក្នុងតួកំណាព្យ")
+
+    # Spelling & anachronism trap checks
+    if re.search(r"ព័ត៌(?!មាន)", full_text):
+        errors.append("អក្ខរាវិរុទ្ធខុស៖ ប្រើ «ព័ត៌» ជំនួស «ពណ៌»")
+    dup_m = _DOUBLED_WORD_TYPO_RE.search(full_text)
+    if dup_m:
+        errors.append(f"ពាក្យវាយស្ទួនខុស៖ «{dup_m.group(0)}»")
+
     topic_domain = _detect_topic_domain(topic)
+    if topic_domain == "farm" and "វាលខ្សាច់" in full_text:
+        errors.append("រូបភាពខុសការពិត៖ ស្រុកស្រែ/ស្រូវ មិនគួរប្រើ «វាលខ្សាច់» ទេ")
+
     topic_leak = False
     if topic and topic_domain not in ("study", "general"):
         leaks = [w for w in _STUDY_LEAK_WORDS if w in full_text]
@@ -1296,6 +1426,10 @@ def validate_poem(
             syl_errors.append(msg)
             errors.append(msg)
             continue
+
+        st_internal_rhyme = 0
+        st_allit = 0
+        st_rep = 0
 
         for ln_i, line in enumerate(st):
             cnt = count_khmer_syllables(line)
@@ -1318,6 +1452,26 @@ def validate_poem(
                 if prev_last and cur_first and prev_last == cur_first and len(prev_last) >= 2:
                     craft_warnings.append(f"ចង្វាក់តពាក្យដដែល «{prev_last}» រវាងឃ្លា{ln_i}→{ln_i + 1}")
 
+            # Per-stanza craft counters
+            syls = split_khmer_syllables(line)
+            seen_rk: Dict[Tuple[str, str], int] = {}
+            for s_idx, sy in enumerate(syls):
+                rk = khmer_rhyme_key(sy, include_register=False)[:2]
+                if rk[0] and rk in seen_rk and syls[seen_rk[rk]] != sy:
+                    st_internal_rhyme += 1
+                seen_rk[rk] = s_idx
+            for s_idx in range(len(syls) - 1):
+                c1 = next((c for c in syls[s_idx] if c in _CONSONANTS), "")
+                c2 = next((c for c in syls[s_idx + 1] if c in _CONSONANTS), "")
+                if c1 and c1 == c2:
+                    st_allit += 1
+            for s_idx in range(len(syls) - 2):
+                if syls[s_idx] == syls[s_idx + 2] and syls[s_idx] not in ("នៃ", "ជា", "ដ៏"):
+                    st_rep += 1
+
+        if st_internal_rhyme < 1 and (st_allit + st_rep) < 2:
+            craft_warnings.append(f"វគ្គ{st_i + 1} ខ្វះចួនក្នុងឃ្លា ឬរណ្ដំព្យញ្ជនៈ/ផ្ទួន (គួរបន្ថែមឱ្យពីរោះណែងណង)")
+
         # Intra-stanza rhyme check
         for l1, s1, l2, s2 in meter["rhyme_pairs"]:
             w1 = _get_syllable_word_at(st[l1], s1)
@@ -1336,7 +1490,6 @@ def validate_poem(
         # Cross-stanza rhyme check
         if st_i > 0 and len(stanzas[st_i - 1]) == expected_lines:
             prev_st = stanzas[st_i - 1]
-            # Check primary cross link (first link)
             cross_links = meter.get("cross_stanza_links", [])
             if cross_links:
                 pl, ps, cl, cs = cross_links[0]
@@ -1355,6 +1508,7 @@ def validate_poem(
         "craft_warnings": craft_warnings,
         "script_ok": script_ok,
         "topic_leak": topic_leak,
+        "has_chat_question": has_chat_question,
     }
 
 
@@ -1442,18 +1596,21 @@ def format_poem_telegram_html(
     meter_label: str,
     stanzas: List[List[str]],
     note: str = "",
+    meter_key: Optional[str] = None,
 ) -> str:
     """
     Formats a Khmer poem cleanly for Telegram `parse_mode="HTML"` with
     `<b>Title (Meter)</b>` and `<blockquote>...</blockquote>`.
+    Enforces rhythm spacing & ` ។` endings when `meter_key` is provided.
     Strictly escapes HTML entities and strips any accidental `|` markers.
     """
     clean_title = strip_syllable_markers(title or "កំណាព្យខ្មែរ").strip()
     clean_meter = strip_syllable_markers(meter_label or "").strip()
     header_txt = f"{clean_title} ({clean_meter})" if clean_meter and clean_meter not in clean_title else clean_title
 
+    norm_stanzas = normalize_stanza_punctuation(stanzas, meter_key=meter_key) if meter_key else stanzas
     cleaned_stanzas: List[str] = []
-    for st in stanzas:
+    for st in norm_stanzas:
         lines = [strip_syllable_markers(ln) for ln in st if strip_syllable_markers(ln)]
         if lines:
             cleaned_stanzas.append("\n".join(lines))
@@ -1633,8 +1790,8 @@ def resolve_meter_from_text(text: str, chat_id: Optional[int] = None) -> Tuple[O
 
 
 def parse_poem_args(raw_args: str, chat_id: Optional[int] = None) -> Dict[str, Any]:
-    """Extracts `(meter_key, topic, num_stanzas)` from `/poem` or natural-language input."""
-    text = (raw_args or "").strip()
+    """Extracts `(meter_key, topic, num_stanzas)` from `/poem` or natural-language input (strips outer wrappers first)."""
+    text = clean_incoming_text(raw_args or "")
     num_stanzas = 2
     m_st = re.search(r"([១២៣៤៥៦1-6])\s*(?:វគ្គ|stanzas?)", text, flags=re.IGNORECASE)
     if m_st:
@@ -1645,7 +1802,7 @@ def parse_poem_args(raw_args: str, chat_id: Optional[int] = None) -> Dict[str, A
     meter_key, rem = resolve_meter_from_text(text, chat_id=chat_id)
     # Remove leading filler verbs/prepositions
     rem = re.sub(
-        r"^\s*(?:សូម\s*|ជួយ\s*)?(?:តែង|សរសេរ|បង្កើត|និពន្ធ)?\s*(?:កំណាព្យ|កាព្យ)?\s*(?:ខ្មែរ)?\s*(?:បទ)?\s*(?:អំពី|ពី|ស្ដីពី|ស្តីពី|ប្រធានបទ|ប្រធាន)?\s*[:៖]?\s*",
+        r"^\s*(?:សូម\s*|ជួយ\s*)?(?:តែង|សរសេរ|បង្កើត|និពន្ធ)?\s*(?:កំណាព្យ|កាព្យ)?\s*(?:ខ្មែរ)?\s*(?:បទ)?\s*(?:អំពី|ពី|រឿង|ស្ដីពី|ស្តីពី|ប្រធានបទ|ប្រធាន)?\s*[:៖]?\s*",
         "",
         rem,
         flags=re.IGNORECASE,
@@ -1659,16 +1816,34 @@ def parse_poem_args(raw_args: str, chat_id: Optional[int] = None) -> Dict[str, A
     }
 
 
-def is_natural_poetry_trigger(text: str) -> bool:
-    """Strict natural-language trigger that never steals essays or normal questions."""
-    s = (text or "").strip()
+def is_natural_poetry_trigger(text: str, chat_id: Optional[int] = None) -> bool:
+    """
+    Strict natural-language trigger (sanitizes outer backticks/quotes FIRST!)
+    Matches:
+    - Explicit compose verbs + `កំណាព្យ`/`កាព្យ` (e.g. `` `តែងកំណាព្យបទកាកគតិ រឿងគុណម្ដាយ ២ វគ្គ` ``)
+    - Bare meter name + topic (e.g. `បទពាក្យ ៨ រឿងស្រុកស្រែ ២ វគ្គ`)
+    Strictly excludes essays (`តែងសេចក្ដី`/`សំណេរ`) and normal questions (`បានអត់`, `តើ...?`).
+    """
+    s = clean_incoming_text(text)
     if not s or s.startswith("/"):
         return False
     if "តែងសេចក្ដី" in s or "តែងសេចក្តី" in s or "សំណេរ" in s:
         return False
     if _QUESTION_GUARD_RE.search(s):
         return False
-    return bool(_NATURAL_POEM_START_RE.search(s))
+    if _NATURAL_POEM_START_RE.search(s):
+        return True
+    # Bare meter + clear topic trigger (requires explicit `បទ` or meter name + >=4 chars topic)
+    mkey, rem = resolve_meter_from_text(s, chat_id=chat_id)
+    if mkey and not re.fullmatch(r"[0-9\s]+", s):
+        # Avoid matching tiny bare numbers like "4" or "7" alone
+        if re.search(r"[\u1780-\u17FF]{3,}", s):
+            parsed = parse_poem_args(s, chat_id=chat_id)
+            if parsed["topic"] and len(parsed["topic"]) >= 3:
+                # Require explicit poetry/topic cue if meter alias was short
+                if any(cue in s for cue in ("បទ", "រឿង", "អំពី", "ពី", "វគ្គ", "កំណាព្យ", "កាព្យ", "កាកគតិ", "ភុជង្គ", "បឋ្យាវត្ត", "បន្ទោលកាក", "ពំនោល")):
+                    return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -1696,11 +1871,13 @@ def _build_poetry_system_prompt(
         f"{format_rhyme_skeleton_prompt(skeleton)}\n\n"
         "ច្បាប់តឹងរ៉ឹង៖\n"
         "១. ប្រើតែអក្សរខ្មែរ Unicode សុទ្ធ (U+1780–U+17FF)។ ហាមដាច់ខាតអក្សរឡាវ ថៃ ភូមា ឬអង់គ្លេស។\n"
-        "២. បញ្ចប់វគ្គនីមួយៗដោយសញ្ញា «។» តែម្ដងគត់នៅចុងឃ្លាចុងក្រោយ។\n"
+        "២. រក្សាចង្វាក់ដកឃ្លាតាមបទដូចគម្រូ (ឧ. "
+        f"{rhythm_desc}"
+        ") និងបញ្ចប់វគ្គនីមួយៗដោយសញ្ញា « ។» តែម្ដងគត់នៅចុងឃ្លាចុងក្រោយ។\n"
         "៣. ហាមដាក់សញ្ញា `|` សម្រាប់បំបែកព្យាង្គ។\n"
-        "៤. ហាមដាក់លេខរៀង ចំណងជើង ឬពាក្យពន្យល់ក្រៅពីតួកំណាព្យ! សូមឆ្លើយតែ JSON មួយប៉ុណ្ណោះ៖ "
+        "៤. ដាច់ខាតហាមដាក់សំណួរ chat (ដូច «តើបងធ្លាប់...ទេ?», «តើចង់...ទេ?») ឬសញ្ញា «?» ចូលក្នុងតួកំណាព្យ! សូមឆ្លើយតែ JSON មួយប៉ុណ្ណោះ៖ "
         '{"title": "ចំណងជើងខ្មែរខ្លី", "poem": "វគ្គទី១...\\n... ។\\n\\nវគ្គទី២...\\n... ។"}\n'
-        "៥. ត្រូវសម្បូរ ចួនក្នុងឃ្លា រណ្ដំព្យញ្ជនៈ ផ្ទួនស្រប អត្ថរូប និង អត្ថរស ឱ្យស៊ីជម្រៅនឹងប្រធានបទថ្មី។\n"
+        "៥. ត្រូវសម្បូរ ចួនក្នុងឃ្លា រណ្ដំព្យញ្ជនៈ ផ្ទួនស្រប អត្ថរូប និង អត្ថរស ឱ្យសមហេតុផលតាមការពិត និងប្រធានបទថ្មី (ហាមប្រឌិតរូបភាពខុសការពិតដូច «វាលស្រែពេញវាលខ្សាច់», ហាមសរសេរខុសអក្ខរាវិរុទ្ធដូច «ព័ត៌» ត្រូវប្រើ «ពណ៌», ហាមវាយពាក្យស្ទួនខុសដូច «ផ្ជាប់ផ្ជាប់»)។\n"
         "៦. ហាមបញ្ចប់ឃ្លាដោយពាក្យខ្សោយ (នៃ, របស់, ដែល, និង, ឬ, ពី, លើ, ក្នុង, ដោយ)។\n"
         "៧. ហាមប្រើពាក្យចួនដដែល និងហាមតពាក្យចុងឃ្លាមុនមកផ្ដើមឃ្លាបន្ទាប់។"
     )
@@ -1742,7 +1919,7 @@ def _call_gemini_text_once(
     if not keys:
         return False, "", "NoGeminiKey"
 
-    models = list(_mc.DEFAULT_SMART_MODELS)[:3]
+    models = list(dict.fromkeys(list(_mc.DEFAULT_SMART_MODELS) + list(_mc.DEFAULT_FAST_MODELS)))[:5]
     last_err = ""
     for model in models:
         is_lite = _mc.is_lite_model(model)
@@ -1810,25 +1987,27 @@ def generate_poem(
     topic: str,
     num_stanzas: int = 2,
     chat_id: Optional[int] = None,
-    n_drafts: int = 2,
+    n_drafts: int = 3,
     llm_fn: Optional[Any] = None,
+    max_repairs: int = 2,
 ) -> Dict[str, Any]:
     """
-    Rhyme-Bank-First + Best-of-N (`temperature ~0.45–0.62`, `topP: 0.88`) + 1 targeted repair round.
+    Rhyme-Bank-First + Best-of-N (`temperature ~0.42–0.58`, `topP: 0.88`) + up to 2 targeted repair rounds.
     Accepts optional `llm_fn(system_prompt, user_prompt, temperature)` for offline unit testing.
     """
     meter = get_meter(meter_key, chat_id=chat_id) or POETRY_METERS["peak_bram_pi"]
-    clean_topic = strip_syllable_markers(topic or "").strip() or meter["exemplar_title"]
+    clean_topic = strip_syllable_markers(clean_incoming_text(topic or "")).strip() or meter["exemplar_title"]
     stanzas_cnt = max(MIN_STANZAS, min(MAX_STANZAS, int(num_stanzas or 2)))
     skeleton = build_rhyme_skeleton(meter["key"], topic=clean_topic, num_stanzas=stanzas_cnt)
     sys_prompt = _build_poetry_system_prompt(meter, clean_topic, stanzas_cnt, skeleton)
     user_prompt = (
         f"សូមតែងកំណាព្យ «{meter['name_kh']}» ចំនួន {stanzas_cnt} វគ្គ អំពីប្រធានបទ៖ «{clean_topic}»។\n"
-        "ចងចាំ៖ ប្រើតែខ្លឹមសារពាក់ព័ន្ធនឹងប្រធានបទនេះ ហាមចម្លងពាក្យពីគម្រូដើម!"
+        f"ចងចាំ៖ ត្រូវតែមាន {len(meter['line_syllables'])} ឃ្លាក្នុង ១ វគ្គ, ចង្វាក់ {' / '.join(meter['rhythm'])}, "
+        "គ្មានសំណួរ chat ឬ «?», និងហាមចម្លងពាក្យពីគម្រូដើម!"
     )
 
     caller = llm_fn or (lambda sp, up, temp: _call_gemini_text_once(sp, up, temperature=temp))
-    temps = [0.46, 0.56, 0.62][:max(1, min(3, int(n_drafts or 2)))]
+    temps = [0.42, 0.50, 0.58][:max(1, min(3, int(n_drafts or 3)))]
 
     candidates: List[Dict[str, Any]] = []
     last_err = ""
@@ -1848,7 +2027,7 @@ def generate_poem(
                     last_err = err
                     continue
                 title, poem_txt = _extract_json_poem(raw)
-                st_list = parse_poem_stanzas(poem_txt)
+                st_list = normalize_stanza_punctuation(parse_poem_stanzas(poem_txt), meter["key"])
                 if st_list:
                     scored = score_poetic_craft(st_list, meter["key"], topic=clean_topic)
                     candidates.append({"title": title or clean_topic, "stanzas": st_list, "score": scored})
@@ -1859,7 +2038,7 @@ def generate_poem(
                 last_err = err
                 continue
             title, poem_txt = _extract_json_poem(raw)
-            st_list = parse_poem_stanzas(poem_txt)
+            st_list = normalize_stanza_punctuation(parse_poem_stanzas(poem_txt), meter["key"])
             if st_list:
                 scored = score_poetic_craft(st_list, meter["key"], topic=clean_topic)
                 candidates.append({"title": title or clean_topic, "stanzas": st_list, "score": scored})
@@ -1874,30 +2053,35 @@ def generate_poem(
 
     best = max(candidates, key=lambda c: c["score"]["total_score"])
 
-    # Targeted repair round (max 1 pass) if validation found any error or topic leakage
-    val = best["score"]["validation"]
-    if not val["ok"] and (val["errors"] or val["topic_leak"] or not val["script_ok"]):
-        issue_lines = list(val["errors"][:6]) + list(val["craft_warnings"][:3])
+    # Targeted repair rounds (up to `max_repairs` passes, default 2)
+    for _rep_round in range(max(0, min(2, int(max_repairs)))):
+        val = best["score"]["validation"]
+        if val["ok"] and not val["craft_warnings"]:
+            break
+        issue_lines = list(val["errors"][:8]) + list(val["craft_warnings"][:4])
+        if not issue_lines:
+            break
         draft_text = "\n\n".join("\n".join(st) for st in best["stanzas"])
         repair_prompt = (
-            f"សេចក្ដីព្រាងកំណាព្យ «{meter['name_kh']}» ប្រធានបទ «{clean_topic}» មានចំណុចត្រូវកែ៖\n"
+            f"សេចក្ដីព្រាងកំណាព្យ «{meter['name_kh']}» ប្រធានបទ «{clean_topic}» ({stanzas_cnt} វគ្គ, {len(meter['line_syllables'])} ឃ្លា/វគ្គ) មានចំណុចត្រូវកែ៖\n"
             + "\n".join(f"- {it}" for it in issue_lines)
             + "\n\nសេចក្ដីព្រាងដើម៖\n"
             + draft_text
-            + "\n\nសូមកែតែចំណុចខុសឱ្យត្រូវព្យាង្គ ចួន និងអក្សរខ្មែរសុទ្ធ ហើយឆ្លើយតែ JSON {\"title\": \"...\", \"poem\": \"...\"} ប៉ុណ្ណោះ។"
+            + "\n\nសូមកែតែចំណុចខុសឱ្យត្រូវព្យាង្គ ចួន ចង្វាក់ដកឃ្លា គ្មានសញ្ញា «?» និងអក្សរខ្មែរសុទ្ធ ហើយឆ្លើយតែ JSON {\"title\": \"...\", \"poem\": \"...\"} ប៉ុណ្ណោះ។"
         )
-        ok_rep, raw_rep, _ = caller(sys_prompt, repair_prompt, 0.45)
-        if ok_rep:
-            rep_title, rep_poem = _extract_json_poem(raw_rep)
-            rep_stanzas = parse_poem_stanzas(rep_poem)
-            if rep_stanzas:
-                rep_score = score_poetic_craft(rep_stanzas, meter["key"], topic=clean_topic)
-                if rep_score["total_score"] >= best["score"]["total_score"]:
-                    best = {
-                        "title": rep_title or best["title"],
-                        "stanzas": rep_stanzas,
-                        "score": rep_score,
-                    }
+        ok_rep, raw_rep, _ = caller(sys_prompt, repair_prompt, 0.42)
+        if not ok_rep:
+            break
+        rep_title, rep_poem = _extract_json_poem(raw_rep)
+        rep_stanzas = normalize_stanza_punctuation(parse_poem_stanzas(rep_poem), meter["key"])
+        if rep_stanzas:
+            rep_score = score_poetic_craft(rep_stanzas, meter["key"], topic=clean_topic)
+            if rep_score["total_score"] >= best["score"]["total_score"]:
+                best = {
+                    "title": rep_title or best["title"],
+                    "stanzas": rep_stanzas,
+                    "score": rep_score,
+                }
 
     return {
         "ok": True,
@@ -1935,19 +2119,130 @@ def _meter_menu_markup(chat_id: Optional[int] = None) -> Dict[str, Any]:
     return {"inline_keyboard": rows}
 
 
-def _poem_result_markup(meter_key: str, topic: str) -> Dict[str, Any]:
-    short_topic = (topic or "")[:24].replace(":", " ")
-    return {
-        "inline_keyboard": [
-            [
-                {"text": "🔁 តែងម្ដងទៀត", "callback_data": f"{POEM_CALLBACK_PREFIX}regen:{meter_key}:{short_topic}"},
-                {"text": "📖 ក្បួនបទនេះ", "callback_data": f"{POEM_CALLBACK_PREFIX}rules:{meter_key}"},
-            ],
-            [
-                {"text": "🪷 ជ្រើសបទផ្សេង", "callback_data": f"{POEM_CALLBACK_PREFIX}menu:all"},
-            ],
-        ]
+_POEM_CACHE_LOCK = threading.RLock()
+_POEM_CACHE_MEM: Dict[str, Dict[str, Any]] = {}
+
+
+def _save_poem_copy_cache(title: str, meter_key: str, topic: str, num_stanzas: int, plain_text: str) -> str:
+    import hashlib
+    raw_id = f"{meter_key}|{topic}|{time.time():.3f}|{plain_text[:40]}"
+    tok = hashlib.sha256(raw_id.encode("utf-8")).hexdigest()[:10]
+    payload = {
+        "title": title,
+        "meter_key": meter_key,
+        "topic": topic,
+        "num_stanzas": int(num_stanzas),
+        "plain_text": plain_text,
     }
+    with _POEM_CACHE_LOCK:
+        if len(_POEM_CACHE_MEM) > 200:
+            _POEM_CACHE_MEM.pop(next(iter(_POEM_CACHE_MEM.keys())), None)
+        _POEM_CACHE_MEM[tok] = payload
+    try:
+        import pc_queue_adapter as _pqa
+        _pqa._kv_set_json(f"poetry:copy:{tok}", payload, ttl_sec=3600)
+    except Exception:
+        pass
+    return tok
+
+
+def _load_poem_copy_cache(tok: str) -> Optional[Dict[str, Any]]:
+    clean_tok = re.sub(r"[^a-z0-9]", "", (tok or "").lower())[:16]
+    if not clean_tok:
+        return None
+    with _POEM_CACHE_LOCK:
+        if clean_tok in _POEM_CACHE_MEM:
+            return dict(_POEM_CACHE_MEM[clean_tok])
+    try:
+        import pc_queue_adapter as _pqa
+        val = _pqa._kv_get_json(f"poetry:copy:{clean_tok}")
+        if isinstance(val, dict) and val.get("plain_text"):
+            return val
+    except Exception:
+        pass
+    return None
+
+
+def _get_deploy_commit_short() -> str:
+    env_sha = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("GIT_COMMIT_SHA") or "").strip()
+    if env_sha:
+        return env_sha[:7]
+    try:
+        import subprocess
+        out = subprocess.check_output(
+            ["git", "-C", os.path.dirname(os.path.abspath(__file__)), "rev-parse", "--short", "HEAD"],
+            text=True,
+            timeout=1.5,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        if out:
+            return out[:12]
+    except Exception:
+        pass
+    return "local"
+
+
+def _poem_result_markup(meter_key: str, topic: str, copy_tok: str = "") -> Dict[str, Any]:
+    tok = copy_tok or re.sub(r"[^a-zA-Z0-9]", "", topic or "")[:8]
+    rows: List[List[Dict[str, str]]] = []
+    if copy_tok:
+        rows.append([
+            {"text": "📋 ចម្លង 1-Tap", "callback_data": f"{POEM_CALLBACK_PREFIX}copy:{copy_tok}"},
+            {"text": "🔁 តែងម្ដងទៀតឱ្យកាន់តែពីរោះ", "callback_data": f"{POEM_CALLBACK_PREFIX}regen:{meter_key}:{copy_tok}"},
+        ])
+    else:
+        rows.append([
+            {"text": "🔁 តែងម្ដងទៀតឱ្យកាន់តែពីរោះ", "callback_data": f"{POEM_CALLBACK_PREFIX}regen:{meter_key}:{tok}"},
+        ])
+    rows.append([
+        {"text": "📖 ក្បួនបទនេះ", "callback_data": f"{POEM_CALLBACK_PREFIX}rules:{meter_key}"},
+        {"text": "🪷 ជ្រើសបទផ្សេង", "callback_data": f"{POEM_CALLBACK_PREFIX}menu:all"},
+    ])
+    return {"inline_keyboard": rows}
+
+
+def _send_poems_list_quote(bot: Any, chat_id: int, message_id: Optional[int]) -> None:
+    lines: List[str] = []
+    for idx, k in enumerate(METER_ORDER, start=1):
+        m = POETRY_METERS[k]
+        lines.append(f"{idx}. {m['name_kh']} — ព្យាង្គ {m['line_syllables']} ({' / '.join(m['rhythm'])})\n   ចួន៖ {m['rhyme_desc']}")
+    customs = load_custom_meters(chat_id)
+    if customs:
+        lines.append("")
+        for cm in customs.values():
+            lines.append(f"• {cm['name_kh']} — ព្យាង្គ {cm['line_syllables']}")
+    esc_body = _html.escape("\n".join(lines), quote=False)
+    msg = (
+        "<b>📚 បញ្ជីបទកំណាព្យខ្មែរទាំង ១០ បទ (Khmer Master Poetry Engine)</b>\n\n"
+        f"<blockquote>{esc_body}</blockquote>\n\n"
+        "<i>វាយ៖ /poem បទកាកគតិ គុណម្ដាយ ២វគ្គ ឬចុចប៊ូតុងខាងក្រោម</i>"
+    )
+    bot.send_message(
+        chat_id,
+        msg,
+        reply_to_message_id=message_id,
+        parse_mode="HTML",
+        reply_markup=_meter_menu_markup(chat_id),
+    )
+
+
+def _send_poem_diag(bot: Any, chat_id: int, message_id: Optional[int]) -> None:
+    custom_cnt = len(load_custom_meters(chat_id))
+    commit = _get_deploy_commit_short()
+    body = (
+        f"poetry_engine=active\n"
+        f"meters={len(POETRY_METERS)}\n"
+        f"custom_meters={custom_cnt}\n"
+        f"commit={commit}\n"
+        f"parse_mode=HTML\n"
+        f"quote_mode=blockquote\n"
+        f"sanitizer=clean_incoming_text"
+    )
+    msg = (
+        "<b>🩺 Khmer Poetry Engine Diagnostic</b>\n\n"
+        f"<blockquote>{_html.escape(body, quote=False)}</blockquote>"
+    )
+    bot.send_message(chat_id, msg, reply_to_message_id=message_id, parse_mode="HTML")
 
 
 def _send_meter_rules(bot: Any, chat_id: int, message_id: Optional[int], meter_key: Optional[str] = None) -> None:
@@ -2032,13 +2327,16 @@ def _run_and_send_poem(
     status_note = f"ពិន្ទុគុណភាព៖ {sc}/100"
     if val["ok"]:
         status_note += " • ត្រូវព្យាង្គ & ចួន ១០០%"
-    html_text = format_poem_telegram_html(res["title"], meter["name_kh"], res["stanzas"], note=status_note)
+    norm_stanzas = normalize_stanza_punctuation(res["stanzas"], meter_key=meter["key"])
+    plain_poem = f"{res['title']} ({meter['name_kh']})\n\n" + "\n\n".join("\n".join(st) for st in norm_stanzas)
+    copy_tok = _save_poem_copy_cache(res["title"], meter["key"], res["topic"], num_stanzas, plain_poem)
+    html_text = format_poem_telegram_html(res["title"], meter["name_kh"], norm_stanzas, note=status_note, meter_key=meter["key"])
     bot.send_message(
         chat_id,
         html_text,
         reply_to_message_id=message_id,
         parse_mode="HTML",
-        reply_markup=_poem_result_markup(meter["key"], res["topic"]),
+        reply_markup=_poem_result_markup(meter["key"], res["topic"], copy_tok=copy_tok),
     )
     return True
 
@@ -2051,8 +2349,8 @@ def dispatch_poem_command(
     reply_to_msg: Optional[Dict[str, Any]] = None,
     **kwargs: Any,
 ) -> bool:
-    """Entry point for `/poem`, `/poetry`, `/kumnap`, `/konap`, `/poemrules`, `/addpoem`, and ForceReply."""
-    text = (raw_text or "").strip()
+    """Entry point for `/poem`, `/poems`, `/poemlist`, `/poemdiag`, `/poetry`, `/kumnap`, `/konap`, `/poemrules`, `/addpoem`, and ForceReply."""
+    text = clean_incoming_text(raw_text or "")
 
     # Check ForceReply continuation
     if reply_to_msg and is_poem_force_reply(reply_to_msg):
@@ -2069,6 +2367,14 @@ def dispatch_poem_command(
     parts = text.split(None, 1)
     cmd = parts[0].lower().split("@", 1)[0] if parts else "/poem"
     args = parts[1].strip() if len(parts) > 1 else ""
+
+    if cmd == "/poemdiag":
+        _send_poem_diag(bot, chat_id, message_id)
+        return True
+
+    if cmd in ("/poems", "/poemlist"):
+        _send_poems_list_quote(bot, chat_id, message_id)
+        return True
 
     if cmd in ("/poemrules", "/poem_meters", "/meters"):
         mkey, _ = resolve_meter_from_text(args, chat_id=chat_id) if args else (None, "")
@@ -2193,9 +2499,29 @@ def handle_poem_callback(
             reply_markup={"force_reply": True, "selective": True},
         )
         return True
+    if action == "copy":
+        cached = _load_poem_copy_cache(rest)
+        if not cached or not cached.get("plain_text"):
+            bot.send_message(
+                chat_id,
+                "⚠️ កំណាព្យនេះផុតកំណត់ក្នុង Memory — សូមតែងម្ដងទៀតដើម្បីចម្លង 1-Tap។",
+                reply_to_message_id=message_id,
+            )
+            return True
+        esc_plain = _html.escape(strip_syllable_markers(cached["plain_text"]), quote=False)
+        bot.send_message(
+            chat_id,
+            f"<pre>{esc_plain}</pre>",
+            reply_to_message_id=message_id,
+            parse_mode="HTML",
+        )
+        return True
     if action == "regen":
-        mkey, _, topic = rest.partition(":")
-        _run_and_send_poem(bot, chat_id, message_id, mkey or "peak_bram_pi", topic or "", 2)
+        mkey, _, tok = rest.partition(":")
+        cached = _load_poem_copy_cache(tok)
+        topic = cached["topic"] if cached else tok
+        n_st = cached["num_stanzas"] if cached else 2
+        _run_and_send_poem(bot, chat_id, message_id, mkey or "peak_bram_pi", topic or "", n_st)
         return True
     return True
 
@@ -2206,10 +2532,11 @@ def try_dispatch_natural_poetry(
     message_id: Optional[int],
     text: str,
 ) -> bool:
-    """Called safely from `feature_router` for natural Khmer poetry requests."""
-    if not is_natural_poetry_trigger(text):
+    """Called safely at top-priority from `bot_core` / `feature_router` for natural Khmer poetry requests."""
+    cleaned = clean_incoming_text(text)
+    if not is_natural_poetry_trigger(cleaned, chat_id=chat_id):
         return False
-    parsed = parse_poem_args(text, chat_id=chat_id)
+    parsed = parse_poem_args(cleaned, chat_id=chat_id)
     if not parsed["topic"]:
         return False
     return _run_and_send_poem(bot, chat_id, message_id, parsed["meter_key"], parsed["topic"], parsed["num_stanzas"])

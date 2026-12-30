@@ -9335,8 +9335,11 @@ class TestZeroRegressionAll(unittest.TestCase):
         # 13. Auto-discovery in help_registry
         caps = help_registry.discover_module_capabilities()
         cap_cmds = {c.get("command") for c in caps}
+        cap_aliases = {a for c in caps for a in (c.get("aliases") or [])}
         self.assertIn("/poem", cap_cmds)
-        self.assertIn("/poemrules", cap_cmds)
+        self.assertIn("/poems", cap_cmds)
+        self.assertIn("/poemdiag", cap_cmds)
+        self.assertTrue("/poemrules" in cap_cmds or "/poemrules" in cap_aliases)
         try:
             tmp_cm = pe._custom_temp_path()
             if os.path.exists(tmp_cm):
