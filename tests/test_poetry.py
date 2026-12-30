@@ -229,6 +229,115 @@ class TestPoetryRoutingAndQuality(unittest.TestCase):
         self.assertEqual(solver_calls, [])
         self.assertTrue(sent)
 
+    def test_bad_poems_229_231_rejected_and_score_clamped(self):
+        # Bad poem 1 (2:29 PM): nonsense/forced phrases (`ពរពោះពាស`, `ចិត្តល្អឥតអរ`)
+        bad1 = [[
+            "ម្ដាយពរពោះពាស",
+            "ចិត្តល្អឥតអរ",
+            "ការពារកូនចេះ",
+            "បីបមបបោរ",
+            "រក្សាចិត្តចង់",
+            "ក្រែងក្រឡាស់រឿង",
+            "ផ្ទាល់ដៃមិនណាយ ។",
+        ]]
+        v1 = pe.validate_poem(bad1, "kakakati", topic="គុណម្ដាយ")
+        s1 = pe.score_poetic_craft(bad1, "kakakati", topic="គុណម្ដាយ")
+        self.assertFalse(v1["ok"])
+        self.assertGreater(len(v1["nonsense_errors"]), 0)
+        self.assertGreaterEqual(s1["total_score"], 0.0)
+        self.assertLess(s1["total_score"], 60.0)
+
+        # Bad poem 2 (2:31 PM): 8 lines/stanza instead of 7 + broken rhymes
+        bad2 = [
+            ["កូនខំសិក្សា"] * 8,
+            ["ចិត្តម៉ែល្អណាស់"] * 8,
+        ]
+        v2 = pe.validate_poem(bad2, "kakakati", topic="គុណម្ដាយ")
+        s2 = pe.score_poetic_craft(bad2, "kakakati", topic="គុណម្ដាយ")
+        self.assertFalse(v2["ok"])
+        self.assertEqual(len(v2["line_count_errors"]), 2)
+        self.assertTrue(any("line_count_mismatch" in e for e in v2["line_count_errors"]))
+        self.assertGreaterEqual(s2["total_score"], 0.0)
+        self.assertLess(s2["total_score"], 60.0)
+
+    def test_good_kakakati_mother_benchmark_and_clean_quote_output(self):
+        st = pe.parse_poem_stanzas(pe.KAKAKATI_MOTHER_BENCHMARK)
+        v = pe.validate_poem(st, "kakakati", topic="គុណម្ដាយ")
+        sc = pe.score_poetic_craft(st, "kakakati", topic="គុណម្ដាយ")
+        self.assertTrue(v["ok"], f"Benchmark failed: {v}")
+        self.assertEqual(len(st), 2)
+        self.assertEqual([len(s) for s in st], [7, 7])
+        self.assertGreaterEqual(sc["total_score"], 0.0)
+        self.assertLessEqual(sc["total_score"], 100.0)
+
+        # Verify clean Telegram Quote output (14 vertical lines, NO quality footer, NO `|`)
+        bot, sent, _answers, _sc = _make_test_bot()
+        with patch.dict(os.environ, {"BOT_ACCESS_LOCK_ENABLED": "false", "PC_QUEUE_BACKEND": "memory"}), \
+             patch("poetry_engine._call_gemini_text_once", return_value=(
+                 True,
+                 json.dumps({
+                     "title": "គុណម្ដាយ",
+                     "stanza_ideas": ["ម្ដាយពពោះថែរក្សាកូន", "កូនចងចាំតបគុណ"],
+                     "stanzas": st,
+                 }, ensure_ascii=False),
+                 "",
+             )):
+            _dispatch_text(bot, "`តែងកំណាព្យបទកាកគតិ រឿងគុណម្ដាយ ២ វគ្គ`", msg_id=12)
+        body = sent[0][1]
+        self.assertEqual(sent[0][2].get("parse_mode"), "HTML")
+        self.assertNotIn("ពិន្ទុគុណភាព៖", body)
+        self.assertNotIn("|", body)
+        inner = body.split("<blockquote>", 1)[1].split("</blockquote>", 1)[0]
+        poem_lines = [ln for ln in inner.splitlines() if ln.strip()]
+        self.assertEqual(len(poem_lines), 14)
+        self.assertTrue(poem_lines[6].endswith(" ។"))
+        self.assertTrue(poem_lines[13].endswith(" ។"))
+
+    def test_semantic_critic_triggers_repair_even_when_rhymes_pass(self):
+        good_st = pe.parse_poem_stanzas(pe.KAKAKATI_MOTHER_BENCHMARK)
+        draft_calls = []
+        critic_calls = []
+
+        def _fake_llm(sp, up, temperature=0.48):
+            draft_calls.append((up, temperature))
+            return True, json.dumps({"title": "គុណម្ដាយ", "stanzas": good_st}, ensure_ascii=False), ""
+
+        def _fake_critic(stanzas, topic, meter_key):
+            critic_calls.append(len(critic_calls) + 1)
+            if len(critic_calls) == 1:
+                return {
+                    "meaning_score": 62.0,
+                    "naturalness_score": 65.0,
+                    "bad_phrases": [{"line": "ពពោះខំថែ", "phrase": "តេស្ត", "reason": "needs richer emotion"}],
+                    "verdict": "revise",
+                    "evaluated": True,
+                }
+            return {
+                "meaning_score": 92.0,
+                "naturalness_score": 94.0,
+                "bad_phrases": [],
+                "verdict": "pass",
+                "evaluated": True,
+            }
+
+        res = pe.generate_poem(
+            "kakakati",
+            topic="គុណម្ដាយ",
+            num_stanzas=2,
+            n_drafts=1,
+            llm_fn=_fake_llm,
+            critic_fn=_fake_critic,
+            max_repairs=2,
+        )
+        self.assertTrue(res["ok"])
+        # Critic ran before AND after repair -> triggered 1 targeted repair round!
+        self.assertEqual(len(critic_calls), 2)
+        self.assertEqual(len(draft_calls), 2)
+        self.assertGreaterEqual(draft_calls[1][1], 0.25)
+        self.assertLessEqual(draft_calls[1][1], 0.35)
+        self.assertGreaterEqual(res["score"]["total_score"], 0.0)
+        self.assertLessEqual(res["score"]["total_score"], 100.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

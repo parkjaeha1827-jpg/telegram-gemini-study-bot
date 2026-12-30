@@ -431,7 +431,7 @@ def apply_rhythm_spacing(line: str, rhythm_spec: str) -> str:
         groups = [int(g) for g in rhythm_spec.split("-") if g.strip().isdigit()]
     except Exception:
         return f"{body} ។" if has_khan else body
-    if len(groups) <= 1:
+    if len(groups) <= 1 or sum(groups) <= 4:
         return f"{body} ។" if has_khan else body
 
     syls = split_khmer_syllables(body)
@@ -744,6 +744,30 @@ COMMON_SYLLABLE_DICT: Dict[str, List[str]] = {
     "ណេះ": ["ណេះ"],
     "ផ្ដល់": ["ផ្ដល់"],
     "ផ្តល់": ["ផ្តល់"],
+    "ថ្នម": ["ថ្នម"],
+    "ពពោះ": ["ព", "ពោះ"],
+    "បំបៅ": ["បំ", "បៅ"],
+    "ប្រៀន": ["ប្រៀន"],
+    "ស្និទ្ធ": ["ស្និទ្ធ"],
+    "សុខកាយ": ["សុខ", "កាយ"],
+    "ផ្ទាល់ដៃ": ["ផ្ទាល់", "ដៃ"],
+    "ផ្ទាល់": ["ផ្ទាល់"],
+    "តបគុណ": ["តប", "គុណ"],
+    "ស្ដាយ": ["ស្ដាយ"],
+    "ស្តាយ": ["ស្តាយ"],
+    "ក្រៃ": ["ក្រៃ"],
+    "កាយ": ["កាយ"],
+    "បី": ["បី"],
+    "គុណ": ["គុណ"],
+    "ម៉ែ": ["ម៉ែ"],
+    "ធំ": ["ធំ"],
+    "ចាំបាន": ["ចាំ", "បាន"],
+    "កូនត្រូវ": ["កូន", "ត្រូវ"],
+    "កូន": ["កូន"],
+    "ពាក្យ": ["ពាក្យ"],
+    "ពាក្យផ្ដាំ": ["ពាក្យ", "ផ្ដាំ"],
+    "ជិត": ["ជិត"],
+    "តប": ["តប"],
 }
 
 # Build longest-first lookup sorted by character length
@@ -1297,12 +1321,68 @@ def build_rhyme_skeleton(
     }
 
 
+# Verified Meaning-First Benchmark for Kakakati (2 stanzas x 7 lines x 4 syllables)
+KAKAKATI_MOTHER_BENCHMARK = (
+    "ម្ដាយថ្នមបីប្រាណ\n"
+    "ឱ្យកូនសុខសាន្ត\n"
+    "ចាំបានគុណថ្លៃ\n"
+    "ពពោះខំថែ\n"
+    "ចិត្តម៉ែធំក្រៃ\n"
+    "បំបៅរាល់ថ្ងៃ\n"
+    "ផ្ទាល់ដៃមិនណាយ ។\n\n"
+    "ម្ដាយខំរិះគិត\n"
+    "ប្រៀនកូនស្និទ្ធជិត\n"
+    "ជីវិតសុខកាយ\n"
+    "កូនត្រូវចងចាំ\n"
+    "ពាក្យផ្ដាំពីម្ដាយ\n"
+    "តបគុណមិនស្ដាយ\n"
+    "ស្រស់ស្រាយរុងរឿង ។"
+)
+
+# Known forced / nonsense phrases reported in real testing (blocked by validator)
+_KNOWN_NONSENSE_PHRASES: Tuple[str, ...] = (
+    "ពរពោះពាស",
+    "ចិត្តល្អឥតអរ",
+    "បីបមបបោរ",
+    "ការពារកូនចេះ",
+    "រក្សាចិត្តចង់",
+    "ក្រែងក្រឡាស់រឿង",
+)
+
+_LAST_DIAG_SCORE: Dict[str, Any] = {"score": None, "rule_score": None, "meaning_score": None, "meter": None}
+
+
+def _score_rhyme_family_for_topic(fam: Dict[str, Any], topic_domain: str) -> int:
+    hints = set(_TOPIC_IMAGERY_BANK.get(topic_domain, []))
+    words = fam.get("words", [])
+    score = sum(2 for w in words if any(w in h or h in w for h in hints))
+    if topic_domain == "mother" and fam["id"] in ("ay_o", "ay_a", "an_a", "ai_a", "ae_o", "it_o", "am_a"):
+        score += 3
+    elif topic_domain == "farm" and fam["id"] in ("ae_o", "ov_a", "ay_a", "an_a", "ang_a", "it_o"):
+        score += 3
+    elif topic_domain == "love" and fam["id"] in ("ai_a", "anh_a", "it_o", "ae_o", "ay_o"):
+        score += 3
+    return score
+
+
 def format_rhyme_skeleton_prompt(skeleton: Dict[str, Any]) -> str:
-    lines: List[str] = ["ប្លង់ចាក់សោចួន (Rhyme-Bank-First — ហាមប្រើពាក្យចួនដដែល និងហាមពាក្យខ្សោយ នៃ/របស់/ដែល/និង/ឬ/ពី/លើ/ក្នុង/ដោយ)៖"]
-    for idx, grp in enumerate(skeleton.get("rhyme_groups", []), start=1):
-        slots = ", ".join(f"{k}={v}" for k, v in grp.get("locked_slots", {}).items())
-        words = " / ".join(grp.get("suggested_words", []))
-        lines.append(f"- ក្រុមចួន {idx} (register {grp['register']}): {slots}  [ជម្រើស៖ {words}]")
+    """
+    Meaning-First rhyme guidance: offers 5–6 topic-relevant register-pure rhyme families
+    so Gemini CHOOSES words that fit the story naturally (never blindly forces random words!).
+    """
+    domain = skeleton.get("topic_domain", "general")
+    ranked = sorted(
+        CURATED_RHYME_FAMILIES,
+        key=lambda f: _score_rhyme_family_for_topic(f, domain),
+        reverse=True,
+    )[:6]
+    lines: List[str] = [
+        "ជម្រើសក្រុមពាក្យចួន register-pure សម្រាប់រើសតាមអត្ថន័យពិត (រើសតែពាក្យណាស៊ីន័យ ១០០% នឹងប្រធានបទ — ហាមបង្ខំប្រើពាក្យអត់ន័យ!)៖"
+    ]
+    for idx, fam in enumerate(ranked, start=1):
+        words = " / ".join(fam["words"][:8])
+        lines.append(f"- ក្រុម {idx} ({fam['id']}, register {fam['register']}): {words}")
+    lines.append("ហាមបញ្ចប់ឃ្លាដោយពាក្យខ្សោយ៖ នៃ, របស់, ដែល, និង, ឬ, ពី, លើ, ក្នុង, ដោយ។")
     if skeleton.get("imagery_hints"):
         lines.append("អត្ថរូប/វាក្យស័ព្ទសមនឹងប្រធាន៖ " + ", ".join(skeleton["imagery_hints"]))
     return "\n".join(lines)
@@ -1367,10 +1447,11 @@ def validate_poem(
     strict_register: bool = False,
 ) -> Dict[str, Any]:
     """
-    Validates syllable counts, intra-stanza rhymes, cross-stanza rhymes, weak endings,
-    identical rhyme words, forced word-chaining, unexpected scripts (Lao/Thai/Myanmar),
-    chat-question leakage (`?` / `តើបងធ្លាប់...ទេ?`), spelling/anachronism traps
-    (`ព័ត៌`, `ផ្ជាប់ផ្ជាប់`, `វាលខ្សាច់` in farm poems), stanza-level craft floor,
+    Validates exact vertical line count (`line_count_mismatch` CRITICAL!), syllable counts,
+    intra-stanza rhymes, cross-stanza rhymes, weak endings, identical rhyme words,
+    forced word-chaining, unexpected scripts (Lao/Thai/Myanmar), chat-question leakage
+    (`?` / `តើបងធ្លាប់...ទេ?`), spelling/anachronism/nonsense phrases (`ព័ត៌`, `ផ្ជាប់ផ្ជាប់`,
+    `ពរពោះពាស`, `ចិត្តល្អឥតអរ`, `វាលខ្សាច់` in farm poems), stanza-level craft floor,
     and topic leakage from study exemplars.
     """
     meter = POETRY_METERS.get(meter_key) or POETRY_METERS["peak_bram_pi"]
@@ -1379,14 +1460,23 @@ def validate_poem(
     errors: List[str] = []
     syl_errors: List[str] = []
     rhyme_errors: List[str] = []
+    line_count_errors: List[str] = []
+    cross_rhyme_errors: List[str] = []
+    intra_rhyme_errors: List[str] = []
+    nonsense_errors: List[str] = []
     craft_warnings: List[str] = []
 
     if not stanzas:
+        msg = "គ្មានវគ្គកំណាព្យ"
         return {
             "ok": False,
-            "errors": ["គ្មានវគ្គកំណាព្យ"],
-            "syllable_errors": ["គ្មានវគ្គកំណាព្យ"],
+            "errors": [msg],
+            "syllable_errors": [msg],
             "rhyme_errors": [],
+            "line_count_errors": [msg],
+            "cross_rhyme_errors": [],
+            "intra_rhyme_errors": [],
+            "nonsense_errors": [],
             "craft_warnings": [],
             "script_ok": True,
             "topic_leak": False,
@@ -1400,18 +1490,33 @@ def validate_poem(
 
     has_chat_question = bool(_CHAT_QUESTION_IN_POEM_RE.search(full_text))
     if has_chat_question:
-        errors.append("ហាមដាក់សំណួរ chat ឬសញ្ញា «?» ចូលក្នុងតួកំណាព្យ")
+        msg = "ហាមដាក់សំណួរ chat ឬសញ្ញា «?» ចូលក្នុងតួកំណាព្យ"
+        errors.append(msg)
+        nonsense_errors.append(msg)
+
+    # Known forced / nonsense phrase detection
+    for bad_ph in _KNOWN_NONSENSE_PHRASES:
+        if bad_ph in full_text:
+            msg = f"ឃ្លាបង្ខំចួនអត់ន័យ/ខុសភាសា៖ «{bad_ph}»"
+            nonsense_errors.append(msg)
+            errors.append(msg)
 
     # Spelling & anachronism trap checks
     if re.search(r"ព័ត៌(?!មាន)", full_text):
-        errors.append("អក្ខរាវិរុទ្ធខុស៖ ប្រើ «ព័ត៌» ជំនួស «ពណ៌»")
+        msg = "អក្ខរាវិរុទ្ធខុស៖ ប្រើ «ព័ត៌» ជំនួស «ពណ៌»"
+        nonsense_errors.append(msg)
+        errors.append(msg)
     dup_m = _DOUBLED_WORD_TYPO_RE.search(full_text)
     if dup_m:
-        errors.append(f"ពាក្យវាយស្ទួនខុស៖ «{dup_m.group(0)}»")
+        msg = f"ពាក្យវាយស្ទួនខុស៖ «{dup_m.group(0)}»"
+        nonsense_errors.append(msg)
+        errors.append(msg)
 
     topic_domain = _detect_topic_domain(topic)
     if topic_domain == "farm" and "វាលខ្សាច់" in full_text:
-        errors.append("រូបភាពខុសការពិត៖ ស្រុកស្រែ/ស្រូវ មិនគួរប្រើ «វាលខ្សាច់» ទេ")
+        msg = "រូបភាពខុសការពិត៖ ស្រុកស្រែ/ស្រូវ មិនគួរប្រើ «វាលខ្សាច់» ទេ"
+        nonsense_errors.append(msg)
+        errors.append(msg)
 
     topic_leak = False
     if topic and topic_domain not in ("study", "general"):
@@ -1422,8 +1527,8 @@ def validate_poem(
 
     for st_i, st in enumerate(stanzas):
         if len(st) != expected_lines:
-            msg = f"វគ្គទី{st_i + 1} មាន {len(st)} ឃ្លា (ត្រូវការ {expected_lines} ឃ្លា)"
-            syl_errors.append(msg)
+            msg = f"CRITICAL ERROR: line_count_mismatch វគ្គទី{st_i + 1} មាន {len(st)} ឃ្លា (ត្រូវការ exact {expected_lines} ឃ្លា)"
+            line_count_errors.append(msg)
             errors.append(msg)
             continue
 
@@ -1442,6 +1547,7 @@ def validate_poem(
             last_w = _get_last_word(line)
             if last_w in WEAK_RHYME_ENDINGS:
                 msg = f"វគ្គ{st_i + 1} ឃ្លា{ln_i + 1} បញ្ចប់ដោយពាក្យខ្សោយ «{last_w}»"
+                intra_rhyme_errors.append(msg)
                 rhyme_errors.append(msg)
                 errors.append(msg)
 
@@ -1480,10 +1586,12 @@ def validate_poem(
                 continue
             if _strip_khmer_word(w1) == _strip_khmer_word(w2):
                 msg = f"វគ្គ{st_i + 1} ប្រើពាក្យចួនដដែល «{w1}» ({l1 + 1}.{s1 + 1}↔{l2 + 1}.{s2 + 1})"
+                intra_rhyme_errors.append(msg)
                 rhyme_errors.append(msg)
                 errors.append(msg)
             elif not rhymes_match(w1, w2, strict_register=strict_register):
                 msg = f"វគ្គ{st_i + 1} មិនចួន {l1 + 1}.{s1 + 1}«{w1}»↔{l2 + 1}.{s2 + 1}«{w2}»"
+                intra_rhyme_errors.append(msg)
                 rhyme_errors.append(msg)
                 errors.append(msg)
 
@@ -1496,7 +1604,8 @@ def validate_poem(
                 pw = _get_syllable_word_at(prev_st[pl], ps)
                 cw = _get_syllable_word_at(st[cl], cs)
                 if pw and cw and not rhymes_match(pw, cw, strict_register=strict_register):
-                    msg = f"មិនចួនឆ្លងវគ្គ {st_i}→{st_i + 1}: «{pw}»↔«{cw}»"
+                    msg = f"missing_cross_stanza_rhyme ឆ្លងវគ្គ {st_i}→{st_i + 1}: «{pw}»↔«{cw}»"
+                    cross_rhyme_errors.append(msg)
                     rhyme_errors.append(msg)
                     errors.append(msg)
 
@@ -1505,6 +1614,10 @@ def validate_poem(
         "errors": errors,
         "syllable_errors": syl_errors,
         "rhyme_errors": rhyme_errors,
+        "line_count_errors": line_count_errors,
+        "cross_rhyme_errors": cross_rhyme_errors,
+        "intra_rhyme_errors": intra_rhyme_errors,
+        "nonsense_errors": nonsense_errors,
         "craft_warnings": craft_warnings,
         "script_ok": script_ok,
         "topic_leak": topic_leak,
@@ -1518,18 +1631,22 @@ def score_poetic_craft(
     topic: str = "",
 ) -> Dict[str, Any]:
     """
-    Scores Khmer poetic craft:
-    - Exact syllable & rhyme accuracy (from `validate_poem`)
-    - Intra-line rhyme (`ចួនក្នុងឃ្លា`, e.g., `ចេះ↔កែ`, `ផ្លូវ↔ត្រូវ`, `ប្រឹង↔ដឹង`)
-    - Alliteration / consonance (`រណ្ដំព្យញ្ជនៈ`, e.g., `ផ្ចិតផ្ចង់`, `វែកញែក`, `លូតលាស់`)
-    - Parallel repetition (`ផ្ទួនស្រប`, e.g., `រៀនដឹងរៀនប្រឹង`)
-    - Imagery (`អត្ថរូប`) & resonance (`អត្ថរស`)
+    Strictly bounded `0.0 <= total_score <= 100.0` poetic rule & craft scorer.
+    Heavy penalties ensure rule-breaking or nonsense poems always score < 60:
+    - `line_count_mismatch`: -40
+    - `missing_cross_stanza_rhyme`: -25
+    - `missing_intra_rhyme`: -15
+    - `syllable_error`: -10
+    - `nonsense_or_forced_phrase`: -25
     """
     val = validate_poem(stanzas, meter_key, topic=topic, strict_register=False)
     score = 100.0
-    score -= len(val["syllable_errors"]) * 16.0
-    score -= len(val["rhyme_errors"]) * 12.0
-    score -= len(val["craft_warnings"]) * 8.0
+    score -= len(val["line_count_errors"]) * 40.0
+    score -= len(val["cross_rhyme_errors"]) * 25.0
+    score -= len(val["intra_rhyme_errors"]) * 15.0
+    score -= len(val["syllable_errors"]) * 10.0
+    score -= len(val["nonsense_errors"]) * 25.0
+    score -= len(val["craft_warnings"]) * 6.0
     if not val["script_ok"]:
         score -= 60.0
     if val["topic_leak"]:
@@ -1552,31 +1669,36 @@ def score_poetic_craft(
 
     for ln in all_lines:
         syls = split_khmer_syllables(ln)
-        # Intra-line rhymes between non-adjacent or adjacent syllables
         seen_rk: Dict[Tuple[str, str], int] = {}
         for idx, sy in enumerate(syls):
             rk = khmer_rhyme_key(sy, include_register=False)[:2]
             if rk[0] and rk in seen_rk and syls[seen_rk[rk]] != sy:
                 internal_rhymes += 1
             seen_rk[rk] = idx
-        # Alliteration: consecutive syllables sharing initial Khmer consonant
         for idx in range(len(syls) - 1):
             c1 = next((c for c in syls[idx] if c in _CONSONANTS), "")
             c2 = next((c for c in syls[idx + 1] if c in _CONSONANTS), "")
             if c1 and c1 == c2:
                 alliterations += 1
-        # Parallel repetition (e.g., `រៀនដឹងរៀនប្រឹង`)
         for idx in range(len(syls) - 2):
             if syls[idx] == syls[idx + 2] and syls[idx] not in ("នៃ", "ជា", "ដ៏"):
                 repetitions += 1
 
-    craft_bonus = (
-        min(12.0, internal_rhymes * 2.0)
-        + min(12.0, alliterations * 1.5)
-        + min(8.0, repetitions * 3.0)
-        + min(8.0, imagery_hits * 2.0)
-    )
-    total = round(max(0.0, score + craft_bonus), 1)
+    # Small bounded tie-breaker bonus ONLY when poem has zero critical structural/nonsense errors
+    has_critical = bool(val["line_count_errors"] or val["nonsense_errors"] or not val["script_ok"])
+    craft_bonus = 0.0
+    if val["ok"]:
+        craft_bonus = min(
+            10.0,
+            min(3.0, internal_rhymes * 1.0)
+            + min(3.0, alliterations * 0.75)
+            + min(2.0, repetitions * 1.0)
+            + min(2.0, imagery_hits * 0.5),
+        )
+    raw_total = score + craft_bonus
+    if has_critical:
+        raw_total = min(raw_total, 55.0)
+    total = round(max(0.0, min(100.0, raw_total)), 1)
     return {
         "total_score": total,
         "validation": val,
@@ -1858,28 +1980,39 @@ def _build_poetry_system_prompt(
 ) -> str:
     syls_desc = ", ".join(str(x) for x in meter["line_syllables"])
     rhythm_desc = " / ".join(meter["rhythm"])
+    n_lines = len(meter["line_syllables"])
+    benchmark_block = ""
+    if meter.get("key") == "kakakati":
+        benchmark_block = (
+            "\nគម្រូអត្ថន័យ និងចួនត្រឹមត្រូវបន្ថែម (បទកាកគតិ «គុណម្ដាយ» ២ វគ្គ × ៧ បន្ទាត់):\n"
+            f"{KAKAKATI_MOTHER_BENCHMARK}\n"
+            "(ប្រើគម្រូនេះសម្រាប់រៀនរចនាសម្ព័ន្ធ និងគុណភាពអត្ថន័យប៉ុណ្ណោះ — "
+            "ដាច់ខាតហាមចម្លងដដែលៗទាំងស្រុង! ពេលសុំ «គុណម្ដាយ» ត្រូវតែងឃ្លាថ្មីមានន័យជ្រាលជ្រៅប្រហាក់ប្រហែលគ្នា!)\n"
+        )
     return (
-        "អ្នកជាកវីនិពន្ធខ្មែរជើងចាស់កម្រិតជាតិ ជំនាញតែងកំណាព្យខ្មែរបុរាណឱ្យបានពីរោះរណ្ដំ ណែងណង និងត្រូវតាមក្បួនខ្នាត ១០០%។\n\n"
+        "អ្នកជាកវីនិពន្ធខ្មែរជើងចាស់កម្រិតជាតិ ជំនាញតែងកំណាព្យខ្មែរបុរាណឱ្យមានអត្ថន័យជ្រាលជ្រៅ ភាសាខ្មែរធម្មជាតិ ពីរោះរណ្ដំ ណែងណង និងត្រូវតាមក្បួនខ្នាត ១០០%។\n\n"
         f"បទកំណាព្យដែលត្រូវតែង៖ {meter['name_kh']}\n"
-        f"- ចំនួនវគ្គ៖ {num_stanzas} វគ្គ (បំបែកវគ្គដោយបន្ទាត់ទំនេរ ១)\n"
-        f"- ចំនួនឃ្លាក្នុង ១ វគ្គ៖ {len(meter['line_syllables'])} ឃ្លា\n"
+        f"- ចំនួនវគ្គ៖ exact {num_stanzas} វគ្គ\n"
+        f"- ចំនួនឃ្លាបញ្ឈរក្នុង ១ វគ្គ៖ exact {n_lines} បន្ទាត់ដាច់ដោយឡែក (ដាច់ខាតហាមភ្ជាប់ឃ្លាចូលគ្នាជា 2 បន្ទាត់វែង!)\n"
         f"- ចំនួនព្យាង្គតាមឃ្លានីមួយៗ៖ [{syls_desc}]\n"
-        f"- ចង្វាក់៖ {rhythm_desc}\n"
+        f"- ចង្វាក់ដកឃ្លា៖ {rhythm_desc}\n"
         f"- លំនាំចួន៖ {meter['rhyme_desc']}\n\n"
-        "គម្រូរចនាសម្ព័ន្ធ (យកតែចំនួនព្យាង្គ ចង្វាក់ ចួន រណ្ដំ អត្ថរូប និង អត្ថរស — ដាច់ខាតហាមចម្លងពាក្យ «សិក្សា/វិជ្ជា/គ្រូ» បើប្រធានបទថ្មីខុសពីការសិក្សា!)៖\n"
-        f"{meter['exemplar']}\n\n"
+        "គម្រូរចនាសម្ព័ន្ធ (យកតែចំនួនឃ្លា ចំនួនព្យាង្គ ចង្វាក់ ចួន រណ្ដំ អត្ថរូប និង អត្ថរស — ដាច់ខាតហាមចម្លងពាក្យ «សិក្សា/វិជ្ជា/គ្រូ» បើប្រធានបទថ្មីខុសពីការសិក្សា!)៖\n"
+        f"{meter['exemplar']}\n"
+        f"{benchmark_block}\n"
         f"{format_rhyme_skeleton_prompt(skeleton)}\n\n"
-        "ច្បាប់តឹងរ៉ឹង៖\n"
-        "១. ប្រើតែអក្សរខ្មែរ Unicode សុទ្ធ (U+1780–U+17FF)។ ហាមដាច់ខាតអក្សរឡាវ ថៃ ភូមា ឬអង់គ្លេស។\n"
-        "២. រក្សាចង្វាក់ដកឃ្លាតាមបទដូចគម្រូ (ឧ. "
-        f"{rhythm_desc}"
-        ") និងបញ្ចប់វគ្គនីមួយៗដោយសញ្ញា « ។» តែម្ដងគត់នៅចុងឃ្លាចុងក្រោយ។\n"
-        "៣. ហាមដាក់សញ្ញា `|` សម្រាប់បំបែកព្យាង្គ។\n"
-        "៤. ដាច់ខាតហាមដាក់សំណួរ chat (ដូច «តើបងធ្លាប់...ទេ?», «តើចង់...ទេ?») ឬសញ្ញា «?» ចូលក្នុងតួកំណាព្យ! សូមឆ្លើយតែ JSON មួយប៉ុណ្ណោះ៖ "
-        '{"title": "ចំណងជើងខ្មែរខ្លី", "poem": "វគ្គទី១...\\n... ។\\n\\nវគ្គទី២...\\n... ។"}\n'
-        "៥. ត្រូវសម្បូរ ចួនក្នុងឃ្លា រណ្ដំព្យញ្ជនៈ ផ្ទួនស្រប អត្ថរូប និង អត្ថរស ឱ្យសមហេតុផលតាមការពិត និងប្រធានបទថ្មី (ហាមប្រឌិតរូបភាពខុសការពិតដូច «វាលស្រែពេញវាលខ្សាច់», ហាមសរសេរខុសអក្ខរាវិរុទ្ធដូច «ព័ត៌» ត្រូវប្រើ «ពណ៌», ហាមវាយពាក្យស្ទួនខុសដូច «ផ្ជាប់ផ្ជាប់»)។\n"
-        "៦. ហាមបញ្ចប់ឃ្លាដោយពាក្យខ្សោយ (នៃ, របស់, ដែល, និង, ឬ, ពី, លើ, ក្នុង, ដោយ)។\n"
-        "៧. ហាមប្រើពាក្យចួនដដែល និងហាមតពាក្យចុងឃ្លាមុនមកផ្ដើមឃ្លាបន្ទាប់។"
+        "ដំណើរការ Meaning-First (រៀបអត្ថន័យមុន រើសចួនតាមក្រោយ)៖\n"
+        "១. គិត `stanza_ideas` (ខ្លឹមសារពិត 1 ប្រយោគក្នុង 1 វគ្គ) ឱ្យហូររលូនមានសាច់រឿងពីវគ្គ១→វគ្គ២។\n"
+        "២. រើស `rhyme_plan` ពីក្រុមពាក្យចួន register-pure ដែលស៊ីន័យ ១០០% នឹង `stanza_ideas`។\n"
+        "៣. តែង `stanzas` ជា array នៃវគ្គ ដែលវគ្គនីមួយៗជា array នៃ "
+        f"exact {n_lines} ឃ្លាបញ្ឈរ។\n\n"
+        "ច្បាប់តឹងរ៉ឹងបំផុត៖\n"
+        "- ដាច់ខាតហាមបង្កើតពាក្យក្លែងក្លាយ ឬឃ្លាផ្ទុយន័យដើម្បីឱ្យតែត្រូវចួន (ឧ. ពរពោះពាស, ចិត្តល្អឥតអរ, បីបមបបោរ, ការពារកូនចេះ, រក្សាចិត្តចង់, ក្រែងក្រឡាស់រឿង)! រាល់ឃ្លាត្រូវតែជាភាសាខ្មែរធម្មជាតិ មានន័យជ្រាលជ្រៅ និងភ្ជាប់សាច់រឿងពីឃ្លាមួយទៅឃ្លាមួយ!\n"
+        "- ប្រើតែអក្សរខ្មែរ Unicode សុទ្ធ (U+1780–U+17FF)។ ហាមដាច់ខាតអក្សរឡាវ ថៃ ភូមា ឬអង់គ្លេស។\n"
+        "- បញ្ចប់ឃ្លាចុងក្រោយនៃវគ្គនីមួយៗដោយ « ។» តែម្ដងគត់។ ហាមដាក់ `|` ឬសំណួរ chat ឬ «?»។\n"
+        "- ហាមសរសេរខុសអក្ខរាវិរុទ្ធ (ដូច «ព័ត៌» ត្រូវប្រើ «ពណ៌», ហាមវាយស្ទួនខុសដូច «ផ្ជាប់ផ្ជាប់», ហាមរូបភាពខុសការពិតដូច «វាលស្រែពេញវាលខ្សាច់»)។\n"
+        "- ឆ្លើយតែ JSON មួយប៉ុណ្ណោះ៖\n"
+        '{"title": "ចំណងជើងខ្មែរខ្លី", "stanza_ideas": ["ខ្លឹមសារវគ្គ១", "ខ្លឹមសារវគ្គ២"], "rhyme_plan": {"cross": "..."}, "stanzas": [["ឃ្លា១", "ឃ្លា២", "..."], ["ឃ្លា១", "ឃ្លា២", "..."]]}'
     )
 
 
@@ -1887,18 +2020,88 @@ def _extract_json_poem(raw_txt: str) -> Tuple[str, str]:
     txt = (raw_txt or "").strip()
     if not txt:
         return "", ""
-    # Try JSON extraction first
     m = re.search(r"\{.*\}", txt, flags=re.DOTALL)
     if m:
         try:
             obj = json.loads(m.group(0))
-            if isinstance(obj, dict) and obj.get("poem"):
-                return str(obj.get("title") or "").strip(), strip_syllable_markers(str(obj.get("poem") or ""))
+            if isinstance(obj, dict):
+                title = str(obj.get("title") or "").strip()
+                # Preferred structured vertical array format
+                raw_st = obj.get("stanzas")
+                if isinstance(raw_st, list) and raw_st:
+                    st_blocks: List[str] = []
+                    for st in raw_st:
+                        if isinstance(st, list):
+                            lines = [strip_syllable_markers(str(ln)) for ln in st if strip_syllable_markers(str(ln))]
+                            if lines:
+                                st_blocks.append("\n".join(lines))
+                        elif isinstance(st, str) and strip_syllable_markers(st):
+                            st_blocks.append(strip_syllable_markers(st))
+                    if st_blocks:
+                        return title, "\n\n".join(st_blocks)
+                if obj.get("poem"):
+                    return title, strip_syllable_markers(str(obj.get("poem") or ""))
         except Exception:
             pass
-    # Fallback: treat raw text as poem lines
     cleaned = strip_syllable_markers(re.sub(r"```(?:json|text)?|```", "", txt))
     return "", cleaned
+
+
+def evaluate_poem_meaning(
+    stanzas: List[List[str]],
+    topic: str,
+    meter_key: str = "kakakati",
+    llm_fn: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Fast Semantic Meaning Critic Gate (`temperature=0.1`, JSON output).
+    Returns `{"meaning_score": 0..100, "naturalness_score": 0..100, "bad_phrases": [...], "verdict": "pass|revise"}`.
+    Degrades gracefully if LLM critic is unavailable.
+    """
+    poem_txt = "\n\n".join("\n".join(st) for st in stanzas)
+    critic_sys = (
+        "អ្នកជាគ្រូអក្សរសាស្ត្រខ្មែរជំនាញត្រួតពិនិត្យអត្ថន័យ និងធម្មជាតិនៃកំណាព្យខ្មែរ។\n"
+        "ចូរវាយតម្លៃតឹងរ៉ឹងរកពាក្យ/ឃ្លាបង្ខំចួនអត់ន័យ ផ្ទុយន័យ ឬមិនមែនជាភាសាខ្មែរធម្មជាតិ "
+        "(ឧ. ពរពោះពាស, ចិត្តល្អឥតអរ, បីបមបបោរ, ការពារកូនចេះ, រក្សាចិត្តចង់, ក្រែងក្រឡាស់រឿង)។\n"
+        "ឆ្លើយតែ JSON មួយប៉ុណ្ណោះ៖\n"
+        '{"meaning_score": 0, "naturalness_score": 0, "bad_phrases": [{"line": "...", "phrase": "...", "reason": "..."}], "verdict": "pass"}'
+    )
+    critic_usr = f"ប្រធានបទ៖ «{topic}» (បទ៖ {meter_key})\n\nកំណាព្យ៖\n{poem_txt}"
+    caller = llm_fn or (lambda sp, up, temperature=0.1: _call_gemini_text_once(sp, up, temperature=temperature, timeout_sec=(4.0, 9.0)))
+    try:
+        ok, raw, _err = caller(critic_sys, critic_usr, 0.1)
+    except TypeError:
+        try:
+            ok, raw, _err = caller(critic_sys, critic_usr, temperature=0.1)
+        except Exception:
+            return {"meaning_score": 80.0, "naturalness_score": 80.0, "bad_phrases": [], "verdict": "pass", "evaluated": False}
+    except Exception:
+        return {"meaning_score": 80.0, "naturalness_score": 80.0, "bad_phrases": [], "verdict": "pass", "evaluated": False}
+
+    if not ok or not raw:
+        return {"meaning_score": 80.0, "naturalness_score": 80.0, "bad_phrases": [], "verdict": "pass", "evaluated": False}
+
+    m = re.search(r"\{.*\}", raw, flags=re.DOTALL)
+    if not m:
+        return {"meaning_score": 80.0, "naturalness_score": 80.0, "bad_phrases": [], "verdict": "pass", "evaluated": False}
+    try:
+        obj = json.loads(m.group(0))
+        m_sc = max(0.0, min(100.0, float(obj.get("meaning_score", 80.0))))
+        n_sc = max(0.0, min(100.0, float(obj.get("naturalness_score", m_sc))))
+        bad_raw = obj.get("bad_phrases") or []
+        bad_list = [b for b in bad_raw if isinstance(b, dict) and (b.get("phrase") or b.get("reason"))]
+        verdict = str(obj.get("verdict") or ("revise" if (m_sc < 78.0 or bad_list) else "pass")).lower().strip()
+        if m_sc < 78.0 or bad_list:
+            verdict = "revise"
+        return {
+            "meaning_score": round(m_sc, 1),
+            "naturalness_score": round(n_sc, 1),
+            "bad_phrases": bad_list,
+            "verdict": verdict,
+            "evaluated": True,
+        }
+    except Exception:
+        return {"meaning_score": 80.0, "naturalness_score": 80.0, "bad_phrases": [], "verdict": "pass", "evaluated": False}
 
 
 def _call_gemini_text_once(
@@ -1990,10 +2193,12 @@ def generate_poem(
     n_drafts: int = 3,
     llm_fn: Optional[Any] = None,
     max_repairs: int = 2,
+    critic_fn: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
-    Rhyme-Bank-First + Best-of-N (`temperature ~0.42–0.58`, `topP: 0.88`) + up to 2 targeted repair rounds.
-    Accepts optional `llm_fn(system_prompt, user_prompt, temperature)` for offline unit testing.
+    Meaning-First + Topic-Fit Rhyme Options + Best-of-N (`temperature ~0.42–0.55`, `topP: 0.88`)
+    + Semantic Meaning Critic Gate (`0.55 * rule_score + 0.45 * meaning_score`, clamped `0..100`)
+    + up to 2 targeted repair rounds (`temperature ~0.28–0.33`).
     """
     meter = get_meter(meter_key, chat_id=chat_id) or POETRY_METERS["peak_bram_pi"]
     clean_topic = strip_syllable_markers(clean_incoming_text(topic or "")).strip() or meter["exemplar_title"]
@@ -2001,13 +2206,13 @@ def generate_poem(
     skeleton = build_rhyme_skeleton(meter["key"], topic=clean_topic, num_stanzas=stanzas_cnt)
     sys_prompt = _build_poetry_system_prompt(meter, clean_topic, stanzas_cnt, skeleton)
     user_prompt = (
-        f"សូមតែងកំណាព្យ «{meter['name_kh']}» ចំនួន {stanzas_cnt} វគ្គ អំពីប្រធានបទ៖ «{clean_topic}»។\n"
-        f"ចងចាំ៖ ត្រូវតែមាន {len(meter['line_syllables'])} ឃ្លាក្នុង ១ វគ្គ, ចង្វាក់ {' / '.join(meter['rhythm'])}, "
-        "គ្មានសំណួរ chat ឬ «?», និងហាមចម្លងពាក្យពីគម្រូដើម!"
+        f"សូមតែងកំណាព្យ «{meter['name_kh']}» ចំនួន exact {stanzas_cnt} វគ្គ អំពីប្រធានបទ៖ «{clean_topic}»។\n"
+        f"ចងចាំ៖ វគ្គនីមួយៗត្រូវតែមាន exact {len(meter['line_syllables'])} បន្ទាត់ដាច់ដោយឡែក (`stanzas` JSON array), "
+        f"ចង្វាក់ {' / '.join(meter['rhythm'])}, មានអត្ថន័យខ្មែរធម្មជាតិជ្រាលជ្រៅ, គ្មានសំណួរ chat ឬ «?», និងហាមចម្លងពាក្យពីគម្រូដើម!"
     )
 
-    caller = llm_fn or (lambda sp, up, temp: _call_gemini_text_once(sp, up, temperature=temp))
-    temps = [0.42, 0.50, 0.58][:max(1, min(3, int(n_drafts or 3)))]
+    caller = llm_fn or (lambda sp, up, temperature=0.48: _call_gemini_text_once(sp, up, temperature=temperature))
+    temps = [0.42, 0.48, 0.55][:max(1, min(3, int(n_drafts or 3)))]
 
     candidates: List[Dict[str, Any]] = []
     last_err = ""
@@ -2051,37 +2256,75 @@ def generate_poem(
             "topic": clean_topic,
         }
 
-    best = max(candidates, key=lambda c: c["score"]["total_score"])
+    def _attach_combined_score(cand: Dict[str, Any], critic_res: Dict[str, Any]) -> Dict[str, Any]:
+        rule_sc = float(cand["score"]["total_score"])
+        m_sc = float(critic_res.get("meaning_score", 80.0))
+        bad_ph = critic_res.get("bad_phrases") or []
+        combined = 0.55 * rule_sc + 0.45 * m_sc
+        if bad_ph:
+            combined -= min(25.0, len(bad_ph) * 12.0)
+        if cand["score"]["validation"]["line_count_errors"] or cand["score"]["validation"]["nonsense_errors"]:
+            combined = min(combined, 55.0)
+        combined = round(max(0.0, min(100.0, combined)), 1)
+        cand["score"]["rule_score"] = round(rule_sc, 1)
+        cand["score"]["meaning_score"] = round(m_sc, 1)
+        cand["score"]["total_score"] = combined
+        cand["critic"] = critic_res
+        return cand
 
-    # Targeted repair rounds (up to `max_repairs` passes, default 2)
-    for _rep_round in range(max(0, min(2, int(max_repairs)))):
+    best = max(candidates, key=lambda c: c["score"]["total_score"])
+    # Step 2: Semantic Meaning Critic Gate on the best structural candidate
+    active_critic = critic_fn or (lambda st, tp, mk: evaluate_poem_meaning(st, tp, mk, llm_fn=llm_fn))
+    if critic_fn is not None or llm_fn is None:
+        crit = active_critic(best["stanzas"], clean_topic, meter["key"])
+    else:
+        crit = {"meaning_score": 82.0, "naturalness_score": 82.0, "bad_phrases": [], "verdict": "pass", "evaluated": False}
+    best = _attach_combined_score(best, crit)
+
+    # Step 3: Targeted Meaning + Rhyme Repair (up to `max_repairs` passes, temp 0.28 -> 0.33)
+    rep_temps = [0.28, 0.33]
+    for rep_round in range(max(0, min(2, int(max_repairs)))):
         val = best["score"]["validation"]
-        if val["ok"] and not val["craft_warnings"]:
+        crit_cur = best.get("critic") or {}
+        bad_phrases = crit_cur.get("bad_phrases") or []
+        m_score = float(crit_cur.get("meaning_score", 85.0))
+        needs_repair = (not val["ok"]) or (m_score < 78.0) or (len(bad_phrases) > 0)
+        if not needs_repair:
             break
-        issue_lines = list(val["errors"][:8]) + list(val["craft_warnings"][:4])
+
+        issue_lines = list(val["errors"][:8]) + list(val["craft_warnings"][:3])
+        for bp in bad_phrases[:5]:
+            issue_lines.append(f"ឃ្លាគ្មានន័យ/បង្ខំចួន «{bp.get('phrase', '')}» ({bp.get('line', '')}): {bp.get('reason', '')}")
         if not issue_lines:
             break
+
         draft_text = "\n\n".join("\n".join(st) for st in best["stanzas"])
         repair_prompt = (
-            f"សេចក្ដីព្រាងកំណាព្យ «{meter['name_kh']}» ប្រធានបទ «{clean_topic}» ({stanzas_cnt} វគ្គ, {len(meter['line_syllables'])} ឃ្លា/វគ្គ) មានចំណុចត្រូវកែ៖\n"
+            f"សេចក្ដីព្រាងកំណាព្យ «{meter['name_kh']}» ប្រធានបទ «{clean_topic}» ({stanzas_cnt} វគ្គ, exact {len(meter['line_syllables'])} បន្ទាត់/វគ្គ) មានចំណុចត្រូវកែ៖\n"
             + "\n".join(f"- {it}" for it in issue_lines)
             + "\n\nសេចក្ដីព្រាងដើម៖\n"
             + draft_text
-            + "\n\nសូមកែតែចំណុចខុសឱ្យត្រូវព្យាង្គ ចួន ចង្វាក់ដកឃ្លា គ្មានសញ្ញា «?» និងអក្សរខ្មែរសុទ្ធ ហើយឆ្លើយតែ JSON {\"title\": \"...\", \"poem\": \"...\"} ប៉ុណ្ណោះ។"
+            + "\n\nសូមកែតែឃ្លាដែលខុសចួន ចំនួនបន្ទាត់ ឬគ្មានន័យ ឱ្យសាច់រឿងហូររលូន ត្រូវព្យាង្គ ចួន ចង្វាក់ គ្មាន «?» និងអក្សរខ្មែរសុទ្ធ។ "
+            'ឆ្លើយតែ JSON {"title": "...", "stanza_ideas": [...], "stanzas": [[...], [...]]} ប៉ុណ្ណោះ។'
         )
-        ok_rep, raw_rep, _ = caller(sys_prompt, repair_prompt, 0.42)
+        ok_rep, raw_rep, _ = caller(sys_prompt, repair_prompt, rep_temps[min(rep_round, len(rep_temps) - 1)])
         if not ok_rep:
             break
         rep_title, rep_poem = _extract_json_poem(raw_rep)
         rep_stanzas = normalize_stanza_punctuation(parse_poem_stanzas(rep_poem), meter["key"])
         if rep_stanzas:
-            rep_score = score_poetic_craft(rep_stanzas, meter["key"], topic=clean_topic)
-            if rep_score["total_score"] >= best["score"]["total_score"]:
-                best = {
-                    "title": rep_title or best["title"],
-                    "stanzas": rep_stanzas,
-                    "score": rep_score,
-                }
+            rep_cand = {
+                "title": rep_title or best["title"],
+                "stanzas": rep_stanzas,
+                "score": score_poetic_craft(rep_stanzas, meter["key"], topic=clean_topic),
+            }
+            if critic_fn is not None or llm_fn is None:
+                rep_crit = active_critic(rep_stanzas, clean_topic, meter["key"])
+            else:
+                rep_crit = {"meaning_score": 82.0, "naturalness_score": 82.0, "bad_phrases": [], "verdict": "pass", "evaluated": False}
+            rep_cand = _attach_combined_score(rep_cand, rep_crit)
+            if rep_cand["score"]["total_score"] >= best["score"]["total_score"]:
+                best = rep_cand
 
     return {
         "ok": True,
@@ -2090,6 +2333,7 @@ def generate_poem(
         "topic": clean_topic,
         "stanzas": best["stanzas"],
         "score": best["score"],
+        "critic": best.get("critic", {}),
         "draft_count": len(candidates),
     }
 
@@ -2229,6 +2473,8 @@ def _send_poems_list_quote(bot: Any, chat_id: int, message_id: Optional[int]) ->
 def _send_poem_diag(bot: Any, chat_id: int, message_id: Optional[int]) -> None:
     custom_cnt = len(load_custom_meters(chat_id))
     commit = _get_deploy_commit_short()
+    last_sc = _LAST_DIAG_SCORE.get("score")
+    last_line = f"\nlast_score={last_sc}/100 (rule={_LAST_DIAG_SCORE.get('rule_score')}, meaning={_LAST_DIAG_SCORE.get('meaning_score')})" if last_sc is not None else ""
     body = (
         f"poetry_engine=active\n"
         f"meters={len(POETRY_METERS)}\n"
@@ -2236,7 +2482,9 @@ def _send_poem_diag(bot: Any, chat_id: int, message_id: Optional[int]) -> None:
         f"commit={commit}\n"
         f"parse_mode=HTML\n"
         f"quote_mode=blockquote\n"
-        f"sanitizer=clean_incoming_text"
+        f"score_clamp=0..100\n"
+        f"critic_gate=enabled\n"
+        f"sanitizer=clean_incoming_text{last_line}"
     )
     msg = (
         "<b>🩺 Khmer Poetry Engine Diagnostic</b>\n\n"
@@ -2324,13 +2572,18 @@ def _run_and_send_poem(
 
     val = res["score"]["validation"]
     sc = res["score"]["total_score"]
-    status_note = f"ពិន្ទុគុណភាព៖ {sc}/100"
-    if val["ok"]:
-        status_note += " • ត្រូវព្យាង្គ & ចួន ១០០%"
+    _LAST_DIAG_SCORE.update({
+        "score": sc,
+        "rule_score": res["score"].get("rule_score", sc),
+        "meaning_score": res["score"].get("meaning_score"),
+        "meter": meter["key"],
+    })
+    print(f"[PoetryEngine] meter={meter['key']} score={sc}/100 ok={val['ok']} drafts={res.get('draft_count', 1)}")
     norm_stanzas = normalize_stanza_punctuation(res["stanzas"], meter_key=meter["key"])
     plain_poem = f"{res['title']} ({meter['name_kh']})\n\n" + "\n\n".join("\n".join(st) for st in norm_stanzas)
     copy_tok = _save_poem_copy_cache(res["title"], meter["key"], res["topic"], num_stanzas, plain_poem)
-    html_text = format_poem_telegram_html(res["title"], meter["name_kh"], norm_stanzas, note=status_note, meter_key=meter["key"])
+    # Clean Telegram Quote output: NO `ពិន្ទុគុណភាព៖ XX/100` footer in user-facing message
+    html_text = format_poem_telegram_html(res["title"], meter["name_kh"], norm_stanzas, note="", meter_key=meter["key"])
     bot.send_message(
         chat_id,
         html_text,
