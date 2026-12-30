@@ -427,14 +427,14 @@ class TestPoetryRoutingAndQuality(unittest.TestCase):
 
         def _mock_post(url, **kw):
             hit_urls.append(url)
-            if "gemini-2.5-flash:" in url:
+            if "gemini-2.5-pro:" in url or "gemini-2.5-flash:" in url:
                 return _MockResp(429, text='{"error":{"message":"Quota exceeded PerMinute"}}')
             return _MockResp(200, payload_obj={
                 "candidates": [{"content": {"parts": [{"text": json.dumps({"title": "គុណម្ដាយ", "stanzas": kak_st}, ensure_ascii=False)}]}}],
             })
 
-        # 1) model_1 returns 429 -> automatically falls back to model_2 (`gemini-2.5-flash-lite`) & succeeds!
-        with patch.dict(os.environ, {"POETRY_CRITIC_LLM": "false", "GEMINI_API_KEYS": "AIzaKeyTestA111111,AIzaKeyTestB222222"}), \
+        # 1) pro & flash return 429 -> automatically falls back to `gemini-2.5-flash-lite` & succeeds!
+        with patch.dict(os.environ, {"POETRY_MODELS": "", "POETRY_CRITIC_LLM": "false", "GEMINI_API_KEYS": "AIzaKeyTestA111111,AIzaKeyTestB222222"}), \
              patch("http_client.http_post", side_effect=_mock_post):
             res = pe.generate_poem("kakakati", topic="គុណម្ដាយ", num_stanzas=2)
         self.assertTrue(res["ok"])
@@ -476,7 +476,7 @@ class TestPoetryRoutingAndQuality(unittest.TestCase):
             _dispatch_text(bot, "/poemdiag", msg_id=30)
         diag_body = sent[-1][1]
         self.assertIn("keys_count=2", diag_body)
-        self.assertIn("model_chain=gemini-2.5-flash", diag_body)
+        self.assertIn("model_chain=gemini-2.5-pro,gemini-2.5-flash", diag_body)
         self.assertIn("critic_llm=off", diag_body)
         self.assertNotIn("AIzaKeyTest", diag_body)
 
@@ -560,6 +560,97 @@ class TestPoetryRoutingAndQuality(unittest.TestCase):
         self.assertIn("key#2: FAIL HTTP403 (leaked)", chk_out)
         self.assertIn("key#3: FAIL HTTP403 (api_disabled)", chk_out)
         self.assertNotIn("AIzaProbe", chk_out)
+
+    def test_636pm_broken_poem_thinking_config_and_repair_pass(self):
+        # 1) Exact bad poem from 6:36 PM (`image_b28936.png`)
+        bad_lines = [
+            "ម្ដាយថ្នមបីប្រាណ",
+            "ចិត្តមេត្តាខាន",
+            "កូនសោកាម្ដាយ",
+            "រលាយទុក្ខភ័យ",
+            "បីបមថែថ្លៃ",
+            "កូនសុខសាន្តកាយ",
+            "រាល់រាត្រីថ្ងៃ",
+            "រាត្រីកន្លង",
+            "កូនត្រូវឆ្លង",
+            "សងគុណម្ដាយ",
+            "ចិត្តកតញ្ញូ",
+            "មិនឱ្យស្ដាយ",
+            "រស់រាយកាយ",
+            "រុងរឿងជ័យ",
+        ]
+        for short_ln in ("កូនត្រូវឆ្លង", "សងគុណម្ដាយ", "មិនឱ្យស្ដាយ", "រស់រាយកាយ", "រុងរឿងជ័យ"):
+            self.assertEqual(pe.count_khmer_syllables(short_ln), 3, f"Expected 3 syllables for {short_ln}")
+        for four_ln in ("ម្ដាយថ្នមបីប្រាណ", "រាត្រីកន្លង", "ចិត្តកតញ្ញូ", "ត្រិះរិះពិនិត្យ", "ខិតខំផ្ចង់គិត", "ជីវិតថ្លាថ្លៃ", "វិជ្ជាជួយប្រាណ", "នាំបានសុខសាន្ត", "ក្សេមក្សាន្តស្រស់ស្រាយ"):
+            self.assertEqual(pe.count_khmer_syllables(four_ln), 4, f"Expected 4 syllables for {four_ln}")
+
+        bad_st = [bad_lines[:7], bad_lines[7:]]
+        v_bad = pe.validate_poem(bad_st, "kakakati", topic="គុណម្ដាយ", strict_register=True)
+        self.assertFalse(v_bad["ok"])
+        self.assertEqual(len(v_bad["syllable_errors"]), 5)
+        self.assertTrue(any("«ថ្ងៃ»↔«ម្ដាយ»" in e for e in v_bad["cross_rhyme_errors"]), f"CROSS={v_bad['cross_rhyme_errors']}")
+        self.assertTrue(any("«ម្ដាយ»" in e and "repeated_rhyme_word_across_stanzas" in e for e in v_bad["intra_rhyme_errors"]))
+        self.assertTrue(any("«កាយ»" in e and "repeated_rhyme_word_across_stanzas" in e for e in v_bad["intra_rhyme_errors"]))
+        self.assertTrue(any("«ខាន»" in e and "«សោ»" in e for e in v_bad["intra_rhyme_errors"]))
+        self.assertTrue(any("«ម្ដាយ»" in e and "«ថ្លៃ»" in e for e in v_bad["intra_rhyme_errors"]))
+        self.assertTrue(any("«ភ័យ»" in e and "«បម»" in e for e in v_bad["intra_rhyme_errors"]))
+        self.assertTrue(any("«កាយ»" in e and "«រា»" in e for e in v_bad["intra_rhyme_errors"]))
+
+        # 2) Good Kakakati exemplar (`វិជ្ជាជួយប្រាណ`) & benchmark (`ម្ដាយថ្នមបីប្រាណ`) pass strict_register=True!
+        self.assertTrue(pe.validate_poem(pe.parse_poem_stanzas(pe.POETRY_METERS["kakakati"]["exemplar"]), "kakakati", strict_register=True)["ok"])
+        self.assertTrue(pe.validate_poem(pe.parse_poem_stanzas(pe.KAKAKATI_MOTHER_BENCHMARK), "kakakati", strict_register=True)["ok"])
+
+        # 3) Explicit `lines_syllables` JSON schema parser
+        structured_json = json.dumps({
+            "title": "គុណម្ដាយ",
+            "story_plan": ["វគ្គ១៖ ...", "វគ្គ២៖ ..."],
+            "literary_craft": {"attharup_imagery": ["ម្លប់"], "attharos_tone": "កតញ្ញូ"},
+            "stanzas": [
+                {"lines_syllables": [["ម្ដាយ", "ថ្នម", "បី", "ប្រាណ"], ["ឱ្យ", "កូន", "សុខ", "សាន្ត"]]},
+            ],
+        }, ensure_ascii=False)
+        t_out, p_out = pe._extract_json_poem(structured_json)
+        self.assertEqual(t_out, "គុណម្ដាយ")
+        self.assertEqual(p_out, "ម្ដាយថ្នមបីប្រាណ\nឱ្យកូនសុខសាន្ត")
+
+        # 4) Thinking model priority config: `gemini-2.5-pro (1024)` -> `gemini-2.5-flash (2048)` -> fallback no-thinking on 400/429
+        posted = []
+        class _R2:
+            def __init__(self, code, obj=None):
+                self.status_code = code
+                self._obj = obj or {}
+                self.text = ""
+            def json(self):
+                return self._obj
+
+        def _mock_think_post(url, **kw):
+            posted.append((url, kw.get("json", {}).get("generationConfig", {})))
+            if "gemini-2.5-pro" in url:
+                return _R2(429)
+            return _R2(200, obj={"candidates": [{"content": {"parts": [{"text": structured_json}]}}]})
+
+        with patch.dict(os.environ, {"POETRY_MODELS": "", "GEMINI_API_KEY": "", "GEMINI_API_KEYS": "AIzaThinkKey111111"}), \
+             patch("http_client.http_post", side_effect=_mock_think_post):
+            ok_t, _, _ = pe._call_gemini_text_once("sys", "usr", temperature=0.55)
+        self.assertTrue(ok_t)
+        self.assertEqual(posted[0][1].get("thinkingConfig"), {"thinkingBudget": 1024})
+        self.assertEqual(posted[1][1].get("thinkingConfig"), {"thinkingBudget": 2048})
+        self.assertEqual(pe._LAST_DIAG_SCORE["last_thinking_budget"], 2048)
+
+        # 5) Repair trigger test: Call 1 returns broken 6:36 PM poem -> Call 2 receives exact errors -> returns good poem!
+        good_st = pe.parse_poem_stanzas(pe.KAKAKATI_MOTHER_BENCHMARK)
+        seen_prompts = []
+        def _repair_llm(sp, up, temperature=0.55):
+            seen_prompts.append(up)
+            if len(seen_prompts) == 1:
+                return True, json.dumps({"title": "គុណម្ដាយ", "stanzas": bad_st}, ensure_ascii=False), ""
+            return True, json.dumps({"title": "គុណម្ដាយ", "stanzas": good_st}, ensure_ascii=False), ""
+
+        r_rep = pe.generate_poem("kakakati", topic="គុណម្ដាយ", num_stanzas=2, n_drafts=1, max_repairs=2, llm_fn=_repair_llm)
+        self.assertTrue(r_rep["ok"])
+        self.assertEqual(len(seen_prompts), 2)
+        self.assertIn("«ថ្ងៃ»↔«ម្ដាយ»", seen_prompts[1])
+        self.assertTrue(pe.validate_poem(r_rep["stanzas"], "kakakati", topic="គុណម្ដាយ")["ok"])
 
 
 if __name__ == "__main__":
