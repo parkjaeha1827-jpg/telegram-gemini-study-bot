@@ -26,6 +26,7 @@ import poetry_engine as pe
 def _make_test_bot():
     bot = bot_core.TelegramBot(token="test_poetry_tok")
     sent = []
+    edited = []
     answers = []
     solver_calls = []
 
@@ -34,19 +35,31 @@ def _make_test_bot():
         a[1] if len(a) > 1 else kw.get("text", ""),
         kw,
     )) or {"message_id": 100 + len(sent)}
+    bot.edit_message_text = lambda *a, **kw: edited.append((
+        a[0] if a else kw.get("chat_id"),
+        a[1] if len(a) > 1 else kw.get("message_id"),
+        a[2] if len(a) > 2 else kw.get("text", ""),
+        kw,
+    )) or True
     bot.answer_callback_query = lambda cq_id, **kw: answers.append((cq_id, kw)) or True
     bot.send_chat_action = lambda *a, **k: True
     bot.solver.solve = lambda **kw: solver_calls.append(kw) or (True, "CHAT_LLM_SHOULD_NOT_RUN")
+    # Attach helper view of latest rendered message (edited if present, else last sent)
+    bot._last_poem_msg = lambda: (edited[-1][0], edited[-1][2], edited[-1][3]) if edited else sent[-1]
+    bot._edited = edited
     return bot, sent, answers, solver_calls
 
 
-def _dispatch_text(bot, text: str, chat_id: int = 555001, user_id: int = 555001, msg_id: int = 10):
+def _dispatch_text(bot, text: str, chat_id: int = 555001, user_id: int = 555001, msg_id: int = 10, reply_to_msg=None):
+    rt = reply_to_msg or {}
     msg = {
         "message_id": msg_id,
         "chat": {"id": chat_id, "type": "private"},
         "from": {"id": user_id, "first_name": "Tester"},
         "text": text,
     }
+    if rt:
+        msg["reply_to_message"] = rt
     bot._dispatch_message_update(
         message=msg,
         chat_id=chat_id,
@@ -57,7 +70,7 @@ def _dispatch_text(bot, text: str, chat_id: int = 555001, user_id: int = 555001,
         voice=None,
         audio=None,
         caption="",
-        reply_to_msg={},
+        reply_to_msg=rt,
         replied_photo=None,
         first_name="Tester",
         tg_lang_code="km",
@@ -111,10 +124,11 @@ class TestPoetryRoutingAndQuality(unittest.TestCase):
         self.assertEqual(solver_calls, [])
         self.assertGreaterEqual(len(seen_args), 1)
         self.assertIn("បទកាកគតិ", seen_args[0][0])
-        self.assertIn("២ វគ្គ".replace("២", "2"), seen_args[0][1])
+        self.assertIn("2 វគ្គ", seen_args[0][1])
 
-        self.assertEqual(len(sent), 1)
-        _cid, body, kw = sent[0]
+        # Status waiting message sent immediately, then edited in place with final Quote poem!
+        self.assertIn("⏳ កំពុងតែង", sent[0][1])
+        _cid, body, kw = bot._last_poem_msg()
         self.assertEqual(kw.get("parse_mode"), "HTML")
         self.assertIn("<b>គុណម្ដាយ (បទកាកគតិ)</b>", body)
         self.assertIn("<blockquote>", body)
@@ -165,7 +179,7 @@ class TestPoetryRoutingAndQuality(unittest.TestCase):
         self.assertEqual(solver_calls, [])
         self.assertIn("បទពាក្យ ៨", seen_prompts[0][0])
         self.assertIn("3-2-3", seen_prompts[0][0])
-        _cid, body, kw = sent[0]
+        _cid, body, kw = bot._last_poem_msg()
         self.assertEqual(kw.get("parse_mode"), "HTML")
         self.assertIn("<blockquote>", body)
         self.assertNotIn("?", body)
@@ -283,8 +297,8 @@ class TestPoetryRoutingAndQuality(unittest.TestCase):
                  "",
              )):
             _dispatch_text(bot, "`តែងកំណាព្យបទកាកគតិ រឿងគុណម្ដាយ ២ វគ្គ`", msg_id=12)
-        body = sent[0][1]
-        self.assertEqual(sent[0][2].get("parse_mode"), "HTML")
+        _cid, body, kw = bot._last_poem_msg()
+        self.assertEqual(kw.get("parse_mode"), "HTML")
         self.assertNotIn("ពិន្ទុគុណភាព៖", body)
         self.assertNotIn("|", body)
         inner = body.split("<blockquote>", 1)[1].split("</blockquote>", 1)[0]
@@ -337,6 +351,65 @@ class TestPoetryRoutingAndQuality(unittest.TestCase):
         self.assertLessEqual(draft_calls[1][1], 0.35)
         self.assertGreaterEqual(res["score"]["total_score"], 0.0)
         self.assertLessEqual(res["score"]["total_score"], 100.0)
+
+    def test_three_live_inputs_clean_forcereply_and_zero_silent_failures(self):
+        kak_st = pe.parse_poem_stanzas(pe.KAKAKATI_MOTHER_BENCHMARK)
+        with pe._PENDING_METER_LOCK:
+            pe._PENDING_METER_MEM.clear()
+
+        # Case A: Callback `poem:pick:kakakati` sends clean prompt (NO `[meter:...]`, uses `<i>`)
+        bot, sent, _ans, _sc = _make_test_bot()
+        with patch.dict(os.environ, {"BOT_ACCESS_LOCK_ENABLED": "false", "PC_QUEUE_BACKEND": "memory"}):
+            self.assertTrue(feature_router.dispatch_callback(bot, "cq_pick", "poem:pick:kakakati", {}, 555001, 1))
+        prompt_txt = sent[-1][1]
+        self.assertNotIn("[meter:", prompt_txt)
+        self.assertIn("<i>", prompt_txt)
+        self.assertNotIn("<code>", prompt_txt)
+        rt_clean = {"text": prompt_txt}
+
+        # Case B: Reply `"ការសិក្សា"` -> uses pending `kakakati`, instant status -> edited Quote
+        with patch.dict(os.environ, {"BOT_ACCESS_LOCK_ENABLED": "false", "PC_QUEUE_BACKEND": "memory"}), \
+             patch("poetry_engine._call_gemini_text_once", return_value=(
+                 True, json.dumps({"title": "ពន្លឺការសិក្សា", "stanzas": pe.parse_poem_stanzas(pe.POETRY_METERS["kakakati"]["exemplar"])}, ensure_ascii=False), ""
+             )):
+            _dispatch_text(bot, "ការសិក្សា", msg_id=20, reply_to_msg=rt_clean)
+        _cid, body_b, kw_b = bot._last_poem_msg()
+        self.assertEqual(kw_b.get("parse_mode"), "HTML")
+        self.assertIn("បទកាកគតិ", body_b)
+        self.assertIn("<blockquote>", body_b)
+        self.assertNotIn("ពិន្ទុគុណភាព", body_b)
+        self.assertNotIn("[meter:", body_b)
+
+        # Case C: Reply full sentence `"តែងកំណាព្យបទកាកគតិ រឿងគុណម្ដាយ ២ វគ្គ"` -> extracts topic cleanly
+        seen_up = []
+        def _cap_llm(sp, up, temperature=0.48):
+            seen_up.append(up)
+            return True, json.dumps({"title": "គុណម្ដាយ", "stanzas": kak_st}, ensure_ascii=False), ""
+        with patch.dict(os.environ, {"BOT_ACCESS_LOCK_ENABLED": "false", "PC_QUEUE_BACKEND": "memory"}), \
+             patch("poetry_engine._call_gemini_text_once", side_effect=_cap_llm):
+            _dispatch_text(bot, "តែងកំណាព្យបទកាកគតិ រឿងគុណម្ដាយ ២ វគ្គ", msg_id=21, reply_to_msg=rt_clean)
+        self.assertIn("«គុណម្ដាយ»", seen_up[0])
+        self.assertNotIn("តែងកំណាព្យបទ", seen_up[0].split("ប្រធានបទ៖", 1)[1].split("\n", 1)[0])
+
+        # Case D: Simulated exception in generate_poem -> NEVER silent! User gets clear error message
+        bot_err, sent_err, _a, _s = _make_test_bot()
+        with patch.dict(os.environ, {"BOT_ACCESS_LOCK_ENABLED": "false", "PC_QUEUE_BACKEND": "memory"}), \
+             patch("poetry_engine.generate_poem", side_effect=TimeoutError("simulated timeout")):
+            _dispatch_text(bot_err, "តែងកំណាព្យបទកាកគតិ រឿងគុណម្ដាយ ២ វគ្គ", msg_id=22)
+        self.assertIn("⏳ កំពុងតែង", sent_err[0][1])
+        self.assertIn("TimeoutError", bot_err._last_poem_msg()[1])
+
+        # Case E: Call 2 timeout -> ALWAYS returns Call 1 poem, total calls <= 2!
+        call_n = []
+        def _call2_timeout(sp, up, temperature=0.48):
+            call_n.append(1)
+            if len(call_n) == 1:
+                # Imperfect draft triggers Call 2 polish
+                return True, json.dumps({"title": "គុណម្ដាយ", "stanzas": [["ម្ដាយថ្នមបីប្រាណ"] * 7]}, ensure_ascii=False), ""
+            raise TimeoutError("call 2 timeout")
+        res_fb = pe.generate_poem("kakakati", topic="គុណម្ដាយ", num_stanzas=1, n_drafts=1, max_repairs=1, llm_fn=_call2_timeout)
+        self.assertTrue(res_fb["ok"])
+        self.assertLessEqual(res_fb["llm_calls"], 2)
 
 
 if __name__ == "__main__":

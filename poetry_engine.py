@@ -2104,15 +2104,109 @@ def evaluate_poem_meaning(
         return {"meaning_score": 80.0, "naturalness_score": 80.0, "bad_phrases": [], "verdict": "pass", "evaluated": False}
 
 
+POETRY_BUDGET_SEC = 28.0
+POETRY_PER_CALL_TIMEOUT_SEC = 13.0
+PENDING_METER_KV_PREFIX = "poetry:pending:"
+PENDING_METER_TTL_SEC = 1800
+
+_PENDING_METER_LOCK = threading.RLock()
+_PENDING_METER_MEM: Dict[str, str] = {}
+
+
+def _save_pending_meter(chat_id: int, meter_key: str) -> None:
+    cid = str(chat_id)
+    with _PENDING_METER_LOCK:
+        _PENDING_METER_MEM[cid] = meter_key
+    try:
+        import pc_queue_adapter as _pqa
+        _pqa._kv_set_json(f"{PENDING_METER_KV_PREFIX}{cid}", {"meter_key": meter_key}, ttl_sec=PENDING_METER_TTL_SEC)
+    except Exception:
+        pass
+
+
+def _load_pending_meter(chat_id: int, clear: bool = False) -> Optional[str]:
+    cid = str(chat_id)
+    val_key: Optional[str] = None
+    with _PENDING_METER_LOCK:
+        val_key = _PENDING_METER_MEM.pop(cid, None) if clear else _PENDING_METER_MEM.get(cid)
+    if not val_key:
+        try:
+            import pc_queue_adapter as _pqa
+            rec = _pqa._kv_get_json(f"{PENDING_METER_KV_PREFIX}{cid}")
+            if isinstance(rec, dict) and rec.get("meter_key"):
+                val_key = str(rec["meter_key"])
+            if clear and val_key:
+                _pqa._kv_set_json(f"{PENDING_METER_KV_PREFIX}{cid}", {"meter_key": ""}, ttl_sec=1)
+        except Exception:
+            pass
+    return val_key or None
+
+
+def _send_status_msg(bot: Any, chat_id: int, text: str, reply_to_message_id: Optional[int] = None) -> Optional[int]:
+    """Sends a waiting status message and returns its message_id when available."""
+    if hasattr(bot, "send_message_with_id"):
+        try:
+            mid = bot.send_message_with_id(chat_id, text, reply_to_message_id=reply_to_message_id, parse_mode="HTML")
+            if isinstance(mid, int):
+                return mid
+        except Exception:
+            pass
+    try:
+        res = bot.send_message(chat_id, text, reply_to_message_id=reply_to_message_id, parse_mode="HTML")
+        if isinstance(res, dict) and isinstance(res.get("message_id"), int):
+            return res["message_id"]
+    except Exception:
+        pass
+    return None
+
+
+def _deliver_or_edit_poem(
+    bot: Any,
+    chat_id: int,
+    status_msg_id: Optional[int],
+    reply_to_message_id: Optional[int],
+    html_text: str,
+    reply_markup: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Updates status message in place with final poem, or falls back to delete+send_message."""
+    if status_msg_id and hasattr(bot, "edit_message_text"):
+        try:
+            edited = bot.edit_message_text(
+                chat_id,
+                status_msg_id,
+                html_text,
+                reply_markup=reply_markup,
+                parse_mode="HTML",
+            )
+            if edited is not False:
+                return
+        except Exception as edit_exc:
+            print(f"[PoetryEngine EditWarning] {type(edit_exc).__name__}")
+    if status_msg_id and hasattr(bot, "delete_message"):
+        try:
+            bot.delete_message(chat_id, status_msg_id)
+        except Exception:
+            pass
+    bot.send_message(
+        chat_id,
+        html_text,
+        reply_to_message_id=reply_to_message_id,
+        parse_mode="HTML",
+        reply_markup=reply_markup,
+    )
+
+
 def _call_gemini_text_once(
     system_prompt: str,
     user_prompt: str,
-    temperature: float = 0.52,
-    timeout_sec: Tuple[float, float] = (5.0, 14.0),
+    temperature: float = 0.48,
+    timeout_sec: Tuple[float, float] = (4.0, POETRY_PER_CALL_TIMEOUT_SEC),
+    deadline_ts: Optional[float] = None,
+    max_attempts: int = 6,
 ) -> Tuple[bool, str, str]:
     """
     Calls Gemini using shared `gemini_key_manager` & `model_config` (supporting both `AIza` and `AQ.` keys).
-    Strictly NEVER sends `thinkingConfig` to `*-lite` models!
+    Strictly honors `deadline_ts`, caps `max_attempts`, and NEVER sends `thinkingConfig` to `*-lite` models!
     """
     import gemini_key_manager as _gkm
     import http_client as _hc
@@ -2122,26 +2216,50 @@ def _call_gemini_text_once(
     if not keys:
         return False, "", "NoGeminiKey"
 
-    models = list(dict.fromkeys(list(_mc.DEFAULT_SMART_MODELS) + list(_mc.DEFAULT_FAST_MODELS)))[:5]
+    models = list(dict.fromkeys(list(_mc.DEFAULT_SMART_MODELS) + list(_mc.DEFAULT_FAST_MODELS)))[:4]
     last_err = ""
+    attempts = 0
     for model in models:
+        if deadline_ts is not None and (deadline_ts - time.monotonic()) <= 1.5:
+            last_err = last_err or "BudgetExhausted"
+            break
+        if attempts >= max_attempts:
+            break
         is_lite = _mc.is_lite_model(model)
         gen_cfg: Dict[str, Any] = {
             "temperature": float(temperature),
             "topP": 0.88,
-            "maxOutputTokens": 1200,
+            "maxOutputTokens": 1400,
             "responseMimeType": "application/json",
         }
         if not is_lite:
             gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
 
         for k in keys[:2]:
+            if attempts >= max_attempts:
+                break
+            if deadline_ts is not None and (deadline_ts - time.monotonic()) <= 1.5:
+                last_err = last_err or "BudgetExhausted"
+                break
             if _gkm.is_model_key_in_cooldown(model, k):
                 continue
             urls = [f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={k}"]
             if k.startswith("AQ."):
                 urls.append(f"https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent?key={k}")
             for url in urls:
+                if attempts >= max_attempts:
+                    break
+                if deadline_ts is not None:
+                    rem = deadline_ts - time.monotonic()
+                    if rem <= 1.5:
+                        last_err = last_err or "BudgetExhausted"
+                        break
+                    eff_read = min(float(timeout_sec[1]), POETRY_PER_CALL_TIMEOUT_SEC, max(3.0, rem - 0.5))
+                    eff_conn = min(float(timeout_sec[0]), 4.0, eff_read)
+                    eff_timeout = (eff_conn, eff_read)
+                else:
+                    eff_timeout = (min(float(timeout_sec[0]), 4.0), min(float(timeout_sec[1]), POETRY_PER_CALL_TIMEOUT_SEC))
+                attempts += 1
                 payload = {
                     "systemInstruction": {"parts": [{"text": system_prompt}]},
                     "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
@@ -2152,7 +2270,7 @@ def _call_gemini_text_once(
                         url,
                         headers={"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": k},
                         json=payload,
-                        timeout=timeout_sec,
+                        timeout=eff_timeout,
                     )
                     if resp.status_code == 400 and "thinkingConfig" in payload.get("generationConfig", {}):
                         payload["generationConfig"].pop("thinkingConfig", None)
@@ -2160,7 +2278,7 @@ def _call_gemini_text_once(
                             url,
                             headers={"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": k},
                             json=payload,
-                            timeout=timeout_sec,
+                            timeout=eff_timeout,
                         )
                     if resp.status_code != 200:
                         _gkm.report_model_key_error(
@@ -2190,16 +2308,21 @@ def generate_poem(
     topic: str,
     num_stanzas: int = 2,
     chat_id: Optional[int] = None,
-    n_drafts: int = 3,
+    n_drafts: int = 1,
     llm_fn: Optional[Any] = None,
-    max_repairs: int = 2,
+    max_repairs: int = 1,
     critic_fn: Optional[Any] = None,
+    budget_sec: float = POETRY_BUDGET_SEC,
 ) -> Dict[str, Any]:
     """
-    Meaning-First + Topic-Fit Rhyme Options + Best-of-N (`temperature ~0.42–0.55`, `topP: 0.88`)
-    + Semantic Meaning Critic Gate (`0.55 * rule_score + 0.45 * meaning_score`, clamped `0..100`)
-    + up to 2 targeted repair rounds (`temperature ~0.28–0.33`).
+    Budget-safe Meaning-First Khmer Poetry Generator (1–2 LLM calls max within `POETRY_BUDGET_SEC = 28s`):
+    - Call 1: Meaning-First + Rhythm + Rhyme Draft (`temp ~0.48`). Uses 2 parallel calls ONLY when
+      `>= 2` API keys are configured (bounded `12s` per call).
+    - Fast Python `validate_poem()` (`0ms`).
+    - Call 2: Combined Meaning + Rhyme Polish (MAX 1 call, ONLY if errors/warnings remain AND
+      `remaining_sec >= 10s`, `temp ~0.28`). If Call 2 fails/times out, ALWAYS returns Call 1!
     """
+    deadline = time.monotonic() + max(5.0, float(budget_sec or POETRY_BUDGET_SEC))
     meter = get_meter(meter_key, chat_id=chat_id) or POETRY_METERS["peak_bram_pi"]
     clean_topic = strip_syllable_markers(clean_incoming_text(topic or "")).strip() or meter["exemplar_title"]
     stanzas_cnt = max(MIN_STANZAS, min(MAX_STANZAS, int(num_stanzas or 2)))
@@ -2211,19 +2334,46 @@ def generate_poem(
         f"ចង្វាក់ {' / '.join(meter['rhythm'])}, មានអត្ថន័យខ្មែរធម្មជាតិជ្រាលជ្រៅ, គ្មានសំណួរ chat ឬ «?», និងហាមចម្លងពាក្យពីគម្រូដើម!"
     )
 
-    caller = llm_fn or (lambda sp, up, temperature=0.48: _call_gemini_text_once(sp, up, temperature=temperature))
-    temps = [0.42, 0.48, 0.55][:max(1, min(3, int(n_drafts or 3)))]
+    llm_call_count = 0
+
+    def _call_llm(sp: str, up: str, temperature: float) -> Tuple[bool, str, str]:
+        nonlocal llm_call_count
+        llm_call_count += 1
+        if llm_fn is not None:
+            try:
+                return llm_fn(sp, up, temperature=temperature)
+            except TypeError:
+                return llm_fn(sp, up, temperature)
+        try:
+            return _call_gemini_text_once(
+                sp,
+                up,
+                temperature=temperature,
+                timeout_sec=(4.0, 12.0),
+                deadline_ts=deadline,
+                max_attempts=5,
+            )
+        except TypeError:
+            return _call_gemini_text_once(sp, up, temperature=temperature)
+
+    # Allow 2 parallel drafts ONLY when >= 2 Gemini keys exist and caller didn't override `n_drafts`
+    eff_drafts = max(1, min(2, int(n_drafts or 1)))
+    if llm_fn is None and eff_drafts == 1:
+        try:
+            import gemini_key_manager as _gkm
+            if len(_gkm.get_ordered_keys()) >= 2:
+                eff_drafts = 2
+        except Exception:
+            pass
+    temps = [0.46, 0.54][:eff_drafts]
 
     candidates: List[Dict[str, Any]] = []
     last_err = ""
 
-    def _run_draft(t: float) -> Tuple[bool, str, str]:
-        return caller(sys_prompt, user_prompt, t)
-
     if len(temps) > 1 and llm_fn is None:
         with ThreadPoolExecutor(max_workers=len(temps)) as pool:
-            futs = [pool.submit(_run_draft, t) for t in temps]
-            for f in as_completed(futs):
+            futs = [pool.submit(_call_llm, sys_prompt, user_prompt, t) for t in temps]
+            for f in as_completed(futs, timeout=max(4.0, min(14.0, deadline - time.monotonic()))):
                 try:
                     ok, raw, err = f.result()
                 except Exception as exc:
@@ -2238,7 +2388,7 @@ def generate_poem(
                     candidates.append({"title": title or clean_topic, "stanzas": st_list, "score": scored})
     else:
         for t in temps:
-            ok, raw, err = _run_draft(t)
+            ok, raw, err = _call_llm(sys_prompt, user_prompt, t)
             if not ok:
                 last_err = err
                 continue
@@ -2254,13 +2404,14 @@ def generate_poem(
             "error": last_err or "មិនអាចតែងកំណាព្យបានទេនៅពេលនេះ",
             "meter": meter,
             "topic": clean_topic,
+            "llm_calls": llm_call_count,
         }
 
     def _attach_combined_score(cand: Dict[str, Any], critic_res: Dict[str, Any]) -> Dict[str, Any]:
         rule_sc = float(cand["score"]["total_score"])
-        m_sc = float(critic_res.get("meaning_score", 80.0))
+        m_sc = float(critic_res.get("meaning_score", 82.0))
         bad_ph = critic_res.get("bad_phrases") or []
-        combined = 0.55 * rule_sc + 0.45 * m_sc
+        combined = 0.55 * rule_sc + 0.45 * m_sc if critic_res.get("evaluated") else rule_sc
         if bad_ph:
             combined -= min(25.0, len(bad_ph) * 12.0)
         if cand["score"]["validation"]["line_count_errors"] or cand["score"]["validation"]["nonsense_errors"]:
@@ -2273,22 +2424,28 @@ def generate_poem(
         return cand
 
     best = max(candidates, key=lambda c: c["score"]["total_score"])
-    # Step 2: Semantic Meaning Critic Gate on the best structural candidate
-    active_critic = critic_fn or (lambda st, tp, mk: evaluate_poem_meaning(st, tp, mk, llm_fn=llm_fn))
-    if critic_fn is not None or llm_fn is None:
-        crit = active_critic(best["stanzas"], clean_topic, meter["key"])
+
+    # Honor explicit `critic_fn` (used by unit tests); in production webhook path keep 0 extra critic call
+    # so total latency stays strictly inside 1–2 calls (budget-safe on Vercel!).
+    if critic_fn is not None:
+        crit = critic_fn(best["stanzas"], clean_topic, meter["key"])
     else:
         crit = {"meaning_score": 82.0, "naturalness_score": 82.0, "bad_phrases": [], "verdict": "pass", "evaluated": False}
     best = _attach_combined_score(best, crit)
 
-    # Step 3: Targeted Meaning + Rhyme Repair (up to `max_repairs` passes, temp 0.28 -> 0.33)
+    # Call 2: Combined Meaning + Rhyme Polish (MAX 1 call by default, only when needed AND >= 10s left!)
+    eff_repairs = max(0, min(2, int(max_repairs if max_repairs is not None else 1)))
     rep_temps = [0.28, 0.33]
-    for rep_round in range(max(0, min(2, int(max_repairs)))):
+    for rep_round in range(eff_repairs):
+        rem_sec = deadline - time.monotonic()
+        if rem_sec < 10.0 and llm_fn is None:
+            print(f"[PoetryEngine] Skipping Call 2 polish (remaining={rem_sec:.1f}s < 10s)")
+            break
         val = best["score"]["validation"]
         crit_cur = best.get("critic") or {}
         bad_phrases = crit_cur.get("bad_phrases") or []
         m_score = float(crit_cur.get("meaning_score", 85.0))
-        needs_repair = (not val["ok"]) or (m_score < 78.0) or (len(bad_phrases) > 0)
+        needs_repair = (not val["ok"]) or bool(val["craft_warnings"]) or (m_score < 78.0) or (len(bad_phrases) > 0)
         if not needs_repair:
             break
 
@@ -2304,10 +2461,14 @@ def generate_poem(
             + "\n".join(f"- {it}" for it in issue_lines)
             + "\n\nសេចក្ដីព្រាងដើម៖\n"
             + draft_text
-            + "\n\nសូមកែតែឃ្លាដែលខុសចួន ចំនួនបន្ទាត់ ឬគ្មានន័យ ឱ្យសាច់រឿងហូររលូន ត្រូវព្យាង្គ ចួន ចង្វាក់ គ្មាន «?» និងអក្សរខ្មែរសុទ្ធ។ "
+            + "\n\nសូមកែទាំងចួន ចំនួនបន្ទាត់/ព្យាង្គ និងអត្ថន័យខ្មែរធម្មជាតិជ្រាលជ្រៅក្នុងម្ដងនេះឱ្យល្អឥតខ្ចោះ (គ្មានពាក្យបង្ខំចួន គ្មាន «?» អក្សរខ្មែរសុទ្ធ)។ "
             'ឆ្លើយតែ JSON {"title": "...", "stanza_ideas": [...], "stanzas": [[...], [...]]} ប៉ុណ្ណោះ។'
         )
-        ok_rep, raw_rep, _ = caller(sys_prompt, repair_prompt, rep_temps[min(rep_round, len(rep_temps) - 1)])
+        try:
+            ok_rep, raw_rep, _ = _call_llm(sys_prompt, repair_prompt, rep_temps[min(rep_round, len(rep_temps) - 1)])
+        except Exception as rep_exc:
+            print(f"[PoetryEngine] Call 2 polish failed ({type(rep_exc).__name__}), keeping Call 1 draft")
+            break
         if not ok_rep:
             break
         rep_title, rep_poem = _extract_json_poem(raw_rep)
@@ -2318,8 +2479,8 @@ def generate_poem(
                 "stanzas": rep_stanzas,
                 "score": score_poetic_craft(rep_stanzas, meter["key"], topic=clean_topic),
             }
-            if critic_fn is not None or llm_fn is None:
-                rep_crit = active_critic(rep_stanzas, clean_topic, meter["key"])
+            if critic_fn is not None:
+                rep_crit = critic_fn(rep_stanzas, clean_topic, meter["key"])
             else:
                 rep_crit = {"meaning_score": 82.0, "naturalness_score": 82.0, "bad_phrases": [], "verdict": "pass", "evaluated": False}
             rep_cand = _attach_combined_score(rep_cand, rep_crit)
@@ -2335,6 +2496,7 @@ def generate_poem(
         "score": best["score"],
         "critic": best.get("critic", {}),
         "draft_count": len(candidates),
+        "llm_calls": llm_call_count,
     }
 
 
@@ -2559,39 +2721,60 @@ def _run_and_send_poem(
         except Exception:
             pass
 
-    res = generate_poem(meter["key"], topic=topic, num_stanzas=num_stanzas, chat_id=chat_id)
-    if not res.get("ok"):
-        err_esc = _html.escape(str(res.get("error") or "មិនអាចតែងកំណាព្យបានទេ"), quote=False)
-        bot.send_message(
+    status_msg_id = _send_status_msg(
+        bot,
+        chat_id,
+        f"⏳ កំពុងតែង <b>{_html.escape(meter['name_kh'], quote=False)}</b>... សូមរង់ចាំបន្តិច!",
+        reply_to_message_id=message_id,
+    )
+
+    try:
+        res = generate_poem(meter["key"], topic=topic, num_stanzas=num_stanzas, chat_id=chat_id)
+        if not res.get("ok"):
+            err_code = _html.escape(str(res.get("error") or "Error")[:80], quote=False)
+            _deliver_or_edit_poem(
+                bot,
+                chat_id,
+                status_msg_id,
+                message_id,
+                f"⚠️ ការតែងកំណាព្យជួបបញ្ហាបណ្ដោះអាសន្ន (<code>{err_code}</code>) សូមសាកម្ដងទៀត!",
+            )
+            return True
+
+        val = res["score"]["validation"]
+        sc = res["score"]["total_score"]
+        _LAST_DIAG_SCORE.update({
+            "score": sc,
+            "rule_score": res["score"].get("rule_score", sc),
+            "meaning_score": res["score"].get("meaning_score"),
+            "meter": meter["key"],
+        })
+        print(f"[PoetryEngine] meter={meter['key']} score={sc}/100 ok={val['ok']} drafts={res.get('draft_count', 1)} calls={res.get('llm_calls', 1)}")
+        norm_stanzas = normalize_stanza_punctuation(res["stanzas"], meter_key=meter["key"])
+        plain_poem = f"{res['title']} ({meter['name_kh']})\n\n" + "\n\n".join("\n".join(st) for st in norm_stanzas)
+        copy_tok = _save_poem_copy_cache(res["title"], meter["key"], res["topic"], num_stanzas, plain_poem)
+        # Clean Telegram Quote output: NO `ពិន្ទុគុណភាព៖ XX/100` footer in user-facing message
+        html_text = format_poem_telegram_html(res["title"], meter["name_kh"], norm_stanzas, note="", meter_key=meter["key"])
+        _deliver_or_edit_poem(
+            bot,
             chat_id,
-            f"⚠️ មិនអាចតែងកំណាព្យបានទេ៖ <code>{err_esc}</code>",
-            reply_to_message_id=message_id,
-            parse_mode="HTML",
+            status_msg_id,
+            message_id,
+            html_text,
+            reply_markup=_poem_result_markup(meter["key"], res["topic"], copy_tok=copy_tok),
         )
         return True
-
-    val = res["score"]["validation"]
-    sc = res["score"]["total_score"]
-    _LAST_DIAG_SCORE.update({
-        "score": sc,
-        "rule_score": res["score"].get("rule_score", sc),
-        "meaning_score": res["score"].get("meaning_score"),
-        "meter": meter["key"],
-    })
-    print(f"[PoetryEngine] meter={meter['key']} score={sc}/100 ok={val['ok']} drafts={res.get('draft_count', 1)}")
-    norm_stanzas = normalize_stanza_punctuation(res["stanzas"], meter_key=meter["key"])
-    plain_poem = f"{res['title']} ({meter['name_kh']})\n\n" + "\n\n".join("\n".join(st) for st in norm_stanzas)
-    copy_tok = _save_poem_copy_cache(res["title"], meter["key"], res["topic"], num_stanzas, plain_poem)
-    # Clean Telegram Quote output: NO `ពិន្ទុគុណភាព៖ XX/100` footer in user-facing message
-    html_text = format_poem_telegram_html(res["title"], meter["name_kh"], norm_stanzas, note="", meter_key=meter["key"])
-    bot.send_message(
-        chat_id,
-        html_text,
-        reply_to_message_id=message_id,
-        parse_mode="HTML",
-        reply_markup=_poem_result_markup(meter["key"], res["topic"], copy_tok=copy_tok),
-    )
-    return True
+    except Exception as exc:
+        err_code = _html.escape(type(exc).__name__, quote=False)
+        print(f"[PoetryEngine UnhandledError] meter={meter['key']} err={type(exc).__name__}")
+        _deliver_or_edit_poem(
+            bot,
+            chat_id,
+            status_msg_id,
+            message_id,
+            f"⚠️ ការតែងកំណាព្យជួបបញ្ហាបណ្ដោះអាសន្ន ({err_code}) សូមសាកម្ដងទៀត!",
+        )
+        return True
 
 
 def dispatch_poem_command(
@@ -2610,8 +2793,9 @@ def dispatch_poem_command(
         rt_txt = str(reply_to_msg.get("text") or "")
         if ADDPOEM_FORCE_REPLY_MARKER in rt_txt:
             return dispatch_addpoem_command(bot, chat_id=chat_id, message_id=message_id, raw_text=f"/addpoem {text}")
+        # Support legacy `[meter:...]` messages AND clean stateful pending meter per chat_id
         m_key = re.search(r"\[meter:([a-z0-9_\u1780-\u17FF]+)\]", rt_txt)
-        picked_key = m_key.group(1) if m_key else "peak_bram_pi"
+        picked_key = m_key.group(1) if m_key else (_load_pending_meter(chat_id, clear=True) or "peak_bram_pi")
         parsed = parse_poem_args(text, chat_id=chat_id)
         final_key = parsed["meter_key"] if parsed["meter_explicit"] else picked_key
         topic = parsed["topic"] or text
@@ -2658,10 +2842,11 @@ def dispatch_poem_command(
     parsed = parse_poem_args(args, chat_id=chat_id)
     if not parsed["topic"]:
         m = get_meter(parsed["meter_key"], chat_id=chat_id) or POETRY_METERS["peak_bram_pi"]
+        _save_pending_meter(chat_id, m["key"])
         bot.send_message(
             chat_id,
-            f"{POEM_FORCE_REPLY_MARKER} សម្រាប់ <b>{_html.escape(m['name_kh'], quote=False)}</b> [meter:{m['key']}]\n"
-            "ឧទាហរណ៍៖ <code>គុណម្ដាយ ២វគ្គ</code>",
+            f"{POEM_FORCE_REPLY_MARKER} សម្រាប់ <b>{_html.escape(m['name_kh'], quote=False)}</b>\n"
+            "ឧទាហរណ៍៖ <i>គុណម្ដាយ ២ វគ្គ</i>",
             reply_to_message_id=message_id,
             parse_mode="HTML",
             reply_markup={"force_reply": True, "selective": True},
@@ -2743,10 +2928,11 @@ def handle_poem_callback(
         return True
     if action == "pick":
         m = get_meter(rest, chat_id=chat_id) or POETRY_METERS["peak_bram_pi"]
+        _save_pending_meter(chat_id, m["key"])
         bot.send_message(
             chat_id,
-            f"{POEM_FORCE_REPLY_MARKER} សម្រាប់ <b>{_html.escape(m['name_kh'], quote=False)}</b> [meter:{m['key']}]\n"
-            "សូមវាយប្រធានបទ (ឧ. <code>គុណម្ដាយ ២វគ្គ</code>)",
+            f"{POEM_FORCE_REPLY_MARKER} សម្រាប់ <b>{_html.escape(m['name_kh'], quote=False)}</b>\n"
+            "សូមវាយប្រធានបទ (ឧ. <i>គុណម្ដាយ ២ វគ្គ</i>)",
             reply_to_message_id=message_id,
             parse_mode="HTML",
             reply_markup={"force_reply": True, "selective": True},
