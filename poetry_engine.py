@@ -184,9 +184,13 @@ POETRY_METERS: Dict[str, Dict[str, Any]] = {
         "aliases": ["ពាក្យ៨", "ពាក្យ ៨", "ពាក្យ8", "ពាក្យ 8", "peak 8", "peak8", "8"],
         "line_syllables": [8, 8, 8, 8],
         "rhythm": ["3-2-3", "3-2-3", "3-2-3", "3-2-3"],
-        "rhyme_pairs": [(0, 7, 1, 2), (1, 2, 1, 4), (1, 7, 2, 7), (2, 7, 3, 2)],
-        "cross_stanza_links": [(3, 7, 1, 7), (3, 7, 2, 7), (3, 7, 3, 2)],
-        "rhyme_desc": "1.8↔2.3↔2.5, 2.8↔3.8↔4.3 | ឆ្លងវគ្គ៖ 4.8↔2.8(វគ្គថ្មី)",
+        "rhyme_pairs": [(1, 7, 2, 7)],
+        "rhyme_alt_pairs": [
+            (0, 7, [(1, 2), (1, 4)]),
+            (2, 7, [(3, 2), (3, 4)]),
+        ],
+        "cross_stanza_links": [(3, 7, 1, 7), (3, 7, 2, 7)],
+        "rhyme_desc": "1.8↔2.3(ឬ2.5), 2.8↔3.8↔4.3(ឬ4.5) | ឆ្លងវគ្គ៖ 4.8↔2.8(វគ្គថ្មី)",
         "exemplar_title": "គុណតម្លៃនៃការសិក្សា",
         "exemplar": (
             "ពេលសិក្សា ផ្ចិតផ្ចង់ ត្រងត្រាប់ស្ដាប់\n"
@@ -338,6 +342,9 @@ POETRY_METERS: Dict[str, Dict[str, Any]] = {
         "craft_note": "ចួនតគ្នារលូន 1.6↔2.4↔3.2 និងឆ្លងវគ្គ 3.6↔1.6↔2.4↔3.2។",
     },
 }
+
+# Explicit alias for strict 10-meter rhyme & syllable rule table
+POETRY_RULES: Dict[str, Dict[str, Any]] = POETRY_METERS
 
 METER_ORDER: Tuple[str, ...] = (
     "peak_bram_pi",
@@ -790,6 +797,23 @@ COMMON_SYLLABLE_DICT: Dict[str, List[str]] = {
     "ខាន": ["ខាន"],
     "បម": ["បម"],
     "បីបម": ["បី", "បម"],
+    "សុខ": ["សុខ"],
+    "សម": ["សម"],
+    "សុខសម": ["សុខ", "សម"],
+    "ទំនេរ": ["ទំ", "នេរ"],
+    "រំលែក": ["រំ", "លែក"],
+    "តបស្នង": ["តប", "ស្នង"],
+    "រាយមាយ": ["រាយ", "មាយ"],
+    "អប់រំ": ["អប់", "រំ"],
+    "គោរព": ["គោ", "រព"],
+    "រាល់ឆ្នាំ": ["រាល់", "ឆ្នាំ"],
+    "ឆ្នាំ": ["ឆ្នាំ"],
+    "សូម": ["សូម"],
+    "មាយ": ["មាយ"],
+    "នេរ": ["នេរ"],
+    "លែក": ["លែក"],
+    "ស្នង": ["ស្នង"],
+    "នឹក": ["នឹក"],
 }
 
 # Build longest-first lookup sorted by character length
@@ -929,8 +953,8 @@ def _split_unknown_khmer_chunk(chunk: str) -> List[str]:
                         after_c2 = s[coda_pos + 2] if coda_pos + 2 < n else ""
                         if after_c2 in (_DEP_VOWELS | _ANUSVARA_VISARGA | {_COENG, _BANTOC, _SAMLOK}):
                             i = coda_pos + 1
-                        elif s[coda_pos] in "កងចញដណតនបមយរលវសហ":
-                            # Likely a coda before a bare consonant onset
+                        elif s[coda_pos] in _CONSONANTS:
+                            # Any Khmer consonant before another bare consonant onset closes CVC1 (e.g. `សុខសម` -> `សុខ`+`សម`)
                             i = coda_pos + 1
 
         syllables.append(s[start:i])
@@ -1020,6 +1044,9 @@ _SPECIAL_RHYME_OVERRIDES: Dict[str, Tuple[str, str, str]] = {
     "ស្ដាយ": ("a", "y", "a"),
     "ស្តាយ": ("a", "y", "a"),
     "ណាយ": ("a", "y", "a"),
+    "ចិត្ត": ("i", "t", "o"),
+    "ទឹកចិត្ត": ("i", "t", "o"),
+    "មិត្ត": ("i", "t", "o"),
 }
 
 _CODA_NORMALIZE: Dict[str, str] = {
@@ -1062,10 +1089,15 @@ _VOWEL_KEY_MAP: Dict[str, str] = {
 }
 
 
+_SONORANTS_O = set("ងញនមយរលវ")
+
+
 def get_consonant_register(syllable: str) -> str:
     """
     Returns `'a'` (ព្យញ្ជនៈពួក អ) or `'o'` (ព្យញ្ជនៈពួក អ៊) for a Khmer syllable,
-    honoring `៉` (មូសិកទន្ត -> 'a'), `៊` (ត្រីស័ព្ទ -> 'o'), and subscript coeng clusters.
+    honoring `៉` (មូសិកទន្ត -> 'a'), `៊` (ត្រីស័ព្ទ -> 'o'), and Khmer subscript
+    register pull (sonorant ពួក អ៊ `ង/ញ/ន/ម/យ/រ/ល/វ` + coeng ពួក អ -> `'a'`,
+    e.g. `ម្ដាយ`, `ល្ហែ`, `ល្បី`, `ល្បាញ`, `ល្អ`, `ម្ចាស់`).
     """
     s = _strip_khmer_word(syllable).lstrip(_COENG)
     if not s:
@@ -1076,15 +1108,22 @@ def get_consonant_register(syllable: str) -> str:
         return "o"
     # Base onset consonant
     onset = ""
-    for ch in s:
+    onset_idx = -1
+    for idx, ch in enumerate(s):
         if ch in _CONSONANTS:
             onset = ch
+            onset_idx = idx
             break
     if not onset:
         return "a"
-    # Handle strong second-consonant register shift in common clusters (`ត្រ`, `ប្រ`, `ថ្ល`, `ស្វ`, `ផ្ច`)
     if onset in _SERIES_A:
         return "a"
+    if onset in _SONORANTS_O and onset_idx >= 0:
+        j = onset_idx + 1
+        while j + 1 < len(s) and s[j] == _COENG and s[j + 1] in _CONSONANTS:
+            if s[j + 1] in _SERIES_A:
+                return "a"
+            j += 2
     if onset in _SERIES_O:
         return "o"
     return "a"
@@ -1179,10 +1218,11 @@ def khmer_rhyme_key(word: str, include_register: bool = True) -> Tuple[str, str,
     return (vkey, coda_key, reg)
 
 
-def rhymes_match(word1: str, word2: str, strict_register: bool = False) -> bool:
+def rhymes_match(word1: str, word2: str, strict_register: bool = True) -> bool:
     """
-    Returns True if two Khmer words rhyme by vowel+coda (and optionally strict អ/អ៊ register).
-    Allows known poetic equivalences (`តម្លៃ↔ខៃ↔ថ្លៃ`, `រៀន↔ទៀន`, `ផ្លូវ↔ត្រូវ`, `ចេះ↔ណេះ`).
+    Returns True if two Khmer words rhyme by vowel+coda AND Khmer អ/អ៊ register
+    (`strict_register=True` by default so `មាយ` [o] NEVER rhymes with `ណាយ/ស្រាយ/ស្ដាយ` [a]).
+    Allows documented classical poetic equivalences (`តម្លៃ↔ខៃ↔ថ្លៃ`, `គិត↔ងឹត↔ចិត្ត`, `-ើង↔-ឿង`).
     """
     w1, w2 = _strip_khmer_word(word1), _strip_khmer_word(word2)
     if not w1 or not w2:
@@ -1194,17 +1234,36 @@ def rhymes_match(word1: str, word2: str, strict_register: bool = False) -> bool:
         return True
     if not strict_register and k1[0] and k1[:2] == k2[:2]:
         return True
-    # Also allow `ai` poetic family (`តម្លៃ`, `ថ្លៃ`, `ខៃ`, `ថ្ងៃ`, `ន័យ`, `វ័យ`, `ជ័យ`)
+    # Only allow cross-register `ai` when strict_register is explicitly False
     if not strict_register and k1[0] == "ai" and k2[0] == "ai":
         return True
     # Khmer series-O short central vowel equivalence: `គិត` (-i-t, o) ↔ `ងឹត` (-ue-t, o)
     if k1[1] == k2[1] and k1[1] in ("t", "k", "p", "n", "ng", "m"):
         if {k1[0], k2[0]} == {"i", "ue"} and (not strict_register or k1[2] == k2[2]):
             return True
-    # Classic Khmer poetic equivalence: `យើង/ជើង/ឡើង/ថ្កើង` (-oe-ng) ↔ `រឿង/គ្រឿង/លឿង` (-oea-ng)
-    if k1[1] == "ng" and k2[1] == "ng" and {k1[0], k2[0]} == {"oe", "oea"}:
+    # Classic Khmer poetic equivalence (transitive): `យើង/ជើង/ឡើង/ថ្កើង` (-oe-ng) ↔ `រឿង/គ្រឿង/លឿង` (-oea-ng)
+    if k1[1] == "ng" and k2[1] == "ng" and k1[0] in ("oe", "oea") and k2[0] in ("oe", "oea"):
         return True
     return False
+
+
+def is_register_only_mismatch(word1: str, word2: str) -> Tuple[bool, str, str]:
+    """
+    Returns `(True, reg1, reg2)` when `word1` and `word2` share the same vowel+coda
+    skeleton but clash in Khmer consonant register (`ពួក អ` `'a'` vs `ពួក អ៊` `'o'`),
+    such as `មាយ` (`o`) vs `ណាយ/ស្រាយ/ស្ដាយ` (`a`) or `ថ្លៃ` (`a`) vs `ជ័យ` (`o`).
+    """
+    w1, w2 = _strip_khmer_word(word1), _strip_khmer_word(word2)
+    if not w1 or not w2:
+        return (False, "", "")
+    if rhymes_match(w1, w2, strict_register=True):
+        return (False, "", "")
+    if rhymes_match(w1, w2, strict_register=False):
+        r1 = khmer_rhyme_key(w1, include_register=True)[2]
+        r2 = khmer_rhyme_key(w2, include_register=True)[2]
+        if r1 != r2:
+            return (True, r1, r2)
+    return (False, "", "")
 
 
 # ---------------------------------------------------------------------------
@@ -1214,28 +1273,30 @@ def rhymes_match(word1: str, word2: str, strict_register: bool = False) -> bool:
 WEAK_RHYME_ENDINGS = frozenset({"នៃ", "របស់", "ដែល", "និង", "ឬ", "ពី", "លើ", "ក្នុង", "ដោយ", "គឺ", "ជា", "នៅ", "ទៅ", "មក"})
 
 CURATED_RHYME_FAMILIES: List[Dict[str, Any]] = [
-    {"id": "ai_a", "register": "a", "words": ["ថ្លៃ", "ថ្ងៃ", "ដៃ", "ខៃ", "ច្នៃ", "សំចៃ", "ស្រមៃ", "តម្លៃ", "ប្រពៃ"]},
-    {"id": "ai_o", "register": "o", "words": ["ន័យ", "វ័យ", "ជ័យ", "ភ័យ", "អភ័យ", "សម័យ"]},
-    {"id": "ii_o", "register": "o", "words": ["ដី", "ក្ដី", "ល្បី", "ស្រី", "ប្ដី", "ថ្មី", "ស្រដី"]},
-    {"id": "ay_a", "register": "a", "words": ["ស្រាយ", "សាយ", "ឆ្ងាយ", "ស្ដាយ", "កាយ", "បាយ", "ថ្វាយ"]},
-    {"id": "ay_o", "register": "o", "words": ["ណាយ", "ត្រាយ", "ក្លាយ", "ម្ដាយ", "បរិយាយ", "រីករាយ", "សប្បាយ"]},
+    {"id": "ai_a", "register": "a", "words": ["ថ្លៃ", "ថ្ងៃ", "ដៃ", "ខៃ", "ច្នៃ", "សំចៃ", "ស្រមៃ", "តម្លៃ", "ក្រៃ"]},
+    {"id": "ai_o", "register": "o", "words": ["ន័យ", "វ័យ", "ជ័យ", "ភ័យ", "អភ័យ", "សម័យ", "ប្រពៃ"]},
+    {"id": "ii_a", "register": "a", "words": ["ដី", "ក្ដី", "ល្បី", "ស្រី", "ប្ដី", "ថ្មី", "សម្ដី"]},
+    {"id": "ii_o", "register": "o", "words": ["ទី", "នារី", "សាមគ្គី", "សេរី", "គី", "ជី"]},
+    {"id": "ay_a", "register": "a", "words": ["ស្រាយ", "សាយ", "ឆ្ងាយ", "ស្ដាយ", "កាយ", "បាយ", "ណាយ", "ម្ដាយ", "ត្រាយ", "ក្លាយ"]},
+    {"id": "ay_o", "register": "o", "words": ["រាយ", "មាយ", "លាយ", "ទាយ", "ងាយ", "រលាយ", "រីករាយ", "បរិយាយ"]},
     {"id": "it_o", "register": "o", "words": ["គិត", "ពិត", "ជិត", "ងងឹត", "ពិនិត្យ", "ជីវិត", "ទឹកចិត្ត", "ចិត្ត", "មិត្ត"]},
     {"id": "aeng_a", "register": "a", "words": ["ប្រែង", "ស្វែង", "ក្រែង", "ថ្លែង", "សំដែង", "ខែង", "ចែង"]},
-    {"id": "an_a", "register": "a", "words": ["សាន្ត", "ថ្កាន", "ស្ថាន", "បាន", "ដាន", "ប្រាណ", "ឈាន", "ស្មាន", "មាន", "ហ៊ាន"]},
+    {"id": "an_a", "register": "a", "words": ["សាន្ត", "ក្សាន្ត", "ថ្កាន", "ស្ថាន", "បាន", "ដាន", "ប្រាណ", "ស្មាន", "ខាន"]},
     {"id": "ang_a", "register": "a", "words": ["ស្វាង", "ស្រឡាង", "កសាង", "សំអាង", "សំណាង", "ប៉ាង"]},
     {"id": "eh_a", "register": "a", "words": ["ចេះ", "ណេះ", "ចំណេះ", "ដេះ", "តេះ", "បេះ", "ផ្លេះ"]},
     {"id": "oeung_o", "register": "o", "words": ["រឿង", "យើង", "ជើង", "ឡើង", "ថ្កើង", "គ្រឿង", "លឿង"]},
-    {"id": "ien_o", "register": "o", "words": ["រៀន", "ទៀន", "ពៀន", "លៀន", "ក្តៀន", "ធៀន"]},
-    {"id": "ung_o", "register": "o", "words": ["ប្រឹង", "ដឹង", "ថ្លឹង", "សម្លឹង", "រឹង", "ជឹង", "ពឹង"]},
+    {"id": "ien_o", "register": "o", "words": ["រៀន", "ទៀន", "ពៀន", "លៀន", "ធៀន"]},
+    {"id": "ung_a", "register": "a", "words": ["ប្រឹង", "ដឹង", "ថ្លឹង", "ខឹង", "តឹង", "បឹង"]},
+    {"id": "ung_o", "register": "o", "words": ["រឹង", "ជឹង", "ពឹង", "សញ្ជឹង", "សម្លឹង"]},
     {"id": "ap_a", "register": "a", "words": ["ស្ដាប់", "ច្បាប់", "ប្រាប់", "ត្រាប់", "កាប់", "ចាប់", "ឆាប់"]},
     {"id": "anh_a", "register": "a", "words": ["បាញ់", "ស្រឡាញ់", "ចាញ់", "ខាញ់", "ប៉ាញ់", "ត្បាញ់"]},
-    {"id": "ae_o", "register": "o", "words": ["ល្ហែ", "ប្រែ", "ថែ", "ក្បែរ", "ម៉ែ", "ស្រែ", "ខែ", "តែ"]},
+    {"id": "ae_a", "register": "a", "words": ["ល្ហែ", "ប្រែ", "ថែ", "ក្បែរ", "ម៉ែ", "ស្រែ", "ខែ", "តែ", "កែ"]},
     {"id": "am_a", "register": "a", "words": ["ចាំ", "ផ្ដាំ", "ដាំ", "ណាំ", "ខាំ", "ឆ្នាំ", "ត្រាំ"]},
-    {"id": "ong_a", "register": "a", "words": ["ផ្ចង់", "ត្រង់", "ទ្រង់", "គង់", "ស្ទង់", "ផ្គង់"]},
-    {"id": "orng_a", "register": "a", "words": ["ប៉ង", "សង", "ចង", "ផ្សង", "បង", "ផង"]},
+    {"id": "ong_a", "register": "a", "words": ["ផ្ចង់", "ត្រង់", "ស្ទង់", "ផ្គង់", "បង់", "ចង់"]},
+    {"id": "orng_a", "register": "a", "words": ["ប៉ង", "សង", "ចង", "ផ្សង", "បង", "ផង", "ស្នង"]},
     {"id": "ov_a", "register": "a", "words": ["ផ្លូវ", "ត្រូវ", "ស្រូវ", "ឥឡូវ", "សត្រូវ", "អាស្រូវ"]},
-    {"id": "av_a", "register": "a", "words": ["ដៅ", "ក្រៅ", "ក្ដៅ", "ទៅ", "នៅ", "ហៅ", "ពៅ", "ភ្លៅ"]},
-    {"id": "or_a", "register": "a", "words": ["សរ", "ល្អ", "ករ", "ហរ", "ឈរ", "ពរ", "ជរ"]},
+    {"id": "av_a", "register": "a", "words": ["ដៅ", "ក្រៅ", "ក្ដៅ", "ហៅ", "សៅ", "បំបៅ"]},
+    {"id": "or_a", "register": "a", "words": ["សរ", "ល្អ", "ករ", "ហរ", "អរ"]},
 ]
 
 # Topic imagery & vocabulary hints (strictly NOT using study words when topic != study!)
@@ -1306,6 +1367,9 @@ def build_rhyme_skeleton(
         for l1, s1, l2, s2 in meter["rhyme_pairs"]:
             if l1 < n_lines and l2 < n_lines:
                 union((st, l1, s1), (st, l2, s2))
+        for l1, s1, alt_targets in meter.get("rhyme_alt_pairs", []):
+            if alt_targets and l1 < n_lines and alt_targets[0][0] < n_lines:
+                union((st, l1, s1), (st, alt_targets[0][0], alt_targets[0][1]))
         if st > 0:
             for prev_l, prev_s, cur_l, cur_s in meter.get("cross_stanza_links", []):
                 if prev_l < n_lines and cur_l < n_lines:
@@ -1381,6 +1445,9 @@ _KNOWN_NONSENSE_PHRASES: Tuple[str, ...] = (
     "កូនសោកាម្ដាយ",
     "រស់រាយកាយ",
     "សុខស្រាយ",
+    "កូនត្រូវទំនេរ",
+    "តបស្នងរាយមាយ",
+    "រំលែកទុក្ខស្រាយ",
 )
 
 # Redundant synonym pairs that waste syllables / feel unnatural
@@ -1432,13 +1499,50 @@ _LAST_DIAG_SCORE: Dict[str, Any] = {
     "meter": None,
     "last_model_used": "",
     "last_error_kind": "",
-    "last_thinking_budget": 3072,
+    "last_thinking_budget": 4096,
+    "last_validation_errors_count": 0,
 }
 
-# Gemini-Web Native Mode reasoning/thinking priority chain
+LAST_DIAG_KV_KEY = "poetry:last_diag"
+
+
+def _persist_last_diag() -> None:
+    """Persists non-sensitive poetry diagnostic counters across serverless instances (zero secrets!)."""
+    snap = {
+        "score": _LAST_DIAG_SCORE.get("score"),
+        "rule_score": _LAST_DIAG_SCORE.get("rule_score"),
+        "meaning_score": _LAST_DIAG_SCORE.get("meaning_score"),
+        "meter": _LAST_DIAG_SCORE.get("meter"),
+        "last_model_used": str(_LAST_DIAG_SCORE.get("last_model_used") or ""),
+        "last_thinking_budget": int(_LAST_DIAG_SCORE.get("last_thinking_budget") or 0),
+        "last_validation_errors_count": int(_LAST_DIAG_SCORE.get("last_validation_errors_count") or 0),
+    }
+    try:
+        import pc_queue_adapter as _pqa
+        _pqa._kv_set_json(LAST_DIAG_KV_KEY, snap, ttl_sec=3600)
+    except Exception:
+        pass
+
+
+def _get_effective_last_diag() -> Dict[str, Any]:
+    if _LAST_DIAG_SCORE.get("last_model_used"):
+        return dict(_LAST_DIAG_SCORE)
+    try:
+        import pc_queue_adapter as _pqa
+        rec = _pqa._kv_get_json(LAST_DIAG_KV_KEY)
+        if isinstance(rec, dict) and rec.get("last_model_used"):
+            merged = dict(_LAST_DIAG_SCORE)
+            merged.update(rec)
+            return merged
+    except Exception:
+        pass
+    return dict(_LAST_DIAG_SCORE)
+
+
+# Gemini-Web Native Mode Deep Thinking priority chain (tries all healthy keys on 2.5-pro & 2.5-flash BEFORE lite!)
 DEFAULT_POETRY_THINKING_CHAIN: Tuple[Tuple[str, Optional[int]], ...] = (
-    ("gemini-2.5-pro", 2048),
-    ("gemini-2.5-flash", 3072),
+    ("gemini-2.5-pro", 4096),
+    ("gemini-2.5-flash", 4096),
     ("gemini-2.5-flash", 0),
     ("gemini-2.5-flash-lite", None),
     ("gemini-2.0-flash", None),
@@ -1471,7 +1575,7 @@ def get_poetry_model_configs(default_thinking_budget: Optional[int] = None) -> L
     """
     Returns ordered `(model_name, thinking_budget_or_None)` fallback tuples.
     Honors `POETRY_MODELS` env override if set; otherwise uses:
-    `gemini-2.5-pro (1024)` -> `gemini-2.5-flash (2048)` -> `gemini-2.5-flash (0)` ->
+    `gemini-2.5-pro (4096)` -> `gemini-2.5-flash (4096)` -> `gemini-2.5-flash (0)` ->
     `gemini-2.5-flash-lite (None)` -> `gemini-2.0-flash (None)` -> extra fallback models.
     """
     env_raw = (os.environ.get("POETRY_MODELS") or "").strip()
@@ -1486,7 +1590,7 @@ def get_poetry_model_configs(default_thinking_budget: Optional[int] = None) -> L
                 if default_thinking_budget is not None:
                     tb = int(default_thinking_budget)
                 else:
-                    tb = 1024 if "pro" in nm.lower() else 2048
+                    tb = 4096
             pair = (nm, tb)
             if pair not in out:
                 out.append(pair)
@@ -1495,7 +1599,7 @@ def get_poetry_model_configs(default_thinking_budget: Optional[int] = None) -> L
     for nm, tb in DEFAULT_POETRY_THINKING_CHAIN:
         eff_tb = tb
         if default_thinking_budget is not None and tb is not None and tb > 0:
-            eff_tb = min(tb, int(default_thinking_budget)) if "pro" in nm else int(default_thinking_budget)
+            eff_tb = int(default_thinking_budget)
         pair = (nm, eff_tb)
         if pair not in out:
             out.append(pair)
@@ -1585,7 +1689,7 @@ def classify_gemini_http_error(status_code: int, body_text: str = "") -> Dict[st
 
     if status_code == 429:
         kind = classify_429_error(body_text, "HTTP429") or "rpm"
-        return {"kind": kind, "scope": "quota", "cooldown_sec": 60.0}
+        return {"kind": kind, "scope": "quota", "cooldown_sec": 300.0 if kind == "daily" else 60.0}
 
     if status_code == 503:
         return {"kind": "overloaded", "scope": "quota", "cooldown_sec": 60.0}
@@ -1743,28 +1847,52 @@ _DOUBLED_WORD_TYPO_RE = re.compile(r"([\u1780-\u17FF]{4,})\1")
 
 
 def validate_poem(
-    stanzas: List[List[str]],
-    meter_key: str,
+    stanzas: Any,
+    meter_key: Any = "peak_bram_pi",
     topic: str = "",
-    strict_register: bool = False,
+    strict_register: bool = True,
 ) -> Dict[str, Any]:
     """
     Validates exact vertical line count (`line_count_mismatch` CRITICAL!), syllable counts,
-    intra-stanza rhymes, cross-stanza rhymes, weak endings, identical rhyme words,
-    forced word-chaining, unexpected scripts (Lao/Thai/Myanmar), chat-question leakage
-    (`?` / `តើបងធ្លាប់...ទេ?`), spelling/anachronism/nonsense phrases (`ព័ត៌`, `ផ្ជាប់ផ្ជាប់`,
-    `ពរពោះពាស`, `ចិត្តល្អឥតអរ`, `វាលខ្សាច់` in farm poems), stanza-level craft floor,
-    and topic leakage from study exemplars.
+    intra-stanza rhymes (all 10 meters + alternative targets like `peak_bram_bei` `2.3`/`2.5`),
+    cross-stanza rhymes, strict Khmer អ/អ៊ register (`register_mismatch`), duplicate rhyme words
+    within a stanza (`duplicate_rhyme_word_in_stanza`) & across stanzas, weak endings,
+    unexpected scripts (Lao/Thai/Myanmar), chat-question leakage (`?`), forced word doubling,
+    spelling/anachronism/nonsense phrases, and topic leakage from study exemplars.
+    Accepts either `(stanzas, meter_key)` or `(meter_key, poem_text_or_stanzas)`.
     """
-    meter = POETRY_METERS.get(meter_key) or POETRY_METERS["peak_bram_pi"]
+    if isinstance(stanzas, str) and stanzas in POETRY_METERS and not (
+        isinstance(meter_key, str) and meter_key in POETRY_METERS and "\n" not in meter_key
+    ):
+        stanzas, meter_key = meter_key, stanzas
+
+    m_key_str = str(meter_key or "peak_bram_pi")
+    meter = POETRY_METERS.get(m_key_str) or POETRY_METERS["peak_bram_pi"]
     expected_syls: List[int] = list(meter["line_syllables"])
     expected_lines = len(expected_syls)
+
+    if isinstance(stanzas, str):
+        norm_stanzas: List[List[str]] = parse_poem_stanzas(stanzas)
+    elif isinstance(stanzas, (list, tuple)) and stanzas and isinstance(stanzas[0], str):
+        flat = [strip_syllable_markers(x) for x in stanzas if strip_syllable_markers(x)]
+        if len(flat) > expected_lines and len(flat) % expected_lines == 0:
+            norm_stanzas = [flat[i:i + expected_lines] for i in range(0, len(flat), expected_lines)]
+        else:
+            norm_stanzas = [flat] if flat else []
+    elif isinstance(stanzas, (list, tuple)):
+        norm_stanzas = [list(st) for st in stanzas if st]
+    else:
+        norm_stanzas = []
+    stanzas = norm_stanzas
+
     errors: List[str] = []
     syl_errors: List[str] = []
     rhyme_errors: List[str] = []
     line_count_errors: List[str] = []
     cross_rhyme_errors: List[str] = []
     intra_rhyme_errors: List[str] = []
+    register_errors: List[str] = []
+    duplicate_rhyme_errors: List[str] = []
     nonsense_errors: List[str] = []
     craft_warnings: List[str] = []
 
@@ -1778,6 +1906,8 @@ def validate_poem(
             "line_count_errors": [msg],
             "cross_rhyme_errors": [],
             "intra_rhyme_errors": [],
+            "register_errors": [],
+            "duplicate_rhyme_errors": [],
             "nonsense_errors": [],
             "craft_warnings": [],
             "script_ok": True,
@@ -1876,6 +2006,8 @@ def validate_poem(
                     st_internal_rhyme += 1
                 seen_rk[rk] = s_idx
             for s_idx in range(len(syls) - 1):
+                if syls[s_idx] == syls[s_idx + 1]:
+                    continue
                 c1 = next((c for c in syls[s_idx] if c in _CONSONANTS), "")
                 c2 = next((c for c in syls[s_idx + 1] if c in _CONSONANTS), "")
                 if c1 and c1 == c2:
@@ -1887,11 +2019,19 @@ def validate_poem(
         if st_internal_rhyme < 1 and (st_allit + st_rep) < 2:
             craft_warnings.append(f"វគ្គ{st_i + 1} ខ្វះចួនក្នុងឃ្លា ឬរណ្ដំព្យញ្ជនៈ/ផ្ទួន (គួរបន្ថែមឱ្យពីរោះណែងណង)")
 
-        # Intra-stanza rhyme check (NEVER silently skip short lines!)
+        active_rhyme_slots: Dict[Tuple[int, int], str] = {}
+        reported_dup_pairs: set = set()
+
+        # Intra-stanza mandatory rhyme pairs (NEVER silently skip short lines!)
         for l1, s1, l2, s2 in meter["rhyme_pairs"]:
-            w1 = _get_syllable_word_at(st[l1], s1)
-            w2 = _get_syllable_word_at(st[l2], s2)
-            # Fallback to last syllable if line is short so broken rhymes are still explicitly caught!
+            w1_exact = _get_syllable_word_at(st[l1], s1)
+            w2_exact = _get_syllable_word_at(st[l2], s2)
+            if w1_exact:
+                active_rhyme_slots[(l1, s1)] = _strip_khmer_word(w1_exact)
+            if w2_exact:
+                active_rhyme_slots[(l2, s2)] = _strip_khmer_word(w2_exact)
+            w1 = w1_exact
+            w2 = w2_exact
             if not w1:
                 syls1 = split_khmer_syllables(st[l1])
                 w1 = syls1[-1] if syls1 else ""
@@ -1905,35 +2045,143 @@ def validate_poem(
                 errors.append(msg)
                 continue
             if _strip_khmer_word(w1) == _strip_khmer_word(w2):
-                msg = f"វគ្គ{st_i + 1} ប្រើពាក្យចួនដដែល «{w1}» ({l1 + 1}.{s1 + 1}↔{l2 + 1}.{s2 + 1})"
+                pair_lbl = f"{l1 + 1}.{s1 + 1}↔{l2 + 1}.{s2 + 1}"
+                reported_dup_pairs.add(pair_lbl)
+                msg = f"duplicate_rhyme_word_in_stanza វគ្គ{st_i + 1} ប្រើពាក្យចួនដដែល «{w1}» ({pair_lbl})"
+                duplicate_rhyme_errors.append(msg)
                 intra_rhyme_errors.append(msg)
                 rhyme_errors.append(msg)
                 errors.append(msg)
             elif not rhymes_match(w1, w2, strict_register=strict_register):
-                msg = f"វគ្គ{st_i + 1} មិនចួន {l1 + 1}.{s1 + 1}«{w1}»↔{l2 + 1}.{s2 + 1}«{w2}»"
+                reg_only, r1, r2 = is_register_only_mismatch(w1, w2) if strict_register else (False, "", "")
+                if reg_only:
+                    msg = f"register_mismatch វគ្គ{st_i + 1} ខុសពួកសូរ អ/អ៊ {l1 + 1}.{s1 + 1}«{w1}»[{r1}]↔{l2 + 1}.{s2 + 1}«{w2}»[{r2}]"
+                    register_errors.append(msg)
+                else:
+                    msg = f"វគ្គ{st_i + 1} មិនចួន {l1 + 1}.{s1 + 1}«{w1}»↔{l2 + 1}.{s2 + 1}«{w2}»"
                 intra_rhyme_errors.append(msg)
                 rhyme_errors.append(msg)
                 errors.append(msg)
 
-        # Cross-stanza rhyme check (NEVER skip short lines: fall back to last syllable!)
-        if st_i > 0 and len(stanzas[st_i - 1]) == expected_lines:
+        # Alternative rhyme target pairs (e.g. `peak_bram_bei`: `1.8↔2.3 ឬ 2.5`, `3.8↔4.3 ឬ 4.5`)
+        for l1, s1, alt_targets in meter.get("rhyme_alt_pairs", []):
+            w1_exact = _get_syllable_word_at(st[l1], s1)
+            if w1_exact:
+                active_rhyme_slots[(l1, s1)] = _strip_khmer_word(w1_exact)
+            w1 = w1_exact
+            if not w1:
+                syls1 = split_khmer_syllables(st[l1])
+                w1 = syls1[-1] if syls1 else ""
+            matched_alt: Optional[Tuple[int, int, str]] = None
+            cand_infos: List[Tuple[int, int, str]] = []
+            for l2, s2 in alt_targets:
+                w2_exact = _get_syllable_word_at(st[l2], s2)
+                w2 = w2_exact
+                if not w2:
+                    syls2 = split_khmer_syllables(st[l2])
+                    w2 = syls2[-1] if syls2 else ""
+                cand_infos.append((l2, s2, w2))
+                if w1 and w2 and _strip_khmer_word(w1) != _strip_khmer_word(w2) and rhymes_match(w1, w2, strict_register=strict_register):
+                    matched_alt = (l2, s2, w2_exact or w2)
+                    break
+            if matched_alt is not None:
+                active_rhyme_slots[(matched_alt[0], matched_alt[1])] = _strip_khmer_word(matched_alt[2])
+            elif cand_infos:
+                same_cand = next(((l2, s2, w2) for l2, s2, w2 in cand_infos if w1 and _strip_khmer_word(w1) == _strip_khmer_word(w2)), None)
+                if same_cand is not None:
+                    l2, s2, w2 = same_cand
+                    pair_lbl = f"{l1 + 1}.{s1 + 1}↔{l2 + 1}.{s2 + 1}"
+                    reported_dup_pairs.add(pair_lbl)
+                    msg = f"duplicate_rhyme_word_in_stanza វគ្គ{st_i + 1} ប្រើពាក្យចួនដដែល «{w1}» ({pair_lbl})"
+                    duplicate_rhyme_errors.append(msg)
+                    intra_rhyme_errors.append(msg)
+                    rhyme_errors.append(msg)
+                    errors.append(msg)
+                else:
+                    reg_hit = None
+                    if strict_register:
+                        for l2, s2, w2 in cand_infos:
+                            ro, r1, r2 = is_register_only_mismatch(w1, w2)
+                            if ro:
+                                reg_hit = (l2, s2, w2, r1, r2)
+                                break
+                    if reg_hit is not None:
+                        l2, s2, w2, r1, r2 = reg_hit
+                        msg = f"register_mismatch វគ្គ{st_i + 1} ខុសពួកសូរ អ/អ៊ {l1 + 1}.{s1 + 1}«{w1}»[{r1}]↔{l2 + 1}.{s2 + 1}«{w2}»[{r2}]"
+                        register_errors.append(msg)
+                    else:
+                        alt_lbl = " ឬ ".join(f"{l2 + 1}.{s2 + 1}«{w2}»" for l2, s2, w2 in cand_infos)
+                        msg = f"វគ្គ{st_i + 1} មិនចួន {l1 + 1}.{s1 + 1}«{w1}»↔({alt_lbl})"
+                    intra_rhyme_errors.append(msg)
+                    rhyme_errors.append(msg)
+                    errors.append(msg)
+
+        # Include cross-stanza anchor slot of current stanza in active_rhyme_slots
+        cross_links = meter.get("cross_stanza_links", [])
+        if cross_links:
+            pl0, ps0, cl0, cs0 = cross_links[0]
+            if st_i + 1 < len(stanzas):
+                w_out = _get_syllable_word_at(st[pl0], ps0)
+                if w_out:
+                    active_rhyme_slots[(pl0, ps0)] = _strip_khmer_word(w_out)
+            if st_i > 0:
+                w_in = _get_syllable_word_at(st[cl0], cs0)
+                if w_in:
+                    active_rhyme_slots[(cl0, cs0)] = _strip_khmer_word(w_in)
+
+        # Full stanza-wide duplicate rhyme-word sweep (`duplicate_rhyme_word_in_stanza`, e.g. `3.4 ស្រាយ` & `7.2 ស្រាយ`)
+        seen_stanza_rhyme_words: Dict[str, Tuple[int, int]] = {}
+        for (l_idx, s_idx), w_clean in sorted(active_rhyme_slots.items()):
+            if not w_clean:
+                continue
+            if w_clean in seen_stanza_rhyme_words:
+                prev_l, prev_s = seen_stanza_rhyme_words[w_clean]
+                pair_lbl = f"{prev_l + 1}.{prev_s + 1}↔{l_idx + 1}.{s_idx + 1}"
+                if pair_lbl not in reported_dup_pairs:
+                    reported_dup_pairs.add(pair_lbl)
+                    msg = f"duplicate_rhyme_word_in_stanza វគ្គ{st_i + 1} ប្រើពាក្យចួនដដែល «{w_clean}» ({pair_lbl})"
+                    duplicate_rhyme_errors.append(msg)
+                    intra_rhyme_errors.append(msg)
+                    rhyme_errors.append(msg)
+                    errors.append(msg)
+            else:
+                seen_stanza_rhyme_words[w_clean] = (l_idx, s_idx)
+
+        # Cross-stanza rhyme & register check (NEVER skip short lines: fall back to last syllable!)
+        if st_i > 0 and len(stanzas[st_i - 1]) == expected_lines and cross_links:
             prev_st = stanzas[st_i - 1]
-            cross_links = meter.get("cross_stanza_links", [])
-            if cross_links:
-                pl, ps, cl, cs = cross_links[0]
-                pw = _get_syllable_word_at(prev_st[pl], ps)
-                if not pw:
-                    psyls = split_khmer_syllables(prev_st[pl])
-                    pw = psyls[-1] if psyls else ""
-                cw = _get_syllable_word_at(st[cl], cs)
-                if not cw:
-                    csyls = split_khmer_syllables(st[cl])
-                    cw = csyls[-1] if csyls else ""
-                if pw and cw and not rhymes_match(pw, cw, strict_register=strict_register):
-                    msg = f"missing_cross_stanza_rhyme ឆ្លងវគ្គ {st_i}→{st_i + 1}: «{pw}»↔«{cw}»"
+            pl, ps, cl, cs = cross_links[0]
+            pw = _get_syllable_word_at(prev_st[pl], ps)
+            if not pw:
+                psyls = split_khmer_syllables(prev_st[pl])
+                pw = psyls[-1] if psyls else ""
+            cw = _get_syllable_word_at(st[cl], cs)
+            if not cw:
+                csyls = split_khmer_syllables(st[cl])
+                cw = csyls[-1] if csyls else ""
+            if pw and cw:
+                if not rhymes_match(pw, cw, strict_register=strict_register):
+                    reg_only, r1, r2 = is_register_only_mismatch(pw, cw) if strict_register else (False, "", "")
+                    if reg_only:
+                        msg = f"register_mismatch missing_cross_stanza_rhyme ឆ្លងវគ្គ {st_i}→{st_i + 1}: «{pw}»[{r1}]↔«{cw}»[{r2}]"
+                        register_errors.append(msg)
+                    else:
+                        msg = f"missing_cross_stanza_rhyme ឆ្លងវគ្គ {st_i}→{st_i + 1}: «{pw}»↔«{cw}»"
                     cross_rhyme_errors.append(msg)
                     rhyme_errors.append(msg)
                     errors.append(msg)
+                else:
+                    # Also verify transitive cross-stanza targets against `pw` (catches `S1:7.4 ណាយ [a] ≠ S2:6.4 មាយ [o]`)
+                    for pl2, ps2, cl2, cs2 in cross_links[1:]:
+                        cw2 = _get_syllable_word_at(st[cl2], cs2)
+                        if cw2 and not rhymes_match(pw, cw2, strict_register=strict_register):
+                            ro2, r1b, r2b = is_register_only_mismatch(pw, cw2) if strict_register else (False, "", "")
+                            if ro2:
+                                msg = f"register_mismatch ឆ្លងវគ្គ {st_i}→{st_i + 1}: {pl2 + 1}.{ps2 + 1}«{pw}»[{r1b}]↔{cl2 + 1}.{cs2 + 1}«{cw2}»[{r2b}]"
+                                register_errors.append(msg)
+                                cross_rhyme_errors.append(msg)
+                                rhyme_errors.append(msg)
+                                errors.append(msg)
 
     # Ban duplicate end-rhyme words across different stanzas (`repeated_rhyme_word_across_stanzas`)
     seen_end_words: Dict[str, int] = {}
@@ -1950,6 +2198,7 @@ def validate_poem(
                 continue
             if ew in seen_end_words and seen_end_words[ew] != st_i:
                 msg = f"repeated_rhyme_word_across_stanzas: ពាក្យចុងចួន «{ew}» ជាន់គ្នាក្នុងវគ្គទី{seen_end_words[ew] + 1} និងវគ្គទី{st_i + 1}"
+                duplicate_rhyme_errors.append(msg)
                 intra_rhyme_errors.append(msg)
                 rhyme_errors.append(msg)
                 errors.append(msg)
@@ -1964,6 +2213,8 @@ def validate_poem(
         "line_count_errors": line_count_errors,
         "cross_rhyme_errors": cross_rhyme_errors,
         "intra_rhyme_errors": intra_rhyme_errors,
+        "register_errors": register_errors,
+        "duplicate_rhyme_errors": duplicate_rhyme_errors,
         "nonsense_errors": nonsense_errors,
         "craft_warnings": craft_warnings,
         "script_ok": script_ok,
@@ -1986,7 +2237,7 @@ def score_poetic_craft(
     - `syllable_error`: -10
     - `nonsense_or_forced_phrase`: -25
     """
-    val = validate_poem(stanzas, meter_key, topic=topic, strict_register=False)
+    val = validate_poem(stanzas, meter_key, topic=topic, strict_register=True)
     score = 100.0
     score -= len(val["line_count_errors"]) * 40.0
     score -= len(val["cross_rhyme_errors"]) * 25.0
@@ -2322,6 +2573,24 @@ def is_natural_poetry_trigger(text: str, chat_id: Optional[int] = None) -> bool:
 # Gemini Multi-Key Best-of-N Generator + Targeted Repair
 # ---------------------------------------------------------------------------
 
+def _build_meter_rhyme_checklist_kh(meter: Dict[str, Any], num_stanzas: int) -> str:
+    """Builds an explicit 1-indexed rhyme & register verification checklist for Gemini Thinking."""
+    key = meter.get("key") or ""
+    table_map = {
+        "kakakati": "ក្នុងវគ្គនីមួយៗ៖ (ក) 1.4 = 2.4 = 3.2, (ខ) 3.4 = 5.4 = 6.4 = 7.2, (គ) 4.4 = 5.2 | ឆ្លងវគ្គ៖ វគ្គមុន 7.4 = វគ្គថ្មី 3.4 (= 5.4 = 6.4 = 7.2)",
+        "peak_bram_pi": "ក្នុងវគ្គនីមួយៗ៖ (ក) 1.7 = 2.4, (ខ) 2.7 = 3.7 = 4.4 | ឆ្លងវគ្គ៖ វគ្គមុន 4.7 = វគ្គថ្មី 2.7 (= 3.7 = 4.4)",
+        "peak_bram_bei": "ក្នុងវគ្គនីមួយៗ៖ (ក) 1.8 = 2.3 (ឬ 2.5), (ខ) 2.8 = 3.8 = 4.3 (ឬ 4.5) | ឆ្លងវគ្គ៖ វគ្គមុន 4.8 = វគ្គថ្មី 2.8 (= 3.8)",
+        "bathyavatt": "ក្នុងវគ្គនីមួយៗ៖ (ក) 1.8 = 2.4, (ខ) 2.8 = 3.8 = 4.4 | ឆ្លងវគ្គ៖ វគ្គមុន 4.8 = វគ្គថ្មី 2.8 (= 3.8 = 4.4)",
+        "peak_buon": "ក្នុងវគ្គនីមួយៗ៖ (ក) 1.4 = 2.2, (ខ) 2.4 = 3.4 = 4.2 | ឆ្លងវគ្គ៖ វគ្គមុន 4.4 = វគ្គថ្មី 2.4 (= 3.4 = 4.2)",
+        "peak_pram_muoy": "ក្នុងវគ្គនីមួយៗ៖ (ក) 1.6 = 2.2, (ខ) 2.6 = 3.6 = 4.2 | ឆ្លងវគ្គ៖ វគ្គមុន 4.6 = វគ្គថ្មី 2.6 (= 3.6 = 4.2)",
+        "peak_bram_buon": "ក្នុងវគ្គនីមួយៗ៖ (ក) 1.9 = 2.3, (ខ) 2.9 = 3.9 = 4.3 | ឆ្លងវគ្គ៖ វគ្គមុន 4.9 = វគ្គថ្មី 2.9 (= 3.9 = 4.3)",
+        "phuchong_lila": "ក្នុងវគ្គនីមួយៗ៖ 1.6 = 2.4 = 3.2 | ឆ្លងវគ្គ៖ វគ្គមុន 3.4 = វគ្គថ្មី 1.6 (= 2.4 = 3.2)",
+        "bantol_kak": "ក្នុងវគ្គនីមួយៗ៖ (ក) 1.6 = 2.2, (ខ) 2.4 = 3.6 = 4.2 | ឆ្លងវគ្គ៖ វគ្គមុន 4.4 = វគ្គថ្មី 2.4 (= 3.6 = 4.2)",
+        "pumnol": "ក្នុងវគ្គនីមួយៗ៖ 1.6 = 2.4 = 3.2 | ឆ្លងវគ្គ៖ វគ្គមុន 3.6 = វគ្គថ្មី 1.6 (= 2.4 = 3.2)",
+    }
+    return table_map.get(key, f"លំនាំចួន៖ {meter.get('rhyme_desc', '')}")
+
+
 def _build_poetry_system_prompt(
     meter: Dict[str, Any],
     topic: str,
@@ -2331,34 +2600,32 @@ def _build_poetry_system_prompt(
     syls_desc = ", ".join(str(x) for x in meter["line_syllables"])
     rhythm_desc = " / ".join(meter["rhythm"])
     n_lines = len(meter["line_syllables"])
+    rhyme_checklist = _build_meter_rhyme_checklist_kh(meter, num_stanzas)
+    rhyme_bank_hint = format_rhyme_skeleton_prompt(skeleton)
     extra_example = ""
     if meter.get("key") == "kakakati":
-        rhyme_rule_kh = (
-            "លំនាំចួនបទកាកគតិ (៧ ឃ្លា × ៤ ព្យាង្គ)៖ "
-            "១.៤↔២.៤↔៣.២, ៣.៤↔៥.៤↔៦.៤↔៧.២, ៤.៤↔៥.២ និង ឆ្លងវគ្គ វគ្គមុន ៧.៤ ↔ វគ្គថ្មី ៣.៤ (↔៥.៤↔៦.៤↔៧.២)។"
-        )
         extra_example = (
             f"\nគម្រូអត្ថន័យបន្ថែម (សម្រាប់រៀនរចនាសម្ព័ន្ធ និងរសជាតិអក្សរសិល្ប៍ប៉ុណ្ណោះ — ហាមចម្លងដដែលៗ)៖\n"
             f"{KAKAKATI_MOTHER_BENCHMARK}\n"
         )
-    else:
-        rhyme_rule_kh = f"លំនាំចួន៖ {meter['rhyme_desc']}។"
 
     return (
-        "អ្នកជាកវីនិពន្ធខ្មែរជំនាញអក្សរសិល្ប៍បុរាណ និងទំនើប ដែលតែងកំណាព្យដោយយក "
-        "«អត្ថន័យជ្រាលជ្រៅ អត្ថរូបរស់រវើក អត្ថរសណែងណង» ជាចម្បង និងគោរព "
-        "«ចំនួនព្យាង្គ ចួនក្នុងវគ្គ ចួនឆ្លងវគ្គ ផ្ទួន រណ្ដំ» តាមក្បួនកំណាព្យខ្មែរ ១០០%។\n\n"
+        "អ្នកជាកវីនិពន្ធខ្មែរកម្រិតសាស្ត្រាចារ្យអក្សរសិល្ប៍ ដែលតែងកំណាព្យដូចកវីខ្មែរពិតៗ៖ "
+        "មានអត្ថន័យជ្រាលជ្រៅ អត្ថរូបរស់រវើក អត្ថរសណែងណង និងគោរពក្បួនចំនួនព្យាង្គ ចំណាប់ចុងចួនគ្រប់ទីតាំង និងពួកសូរ អ/អ៊ ១០០%។\n\n"
         f"បទកំណាព្យ៖ {meter['name_kh']} — exact {num_stanzas} វគ្គ, exact {n_lines} បន្ទាត់/វគ្គ, "
         f"ព្យាង្គ [{syls_desc}], ចង្វាក់ {rhythm_desc}។\n"
-        f"{rhyme_rule_kh}\n\n"
+        f"តារាងទីតាំងចួនដាច់ខាត៖ {rhyme_checklist}។\n\n"
         f"គម្រូដើម («{meter['exemplar_title']}»)៖\n{meter['exemplar']}\n"
         f"{extra_example}\n"
-        "ច្បាប់តឹងរ៉ឹង ៤ ចំណុច៖\n"
-        "១. ហាមផ្ទួនពាក្យដដែលជាប់គ្នាគ្មានសញ្ញា «ៗ» ដើម្បីបំពេញព្យាង្គ (ដូច ថែថែ, ស្នងស្នង, ថ្ងៃថ្ងៃ, កូនកូន) ឬពាក្យជាន់ន័យ (មាតាម្ដាយ)។\n"
-        "២. ហាមបង្ខំចួនដោយប្រើពាក្យអត់ន័យខ្មែរ (ដូច សុខស្រាយ, មេត្តាខាន, ពរពោះពាស, ម្ល៉ៃ) និងហាមប្រើពាក្យចុងចួនដដែលជាន់ឆ្លងវគ្គ។\n"
-        "៣. ត្រូវប្រើរណ្ដំព្យញ្ជនៈ (ផ្ចិតផ្ចង់, ប្រឹងប្រែង, បីបម, ថ្នាក់ថ្នម, ស្រស់ស្រាយ, សុខសាន្ត) និងអត្ថរូបជាក់ស្ដែងស៊ីនឹងប្រធានបទថ្មី (ហាមចម្លងពាក្យ សិក្សា/វិជ្ជា ពីគម្រូ បើប្រធានបទខុស!)។\n"
-        "៤. ប្រើតែអក្សរខ្មែរ Unicode សុទ្ធ (គ្មានឡាវ/ថៃ/ភូមា, គ្មាន `|`, គ្មានសំណួរ `?`) បញ្ចប់វគ្គនីមួយៗដោយ « ។»។\n\n"
-        "សូមគិតផ្ទៀងព្យាង្គ ចួន និងអត្ថន័យឱ្យច្បាស់សិន រួចឆ្លើយតែទម្រង់នេះប៉ុណ្ណោះ (គ្មាន JSON!)៖\n"
+        f"{rhyme_bank_hint}\n\n"
+        "មុននឹងបញ្ចេញចម្លើយ ចូរប្រើការគិត (Thinking) អនុវត្ត ៣ ជំហានផ្ទៀងផ្ទាត់នេះជាដាច់ខាត៖\n"
+        "ជំហានទី ១ (រៀបសាច់រឿង)៖ រៀបសាច់រឿងមានន័យពេញលេញ ស៊ីសង្វាក់គ្នាពីវគ្គទី ១ ដល់វគ្គចុងក្រោយឱ្យចំប្រធានបទពិត (ហាមចម្លងពាក្យ សិក្សា/វិជ្ជា ពីគម្រូ បើប្រធានបទខុស!)។\n"
+        "ជំហានទី ២ (ចុះបញ្ជីផ្ទៀងព្យាង្គ ចួន និងពួកសូរ អ/អ៊)៖ រាប់ព្យាង្គគ្រប់ឃ្លា និងផ្ទៀងគ្រប់គូពាក្យចួនតាមតារាងខាងលើឱ្យត្រូវ ១០០%៖\n"
+        "  • ពាក្យក្នុងក្រុមចួនតែមួយ ត្រូវតែមានស្រៈ+តួប្រកបដូចគ្នា និងពួកសូរ «អ» ឬ «អ៊» ដូចគ្នាដាច់ខាត (ឧ. កាយ/សាយ/ឆ្ងាយ/ណាយ/ម្ដាយ/ស្រាយ/ស្ដាយ/ត្រាយ/ក្លាយ [ពួក អ] ហាមចួនជាមួយ មាយ/រាយ/លាយ/ទាយ [ពួក អ៊] ហើយហាមចួនជាមួយ ក្រៃ/ថ្ងៃ/ថ្លៃ/ដៃ [-ៃ] ដាច់ខាត!)។\n"
+        "  • ហាមប្រើពាក្យចួនដដែលជាន់គ្នាក្នុងវគ្គតែមួយ (ឧ. ហាមដាក់ «ស្រាយ» ២ ដងនៅ 3.4 និង 7.2) និងហាមជាន់ពាក្យចុងចួនឆ្លងវគ្គ។\n"
+        "ជំហានទី ៣ (អានសាកល្បងជាជនជាតិខ្មែរពិត)៖ អានឡើងវិញគ្រប់ឃ្លា — លុបចោលភ្លាមរាល់ឃ្លាឆ្គង បង្ខំចួន ឬផ្ទុយន័យ (ដូច កូនត្រូវទំនេរ, តបស្នងរាយមាយ, រំលែកទុក្ខស្រាយ, ម៉ែខំថែថែ, សុខស្រាយ) និងហាមផ្ទួនពាក្យជាប់គ្នាគ្មាន «ៗ» (ថែថែ, ស្នងស្នង, ថ្ងៃថ្ងៃ, មាតាម្ដាយ) រួចជំនួសដោយឃ្លាមានអត្ថន័យ អត្ថរូប អត្ថរស ផ្ទួន និងរណ្ដំព្យញ្ជនៈពីរោះ!\n"
+        "ប្រើតែអក្សរខ្មែរ Unicode សុទ្ធ (គ្មានឡាវ/ថៃ/ភូមា, គ្មាន `|`, គ្មានសំណួរ `?`) និងបញ្ចប់វគ្គនីមួយៗដោយ « ។»។\n\n"
+        "បន្ទាប់ពីផ្ទៀងត្រូវ ១០០% ហើយ សូមឆ្លើយតែទម្រង់ Plain-Text នេះប៉ុណ្ណោះ (គ្មាន JSON!)៖\n"
         "<title>ចំណងជើងកំណាព្យ</title>\n"
         "<poem>\n"
         "...តួកំណាព្យស្អាតតាមបទ និងដកឃ្លាចង្វាក់ដូចគម្រូ...\n"
@@ -2487,8 +2754,8 @@ def evaluate_poem_meaning(
         return {"meaning_score": 80.0, "naturalness_score": 80.0, "bad_phrases": [], "verdict": "pass", "evaluated": False}
 
 
-POETRY_BUDGET_SEC = 40.0
-POETRY_PER_CALL_TIMEOUT_SEC = 22.0
+POETRY_BUDGET_SEC = 48.0
+POETRY_PER_CALL_TIMEOUT_SEC = 24.0
 PENDING_METER_KV_PREFIX = "poetry:pending:"
 PENDING_METER_TTL_SEC = 1800
 
@@ -2582,22 +2849,24 @@ def _deliver_or_edit_poem(
 def _call_gemini_text_once(
     system_prompt: str,
     user_prompt: str,
-    temperature: float = 0.75,
+    temperature: float = 0.70,
     timeout_sec: Tuple[float, float] = (4.0, POETRY_PER_CALL_TIMEOUT_SEC),
     deadline_ts: Optional[float] = None,
-    max_attempts: int = 12,
+    max_attempts: int = 20,
     thinking_budget: Optional[int] = None,
-    max_output_tokens: int = 4096,
+    max_output_tokens: int = 6144,
     json_mode: bool = False,
 ) -> Tuple[bool, str, str]:
     """
     Gemini-Web Native Mode caller (Plain-Text generation by default — NO forced JSON!):
-    - Priority: `gemini-2.5-pro (thinkingBudget: 2048)` -> `gemini-2.5-flash (thinkingBudget: 3072)`
-      -> `gemini-2.5-flash (0)` -> `gemini-2.5-flash-lite` -> `gemini-2.0-flash`.
-    - `maxOutputTokens >= 4096` when thinking is enabled so thinking tokens never truncate the poem!
+    - Priority across ALL healthy keys before falling back:
+      1) `gemini-2.5-pro (thinkingBudget: 4096, maxOutputTokens: 6144, temperature: 0.7)`
+      2) `gemini-2.5-flash (thinkingBudget: 4096, maxOutputTokens: 6144, temperature: 0.7)`
+      3) `gemini-2.5-flash (0)` -> `gemini-2.5-flash-lite` -> `gemini-2.0-flash`
+    - `maxOutputTokens >= 6144` (and `>= active_tb + 2048`) when thinking is enabled!
     - Key-level errors (`403`/`401`/`400 API_KEY_INVALID`): 30-min cooldown on KEY, skip immediately!
     - Model-level errors (`404`): skip model immediately!
-    - Rate/Quota errors (`429`/`503`): 60s cooldown on `(model, key)` and rotate immediately!
+    - Rate/Quota errors (`429`/`503`): cooldown on `(model, key)` and rotate immediately!
     - Strictly NEVER sends `thinkingConfig` to `*-lite` or `gemini-2.0-*` models!
     """
     import gemini_key_manager as _gkm
@@ -2609,7 +2878,7 @@ def _call_gemini_text_once(
         return False, "", "NoGeminiKey"
 
     model_configs = get_poetry_model_configs(default_thinking_budget=thinking_budget)
-    eff_max_attempts = max(int(max_attempts or 12), len(keys) * 4)
+    eff_max_attempts = max(int(max_attempts or 20), len(keys) * 6)
     last_err = ""
     last_err_kind = ""
     attempts = 0
@@ -2626,11 +2895,14 @@ def _call_gemini_text_once(
         if attempts >= eff_max_attempts:
             break
         is_lite = _mc.is_lite_model(model) or (not _model_supports_thinking(model))
-        eff_temp = 0.70 if ("pro" in model.lower() and temperature >= 0.72) else float(temperature)
+        eff_temp = 0.70 if ("pro" in model.lower() and temperature >= 0.70) else float(temperature)
         active_tb: Optional[int] = None
         if not is_lite and model_tb is not None:
             active_tb = int(model_tb)
-        eff_max_out = max(4096, int(max_output_tokens or 4096)) if (active_tb and active_tb > 0) else int(max_output_tokens or 4096)
+        if active_tb and active_tb > 0:
+            eff_max_out = max(6144, int(max_output_tokens or 6144), active_tb + 2048)
+        else:
+            eff_max_out = max(4096, int(max_output_tokens or 6144))
         gen_cfg: Dict[str, Any] = {
             "temperature": eff_temp,
             "topP": 0.90,
@@ -2773,12 +3045,17 @@ def generate_poem(
     budget_sec: float = POETRY_BUDGET_SEC,
 ) -> Dict[str, Any]:
     """
-    Budget-safe Meaning-First Khmer Poetry Generator (1–2 LLM calls max within `POETRY_BUDGET_SEC = 28s`):
-    - Call 1: Meaning-First + Rhythm + Rhyme Draft (`temp ~0.48`). Uses 2 parallel calls ONLY when
-      `>= 2` API keys are configured (bounded `12s` per call).
-    - Fast Python `validate_poem()` (`0ms`).
-    - Call 2: Combined Meaning + Rhyme Polish (MAX 1 call, ONLY if errors/warnings remain AND
-      `remaining_sec >= 10s`, `temp ~0.28`). If Call 2 fails/times out, ALWAYS returns Call 1!
+    Gemini-Web Deep-Thinking Khmer Poetry Generator + Always-On 1-Pass Master Poet-Editor
+    (2 LLM calls max within `POETRY_BUDGET_SEC = 48.0s`, per-call `24.0s`):
+    - Call 1 (Draft): Plain-Text `<title>` + `<poem>` with Deep Thinking (`thinkingBudget: 4096`,
+      `maxOutputTokens: 6144`, `temperature: 0.70`) trying `gemini-2.5-pro` then `gemini-2.5-flash`
+      across all healthy keys before any lite fallback.
+    - Python `validate_poem(strict_register=True)` (`0ms`) extracts exact syllable, rhyme-pair,
+      register (`អ`/`អ៊`), duplicate-word, cross-stanza, and nonsense errors.
+    - Call 2 (Always-On Master Khmer Poet-Editor, `thinkingBudget: 2048`, `temperature: 0.30`,
+      `remaining_sec >= 14.0s`): fixes 100% of Python rule errors AND audits every line for natural,
+      non-contradictory Khmer meaning & literary craft. Picks Draft 2 whenever `errors <= draft1_errors`;
+      falls back to Draft 1 if Call 2 fails/times out (Never silent!).
     """
     deadline = time.monotonic() + max(5.0, float(budget_sec or POETRY_BUDGET_SEC))
     meter = get_meter(meter_key, chat_id=chat_id) or POETRY_METERS["peak_bram_pi"]
@@ -2786,15 +3063,23 @@ def generate_poem(
     stanzas_cnt = max(MIN_STANZAS, min(MAX_STANZAS, int(num_stanzas or 2)))
     skeleton = build_rhyme_skeleton(meter["key"], topic=clean_topic, num_stanzas=stanzas_cnt)
     sys_prompt = _build_poetry_system_prompt(meter, clean_topic, stanzas_cnt, skeleton)
+    rhyme_checklist = _build_meter_rhyme_checklist_kh(meter, stanzas_cnt)
     user_prompt = (
         f"សូមតែងកំណាព្យ «{meter['name_kh']}» ចំនួន exact {stanzas_cnt} វគ្គ អំពីប្រធានបទ៖ «{clean_topic}»។\n"
-        f"សូមបញ្ចេញតែ <title>...</title> និង <poem>...</poem> ប៉ុណ្ណោះ (exact {len(meter['line_syllables'])} បន្ទាត់/វគ្គ, "
+        f"សូមផ្ទៀងតារាងចួន ({rhyme_checklist}) និងពួកសូរ អ/អ៊ ឱ្យត្រូវ ១០០% ដោយគ្មានពាក្យចួនជាន់គ្នាក្នុងវគ្គ ឬឆ្លងវគ្គ។\n"
+        f"បញ្ចេញតែ <title>...</title> និង <poem>...</poem> ប៉ុណ្ណោះ (exact {len(meter['line_syllables'])} បន្ទាត់/វគ្គ, "
         f"ចង្វាក់ {' / '.join(meter['rhythm'])}, ហាមផ្ទួនពាក្យជាប់គ្នាដូច ថែថែ/ស្នងស្នង, គ្មាន «?», គ្មាន JSON)។"
     )
 
     llm_call_count = 0
 
-    def _call_llm(sp: str, up: str, temperature: float, thinking_budget: Optional[int] = None, max_output_tokens: int = 4096) -> Tuple[bool, str, str]:
+    def _call_llm(
+        sp: str,
+        up: str,
+        temperature: float,
+        thinking_budget: Optional[int] = None,
+        max_output_tokens: int = 6144,
+    ) -> Tuple[bool, str, str]:
         nonlocal llm_call_count
         llm_call_count += 1
         if llm_fn is not None:
@@ -2809,7 +3094,7 @@ def generate_poem(
                 temperature=temperature,
                 timeout_sec=(4.0, POETRY_PER_CALL_TIMEOUT_SEC),
                 deadline_ts=deadline,
-                max_attempts=12,
+                max_attempts=20,
                 thinking_budget=thinking_budget,
                 max_output_tokens=max_output_tokens,
                 json_mode=False,
@@ -2817,17 +3102,16 @@ def generate_poem(
         except TypeError:
             return _call_gemini_text_once(sp, up, temperature=temperature)
 
-    # Strictly 1 Gemini-Web-style plain-text draft call (`temp ~0.75`, `maxOutputTokens >= 4096`, Deep Thinking!)
     eff_drafts = max(1, min(2, int(n_drafts or 1)))
-    temps = [0.75, 0.70][:eff_drafts]
+    temps = [0.70, 0.65][:eff_drafts]
 
     candidates: List[Dict[str, Any]] = []
     last_err = ""
 
     if len(temps) > 1 and llm_fn is None:
         with ThreadPoolExecutor(max_workers=len(temps)) as pool:
-            futs = [pool.submit(_call_llm, sys_prompt, user_prompt, t) for t in temps]
-            for f in as_completed(futs, timeout=max(4.0, min(14.0, deadline - time.monotonic()))):
+            futs = [pool.submit(_call_llm, sys_prompt, user_prompt, t, 4096, 6144) for t in temps]
+            for f in as_completed(futs, timeout=max(4.0, min(POETRY_PER_CALL_TIMEOUT_SEC, deadline - time.monotonic()))):
                 try:
                     ok, raw, err = f.result()
                 except Exception as exc:
@@ -2842,7 +3126,7 @@ def generate_poem(
                     candidates.append({"title": title or clean_topic, "stanzas": st_list, "score": scored})
     else:
         for t in temps:
-            ok, raw, err = _call_llm(sys_prompt, user_prompt, t)
+            ok, raw, err = _call_llm(sys_prompt, user_prompt, t, 4096, 6144)
             if not ok:
                 last_err = err
                 continue
@@ -2860,6 +3144,9 @@ def generate_poem(
             "topic": clean_topic,
             "llm_calls": llm_call_count,
         }
+
+    call1_model = str(_LAST_DIAG_SCORE.get("last_model_used") or "")
+    call1_tb = int(_LAST_DIAG_SCORE.get("last_thinking_budget") or 0)
 
     def _attach_combined_score(cand: Dict[str, Any], critic_res: Dict[str, Any]) -> Dict[str, Any]:
         rule_sc = float(cand["score"]["total_score"])
@@ -2879,7 +3166,6 @@ def generate_poem(
 
     best = max(candidates, key=lambda c: c["score"]["total_score"])
 
-    # Honor explicit `critic_fn` (unit tests) OR `POETRY_CRITIC_LLM=true` env toggle (default OFF to save quota!).
     if critic_fn is not None:
         crit = critic_fn(best["stanzas"], clean_topic, meter["key"])
     elif is_critic_llm_enabled() and llm_fn is None and (deadline - time.monotonic()) >= 14.0:
@@ -2888,60 +3174,73 @@ def generate_poem(
         crit = {"meaning_score": 82.0, "naturalness_score": 82.0, "bad_phrases": [], "verdict": "pass", "evaluated": False}
     best = _attach_combined_score(best, crit)
 
-    # Call 2: 1 Plain-Text Editor Polish Pass (ONLY when validate_poem has real errors & >= 14s left!)
+    # Call 2: Always-On 1-Pass "Master Khmer Poet-Editor" Review (2 Calls Max, `thinkingBudget: 2048`, `temp: 0.30`)
+    # Skips ONLY if budget < 14s OR if a 429 quota storm degraded Call 1 down to a non-thinking `*-lite` model on a 0-error draft.
     eff_repairs = max(0, min(1, int(max_repairs if max_repairs is not None else 1)))
-    for rep_round in range(eff_repairs):
+    for _rep_round in range(eff_repairs):
         rem_sec = deadline - time.monotonic()
         if rem_sec < 14.0 and llm_fn is None:
-            print(f"[PoetryEngine] Skipping editor polish (remaining={rem_sec:.1f}s < 14s)")
-            break
-        if llm_fn is None and _LAST_DIAG_SCORE.get("last_error_kind") in ("rpm", "daily"):
-            print("[PoetryEngine] Skipping editor polish (429 detected)")
+            print(f"[PoetryEngine] Skipping Master Poet-Editor review (remaining={rem_sec:.1f}s < 14s)")
             break
         val = best["score"]["validation"]
         crit_cur = best.get("critic") or {}
         bad_phrases = crit_cur.get("bad_phrases") or []
         m_score = float(crit_cur.get("meaning_score", 85.0))
-        needs_repair = (not val["ok"]) or (m_score < 78.0) or (len(bad_phrases) > 0)
-        if not needs_repair:
+        has_rule_or_meaning_issues = (not val["ok"]) or (m_score < 78.0) or (len(bad_phrases) > 0)
+        degraded_to_lite_without_errors = (
+            llm_fn is None
+            and critic_fn is None
+            and not has_rule_or_meaning_issues
+            and bool(call1_model)
+            and not _model_supports_thinking(call1_model)
+        )
+        if degraded_to_lite_without_errors:
             break
 
         prioritized = list(
             dict.fromkeys(
                 list(val["line_count_errors"])
                 + list(val["cross_rhyme_errors"])
+                + list(val.get("register_errors", []))
+                + list(val.get("duplicate_rhyme_errors", []))
                 + list(val["syllable_errors"])
                 + list(val["nonsense_errors"])
                 + list(val["intra_rhyme_errors"])
                 + list(val["errors"])
             )
         )
-        issue_lines = prioritized[:24] + list(val["craft_warnings"][:3])
+        issue_lines = prioritized[:28] + list(val["craft_warnings"][:4])
         for bp in bad_phrases[:5]:
             issue_lines.append(f"ឃ្លាគ្មានន័យ/បង្ខំចួន «{bp.get('phrase', '')}» ({bp.get('line', '')}): {bp.get('reason', '')}")
-        if not issue_lines:
-            break
 
         draft_text = "\n\n".join("\n".join(st) for st in best["stanzas"])
-        repair_prompt = (
-            f"សូមកែកំណាព្យ «{meter['name_kh']}» ប្រធានបទ «{clean_topic}» ខាងក្រោមដូចកវីខ្មែរកែស្នាដៃ៖\n"
+        errors_block = (
+            "បញ្ជីកំហុសព្យាង្គ/ចួន/ពួកសូរ អ-អ៊/ពាក្យជាន់ ដែល Python Validator រកឃើញ (ត្រូវតែជួសជុលឱ្យអស់ ១០០%)៖\n"
             + "\n".join(f"- {it}" for it in issue_lines)
-            + "\n\nសេចក្ដីព្រាងដើម៖\n"
-            + draft_text
-            + "\n\nសូមជួសជុលកំហុសទាំងនេះ ហើយរក្សាអត្ថន័យ អត្ថរូប និងអត្ថរសឱ្យពីរោះធម្មជាតិ "
-            "(ហាមផ្ទួនពាក្យជាប់គ្នាដូច ថែថែ/ស្នងស្នង, គ្មាន «?», គ្មាន JSON)។ បញ្ចេញតែ៖\n"
-            "<title>ចំណងជើង</title>\n<poem>\n...\n</poem>"
+            if issue_lines
+            else "Python Validator: ព្យាង្គ និងចួនត្រូវតាមក្បួនហើយ (0 rule errors) — សូមរក្សាទីតាំងចួន និងចំនួនព្យាង្គឱ្យនៅត្រូវ ១០០% ដដែល!"
+        )
+        repair_prompt = (
+            f"អ្នកជា «Master Khmer Poet-Editor» កំពុងពិនិត្យ និងសម្រិតសម្រាំងកំណាព្យ «{meter['name_kh']}» "
+            f"(exact {stanzas_cnt} វគ្គ, ប្រធានបទ៖ «{clean_topic}» | តារាងចួន៖ {rhyme_checklist})។\n\n"
+            f"{errors_block}\n\n"
+            "សូមធ្វើការងារទាំង ២ នេះព្រមគ្នា៖\n"
+            "១. ជួសជុលគ្រប់កំហុសព្យាង្គ ចំណាប់ចុងចួនគ្រប់ទីតាំង ពួកសូរ អ/អ៊ (ហាមលាយពួក អ ជាមួយ អ៊ ដូច មាយ≠ណាយ/ស្រាយ/ស្ដាយ) និងហាមប្រើពាក្យចួនជាន់គ្នាក្នុងវគ្គ ឬឆ្លងវគ្គឱ្យត្រូវ ១០០%។\n"
+            "២. ត្រួតពិនិត្យអត្ថន័យភាសាខ្មែរគ្រប់ឃ្លា៖ លុបចោលភ្លាមរាល់ពាក្យផ្ទុយន័យ (ដូច «រាយមាយ»), ឃ្លាបង្ខំដាក់អត់ន័យ (ដូច «កូនត្រូវទំនេរ», «រំលែកទុក្ខស្រាយ»), ឬការផ្ទួនពាក្យជាប់គ្នាគ្មាន «ៗ» (ដូច ថែថែ/ស្នងស្នង) ហើយកែឱ្យមានចួន-ផ្ទួន-រណ្ដំ-អត្ថរូប-អត្ថរសពីរោះណែងណងដូចកវីខ្មែរពិត!\n\n"
+            f"សេចក្ដីព្រាងទី ១៖\n{draft_text}\n\n"
+            "សូមបញ្ចេញតែទម្រង់ Plain-Text នេះប៉ុណ្ណោះ (គ្មាន «?», គ្មាន JSON)៖\n"
+            f"<title>{best['title']}</title>\n<poem>\n...\n</poem>"
         )
         try:
             ok_rep, raw_rep, _ = _call_llm(
                 sys_prompt,
                 repair_prompt,
-                0.35 if critic_fn is not None else 0.45,
+                0.30,
                 thinking_budget=2048,
-                max_output_tokens=4096,
+                max_output_tokens=6144,
             )
         except Exception as rep_exc:
-            print(f"[PoetryEngine] Editor polish failed ({type(rep_exc).__name__}), keeping best draft")
+            print(f"[PoetryEngine] Master Poet-Editor failed ({type(rep_exc).__name__}), keeping Draft 1")
             break
         if not ok_rep:
             break
@@ -2956,16 +3255,33 @@ def generate_poem(
             if critic_fn is not None:
                 rep_crit = critic_fn(rep_stanzas, clean_topic, meter["key"])
             else:
-                rep_crit = {"meaning_score": 82.0, "naturalness_score": 82.0, "bad_phrases": [], "verdict": "pass", "evaluated": False}
+                rep_crit = {"meaning_score": 85.0, "naturalness_score": 85.0, "bad_phrases": [], "verdict": "pass", "evaluated": False}
             rep_cand = _attach_combined_score(rep_cand, rep_crit)
 
-            def _rank_key(c: Dict[str, Any]) -> Tuple[int, int, float]:
-                vv = c["score"]["validation"]
-                no_dbl = 0 if any("forced_word_doubling" in e for e in vv.get("nonsense_errors", [])) else 1
-                return (no_dbl, -len(vv.get("errors", [])), float(c["score"]["total_score"]))
-
-            if _rank_key(rep_cand) >= _rank_key(best):
+            v1 = best["score"]["validation"]
+            v2 = rep_cand["score"]["validation"]
+            v1_errs = len(v1.get("errors", []))
+            v2_errs = len(v2.get("errors", []))
+            v2_bad_ph = len((rep_cand.get("critic") or {}).get("bad_phrases") or [])
+            v1_bad_ph = len((best.get("critic") or {}).get("bad_phrases") or [])
+            structural_ok = (
+                (v2.get("script_ok", True) or not v1.get("script_ok", True))
+                and len(v2.get("line_count_errors", [])) <= len(v1.get("line_count_errors", []))
+            )
+            # Pick Draft 2 whenever it has fewer or equal validation errors (`errors <= draft1_errors`)
+            if structural_ok and v2_errs <= v1_errs and v2_bad_ph <= max(v1_bad_ph, 0):
                 best = rep_cand
+
+    # Preserve Call 1's deep-thinking budget (`4096`) in diagnostic telemetry when Call 1 ran on a thinking model
+    if call1_model and call1_tb > int(_LAST_DIAG_SCORE.get("last_thinking_budget") or 0):
+        _LAST_DIAG_SCORE["last_thinking_budget"] = call1_tb
+    final_val = best["score"]["validation"]
+    _LAST_DIAG_SCORE["last_validation_errors_count"] = len(final_val.get("errors", []))
+    _LAST_DIAG_SCORE["score"] = best["score"]["total_score"]
+    _LAST_DIAG_SCORE["rule_score"] = best["score"].get("rule_score", best["score"]["total_score"])
+    _LAST_DIAG_SCORE["meaning_score"] = best["score"].get("meaning_score")
+    _LAST_DIAG_SCORE["meter"] = meter["key"]
+    _persist_last_diag()
 
     return {
         "ok": True,
@@ -3152,10 +3468,12 @@ def _send_poem_diag(bot: Any, chat_id: int, message_id: Optional[int], run_check
         keys_count = 0
     chain_preview = ",".join(get_poetry_model_chain()[:6])
     critic_state = "on" if is_critic_llm_enabled() else "off"
-    last_model = _LAST_DIAG_SCORE.get("last_model_used") or "none"
-    tb_val = _LAST_DIAG_SCORE.get("last_thinking_budget", 2048)
-    last_sc = _LAST_DIAG_SCORE.get("score")
-    last_line = f"\nlast_score={last_sc}/100 (rule={_LAST_DIAG_SCORE.get('rule_score')}, meaning={_LAST_DIAG_SCORE.get('meaning_score')})" if last_sc is not None else ""
+    diag_snap = _get_effective_last_diag()
+    last_model = diag_snap.get("last_model_used") or "none"
+    tb_val = diag_snap.get("last_thinking_budget", 4096)
+    err_cnt = int(diag_snap.get("last_validation_errors_count") or 0)
+    last_sc = diag_snap.get("score")
+    last_line = f"\nlast_score={last_sc}/100 (rule={diag_snap.get('rule_score')}, meaning={diag_snap.get('meaning_score')})" if last_sc is not None else ""
     check_block = ""
     if run_check:
         probe_lines = probe_gemini_keys_health(timeout_sec=5.0)
@@ -3168,8 +3486,10 @@ def _send_poem_diag(bot: Any, chat_id: int, message_id: Optional[int], run_check
         f"keys_count={keys_count}\n"
         f"model_chain={chain_preview}\n"
         f"thinking_budget={tb_val}\n"
+        f"last_thinking_budget={tb_val}\n"
         f"critic_llm={critic_state}\n"
         f"last_model_used={last_model}\n"
+        f"last_validation_errors_count={err_cnt}\n"
         f"parse_mode=HTML\n"
         f"quote_mode=blockquote\n"
         f"score_clamp=0..100\n"
@@ -3276,7 +3596,9 @@ def _run_and_send_poem(
             "rule_score": res["score"].get("rule_score", sc),
             "meaning_score": res["score"].get("meaning_score"),
             "meter": meter["key"],
+            "last_validation_errors_count": len(val.get("errors", [])),
         })
+        _persist_last_diag()
         print(f"[PoetryEngine] meter={meter['key']} score={sc}/100 ok={val['ok']} drafts={res.get('draft_count', 1)} calls={res.get('llm_calls', 1)}")
         norm_stanzas = normalize_stanza_punctuation(res["stanzas"], meter_key=meter["key"])
         plain_poem = f"{res['title']} ({meter['name_kh']})\n\n" + "\n\n".join("\n".join(st) for st in norm_stanzas)

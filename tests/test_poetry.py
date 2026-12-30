@@ -631,15 +631,15 @@ class TestPoetryRoutingAndQuality(unittest.TestCase):
 
         with patch.dict(os.environ, {"POETRY_MODELS": "", "GEMINI_API_KEY": "", "GEMINI_API_KEYS": "AIzaThinkKey111111"}), \
              patch("http_client.http_post", side_effect=_mock_think_post):
-            ok_t, _, _ = pe._call_gemini_text_once("sys", "usr", temperature=0.75)
+            ok_t, _, _ = pe._call_gemini_text_once("sys", "usr", temperature=0.70)
         self.assertTrue(ok_t)
-        self.assertEqual(posted[0][1].get("thinkingConfig"), {"thinkingBudget": 2048})
-        self.assertEqual(posted[1][1].get("thinkingConfig"), {"thinkingBudget": 3072})
+        self.assertEqual(posted[0][1].get("thinkingConfig"), {"thinkingBudget": 4096})
+        self.assertEqual(posted[1][1].get("thinkingConfig"), {"thinkingBudget": 4096})
         self.assertNotIn("responseMimeType", posted[0][1])
         self.assertNotIn("responseMimeType", posted[1][1])
-        self.assertGreaterEqual(posted[0][1].get("maxOutputTokens", 0), 4096)
-        self.assertGreaterEqual(posted[1][1].get("maxOutputTokens", 0), 4096)
-        self.assertEqual(pe._LAST_DIAG_SCORE["last_thinking_budget"], 3072)
+        self.assertGreaterEqual(posted[0][1].get("maxOutputTokens", 0), 6144)
+        self.assertGreaterEqual(posted[1][1].get("maxOutputTokens", 0), 6144)
+        self.assertEqual(pe._LAST_DIAG_SCORE["last_thinking_budget"], 4096)
 
         # 5) Repair trigger test: Call 1 returns broken 6:36 PM poem -> Call 2 receives exact errors -> returns good poem!
         good_st = pe.parse_poem_stanzas(pe.KAKAKATI_MOTHER_BENCHMARK)
@@ -709,12 +709,163 @@ class TestPoetryRoutingAndQuality(unittest.TestCase):
             _dispatch_text(bot, "/poemdiag", msg_id=61)
         self.assertGreaterEqual(len(posted_cfgs), 1)
         self.assertNotIn("responseMimeType", posted_cfgs[0])
-        self.assertGreaterEqual(posted_cfgs[0].get("maxOutputTokens", 0), 4096)
+        self.assertGreaterEqual(posted_cfgs[0].get("maxOutputTokens", 0), 6144)
         self.assertIn("<blockquote>", bot._edited[-1][2])
         diag = sent[-1][1]
         self.assertIn("last_model_used=gemini-2.5-pro", diag)
-        self.assertIn("thinking_budget=2048", diag)
+        self.assertIn("last_thinking_budget=4096", diag)
+        self.assertIn("last_validation_errors_count=0", diag)
         self.assertNotIn("AIzaWebKey", diag)
+
+    def test_711pm_poem_all_6_errors_model_priority_4keys_and_poet_editor(self):
+        import gemini_key_manager as gkm
+        gkm.clear_key_cooldowns()
+
+        # 1) Exact 7:11 PM poem (`image_b19c53.png`) MUST fail (`ok == False`) and catch ALL 6 errors!
+        poem_711 = (
+            "មាតាបីបម\n"
+            "កាយកូនសុខសម\n"
+            "ខំថ្នមចិត្តកាយ\n"
+            "ពពោះផ្ចង់ថែ\n"
+            "មេត្តាធំក្រៃ\n"
+            "បំបៅរាល់ថ្ងៃ\n"
+            "ផ្ទាល់ដៃមិនណាយ ។\n\n"
+            "ថ្លៃថ្លាគុណម៉ែ\n"
+            "កូនត្រូវទំនេរ\n"
+            "រំលែកទុក្ខស្រាយ\n"
+            "រៀនធ្វើជាកូន\n"
+            "ចងចិត្តនឹកស្ដាយ\n"
+            "តបស្នងរាយមាយ\n"
+            "ស្រស់ស្រាយរុងរឿង ។"
+        )
+        # Verify `កាយកូនសុខសម` splits cleanly to 4 syllables (no false positive on 1.4 បម = 2.4 សម = 3.2 ថ្នម)
+        self.assertEqual(pe.split_khmer_syllables("កាយកូនសុខសម"), ["កាយ", "កូន", "សុខ", "សម"])
+        v_711 = pe.validate_poem("kakakati", poem_711)
+        self.assertFalse(v_711["ok"])
+        self.assertEqual(v_711["syllable_errors"], [], f"Unexpected syllable errors: {v_711['syllable_errors']}")
+        all_errs = " | ".join(v_711["errors"])
+        # Error 1: S1 `3.4 កាយ ≠ 5.4 ក្រៃ`
+        self.assertIn("3.4«កាយ»↔5.4«ក្រៃ»", all_errs)
+        # Error 2: S1 `4.4 ថែ ≠ 5.2 តា` (`មេត្តា`)
+        self.assertIn("4.4«ថែ»↔5.2«តា»", all_errs)
+        # Error 3: S2 `1.4 ម៉ែ ≠ 2.4 នេរ ≠ 3.2 លែក`
+        self.assertIn("1.4«ម៉ែ»↔2.4«នេរ»", all_errs)
+        self.assertIn("2.4«នេរ»↔3.2«លែក»", all_errs)
+        # Error 4: S2 `4.4 កូន ≠ 5.2 ចិត្ត`
+        self.assertIn("4.4«កូន»↔5.2«ចិត្ត»", all_errs)
+        # Error 5: `6.4 មាយ [o] ≠ ណាយ/ស្រាយ/ស្ដាយ [a]` (`register_mismatch`)
+        self.assertGreater(len(v_711["register_errors"]), 0)
+        self.assertIn("register_mismatch", all_errs)
+        self.assertIn("«ណាយ»[a]↔6.4«មាយ»[o]", all_errs)
+        # Error 6: `ស្រាយ` duplicated twice in Stanza 2 (`3.4` & `7.2`) (`duplicate_rhyme_word_in_stanza`)
+        self.assertGreater(len(v_711["duplicate_rhyme_errors"]), 0)
+        self.assertIn("duplicate_rhyme_word_in_stanza", all_errs)
+        self.assertIn("«ស្រាយ» (3.4↔7.2)", all_errs)
+
+        # 2) Verified fixed poem (`មាតាបីបម ... ស្រស់ស្រាយរុងរឿង`) -> `ok == True`, 0 errors!
+        good_poem = (
+            "មាតាបីបម\n"
+            "កាយកូនសុខសម\n"
+            "ខំថ្នមចិត្តកាយ\n"
+            "ពពោះខំថែ\n"
+            "គុណម៉ែសុសសាយ\n"
+            "អប់រំវែងឆ្ងាយ\n"
+            "ប្រែក្លាយមិនណាយ ។\n\n"
+            "កូនសូមចងចាំ\n"
+            "គោរពពាក្យផ្ដាំ\n"
+            "រាល់ឆ្នាំជូនម្ដាយ\n"
+            "ខិតខំប្រឹងប្រែង\n"
+            "ស្វះស្វែងត្រួសត្រាយ\n"
+            "តបគុណមិនស្ដាយ\n"
+            "ស្រស់ស្រាយរុងរឿង ។"
+        )
+        v_good = pe.validate_poem("kakakati", good_poem, topic="គុណម្ដាយ")
+        self.assertTrue(v_good["ok"], f"Expected 0 errors on good_poem, got: {v_good}")
+        self.assertEqual(v_good["errors"], [])
+
+        # Verify ALL 10 meter exemplars and ALL curated rhyme families pass strict_register=True!
+        for m_key, m_cfg in pe.POETRY_RULES.items():
+            vm = pe.validate_poem(m_key, m_cfg["exemplar"])
+            self.assertTrue(vm["ok"], f"Exemplar {m_key} failed strict validation: {vm}")
+        for fam in pe.CURATED_RHYME_FAMILIES:
+            h = fam["words"][0]
+            for w in fam["words"][1:]:
+                self.assertTrue(pe.rhymes_match(h, w, strict_register=True), f"Register leak in {fam['id']}: {h} vs {w}")
+
+        # 3) Model priority across ALL 4 keys BEFORE falling back to `flash-lite`
+        four_keys = ["AIzaTestK1_111", "AIzaTestK2_222", "AIzaTestK3_333", "AIzaTestK4_444"]
+        attempt_trace = []
+
+        class _MockR:
+            def __init__(self, code, text_out=""):
+                self.status_code = code
+                self.text = '{"error":{"message":"Quota exceeded PerMinute"}}' if code != 200 else ""
+                self._text_out = text_out
+            def json(self):
+                return {"candidates": [{"content": {"parts": [{"text": self._text_out}]}}]}
+
+        tagged_good = f"<title>គុណម្ដាយ</title>\n<poem>\n{good_poem}\n</poem>"
+
+        def _trace_post(url, **kw):
+            key_used = (kw.get("headers") or {}).get("x-goog-api-key", "")
+            gen_cfg = (kw.get("json") or {}).get("generationConfig", {})
+            mdl = url.split("/models/", 1)[1].split(":", 1)[0]
+            attempt_trace.append((mdl, key_used, dict(gen_cfg)))
+            if mdl in ("gemini-2.5-pro", "gemini-2.5-flash"):
+                return _MockR(429)
+            return _MockR(200, text_out=tagged_good)
+
+        with patch.dict(os.environ, {"POETRY_MODELS": "", "GEMINI_API_KEY": "", "GEMINI_API_KEYS": ",".join(four_keys)}), \
+             patch("gemini_key_manager.get_ordered_keys", return_value=list(four_keys)), \
+             patch("http_client.http_post", side_effect=_trace_post):
+            ok_c, out_txt, _ = pe._call_gemini_text_once("sys", "usr", temperature=0.70)
+
+        self.assertTrue(ok_c)
+        self.assertIn("មាតាបីបម", out_txt)
+        # First 4 calls MUST be `gemini-2.5-pro` across all 4 keys with thinkingBudget=4096, maxOutputTokens=6144, no JSON mime
+        self.assertEqual([x[0] for x in attempt_trace[:4]], ["gemini-2.5-pro"] * 4)
+        self.assertEqual({x[1] for x in attempt_trace[:4]}, set(four_keys))
+        for _m, _k, cfg in attempt_trace[:4]:
+            self.assertEqual(cfg.get("thinkingConfig"), {"thinkingBudget": 4096})
+            self.assertEqual(cfg.get("maxOutputTokens"), 6144)
+            self.assertEqual(cfg.get("temperature"), 0.70)
+            self.assertNotIn("responseMimeType", cfg)
+        # Next 4 calls MUST be `gemini-2.5-flash` across all 4 keys with thinkingBudget=4096, maxOutputTokens=6144, no JSON mime
+        self.assertEqual([x[0] for x in attempt_trace[4:8]], ["gemini-2.5-flash"] * 4)
+        self.assertEqual({x[1] for x in attempt_trace[4:8]}, set(four_keys))
+        for _m, _k, cfg in attempt_trace[4:8]:
+            self.assertEqual(cfg.get("thinkingConfig"), {"thinkingBudget": 4096})
+            self.assertEqual(cfg.get("maxOutputTokens"), 6144)
+            self.assertEqual(cfg.get("temperature"), 0.70)
+            self.assertNotIn("responseMimeType", cfg)
+        # Only on attempt #9 does it hit `gemini-2.5-flash-lite` (with NO thinkingConfig!)
+        self.assertEqual(attempt_trace[8][0], "gemini-2.5-flash-lite")
+        self.assertNotIn("thinkingConfig", attempt_trace[8][2])
+
+        # 4) Editor Call 2 test: Call 1 returns broken `7:11 PM` poem -> Call 2 receives exact Python errors
+        #    + meaning-review instructions (`រាយមាយ`, `កូនត្រូវទំនេរ`) at temp=0.30 -> selects 0-error Draft 2!
+        editor_calls = []
+        tagged_711 = f"<title>គុណម្ដាយ</title>\n<poem>\n{poem_711}\n</poem>"
+
+        def _editor_llm(sp, up, temperature=0.70):
+            editor_calls.append((sp, up, temperature))
+            if len(editor_calls) == 1:
+                return True, tagged_711, ""
+            return True, tagged_good, ""
+
+        res_ed = pe.generate_poem("kakakati", topic="គុណម្ដាយ", num_stanzas=2, llm_fn=_editor_llm)
+        self.assertTrue(res_ed["ok"])
+        self.assertEqual(len(editor_calls), 2)
+        self.assertAlmostEqual(editor_calls[1][2], 0.30, places=2)
+        ed_prompt = editor_calls[1][1]
+        self.assertIn("Master Khmer Poet-Editor", ed_prompt)
+        self.assertIn("3.4«កាយ»↔5.4«ក្រៃ»", ed_prompt)
+        self.assertIn("register_mismatch", ed_prompt)
+        self.assertIn("duplicate_rhyme_word_in_stanza", ed_prompt)
+        self.assertIn("រាយមាយ", ed_prompt)
+        self.assertIn("កូនត្រូវទំនេរ", ed_prompt)
+        self.assertEqual(res_ed["score"]["validation"]["errors"], [])
+        self.assertEqual(pe._LAST_DIAG_SCORE["last_validation_errors_count"], 0)
 
 
 if __name__ == "__main__":
