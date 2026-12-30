@@ -1349,7 +1349,91 @@ _KNOWN_NONSENSE_PHRASES: Tuple[str, ...] = (
     "ក្រែងក្រឡាស់រឿង",
 )
 
-_LAST_DIAG_SCORE: Dict[str, Any] = {"score": None, "rule_score": None, "meaning_score": None, "meter": None}
+_LAST_DIAG_SCORE: Dict[str, Any] = {
+    "score": None,
+    "rule_score": None,
+    "meaning_score": None,
+    "meter": None,
+    "last_model_used": "",
+    "last_error_kind": "",
+}
+
+DEFAULT_POETRY_MODEL_CHAIN: Tuple[str, ...] = (
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-flash-lite-latest",
+    "gemini-2.0-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3.6-flash",
+    "gemini-flash-latest",
+)
+
+
+def is_critic_llm_enabled() -> bool:
+    """Separate LLM semantic critic is OFF by default (`POETRY_CRITIC_LLM=false`) to save 50-75% quota."""
+    return (os.environ.get("POETRY_CRITIC_LLM") or "false").strip().lower() in ("1", "true", "yes", "on")
+
+
+def get_poetry_model_chain() -> List[str]:
+    """
+    Returns ordered multi-model fallback chain combining optional `POETRY_MODELS` env override,
+    high-quota Flash/Lite defaults (`gemini-2.5-flash` -> `gemini-2.5-flash-lite` -> `gemini-2.0-flash` ...),
+    and `model_config` defaults (deduplicated).
+    """
+    env_raw = (os.environ.get("POETRY_MODELS") or "").strip()
+    out: List[str] = []
+    if env_raw:
+        for tok in env_raw.replace("\n", ",").split(","):
+            nm = tok.strip().removeprefix("models/").strip()
+            if nm and nm not in out:
+                out.append(nm)
+    for nm in DEFAULT_POETRY_MODEL_CHAIN:
+        if nm not in out:
+            out.append(nm)
+    try:
+        import model_config as _mc
+        for nm in list(_mc.DEFAULT_FAST_MODELS) + list(_mc.DEFAULT_SMART_MODELS):
+            if nm and nm not in out:
+                out.append(nm)
+    except Exception:
+        pass
+    return out
+
+
+def classify_429_error(error_body: str = "", error_code: str = "") -> str:
+    """
+    Classifies a Gemini HTTP 429 error strictly without logging any keys/secrets:
+    - `'daily'`: RPD / per-day / limit 0 exhausted
+    - `'rpm'`: per-minute / rate-limit burst
+    - `''`: non-429 or unknown
+    """
+    code_low = (error_code or "").lower()
+    body_low = (error_body or "").lower()
+    if "429" not in code_low and "resource_exhausted" not in body_low and "quota" not in body_low:
+        return ""
+    daily_markers = (
+        "perday", "per day", "per_day", "daily", "rpd",
+        "limit: 0", "limit\": 0", "generate_requests_per_model_per_day",
+        "free_tier_requests", "billing", "exceeded your current quota",
+    )
+    if any(m in body_low or m in code_low for m in daily_markers):
+        return "daily"
+    return "rpm"
+
+
+def format_poetry_error_message(error_code: str, error_kind: str = "") -> str:
+    """Formats a clear user-facing Khmer error message (never exposes secrets/keys)."""
+    if error_kind == "daily" or "429_daily" in (error_code or ""):
+        return (
+            "⚠️ កូតា Gemini API ប្រចាំថ្ងៃអស់ហើយ (429 Daily Quota) — "
+            "សូមបន្ថែម API Key ថ្មីពី Google Cloud Project ផ្សេងក្នុង <i>GEMINI_API_KEYS</i>!"
+        )
+    if error_kind == "rpm" or "429" in (error_code or ""):
+        return "⚠️ កូតា API កំពុងមមាញឹក (429 RPM) សូមរង់ចាំ ១ នាទី រួចសាកម្ដងទៀត!"
+    err_esc = _html.escape(str(error_code or "Error")[:80], quote=False)
+    return f"⚠️ ការតែងកំណាព្យជួបបញ្ហាបណ្ដោះអាសន្ន (<code>{err_esc}</code>) សូមសាកម្ដងទៀត!"
 
 
 def _score_rhyme_family_for_topic(fam: Dict[str, Any], topic_domain: str) -> int:
@@ -2202,11 +2286,14 @@ def _call_gemini_text_once(
     temperature: float = 0.48,
     timeout_sec: Tuple[float, float] = (4.0, POETRY_PER_CALL_TIMEOUT_SEC),
     deadline_ts: Optional[float] = None,
-    max_attempts: int = 6,
+    max_attempts: int = 12,
 ) -> Tuple[bool, str, str]:
     """
-    Calls Gemini using shared `gemini_key_manager` & `model_config` (supporting both `AIza` and `AQ.` keys).
-    Strictly honors `deadline_ts`, caps `max_attempts`, and NEVER sends `thinkingConfig` to `*-lite` models!
+    Calls Gemini using shared `gemini_key_manager` (multi-key rotation: `GEMINI_API_KEYS`,
+    `GEMINI_API_KEY`, `GEMINI_API_KEY_1..10`) + full multi-model fallback chain.
+    On `HTTP 429` or `503`, marks a 60s cooldown on `(model, key)` and immediately rotates
+    to the next key or next model inside `POETRY_BUDGET_SEC = 28s`.
+    Strictly NEVER sends `thinkingConfig` to `*-lite` models!
     """
     import gemini_key_manager as _gkm
     import http_client as _hc
@@ -2216,9 +2303,12 @@ def _call_gemini_text_once(
     if not keys:
         return False, "", "NoGeminiKey"
 
-    models = list(dict.fromkeys(list(_mc.DEFAULT_SMART_MODELS) + list(_mc.DEFAULT_FAST_MODELS)))[:4]
+    models = get_poetry_model_chain()
     last_err = ""
+    last_429_kind = ""
     attempts = 0
+    saw_429_count = 0
+
     for model in models:
         if deadline_ts is not None and (deadline_ts - time.monotonic()) <= 1.5:
             last_err = last_err or "BudgetExhausted"
@@ -2235,7 +2325,7 @@ def _call_gemini_text_once(
         if not is_lite:
             gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
 
-        for k in keys[:2]:
+        for k in keys:
             if attempts >= max_attempts:
                 break
             if deadline_ts is not None and (deadline_ts - time.monotonic()) <= 1.5:
@@ -2281,10 +2371,29 @@ def _call_gemini_text_once(
                             timeout=eff_timeout,
                         )
                     if resp.status_code != 200:
+                        err_snippet = str(getattr(resp, "text", "") or "")[:300]
+                        cd_sec = 60.0 if resp.status_code in (429, 503) else None
                         _gkm.report_model_key_error(
-                            model, k, status_code=resp.status_code, error_text=str(resp.text or "")[:120]
+                            model,
+                            k,
+                            status_code=resp.status_code,
+                            error_text=err_snippet[:120],
+                            cooldown_sec=cd_sec,
                         )
-                        last_err = f"{model}:HTTP{resp.status_code}"
+                        if resp.status_code == 429:
+                            saw_429_count += 1
+                            kind = classify_429_error(err_snippet, "HTTP429")
+                            if kind == "daily":
+                                last_429_kind = "daily"
+                            elif not last_429_kind:
+                                last_429_kind = "rpm"
+                            last_err = f"{model}:HTTP429_{last_429_kind}"
+                            # Short backoff only when single key hit RPM (respecting budget)
+                            if kind == "rpm" and len(keys) == 1 and saw_429_count == 1:
+                                if deadline_ts is None or (deadline_ts - time.monotonic()) > 6.0:
+                                    time.sleep(1.0)
+                        else:
+                            last_err = f"{model}:HTTP{resp.status_code}"
                         continue
                     data = resp.json() or {}
                     parts = [
@@ -2295,11 +2404,16 @@ def _call_gemini_text_once(
                     ]
                     text = "\n".join(parts).strip()
                     if text:
+                        _LAST_DIAG_SCORE["last_model_used"] = model
+                        _LAST_DIAG_SCORE["last_error_kind"] = ""
                         return True, text, ""
                     last_err = f"{model}:EmptyText"
                 except Exception as exc:
                     last_err = f"{model}:{type(exc).__name__}"
                     continue
+
+    if last_429_kind:
+        _LAST_DIAG_SCORE["last_error_kind"] = last_429_kind
     return False, "", last_err or "GeminiFailed"
 
 
@@ -2351,20 +2465,13 @@ def generate_poem(
                 temperature=temperature,
                 timeout_sec=(4.0, 12.0),
                 deadline_ts=deadline,
-                max_attempts=5,
+                max_attempts=12,
             )
         except TypeError:
             return _call_gemini_text_once(sp, up, temperature=temperature)
 
-    # Allow 2 parallel drafts ONLY when >= 2 Gemini keys exist and caller didn't override `n_drafts`
+    # Strictly 1 call by default to save 50-75% Gemini API quota (no automatic parallel doubling!)
     eff_drafts = max(1, min(2, int(n_drafts or 1)))
-    if llm_fn is None and eff_drafts == 1:
-        try:
-            import gemini_key_manager as _gkm
-            if len(_gkm.get_ordered_keys()) >= 2:
-                eff_drafts = 2
-        except Exception:
-            pass
     temps = [0.46, 0.54][:eff_drafts]
 
     candidates: List[Dict[str, Any]] = []
@@ -2425,27 +2532,32 @@ def generate_poem(
 
     best = max(candidates, key=lambda c: c["score"]["total_score"])
 
-    # Honor explicit `critic_fn` (used by unit tests); in production webhook path keep 0 extra critic call
-    # so total latency stays strictly inside 1–2 calls (budget-safe on Vercel!).
+    # Honor explicit `critic_fn` (unit tests) OR `POETRY_CRITIC_LLM=true` env toggle (default OFF to save quota!).
     if critic_fn is not None:
         crit = critic_fn(best["stanzas"], clean_topic, meter["key"])
+    elif is_critic_llm_enabled() and llm_fn is None and (deadline - time.monotonic()) >= 14.0:
+        crit = evaluate_poem_meaning(best["stanzas"], clean_topic, meter["key"])
     else:
         crit = {"meaning_score": 82.0, "naturalness_score": 82.0, "bad_phrases": [], "verdict": "pass", "evaluated": False}
     best = _attach_combined_score(best, crit)
 
-    # Call 2: Combined Meaning + Rhyme Polish (MAX 1 call by default, only when needed AND >= 10s left!)
+    # Call 2: Optional Repair (ONLY on HARD errors / critic revise, NEVER if already hit 429, AND >= 12s left!)
     eff_repairs = max(0, min(2, int(max_repairs if max_repairs is not None else 1)))
     rep_temps = [0.28, 0.33]
     for rep_round in range(eff_repairs):
         rem_sec = deadline - time.monotonic()
-        if rem_sec < 10.0 and llm_fn is None:
-            print(f"[PoetryEngine] Skipping Call 2 polish (remaining={rem_sec:.1f}s < 10s)")
+        if rem_sec < 12.0 and llm_fn is None:
+            print(f"[PoetryEngine] Skipping Call 2 polish (remaining={rem_sec:.1f}s < 12s)")
+            break
+        if llm_fn is None and _LAST_DIAG_SCORE.get("last_error_kind") in ("rpm", "daily"):
+            print("[PoetryEngine] Skipping Call 2 polish (429 detected)")
             break
         val = best["score"]["validation"]
         crit_cur = best.get("critic") or {}
         bad_phrases = crit_cur.get("bad_phrases") or []
         m_score = float(crit_cur.get("meaning_score", 85.0))
-        needs_repair = (not val["ok"]) or bool(val["craft_warnings"]) or (m_score < 78.0) or (len(bad_phrases) > 0)
+        # Only call repair for HARD structural/meaning errors (NOT minor style warnings) to preserve quota!
+        needs_repair = (not val["ok"]) or (m_score < 78.0) or (len(bad_phrases) > 0)
         if not needs_repair:
             break
 
@@ -2635,6 +2747,14 @@ def _send_poems_list_quote(bot: Any, chat_id: int, message_id: Optional[int]) ->
 def _send_poem_diag(bot: Any, chat_id: int, message_id: Optional[int]) -> None:
     custom_cnt = len(load_custom_meters(chat_id))
     commit = _get_deploy_commit_short()
+    try:
+        import gemini_key_manager as _gkm
+        keys_count = len(_gkm.get_all_gemini_keys())
+    except Exception:
+        keys_count = 0
+    chain_preview = ",".join(get_poetry_model_chain()[:6])
+    critic_state = "on" if is_critic_llm_enabled() else "off"
+    last_model = _LAST_DIAG_SCORE.get("last_model_used") or "none"
     last_sc = _LAST_DIAG_SCORE.get("score")
     last_line = f"\nlast_score={last_sc}/100 (rule={_LAST_DIAG_SCORE.get('rule_score')}, meaning={_LAST_DIAG_SCORE.get('meaning_score')})" if last_sc is not None else ""
     body = (
@@ -2642,10 +2762,13 @@ def _send_poem_diag(bot: Any, chat_id: int, message_id: Optional[int]) -> None:
         f"meters={len(POETRY_METERS)}\n"
         f"custom_meters={custom_cnt}\n"
         f"commit={commit}\n"
+        f"keys_count={keys_count}\n"
+        f"model_chain={chain_preview}\n"
+        f"critic_llm={critic_state}\n"
+        f"last_model_used={last_model}\n"
         f"parse_mode=HTML\n"
         f"quote_mode=blockquote\n"
         f"score_clamp=0..100\n"
-        f"critic_gate=enabled\n"
         f"sanitizer=clean_incoming_text{last_line}"
     )
     msg = (
@@ -2731,13 +2854,14 @@ def _run_and_send_poem(
     try:
         res = generate_poem(meter["key"], topic=topic, num_stanzas=num_stanzas, chat_id=chat_id)
         if not res.get("ok"):
-            err_code = _html.escape(str(res.get("error") or "Error")[:80], quote=False)
+            err_raw = str(res.get("error") or "Error")
+            err_msg = format_poetry_error_message(err_raw, error_kind=str(_LAST_DIAG_SCORE.get("last_error_kind") or ""))
             _deliver_or_edit_poem(
                 bot,
                 chat_id,
                 status_msg_id,
                 message_id,
-                f"⚠️ ការតែងកំណាព្យជួបបញ្ហាបណ្ដោះអាសន្ន (<code>{err_code}</code>) សូមសាកម្ដងទៀត!",
+                err_msg,
             )
             return True
 

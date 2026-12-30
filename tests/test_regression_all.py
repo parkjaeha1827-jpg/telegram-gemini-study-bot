@@ -9300,7 +9300,8 @@ class TestZeroRegressionAll(unittest.TestCase):
             def json(self):
                 return {"candidates": [{"content": {"parts": [{"text": '{"title":"តេស្ត","poem":"ត្រងត្រាប់ចងចាំ"}'}]}}]}
 
-        with patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaFakeTestKey123456"]), \
+        with patch.dict(os.environ, {"POETRY_MODELS": "gemini-3.1-flash-lite"}), \
+             patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaFakeTestKey123456"]), \
              patch("model_config.DEFAULT_SMART_MODELS", ("gemini-3.1-flash-lite",)), \
              patch("http_client.http_post", side_effect=lambda url, **kw: posted_payloads.append(kw.get("json")) or _FakeResp()):
             ok_g, _, _ = pe._call_gemini_text_once("sys", "usr", temperature=0.5)

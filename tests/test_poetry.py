@@ -411,6 +411,75 @@ class TestPoetryRoutingAndQuality(unittest.TestCase):
         self.assertTrue(res_fb["ok"])
         self.assertLessEqual(res_fb["llm_calls"], 2)
 
+    def test_429_model_fallback_and_single_call_quota_saver(self):
+        import gemini_key_manager as gkm
+        gkm.clear_key_cooldowns()
+        kak_st = pe.parse_poem_stanzas(pe.KAKAKATI_MOTHER_BENCHMARK)
+        hit_urls = []
+
+        class _MockResp:
+            def __init__(self, code, payload_obj=None, text=""):
+                self.status_code = code
+                self._obj = payload_obj or {}
+                self.text = text
+            def json(self):
+                return self._obj
+
+        def _mock_post(url, **kw):
+            hit_urls.append(url)
+            if "gemini-2.5-flash:" in url:
+                return _MockResp(429, text='{"error":{"message":"Quota exceeded PerMinute"}}')
+            return _MockResp(200, payload_obj={
+                "candidates": [{"content": {"parts": [{"text": json.dumps({"title": "គុណម្ដាយ", "stanzas": kak_st}, ensure_ascii=False)}]}}],
+            })
+
+        # 1) model_1 returns 429 -> automatically falls back to model_2 (`gemini-2.5-flash-lite`) & succeeds!
+        with patch.dict(os.environ, {"POETRY_CRITIC_LLM": "false", "GEMINI_API_KEYS": "AIzaKeyTestA111111,AIzaKeyTestB222222"}), \
+             patch("http_client.http_post", side_effect=_mock_post):
+            res = pe.generate_poem("kakakati", topic="គុណម្ដាយ", num_stanzas=2)
+        self.assertTrue(res["ok"])
+        self.assertTrue(any("gemini-2.5-flash:" in u for u in hit_urls))
+        self.assertTrue(any("gemini-2.5-flash-lite:" in u for u in hit_urls))
+        # When Call 1 passes validate_poem() and POETRY_CRITIC_LLM=false -> strictly 1 logical LLM call!
+        self.assertEqual(res["llm_calls"], 1)
+        self.assertEqual(pe._LAST_DIAG_SCORE["last_model_used"], "gemini-2.5-flash-lite")
+
+        # 2) Call 1 succeeds with minor error, Call 2 hits 429 -> STILL returns Call 1 poem!
+        call_seq = []
+        def _call2_429(sp, up, temperature=0.48):
+            call_seq.append(1)
+            if len(call_seq) == 1:
+                return True, json.dumps({"title": "គុណម្ដាយ", "stanzas": [["ម្ដាយថ្នមបីប្រាណ"] * 7]}, ensure_ascii=False), ""
+            return False, "", "gemini-2.5-flash:HTTP429_rpm"
+
+        res_c2 = pe.generate_poem("kakakati", topic="គុណម្ដាយ", num_stanzas=1, n_drafts=1, max_repairs=1, llm_fn=_call2_429)
+        self.assertTrue(res_c2["ok"])
+        self.assertEqual(res_c2["title"], "គុណម្ដាយ")
+
+        # 3) Distinct RPM vs Daily Quota Khmer error messages (ZERO key leak!)
+        self.assertEqual(pe.classify_429_error("Quota exceeded PerMinute", "HTTP429"), "rpm")
+        self.assertEqual(pe.classify_429_error("generate_requests_per_model_per_day limit: 0", "HTTP429"), "daily")
+        rpm_msg = pe.format_poetry_error_message("gemini-2.5-flash:HTTP429_rpm", "rpm")
+        day_msg = pe.format_poetry_error_message("gemini-2.5-flash:HTTP429_daily", "daily")
+        self.assertIn("429 RPM", rpm_msg)
+        self.assertIn("429 Daily Quota", day_msg)
+        self.assertNotIn("AIzaKeyTest", rpm_msg + day_msg)
+
+        # 4) /poemdiag displays keys_count, model_chain, critic_llm=off, ZERO secrets!
+        bot, sent, _ans, _sc = _make_test_bot()
+        with patch.dict(os.environ, {
+            "BOT_ACCESS_LOCK_ENABLED": "false",
+            "POETRY_CRITIC_LLM": "false",
+            "GEMINI_API_KEY": "",
+            "GEMINI_API_KEYS": "AIzaKeyTestA111111,AIzaKeyTestB222222",
+        }):
+            _dispatch_text(bot, "/poemdiag", msg_id=30)
+        diag_body = sent[-1][1]
+        self.assertIn("keys_count=2", diag_body)
+        self.assertIn("model_chain=gemini-2.5-flash", diag_body)
+        self.assertIn("critic_llm=off", diag_body)
+        self.assertNotIn("AIzaKeyTest", diag_body)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
