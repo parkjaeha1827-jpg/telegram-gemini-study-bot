@@ -480,6 +480,87 @@ class TestPoetryRoutingAndQuality(unittest.TestCase):
         self.assertIn("critic_llm=off", diag_body)
         self.assertNotIn("AIzaKeyTest", diag_body)
 
+    def test_403_skip_dead_keys_and_poemdiag_check(self):
+        import gemini_key_manager as gkm
+        gkm.clear_key_cooldowns()
+        kak_st = pe.parse_poem_stanzas(pe.KAKAKATI_MOTHER_BENCHMARK)
+
+        # 1) GEMINI_API_KEYS parsing with spaces, quotes, newlines & trailing commas
+        self.assertEqual(gkm._parse_key_tokens(' "k1", k2 , \n'), ["k1", "k2"])
+
+        class _R:
+            def __init__(self, code, obj=None, text=""):
+                self.status_code = code
+                self._obj = obj or {}
+                self.text = text
+            def json(self):
+                return self._obj
+
+        # 2) key#1 -> 403 leaked, key#2 -> 200 OK => skips key#1 & succeeds via key#2!
+        seen_keys_1 = []
+        def _post_case1(url, **kw):
+            k = (kw.get("headers") or {}).get("x-goog-api-key", "")
+            seen_keys_1.append(k)
+            if k == "AIzaDeadLeakedKey111111":
+                return _R(403, text='{"error":{"status":"PERMISSION_DENIED","message":"Your API key was reported as leaked."}}')
+            return _R(200, obj={"candidates": [{"content": {"parts": [{"text": json.dumps({"title": "គុណម្ដាយ", "stanzas": kak_st}, ensure_ascii=False)}]}}]})
+
+        with patch.dict(os.environ, {"POETRY_CRITIC_LLM": "false", "GEMINI_API_KEY": "", "GEMINI_API_KEYS": '"AIzaDeadLeakedKey111111", AIzaGoodKey222222 , \n'}), \
+             patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaDeadLeakedKey111111", "AIzaGoodKey222222"]), \
+             patch("http_client.http_post", side_effect=_post_case1):
+            r1 = pe.generate_poem("kakakati", topic="គុណម្ដាយ", num_stanzas=2)
+        self.assertTrue(r1["ok"])
+        self.assertTrue(gkm.is_key_in_cooldown("AIzaDeadLeakedKey111111"))
+
+        # 3) key#1 -> 403 api_disabled, key#2 -> 429 RPM, key#3 -> 200 OK
+        gkm.clear_key_cooldowns()
+        def _post_case2(url, **kw):
+            k = (kw.get("headers") or {}).get("x-goog-api-key", "")
+            if k == "AIzaDisabledKey111111":
+                return _R(403, text='{"error":{"status":"PERMISSION_DENIED","message":"Generative Language API has not been used in project or it is disabled."}}')
+            if k == "AIzaRateLimitKey222222":
+                return _R(429, text='{"error":{"message":"Quota exceeded PerMinute"}}')
+            return _R(200, obj={"candidates": [{"content": {"parts": [{"text": json.dumps({"title": "គុណម្ដាយ", "stanzas": kak_st}, ensure_ascii=False)}]}}]})
+
+        with patch.dict(os.environ, {"POETRY_CRITIC_LLM": "false", "GEMINI_API_KEY": "", "GEMINI_API_KEYS": "AIzaDisabledKey111111,AIzaRateLimitKey222222,AIzaHealthyKey333333"}), \
+             patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaDisabledKey111111", "AIzaRateLimitKey222222", "AIzaHealthyKey333333"]), \
+             patch("http_client.http_post", side_effect=_post_case2):
+            r2 = pe.generate_poem("kakakati", topic="គុណម្ដាយ", num_stanzas=2)
+        self.assertTrue(r2["ok"])
+        self.assertTrue(gkm.is_key_in_cooldown("AIzaDisabledKey111111"))
+
+        # 4) All keys -> 403 leaked => clear Khmer message mentioning `403 leaked`, ZERO raw keys!
+        gkm.clear_key_cooldowns()
+        def _post_all_leaked(url, **kw):
+            return _R(403, text='{"error":{"status":"PERMISSION_DENIED","message":"Your API key was reported as leaked."}}')
+
+        bot, sent, _ans, _sc = _make_test_bot()
+        with patch.dict(os.environ, {"BOT_ACCESS_LOCK_ENABLED": "false", "POETRY_CRITIC_LLM": "false", "GEMINI_API_KEY": "", "GEMINI_API_KEYS": "AIzaSecretLeakA999999,AIzaSecretLeakB888888"}), \
+             patch("http_client.http_post", side_effect=_post_all_leaked):
+            _dispatch_text(bot, "តែងកំណាព្យបទកាកគតិ រឿងគុណម្ដាយ ២ វគ្គ", msg_id=40)
+        err_out = bot._last_poem_msg()[1]
+        self.assertIn("403 leaked", err_out)
+        self.assertNotIn("AIzaSecretLeak", err_out)
+
+        # 5) /poemdiag check probes key#1..key#3 with ZERO key characters leaked!
+        def _get_probe(url, **kw):
+            k = (kw.get("headers") or {}).get("x-goog-api-key", "")
+            if k == "AIzaProbeOk111111":
+                return _R(200)
+            if k == "AIzaProbeLeak222222":
+                return _R(403, text='{"error":{"message":"API key was reported as leaked."}}')
+            return _R(403, text='{"error":{"message":"API has not been used or is disabled."}}')
+
+        bot2, sent2, _a2, _s2 = _make_test_bot()
+        with patch.dict(os.environ, {"BOT_ACCESS_LOCK_ENABLED": "false", "GEMINI_API_KEY": "", "GEMINI_API_KEYS": "AIzaProbeOk111111,AIzaProbeLeak222222,AIzaProbeOff333333"}), \
+             patch("http_client.http_get", side_effect=_get_probe):
+            _dispatch_text(bot2, "/poemdiag check", msg_id=41)
+        chk_out = sent2[-1][1]
+        self.assertIn("key#1: OK", chk_out)
+        self.assertIn("key#2: FAIL HTTP403 (leaked)", chk_out)
+        self.assertIn("key#3: FAIL HTTP403 (api_disabled)", chk_out)
+        self.assertNotIn("AIzaProbe", chk_out)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

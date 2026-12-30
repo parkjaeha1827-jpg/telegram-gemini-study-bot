@@ -1423,14 +1423,97 @@ def classify_429_error(error_body: str = "", error_code: str = "") -> str:
     return "rpm"
 
 
+def classify_gemini_http_error(status_code: int, body_text: str = "") -> Dict[str, Any]:
+    """
+    Safely parses Google API error JSON/text (NEVER logs or returns any raw API key!)
+    and classifies the failure into:
+    - `scope`: `'key'` (cooldown key 1800s), `'model'` (skip model), `'quota'` (60s (key, model)), `'transient'`
+    - `kind`: `'leaked'`, `'api_disabled'`, `'restricted'`, `'region_blocked'`, `'invalid_key'`,
+              `'permission_denied'`, `'not_found'`, `'daily'`, `'rpm'`, `'overloaded'`, `'http_error'`
+    """
+    msg_parts: List[str] = []
+    if body_text:
+        try:
+            obj = json.loads(body_text)
+            err = obj.get("error") if isinstance(obj, dict) else None
+            if isinstance(err, dict):
+                if err.get("message"):
+                    msg_parts.append(str(err["message"]))
+                if err.get("status"):
+                    msg_parts.append(str(err["status"]))
+                for det in (err.get("details") or []):
+                    if isinstance(det, dict) and det.get("reason"):
+                        msg_parts.append(str(det["reason"]))
+        except Exception:
+            msg_parts.append(str(body_text)[:300])
+    low = " ".join(msg_parts).lower()
+
+    if status_code == 429:
+        kind = classify_429_error(body_text, "HTTP429") or "rpm"
+        return {"kind": kind, "scope": "quota", "cooldown_sec": 60.0}
+
+    if status_code == 503:
+        return {"kind": "overloaded", "scope": "quota", "cooldown_sec": 60.0}
+
+    if status_code == 404:
+        return {"kind": "not_found", "scope": "model", "cooldown_sec": 180.0}
+
+    is_invalid_400 = (
+        status_code == 400
+        and any(m in low for m in ("api_key_invalid", "api key not valid", "invalid api key", "invalid_argument"))
+        and ("key" in low)
+    )
+    if status_code in (401, 403) or is_invalid_400:
+        if any(m in low for m in ("leaked", "compromised", "reported as leaked")):
+            return {"kind": "leaked", "scope": "key", "cooldown_sec": 1800.0}
+        if any(m in low for m in ("has not been used", "is disabled", "service_disabled", "api_disabled", "enable it by visiting")):
+            return {"kind": "api_disabled", "scope": "key", "cooldown_sec": 1800.0}
+        if any(m in low for m in ("location is not supported", "region", "country is not", "geo")):
+            return {"kind": "region_blocked", "scope": "key", "cooldown_sec": 1800.0}
+        if any(m in low for m in ("referrer", "referer", "ip address", "http_referrer_blocked", "ip_address_blocked", "restriction", "restricted", "blocked")):
+            return {"kind": "restricted", "scope": "key", "cooldown_sec": 1800.0}
+        if is_invalid_400 or status_code == 401 or any(m in low for m in ("api_key_invalid", "api key not valid", "invalid api key")):
+            return {"kind": "invalid_key", "scope": "key", "cooldown_sec": 1800.0}
+        return {"kind": "permission_denied", "scope": "key", "cooldown_sec": 1800.0}
+
+    return {"kind": "http_error", "scope": "transient", "cooldown_sec": 30.0}
+
+
 def format_poetry_error_message(error_code: str, error_kind: str = "") -> str:
-    """Formats a clear user-facing Khmer error message (never exposes secrets/keys)."""
-    if error_kind == "daily" or "429_daily" in (error_code or ""):
+    """Formats a clear user-facing Khmer error message (never exposes raw keys or prefixes)."""
+    k = (error_kind or "").lower().strip()
+    c = (error_code or "").lower()
+    if k == "leaked" or "leaked" in c:
+        return (
+            "⚠️ API Key ត្រូវបាន Google ចាក់សោដោយសារធ្លាប់លេចធ្លាយ (403 leaked) — "
+            "សូមបង្កើត Key ថ្មីក្នុង Google AI Studio ហើយដាក់ជំនួស!"
+        )
+    if k == "api_disabled" or "api_disabled" in c:
+        return (
+            "⚠️ Project មិនទាន់បើក Generative Language API (403 api_disabled) — "
+            "សូមបង្កើត Key តាម Google AI Studio (aistudio.google.com) ឬបើក API ក្នុង Google Cloud!"
+        )
+    if k == "region_blocked" or "region_blocked" in c:
+        return (
+            "⚠️ API Key ឬតំបន់មិនត្រូវបានគាំទ្រ (403 region_blocked) — "
+            "សូមពិនិត្យតំបន់គម្រោង Google AI Studio ឬបន្ថែម Key ថ្មី!"
+        )
+    if k in ("restricted", "permission_denied") or "restricted" in c or "permission_denied" in c:
+        return (
+            "⚠️ API Key គ្មានសិទ្ធិហៅម៉ូដែលនេះ (403 permission_denied) — "
+            "សូមពិនិត្យ API Restrictions ឬបង្កើត Key ថ្មី!"
+        )
+    if k == "invalid_key" or "invalid_key" in c or "http401" in c:
+        return (
+            "⚠️ ទម្រង់ API Key មិនត្រឹមត្រូវ (400/401) — "
+            "សូមពិនិត្យ <i>GEMINI_API_KEYS</i> កុំឱ្យមានចន្លោះ ឬសញ្ញាដកស្រង់!"
+        )
+    if k == "daily" or "429_daily" in c:
         return (
             "⚠️ កូតា Gemini API ប្រចាំថ្ងៃអស់ហើយ (429 Daily Quota) — "
             "សូមបន្ថែម API Key ថ្មីពី Google Cloud Project ផ្សេងក្នុង <i>GEMINI_API_KEYS</i>!"
         )
-    if error_kind == "rpm" or "429" in (error_code or ""):
+    if k == "rpm" or "429" in c:
         return "⚠️ កូតា API កំពុងមមាញឹក (429 RPM) សូមរង់ចាំ ១ នាទី រួចសាកម្ដងទៀត!"
     err_esc = _html.escape(str(error_code or "Error")[:80], quote=False)
     return f"⚠️ ការតែងកំណាព្យជួបបញ្ហាបណ្ដោះអាសន្ន (<code>{err_esc}</code>) សូមសាកម្ដងទៀត!"
@@ -2291,9 +2374,11 @@ def _call_gemini_text_once(
     """
     Calls Gemini using shared `gemini_key_manager` (multi-key rotation: `GEMINI_API_KEYS`,
     `GEMINI_API_KEY`, `GEMINI_API_KEY_1..10`) + full multi-model fallback chain.
-    On `HTTP 429` or `503`, marks a 60s cooldown on `(model, key)` and immediately rotates
-    to the next key or next model inside `POETRY_BUDGET_SEC = 28s`.
-    Strictly NEVER sends `thinkingConfig` to `*-lite` models!
+    - Key-level errors (`403`, `401`, `400 API_KEY_INVALID`): 30-min cooldown on the KEY
+      and immediate skip to next healthy key on the same model!
+    - Model-level errors (`404`): skip model immediately to next model!
+    - Rate/Quota errors (`429`, `503`): 60s cooldown on `(model, key)` and rotate immediately!
+    - Strictly NEVER sends `thinkingConfig` to `*-lite` models!
     """
     import gemini_key_manager as _gkm
     import http_client as _hc
@@ -2304,16 +2389,21 @@ def _call_gemini_text_once(
         return False, "", "NoGeminiKey"
 
     models = get_poetry_model_chain()
+    eff_max_attempts = max(int(max_attempts or 12), len(keys) * 4)
     last_err = ""
-    last_429_kind = ""
+    last_err_kind = ""
     attempts = 0
     saw_429_count = 0
+    dead_keys: set = set()
+    dead_models: set = set()
 
     for model in models:
+        if model in dead_models:
+            continue
         if deadline_ts is not None and (deadline_ts - time.monotonic()) <= 1.5:
             last_err = last_err or "BudgetExhausted"
             break
-        if attempts >= max_attempts:
+        if attempts >= eff_max_attempts:
             break
         is_lite = _mc.is_lite_model(model)
         gen_cfg: Dict[str, Any] = {
@@ -2326,18 +2416,22 @@ def _call_gemini_text_once(
             gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
 
         for k in keys:
-            if attempts >= max_attempts:
+            if k in dead_keys:
+                continue
+            if attempts >= eff_max_attempts:
                 break
             if deadline_ts is not None and (deadline_ts - time.monotonic()) <= 1.5:
                 last_err = last_err or "BudgetExhausted"
                 break
             if _gkm.is_model_key_in_cooldown(model, k):
                 continue
-            urls = [f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={k}"]
+            # Use x-goog-api-key header (avoids leaking key in URLs/logs where possible)
+            urls = [f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"]
             if k.startswith("AQ."):
                 urls.append(f"https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent?key={k}")
-            for url in urls:
-                if attempts >= max_attempts:
+            key_all_auth_failed = False
+            for url_idx, url in enumerate(urls):
+                if attempts >= eff_max_attempts:
                     break
                 if deadline_ts is not None:
                     rem = deadline_ts - time.monotonic()
@@ -2371,30 +2465,49 @@ def _call_gemini_text_once(
                             timeout=eff_timeout,
                         )
                     if resp.status_code != 200:
-                        err_snippet = str(getattr(resp, "text", "") or "")[:300]
-                        cd_sec = 60.0 if resp.status_code in (429, 503) else None
+                        err_snippet = str(getattr(resp, "text", "") or "")[:400]
+                        cls = classify_gemini_http_error(resp.status_code, err_snippet)
+                        kind = cls["kind"]
+                        scope = cls["scope"]
+
+                        if scope == "key":
+                            # Only mark whole key dead if no alternate endpoint (e.g. AQ. Vertex Express) remains
+                            if url_idx + 1 >= len(urls):
+                                dead_keys.add(k)
+                                _gkm.mark_key_cooldown(k, seconds=cls["cooldown_sec"], reason=f"HTTP{resp.status_code}_{kind}")
+                                key_all_auth_failed = True
+                            last_err = f"{model}:HTTP{resp.status_code}_{kind}"
+                            last_err_kind = kind
+                            continue
+
+                        if scope == "model":
+                            dead_models.add(model)
+                            _gkm.report_model_key_error(model, k, status_code=resp.status_code, error_text=kind, cooldown_sec=cls["cooldown_sec"])
+                            last_err = f"{model}:HTTP{resp.status_code}"
+                            break
+
+                        # Quota / 429 / 503
                         _gkm.report_model_key_error(
                             model,
                             k,
                             status_code=resp.status_code,
-                            error_text=err_snippet[:120],
-                            cooldown_sec=cd_sec,
+                            error_text=kind,
+                            cooldown_sec=cls["cooldown_sec"],
                         )
                         if resp.status_code == 429:
                             saw_429_count += 1
-                            kind = classify_429_error(err_snippet, "HTTP429")
                             if kind == "daily":
-                                last_429_kind = "daily"
-                            elif not last_429_kind:
-                                last_429_kind = "rpm"
-                            last_err = f"{model}:HTTP429_{last_429_kind}"
-                            # Short backoff only when single key hit RPM (respecting budget)
+                                last_err_kind = "daily"
+                            elif last_err_kind not in ("daily",):
+                                last_err_kind = "rpm"
+                            last_err = f"{model}:HTTP429_{kind}"
                             if kind == "rpm" and len(keys) == 1 and saw_429_count == 1:
                                 if deadline_ts is None or (deadline_ts - time.monotonic()) > 6.0:
                                     time.sleep(1.0)
                         else:
                             last_err = f"{model}:HTTP{resp.status_code}"
                         continue
+
                     data = resp.json() or {}
                     parts = [
                         str(p["text"])
@@ -2411,9 +2524,13 @@ def _call_gemini_text_once(
                 except Exception as exc:
                     last_err = f"{model}:{type(exc).__name__}"
                     continue
+            if key_all_auth_failed:
+                continue
+            if model in dead_models:
+                break
 
-    if last_429_kind:
-        _LAST_DIAG_SCORE["last_error_kind"] = last_429_kind
+    if last_err_kind:
+        _LAST_DIAG_SCORE["last_error_kind"] = last_err_kind
     return False, "", last_err or "GeminiFailed"
 
 
@@ -2744,7 +2861,37 @@ def _send_poems_list_quote(bot: Any, chat_id: int, message_id: Optional[int]) ->
     )
 
 
-def _send_poem_diag(bot: Any, chat_id: int, message_id: Optional[int]) -> None:
+def probe_gemini_keys_health(timeout_sec: float = 5.0) -> List[str]:
+    """
+    Lightweight live health check for every configured key (`key#1..key#N`).
+    STRICT SECURITY: NEVER includes any character/prefix/suffix of any raw API key!
+    """
+    import gemini_key_manager as _gkm
+    import http_client as _hc
+
+    keys = _gkm.get_all_gemini_keys()
+    if not keys:
+        return ["(no keys configured)"]
+    lines: List[str] = []
+    for idx, k in enumerate(keys, start=1):
+        try:
+            resp = _hc.http_get(
+                "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1",
+                headers={"x-goog-api-key": k},
+                timeout=(3.0, min(5.0, float(timeout_sec))),
+            )
+            if resp.status_code == 200:
+                lines.append(f"key#{idx}: OK (gemini-2.5-flash)")
+            else:
+                body_s = str(getattr(resp, "text", "") or "")[:400]
+                cls = classify_gemini_http_error(resp.status_code, body_s)
+                lines.append(f"key#{idx}: FAIL HTTP{resp.status_code} ({cls['kind']})")
+        except Exception as exc:
+            lines.append(f"key#{idx}: FAIL {type(exc).__name__}")
+    return lines
+
+
+def _send_poem_diag(bot: Any, chat_id: int, message_id: Optional[int], run_check: bool = False) -> None:
     custom_cnt = len(load_custom_meters(chat_id))
     commit = _get_deploy_commit_short()
     try:
@@ -2757,6 +2904,10 @@ def _send_poem_diag(bot: Any, chat_id: int, message_id: Optional[int]) -> None:
     last_model = _LAST_DIAG_SCORE.get("last_model_used") or "none"
     last_sc = _LAST_DIAG_SCORE.get("score")
     last_line = f"\nlast_score={last_sc}/100 (rule={_LAST_DIAG_SCORE.get('rule_score')}, meaning={_LAST_DIAG_SCORE.get('meaning_score')})" if last_sc is not None else ""
+    check_block = ""
+    if run_check:
+        probe_lines = probe_gemini_keys_health(timeout_sec=5.0)
+        check_block = "\n\n" + "\n".join(probe_lines)
     body = (
         f"poetry_engine=active\n"
         f"meters={len(POETRY_METERS)}\n"
@@ -2769,7 +2920,7 @@ def _send_poem_diag(bot: Any, chat_id: int, message_id: Optional[int]) -> None:
         f"parse_mode=HTML\n"
         f"quote_mode=blockquote\n"
         f"score_clamp=0..100\n"
-        f"sanitizer=clean_incoming_text{last_line}"
+        f"sanitizer=clean_incoming_text{last_line}{check_block}"
     )
     msg = (
         "<b>🩺 Khmer Poetry Engine Diagnostic</b>\n\n"
@@ -2930,7 +3081,8 @@ def dispatch_poem_command(
     args = parts[1].strip() if len(parts) > 1 else ""
 
     if cmd == "/poemdiag":
-        _send_poem_diag(bot, chat_id, message_id)
+        run_chk = args.lower().strip() == "check"
+        _send_poem_diag(bot, chat_id, message_id, run_check=run_chk)
         return True
 
     if cmd in ("/poems", "/poemlist"):
