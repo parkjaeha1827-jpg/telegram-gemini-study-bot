@@ -631,11 +631,15 @@ class TestPoetryRoutingAndQuality(unittest.TestCase):
 
         with patch.dict(os.environ, {"POETRY_MODELS": "", "GEMINI_API_KEY": "", "GEMINI_API_KEYS": "AIzaThinkKey111111"}), \
              patch("http_client.http_post", side_effect=_mock_think_post):
-            ok_t, _, _ = pe._call_gemini_text_once("sys", "usr", temperature=0.55)
+            ok_t, _, _ = pe._call_gemini_text_once("sys", "usr", temperature=0.75)
         self.assertTrue(ok_t)
-        self.assertEqual(posted[0][1].get("thinkingConfig"), {"thinkingBudget": 1024})
-        self.assertEqual(posted[1][1].get("thinkingConfig"), {"thinkingBudget": 2048})
-        self.assertEqual(pe._LAST_DIAG_SCORE["last_thinking_budget"], 2048)
+        self.assertEqual(posted[0][1].get("thinkingConfig"), {"thinkingBudget": 2048})
+        self.assertEqual(posted[1][1].get("thinkingConfig"), {"thinkingBudget": 3072})
+        self.assertNotIn("responseMimeType", posted[0][1])
+        self.assertNotIn("responseMimeType", posted[1][1])
+        self.assertGreaterEqual(posted[0][1].get("maxOutputTokens", 0), 4096)
+        self.assertGreaterEqual(posted[1][1].get("maxOutputTokens", 0), 4096)
+        self.assertEqual(pe._LAST_DIAG_SCORE["last_thinking_budget"], 3072)
 
         # 5) Repair trigger test: Call 1 returns broken 6:36 PM poem -> Call 2 receives exact errors -> returns good poem!
         good_st = pe.parse_poem_stanzas(pe.KAKAKATI_MOTHER_BENCHMARK)
@@ -651,6 +655,66 @@ class TestPoetryRoutingAndQuality(unittest.TestCase):
         self.assertEqual(len(seen_prompts), 2)
         self.assertIn("«ថ្ងៃ»↔«ម្ដាយ»", seen_prompts[1])
         self.assertTrue(pe.validate_poem(r_rep["stanzas"], "kakakati", topic="គុណម្ដាយ")["ok"])
+
+    def test_gemini_web_plaintext_mode_and_forced_doubling(self):
+        # 1) Forced word doubling detector (`ថែថែ`, `ស្នងស្នង`, `ថ្ងៃថ្ងៃ`, `មាតាម្ដាយ`)
+        bad_lines = [
+            "ទឹកដោះថ្លាថ្លៃ",
+            "ម៉ែខំថែថែ",
+            "ប្រាជ្ញារុងរឿង",
+            "ចាំគុណមាតាម្ដាយ",
+            "ខំតបស្នងស្នង",
+            "រាល់រាត្រីថ្ងៃថ្ងៃ",
+            "ជីវិតសុខស្រាយ ។",
+        ]
+        dbl = pe.has_forced_word_doubling(bad_lines)
+        for exp in ("ថែថែ", "ស្នងស្នង", "ថ្ងៃថ្ងៃ", "មាតាម្ដាយ"):
+            self.assertIn(exp, dbl, f"Missing forced doubling {exp} in {dbl}")
+        self.assertEqual(pe.count_khmer_syllables("ចាំគុណមាតាម្ដាយ"), 5)
+        v_bad = pe.validate_poem([bad_lines], "kakakati", topic="គុណម្ដាយ")
+        self.assertFalse(v_bad["ok"])
+        self.assertTrue(any("forced_word_doubling" in e for e in v_bad["nonsense_errors"]))
+        self.assertTrue(any("ឃ្លា4: 5 ព្យាង្គ" in e for e in v_bad["syllable_errors"]))
+        self.assertGreater(len(v_bad["intra_rhyme_errors"]), 0)
+
+        # Good Kakakati exemplar has ZERO forced doubling and passes validate_poem!
+        good_ex = pe.parse_poem_stanzas(pe.POETRY_METERS["kakakati"]["exemplar"])
+        self.assertEqual(pe.has_forced_word_doubling([ln for st in good_ex for ln in st]), [])
+        self.assertTrue(pe.validate_poem(good_ex, "kakakati")["ok"])
+
+        # 2) Plain-text `<title>` + `<poem>` parser (and fallback when tags omitted)
+        raw_tagged = f"<title>គុណម្ដាយ (បទកាកគតិ)</title>\n<poem>\n{pe.KAKAKATI_MOTHER_BENCHMARK}\n</poem>"
+        t1, p1 = pe._extract_json_poem(raw_tagged)
+        self.assertEqual(t1, "គុណម្ដាយ")
+        self.assertIn("ម្ដាយថ្នមបីប្រាណ", p1)
+        self.assertNotIn("<poem>", p1)
+
+        raw_plain = f"<title>វិជ្ជា</title>\n{pe.POETRY_METERS['kakakati']['exemplar']}"
+        t2, p2 = pe._extract_json_poem(raw_plain)
+        self.assertEqual(t2, "វិជ្ជា")
+        self.assertIn("ត្រិះរិះពិនិត្យ", p2)
+
+        # 3) Plain-text API call omits `responseMimeType` & uses `maxOutputTokens >= 4096` + updates /poemdiag
+        posted_cfgs = []
+        class _R3:
+            status_code = 200
+            text = ""
+            def json(self):
+                return {"candidates": [{"content": {"parts": [{"text": raw_tagged}]}}]}
+
+        bot, sent, _ans, _sc = _make_test_bot()
+        with patch.dict(os.environ, {"BOT_ACCESS_LOCK_ENABLED": "false", "POETRY_MODELS": "", "GEMINI_API_KEY": "", "GEMINI_API_KEYS": "AIzaWebKey111111"}), \
+             patch("http_client.http_post", side_effect=lambda url, **kw: posted_cfgs.append(kw.get("json", {}).get("generationConfig", {})) or _R3()):
+            _dispatch_text(bot, "តែងកំណាព្យបទកាកគតិ រឿងគុណម្ដាយ ២ វគ្គ", msg_id=60)
+            _dispatch_text(bot, "/poemdiag", msg_id=61)
+        self.assertGreaterEqual(len(posted_cfgs), 1)
+        self.assertNotIn("responseMimeType", posted_cfgs[0])
+        self.assertGreaterEqual(posted_cfgs[0].get("maxOutputTokens", 0), 4096)
+        self.assertIn("<blockquote>", bot._edited[-1][2])
+        diag = sent[-1][1]
+        self.assertIn("last_model_used=gemini-2.5-pro", diag)
+        self.assertIn("thinking_budget=2048", diag)
+        self.assertNotIn("AIzaWebKey", diag)
 
 
 if __name__ == "__main__":

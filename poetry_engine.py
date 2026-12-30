@@ -1380,7 +1380,50 @@ _KNOWN_NONSENSE_PHRASES: Tuple[str, ...] = (
     "ចិត្តមេត្តាខាន",
     "កូនសោកាម្ដាយ",
     "រស់រាយកាយ",
+    "សុខស្រាយ",
 )
+
+# Redundant synonym pairs that waste syllables / feel unnatural
+_REDUNDANT_SYNONYM_PAIRS: Tuple[str, ...] = (
+    "មាតាម្ដាយ",
+    "មាតាម្តាយ",
+    "ម្ដាយមាតា",
+    "ម្តាយមាតា",
+    "បិតាឪពុក",
+    "ឪពុកបិតា",
+)
+
+# Genuine Khmer doubled single syllables / words allowed without `ៗ`
+_ALLOWED_DOUBLED_SYLLABLES = frozenset({"ក", "ខ", "គ", "ច", "ជ", "ត", "ទ", "ន", "ប", "ព", "ម", "ល", "រ", "វ", "ស", "កក", "តត", "នន", "មម", "លល", "ររ", "វវ", "សស", "បប", "ចច", "ហហ"})
+
+
+def has_forced_word_doubling(lines: Sequence[str]) -> List[str]:
+    """
+    Detects forced consecutive doubled words without `ៗ` (e.g. `ថែថែ`, `ស្នងស្នង`,
+    `ថ្ងៃថ្ងៃ`, `កូនកូន`, `ល្អល្អ`) and redundant synonym pairs (`មាតាម្ដាយ`).
+    Returns a list of matched bad phrases (empty list when clean).
+    """
+    hits: List[str] = []
+    for raw_ln in lines:
+        ln = strip_syllable_markers(str(raw_ln or ""))
+        if not ln:
+            continue
+        for syn in _REDUNDANT_SYNONYM_PAIRS:
+            if syn in ln and syn not in hits:
+                hits.append(syn)
+        syls = split_khmer_syllables(ln)
+        for i in range(len(syls) - 1):
+            a = _strip_khmer_word(syls[i])
+            b = _strip_khmer_word(syls[i + 1])
+            if not a or a != b:
+                continue
+            if "ៗ" in a or a in _ALLOWED_DOUBLED_SYLLABLES or len(a) < 2:
+                continue
+            pair_str = a + b
+            if pair_str not in hits:
+                hits.append(pair_str)
+    return hits
+
 
 _LAST_DIAG_SCORE: Dict[str, Any] = {
     "score": None,
@@ -1389,13 +1432,13 @@ _LAST_DIAG_SCORE: Dict[str, Any] = {
     "meter": None,
     "last_model_used": "",
     "last_error_kind": "",
-    "last_thinking_budget": 2048,
+    "last_thinking_budget": 3072,
 }
 
-# Primary reasoning/thinking priority chain for Poetry Mode
+# Gemini-Web Native Mode reasoning/thinking priority chain
 DEFAULT_POETRY_THINKING_CHAIN: Tuple[Tuple[str, Optional[int]], ...] = (
-    ("gemini-2.5-pro", 1024),
-    ("gemini-2.5-flash", 2048),
+    ("gemini-2.5-pro", 2048),
+    ("gemini-2.5-flash", 3072),
     ("gemini-2.5-flash", 0),
     ("gemini-2.5-flash-lite", None),
     ("gemini-2.0-flash", None),
@@ -1760,6 +1803,13 @@ def validate_poem(
             nonsense_errors.append(msg)
             errors.append(msg)
 
+    # Forced consecutive word doubling (`ថែថែ`, `ស្នងស្នង`, `ថ្ងៃថ្ងៃ`, `មាតាម្ដាយ`)
+    doubled_hits = has_forced_word_doubling([ln for st in stanzas for ln in st])
+    for dh in doubled_hits:
+        msg = f"ERROR: forced_word_doubling «{dh}»"
+        nonsense_errors.append(msg)
+        errors.append(msg)
+
     # Spelling & anachronism trap checks
     if re.search(r"ព័ត៌(?!មាន)", full_text):
         msg = "អក្ខរាវិរុទ្ធខុស៖ ប្រើ «ព័ត៌» ជំនួស «ពណ៌»"
@@ -1973,12 +2023,15 @@ def score_poetic_craft(
                 internal_rhymes += 1
             seen_rk[rk] = idx
         for idx in range(len(syls) - 1):
+            # NEVER award alliteration bonus for forced doubled syllables (`ថែថែ`, `ស្នងស្នង`)!
+            if syls[idx] == syls[idx + 1]:
+                continue
             c1 = next((c for c in syls[idx] if c in _CONSONANTS), "")
             c2 = next((c for c in syls[idx + 1] if c in _CONSONANTS), "")
             if c1 and c1 == c2:
                 alliterations += 1
         for idx in range(len(syls) - 2):
-            if syls[idx] == syls[idx + 2] and syls[idx] not in ("នៃ", "ជា", "ដ៏"):
+            if syls[idx] == syls[idx + 2] and syls[idx] != syls[idx + 1] and syls[idx] not in ("នៃ", "ជា", "ដ៏"):
                 repetitions += 1
 
     # Small bounded tie-breaker bonus ONLY when poem has zero critical structural/nonsense errors
@@ -2278,83 +2331,103 @@ def _build_poetry_system_prompt(
     syls_desc = ", ".join(str(x) for x in meter["line_syllables"])
     rhythm_desc = " / ".join(meter["rhythm"])
     n_lines = len(meter["line_syllables"])
-    benchmark_block = ""
+    extra_example = ""
     if meter.get("key") == "kakakati":
-        benchmark_block = (
-            "\nគម្រូអត្ថន័យ និងចួនត្រឹមត្រូវបន្ថែម (បទកាកគតិ «គុណម្ដាយ» ២ វគ្គ × ៧ បន្ទាត់):\n"
-            f"{KAKAKATI_MOTHER_BENCHMARK}\n"
-            "(ប្រើគម្រូនេះសម្រាប់រៀនរចនាសម្ព័ន្ធ និងគុណភាពអត្ថន័យប៉ុណ្ណោះ — "
-            "ដាច់ខាតហាមចម្លងដដែលៗទាំងស្រុង! ពេលសុំ «គុណម្ដាយ» ត្រូវតែងឃ្លាថ្មីមានន័យជ្រាលជ្រៅប្រហាក់ប្រហែលគ្នា!)\n"
+        rhyme_rule_kh = (
+            "លំនាំចួនបទកាកគតិ (៧ ឃ្លា × ៤ ព្យាង្គ)៖ "
+            "១.៤↔២.៤↔៣.២, ៣.៤↔៥.៤↔៦.៤↔៧.២, ៤.៤↔៥.២ និង ឆ្លងវគ្គ វគ្គមុន ៧.៤ ↔ វគ្គថ្មី ៣.៤ (↔៥.៤↔៦.៤↔៧.២)។"
         )
+        extra_example = (
+            f"\nគម្រូអត្ថន័យបន្ថែម (សម្រាប់រៀនរចនាសម្ព័ន្ធ និងរសជាតិអក្សរសិល្ប៍ប៉ុណ្ណោះ — ហាមចម្លងដដែលៗ)៖\n"
+            f"{KAKAKATI_MOTHER_BENCHMARK}\n"
+        )
+    else:
+        rhyme_rule_kh = f"លំនាំចួន៖ {meter['rhyme_desc']}។"
+
     return (
-        "អ្នកជាកវីនិពន្ធខ្មែរជើងចាស់កម្រិតជាតិ ជំនាញតែងកំណាព្យខ្មែរបុរាណឱ្យមានអត្ថន័យជ្រាលជ្រៅ ភាសាខ្មែរធម្មជាតិ ពីរោះរណ្ដំ ណែងណង និងត្រូវតាមក្បួនខ្នាត ១០០%។\n\n"
-        f"បទកំណាព្យដែលត្រូវតែង៖ {meter['name_kh']}\n"
-        f"- ចំនួនវគ្គ៖ exact {num_stanzas} វគ្គ\n"
-        f"- ចំនួនឃ្លាបញ្ឈរក្នុង ១ វគ្គ៖ exact {n_lines} បន្ទាត់ដាច់ដោយឡែក (ដាច់ខាតហាមភ្ជាប់ឃ្លាចូលគ្នាជា 2 បន្ទាត់វែង!)\n"
-        f"- ចំនួនព្យាង្គតាមឃ្លានីមួយៗ៖ [{syls_desc}]\n"
-        f"- ចង្វាក់ដកឃ្លា៖ {rhythm_desc}\n"
-        f"- លំនាំចួន៖ {meter['rhyme_desc']}\n\n"
-        "គម្រូរចនាសម្ព័ន្ធ (យកតែចំនួនឃ្លា ចំនួនព្យាង្គ ចង្វាក់ ចួន រណ្ដំ អត្ថរូប និង អត្ថរស — ដាច់ខាតហាមចម្លងពាក្យ «សិក្សា/វិជ្ជា/គ្រូ» បើប្រធានបទថ្មីខុសពីការសិក្សា!)៖\n"
-        f"{meter['exemplar']}\n"
-        f"{benchmark_block}\n"
-        f"{format_rhyme_skeleton_prompt(skeleton)}\n\n"
-        "ដំណើរការ Literary Craft Blueprint (រៀបអត្ថន័យ · អត្ថរូប · អត្ថរស · រណ្ដំ · ផ្ទួន · តារាងព្យាង្គ មុនចេញកំណាព្យ)៖\n"
-        "១. គិត `story_plan` (ខ្លឹមសារពិត 1 ប្រយោគក្នុង 1 វគ្គ) ឱ្យហូររលូនមានសាច់រឿងពីវគ្គ១→វគ្គ២។\n"
-        "២. រៀប `literary_craft` (`attharup_imagery`, `attharos_tone`, `rondoam_alliteration`, `phtoun_repetition`)។\n"
-        "៣. រើស `rhyme_slots` ពីក្រុមពាក្យចួន register-pure (ហាមប្រើពាក្យចុងចួនដដែលជាន់ឆ្លងវគ្គ ឧ. ម្ដាយ/កាយ ទាំងវគ្គ១ និងវគ្គ២!)។\n"
-        f"៤. បំពេញ `stanzas` ជា array នៃវគ្គ ដែលវគ្គនីមួយៗមាន `lines_syllables` ជា exact {n_lines} ឃ្លា × [{syls_desc}] ព្យាង្គពិត!\n\n"
-        "ច្បាប់តឹងរ៉ឹងបំផុត៖\n"
-        "- ដាច់ខាតហាមបង្កើតពាក្យក្លែងក្លាយ ឬឃ្លាគ្មានន័យខ្មែរ (ឧ. ម្ល៉ៃ, ចិត្តមេត្តាខាន, កូនសោកាម្ដាយ, រស់រាយកាយ, ពរពោះពាស, ចិត្តល្អឥតអរ, បីបមបបោរ, ការពារកូនចេះ, រក្សាចិត្តចង់, ក្រែងក្រឡាស់រឿង)! រាល់ឃ្លាត្រូវតែជាភាសាខ្មែរធម្មជាតិ មានន័យជ្រាលជ្រៅ និងភ្ជាប់សាច់រឿងពីឃ្លាមួយទៅឃ្លាមួយ!\n"
-        "- ប្រើតែអក្សរខ្មែរ Unicode សុទ្ធ (U+1780–U+17FF)។ ហាមដាច់ខាតអក្សរឡាវ ថៃ ភូមា ឬអង់គ្លេស។\n"
-        "- បញ្ចប់ឃ្លាចុងក្រោយនៃវគ្គនីមួយៗដោយ « ។» តែម្ដងគត់។ ហាមដាក់ `|` ឬសំណួរ chat ឬ «?»។\n"
-        "- ហាមសរសេរខុសអក្ខរាវិរុទ្ធ (ដូច «ព័ត៌» ត្រូវប្រើ «ពណ៌», ហាមវាយស្ទួនខុសដូច «ផ្ជាប់ផ្ជាប់», ហាមរូបភាពខុសការពិតដូច «វាលស្រែពេញវាលខ្សាច់»)។\n"
-        "- ឆ្លើយតែ JSON មួយប៉ុណ្ណោះ៖\n"
-        '{"title": "ចំណងជើងខ្មែរពីរោះ", "story_plan": ["វគ្គ១៖ ...", "វគ្គ២៖ ..."], '
-        '"literary_craft": {"attharup_imagery": ["..."], "attharos_tone": "ណែងណង", "rondoam_alliteration": ["..."], "phtoun_repetition": ["..."]}, '
-        '"rhyme_slots": {"S1_A": ["..."], "S1_B": ["..."], "S1_C": ["..."], "CROSS_1_2": ["..."]}, '
-        '"stanzas": [{"lines_syllables": [["ម្ដាយ", "ថ្នម", "បី", "ប្រាណ"], ["...", "...", "...", "..."]]}]}'
+        "អ្នកជាកវីនិពន្ធខ្មែរជំនាញអក្សរសិល្ប៍បុរាណ និងទំនើប ដែលតែងកំណាព្យដោយយក "
+        "«អត្ថន័យជ្រាលជ្រៅ អត្ថរូបរស់រវើក អត្ថរសណែងណង» ជាចម្បង និងគោរព "
+        "«ចំនួនព្យាង្គ ចួនក្នុងវគ្គ ចួនឆ្លងវគ្គ ផ្ទួន រណ្ដំ» តាមក្បួនកំណាព្យខ្មែរ ១០០%។\n\n"
+        f"បទកំណាព្យ៖ {meter['name_kh']} — exact {num_stanzas} វគ្គ, exact {n_lines} បន្ទាត់/វគ្គ, "
+        f"ព្យាង្គ [{syls_desc}], ចង្វាក់ {rhythm_desc}។\n"
+        f"{rhyme_rule_kh}\n\n"
+        f"គម្រូដើម («{meter['exemplar_title']}»)៖\n{meter['exemplar']}\n"
+        f"{extra_example}\n"
+        "ច្បាប់តឹងរ៉ឹង ៤ ចំណុច៖\n"
+        "១. ហាមផ្ទួនពាក្យដដែលជាប់គ្នាគ្មានសញ្ញា «ៗ» ដើម្បីបំពេញព្យាង្គ (ដូច ថែថែ, ស្នងស្នង, ថ្ងៃថ្ងៃ, កូនកូន) ឬពាក្យជាន់ន័យ (មាតាម្ដាយ)។\n"
+        "២. ហាមបង្ខំចួនដោយប្រើពាក្យអត់ន័យខ្មែរ (ដូច សុខស្រាយ, មេត្តាខាន, ពរពោះពាស, ម្ល៉ៃ) និងហាមប្រើពាក្យចុងចួនដដែលជាន់ឆ្លងវគ្គ។\n"
+        "៣. ត្រូវប្រើរណ្ដំព្យញ្ជនៈ (ផ្ចិតផ្ចង់, ប្រឹងប្រែង, បីបម, ថ្នាក់ថ្នម, ស្រស់ស្រាយ, សុខសាន្ត) និងអត្ថរូបជាក់ស្ដែងស៊ីនឹងប្រធានបទថ្មី (ហាមចម្លងពាក្យ សិក្សា/វិជ្ជា ពីគម្រូ បើប្រធានបទខុស!)។\n"
+        "៤. ប្រើតែអក្សរខ្មែរ Unicode សុទ្ធ (គ្មានឡាវ/ថៃ/ភូមា, គ្មាន `|`, គ្មានសំណួរ `?`) បញ្ចប់វគ្គនីមួយៗដោយ « ។»។\n\n"
+        "សូមគិតផ្ទៀងព្យាង្គ ចួន និងអត្ថន័យឱ្យច្បាស់សិន រួចឆ្លើយតែទម្រង់នេះប៉ុណ្ណោះ (គ្មាន JSON!)៖\n"
+        "<title>ចំណងជើងកំណាព្យ</title>\n"
+        "<poem>\n"
+        "...តួកំណាព្យស្អាតតាមបទ និងដកឃ្លាចង្វាក់ដូចគម្រូ...\n"
+        "</poem>"
     )
 
 
 def _extract_json_poem(raw_txt: str) -> Tuple[str, str]:
+    """
+    Extracts `(title, poem_text)` from Gemini-Web Native Plain-Text `<title>...</title><poem>...</poem>`
+    tags FIRST, with clean plain-text fallback and legacy JSON support for existing tests.
+    """
     txt = (raw_txt or "").strip()
     if not txt:
         return "", ""
-    m = re.search(r"\{.*\}", txt, flags=re.DOTALL)
-    if m:
-        try:
-            obj = json.loads(m.group(0))
-            if isinstance(obj, dict):
-                title = str(obj.get("title") or "").strip()
-                raw_st = obj.get("stanzas")
-                if isinstance(raw_st, list) and raw_st:
-                    st_blocks: List[str] = []
-                    for st in raw_st:
-                        if isinstance(st, dict) and isinstance(st.get("lines_syllables"), list):
-                            lines: List[str] = []
-                            for syl_row in st["lines_syllables"]:
-                                if isinstance(syl_row, list):
-                                    joined = strip_syllable_markers("".join(str(x).strip() for x in syl_row if str(x).strip()))
-                                    if joined:
-                                        lines.append(joined)
-                                elif isinstance(syl_row, str) and strip_syllable_markers(syl_row):
-                                    lines.append(strip_syllable_markers(syl_row))
-                            if lines:
-                                st_blocks.append("\n".join(lines))
-                        elif isinstance(st, list):
-                            lines = [strip_syllable_markers(str(ln)) for ln in st if strip_syllable_markers(str(ln))]
-                            if lines:
-                                st_blocks.append("\n".join(lines))
-                        elif isinstance(st, str) and strip_syllable_markers(st):
-                            st_blocks.append(strip_syllable_markers(st))
-                    if st_blocks:
-                        return title, "\n\n".join(st_blocks)
-                if obj.get("poem"):
-                    return title, strip_syllable_markers(str(obj.get("poem") or ""))
-        except Exception:
-            pass
-    cleaned = strip_syllable_markers(re.sub(r"```(?:json|text)?|```", "", txt))
-    return "", cleaned
+
+    # 1. Preferred Gemini-Web plain-text XML-like tags (`<title>` + `<poem>`)
+    m_poem = re.search(r"<poem>\s*(.*?)\s*</poem>", txt, flags=re.DOTALL | re.IGNORECASE)
+    if m_poem:
+        m_title = re.search(r"<title>\s*(.*?)\s*</title>", txt, flags=re.DOTALL | re.IGNORECASE)
+        title = strip_syllable_markers(m_title.group(1)).strip() if m_title else ""
+        # Strip accidental `(បទ...)` duplicate suffix inside title if model added it
+        title = re.sub(r"\s*\(បទ[^)]*\)\s*$", "", title).strip()
+        poem = strip_syllable_markers(m_poem.group(1))
+        return title, poem
+
+    # 2. Legacy JSON compatibility (used by older unit tests / repair mocks)
+    if "{" in txt and "}" in txt:
+        m = re.search(r"\{.*\}", txt, flags=re.DOTALL)
+        if m:
+            try:
+                obj = json.loads(m.group(0))
+                if isinstance(obj, dict):
+                    title = str(obj.get("title") or "").strip()
+                    raw_st = obj.get("stanzas")
+                    if isinstance(raw_st, list) and raw_st:
+                        st_blocks: List[str] = []
+                        for st in raw_st:
+                            if isinstance(st, dict) and isinstance(st.get("lines_syllables"), list):
+                                lines: List[str] = []
+                                for syl_row in st["lines_syllables"]:
+                                    if isinstance(syl_row, list):
+                                        joined = strip_syllable_markers("".join(str(x).strip() for x in syl_row if str(x).strip()))
+                                        if joined:
+                                            lines.append(joined)
+                                    elif isinstance(syl_row, str) and strip_syllable_markers(syl_row):
+                                        lines.append(strip_syllable_markers(syl_row))
+                                if lines:
+                                    st_blocks.append("\n".join(lines))
+                            elif isinstance(st, list):
+                                lines = [strip_syllable_markers(str(ln)) for ln in st if strip_syllable_markers(str(ln))]
+                                if lines:
+                                    st_blocks.append("\n".join(lines))
+                            elif isinstance(st, str) and strip_syllable_markers(st):
+                                st_blocks.append(strip_syllable_markers(st))
+                        if st_blocks:
+                            return title, "\n\n".join(st_blocks)
+                    if obj.get("poem"):
+                        return title, strip_syllable_markers(str(obj.get("poem") or ""))
+            except Exception:
+                pass
+
+    # 3. Clean plain-text fallback when model omits `<poem>` tags
+    m_title = re.search(r"<title>\s*(.*?)\s*</title>", txt, flags=re.DOTALL | re.IGNORECASE)
+    title = strip_syllable_markers(m_title.group(1)).strip() if m_title else ""
+    body = re.sub(r"<title>.*?</title>", "", txt, flags=re.DOTALL | re.IGNORECASE)
+    body = re.sub(r"</?poem>", "", body, flags=re.IGNORECASE)
+    body = re.sub(r"```(?:text|markdown|poem)?|```", "", body)
+    return title, strip_syllable_markers(body)
 
 
 def evaluate_poem_meaning(
@@ -2414,8 +2487,8 @@ def evaluate_poem_meaning(
         return {"meaning_score": 80.0, "naturalness_score": 80.0, "bad_phrases": [], "verdict": "pass", "evaluated": False}
 
 
-POETRY_BUDGET_SEC = 35.0
-POETRY_PER_CALL_TIMEOUT_SEC = 16.0
+POETRY_BUDGET_SEC = 40.0
+POETRY_PER_CALL_TIMEOUT_SEC = 22.0
 PENDING_METER_KV_PREFIX = "poetry:pending:"
 PENDING_METER_TTL_SEC = 1800
 
@@ -2509,20 +2582,22 @@ def _deliver_or_edit_poem(
 def _call_gemini_text_once(
     system_prompt: str,
     user_prompt: str,
-    temperature: float = 0.55,
+    temperature: float = 0.75,
     timeout_sec: Tuple[float, float] = (4.0, POETRY_PER_CALL_TIMEOUT_SEC),
     deadline_ts: Optional[float] = None,
     max_attempts: int = 12,
     thinking_budget: Optional[int] = None,
-    max_output_tokens: int = 2200,
+    max_output_tokens: int = 4096,
+    json_mode: bool = False,
 ) -> Tuple[bool, str, str]:
     """
-    Calls Gemini using reasoning/thinking priority chain (`gemini-2.5-pro:1024` ->
-    `gemini-2.5-flash:2048` -> `gemini-2.5-flash:0` -> `gemini-2.5-flash-lite` -> `gemini-2.0-flash`)
-    + multi-key rotation (`GEMINI_API_KEYS`, `GEMINI_API_KEY`, `GEMINI_API_KEY_1..10`).
-    - Key-level errors (`403`, `401`, `400 API_KEY_INVALID`): 30-min cooldown on KEY, skip immediately!
+    Gemini-Web Native Mode caller (Plain-Text generation by default — NO forced JSON!):
+    - Priority: `gemini-2.5-pro (thinkingBudget: 2048)` -> `gemini-2.5-flash (thinkingBudget: 3072)`
+      -> `gemini-2.5-flash (0)` -> `gemini-2.5-flash-lite` -> `gemini-2.0-flash`.
+    - `maxOutputTokens >= 4096` when thinking is enabled so thinking tokens never truncate the poem!
+    - Key-level errors (`403`/`401`/`400 API_KEY_INVALID`): 30-min cooldown on KEY, skip immediately!
     - Model-level errors (`404`): skip model immediately!
-    - Rate/Quota errors (`429`, `503`): 60s cooldown on `(model, key)` and rotate immediately!
+    - Rate/Quota errors (`429`/`503`): 60s cooldown on `(model, key)` and rotate immediately!
     - Strictly NEVER sends `thinkingConfig` to `*-lite` or `gemini-2.0-*` models!
     """
     import gemini_key_manager as _gkm
@@ -2551,15 +2626,19 @@ def _call_gemini_text_once(
         if attempts >= eff_max_attempts:
             break
         is_lite = _mc.is_lite_model(model) or (not _model_supports_thinking(model))
-        gen_cfg: Dict[str, Any] = {
-            "temperature": float(temperature),
-            "topP": 0.88,
-            "maxOutputTokens": int(max_output_tokens or 2200),
-            "responseMimeType": "application/json",
-        }
+        eff_temp = 0.70 if ("pro" in model.lower() and temperature >= 0.72) else float(temperature)
         active_tb: Optional[int] = None
         if not is_lite and model_tb is not None:
             active_tb = int(model_tb)
+        eff_max_out = max(4096, int(max_output_tokens or 4096)) if (active_tb and active_tb > 0) else int(max_output_tokens or 4096)
+        gen_cfg: Dict[str, Any] = {
+            "temperature": eff_temp,
+            "topP": 0.90,
+            "maxOutputTokens": eff_max_out,
+        }
+        if json_mode:
+            gen_cfg["responseMimeType"] = "application/json"
+        if active_tb is not None:
             gen_cfg["thinkingConfig"] = {"thinkingBudget": active_tb}
 
         for k in keys:
@@ -2709,13 +2788,13 @@ def generate_poem(
     sys_prompt = _build_poetry_system_prompt(meter, clean_topic, stanzas_cnt, skeleton)
     user_prompt = (
         f"សូមតែងកំណាព្យ «{meter['name_kh']}» ចំនួន exact {stanzas_cnt} វគ្គ អំពីប្រធានបទ៖ «{clean_topic}»។\n"
-        f"ចងចាំ៖ វគ្គនីមួយៗត្រូវតែមាន exact {len(meter['line_syllables'])} បន្ទាត់ដាច់ដោយឡែក (`stanzas` JSON array), "
-        f"ចង្វាក់ {' / '.join(meter['rhythm'])}, មានអត្ថន័យខ្មែរធម្មជាតិជ្រាលជ្រៅ, គ្មានសំណួរ chat ឬ «?», និងហាមចម្លងពាក្យពីគម្រូដើម!"
+        f"សូមបញ្ចេញតែ <title>...</title> និង <poem>...</poem> ប៉ុណ្ណោះ (exact {len(meter['line_syllables'])} បន្ទាត់/វគ្គ, "
+        f"ចង្វាក់ {' / '.join(meter['rhythm'])}, ហាមផ្ទួនពាក្យជាប់គ្នាដូច ថែថែ/ស្នងស្នង, គ្មាន «?», គ្មាន JSON)។"
     )
 
     llm_call_count = 0
 
-    def _call_llm(sp: str, up: str, temperature: float, thinking_budget: Optional[int] = None, max_output_tokens: int = 2200) -> Tuple[bool, str, str]:
+    def _call_llm(sp: str, up: str, temperature: float, thinking_budget: Optional[int] = None, max_output_tokens: int = 4096) -> Tuple[bool, str, str]:
         nonlocal llm_call_count
         llm_call_count += 1
         if llm_fn is not None:
@@ -2728,18 +2807,19 @@ def generate_poem(
                 sp,
                 up,
                 temperature=temperature,
-                timeout_sec=(4.0, 15.0),
+                timeout_sec=(4.0, POETRY_PER_CALL_TIMEOUT_SEC),
                 deadline_ts=deadline,
                 max_attempts=12,
                 thinking_budget=thinking_budget,
                 max_output_tokens=max_output_tokens,
+                json_mode=False,
             )
         except TypeError:
             return _call_gemini_text_once(sp, up, temperature=temperature)
 
-    # Strictly 1 draft call by default (`temp ~0.55`, `maxOutputTokens ~2200`, Thinking priority chain!)
+    # Strictly 1 Gemini-Web-style plain-text draft call (`temp ~0.75`, `maxOutputTokens >= 4096`, Deep Thinking!)
     eff_drafts = max(1, min(2, int(n_drafts or 1)))
-    temps = [0.55, 0.48][:eff_drafts]
+    temps = [0.75, 0.70][:eff_drafts]
 
     candidates: List[Dict[str, Any]] = []
     last_err = ""
@@ -2808,29 +2888,24 @@ def generate_poem(
         crit = {"meaning_score": 82.0, "naturalness_score": 82.0, "bad_phrases": [], "verdict": "pass", "evaluated": False}
     best = _attach_combined_score(best, crit)
 
-    # Call 2: Mandatory Repair + Literary Polish (`thinkingBudget: 1536`, `temp: 0.30`)
-    # Allows 1 repair pass + optional 1 final fix retry if severe errors remain & >= 12s left & no 429!
-    eff_repairs = max(0, min(2, int(max_repairs if max_repairs is not None else 2)))
-    rep_temps = [0.30, 0.25]
+    # Call 2: 1 Plain-Text Editor Polish Pass (ONLY when validate_poem has real errors & >= 14s left!)
+    eff_repairs = max(0, min(1, int(max_repairs if max_repairs is not None else 1)))
     for rep_round in range(eff_repairs):
         rem_sec = deadline - time.monotonic()
-        if rem_sec < 12.0 and llm_fn is None:
-            print(f"[PoetryEngine] Skipping Call {rep_round + 2} polish (remaining={rem_sec:.1f}s < 12s)")
+        if rem_sec < 14.0 and llm_fn is None:
+            print(f"[PoetryEngine] Skipping editor polish (remaining={rem_sec:.1f}s < 14s)")
             break
         if llm_fn is None and _LAST_DIAG_SCORE.get("last_error_kind") in ("rpm", "daily"):
-            print(f"[PoetryEngine] Skipping Call {rep_round + 2} polish (429 detected)")
+            print("[PoetryEngine] Skipping editor polish (429 detected)")
             break
         val = best["score"]["validation"]
         crit_cur = best.get("critic") or {}
         bad_phrases = crit_cur.get("bad_phrases") or []
         m_score = float(crit_cur.get("meaning_score", 85.0))
-        rule_sc = float(best["score"].get("rule_score", best["score"]["total_score"]))
-        # Trigger repair on ANY hard rule error, critic revise, or low craft score (< 85)
-        needs_repair = (not val["ok"]) or (rule_sc < 85.0) or (m_score < 78.0) or (len(bad_phrases) > 0)
+        needs_repair = (not val["ok"]) or (m_score < 78.0) or (len(bad_phrases) > 0)
         if not needs_repair:
             break
 
-        # Prioritize cross-stanza rhyme, line-count, and syllable errors so repair ALWAYS sees them first!
         prioritized = list(
             dict.fromkeys(
                 list(val["line_count_errors"])
@@ -2849,24 +2924,24 @@ def generate_poem(
 
         draft_text = "\n\n".join("\n".join(st) for st in best["stanzas"])
         repair_prompt = (
-            f"សេចក្ដីព្រាងកំណាព្យ «{meter['name_kh']}» ប្រធានបទ «{clean_topic}» ({stanzas_cnt} វគ្គ, exact {len(meter['line_syllables'])} បន្ទាត់/វគ្គ) មានកំហុសខាងក្រោម៖\n"
+            f"សូមកែកំណាព្យ «{meter['name_kh']}» ប្រធានបទ «{clean_topic}» ខាងក្រោមដូចកវីខ្មែរកែស្នាដៃ៖\n"
             + "\n".join(f"- {it}" for it in issue_lines)
             + "\n\nសេចក្ដីព្រាងដើម៖\n"
             + draft_text
-            + "\n\nសូមកែ និងជំនួសរាល់ឃ្លាខុសព្យាង្គ ខុសចួន ជាន់ពាក្យចុងចួនឆ្លងវគ្គ ឬឆ្គង/អត់ន័យខ្មែរ "
-            "ឱ្យទៅជាឃ្លាពីរោះ មានអត្ថន័យ អត្ថរូប អត្ថរស រណ្ដំ និងផ្ទួនជ្រាលជ្រៅ (គ្មាន «?» អក្សរខ្មែរសុទ្ធ)។ "
-            'ឆ្លើយតែ JSON {"title": "...", "stanzas": [{"lines_syllables": [["...", ...], ...]}]} ប៉ុណ្ណោះ។'
+            + "\n\nសូមជួសជុលកំហុសទាំងនេះ ហើយរក្សាអត្ថន័យ អត្ថរូប និងអត្ថរសឱ្យពីរោះធម្មជាតិ "
+            "(ហាមផ្ទួនពាក្យជាប់គ្នាដូច ថែថែ/ស្នងស្នង, គ្មាន «?», គ្មាន JSON)។ បញ្ចេញតែ៖\n"
+            "<title>ចំណងជើង</title>\n<poem>\n...\n</poem>"
         )
         try:
             ok_rep, raw_rep, _ = _call_llm(
                 sys_prompt,
                 repair_prompt,
-                rep_temps[min(rep_round, len(rep_temps) - 1)],
-                thinking_budget=1536,
-                max_output_tokens=2200,
+                0.35 if critic_fn is not None else 0.45,
+                thinking_budget=2048,
+                max_output_tokens=4096,
             )
         except Exception as rep_exc:
-            print(f"[PoetryEngine] Call {rep_round + 2} polish failed ({type(rep_exc).__name__}), keeping best draft")
+            print(f"[PoetryEngine] Editor polish failed ({type(rep_exc).__name__}), keeping best draft")
             break
         if not ok_rep:
             break
@@ -2883,7 +2958,13 @@ def generate_poem(
             else:
                 rep_crit = {"meaning_score": 82.0, "naturalness_score": 82.0, "bad_phrases": [], "verdict": "pass", "evaluated": False}
             rep_cand = _attach_combined_score(rep_cand, rep_crit)
-            if rep_cand["score"]["total_score"] >= best["score"]["total_score"]:
+
+            def _rank_key(c: Dict[str, Any]) -> Tuple[int, int, float]:
+                vv = c["score"]["validation"]
+                no_dbl = 0 if any("forced_word_doubling" in e for e in vv.get("nonsense_errors", [])) else 1
+                return (no_dbl, -len(vv.get("errors", [])), float(c["score"]["total_score"]))
+
+            if _rank_key(rep_cand) >= _rank_key(best):
                 best = rep_cand
 
     return {
