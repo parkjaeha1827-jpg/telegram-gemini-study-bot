@@ -9186,6 +9186,164 @@ class TestZeroRegressionAll(unittest.TestCase):
             self.assertTrue(hasattr(ha, "TaskAbortedError"))
             self.assertTrue(callable(getattr(ot, "fetch_wikimedia_image", None)))
 
+    def test_khmer_master_poetry_engine(self):
+        import feature_router
+        import help_registry
+        import poetry_engine as pe
+        import pc_queue_adapter as pqa
+
+        # 1. All 10 exact meters registered
+        expected_meters = {
+            "peak_bram_pi": [7, 7, 7, 7],
+            "kakakati": [4, 4, 4, 4, 4, 4, 4],
+            "phuchong_lila": [6, 4, 4],
+            "peak_bram_bei": [8, 8, 8, 8],
+            "bathyavatt": [8, 8, 8, 8],
+            "peak_buon": [4, 4, 4, 4],
+            "peak_pram_muoy": [6, 6, 6, 6],
+            "peak_bram_buon": [9, 9, 9, 9],
+            "bantol_kak": [6, 4, 6, 4],
+            "pumnol": [6, 4, 6],
+        }
+        self.assertEqual(set(pe.POETRY_METERS.keys()), set(expected_meters.keys()))
+        for key, syls in expected_meters.items():
+            self.assertEqual(pe.POETRY_METERS[key]["line_syllables"], syls)
+            val = pe.validate_poem(pe.parse_poem_stanzas(pe.POETRY_METERS[key]["exemplar"]), key)
+            self.assertEqual(val["syllable_errors"], [], f"Syllable mismatch in exemplar {key}: {val['syllable_errors']}")
+            if key != "peak_bram_bei":
+                self.assertTrue(val["ok"], f"Exemplar {key} failed validation: {val}")
+
+        # 2. Required syllable counts + greedy dict boundary protection
+        required_counts = {
+            "ចំណេះ": 2, "វិជ្ជា": 2, "សិក្សា": 2, "ឧស្សាហ៍": 2, "ត្រួសត្រាយ": 2,
+            "ថ្កើងថ្កាន": 2, "រុងរឿង": 2, "ល្បីល្បាញ": 2, "សុខសាន្ត": 2, "តម្លៃ": 2,
+            "ពិនិត្យ": 2, "ត្រិះរិះ": 2, "ទ្រទ្រង់": 2, "ក្សេមក្សាន្ត": 2, "ភ្លឺស្វាង": 2,
+            "ប្រែង": 1,
+        }
+        for word, exp_n in required_counts.items():
+            self.assertEqual(pe.count_khmer_syllables(word), exp_n, f"Bad syllable count for {word}")
+
+        # 3. Rhyme key & register checks (including special `តម្លៃ -> -ai`, `៉`/`៊`, silent `៍`)
+        self.assertEqual(pe.khmer_rhyme_key("តម្លៃ")[0], "ai")
+        self.assertTrue(pe.rhymes_match("តម្លៃ", "ថ្លៃ"))
+        self.assertTrue(pe.rhymes_match("តម្លៃ", "ខៃ"))
+        self.assertTrue(pe.rhymes_match("គិត", "ងឹត"))
+        self.assertTrue(pe.rhymes_match("ប្រែង", "ស្វែង"))
+        self.assertEqual(pe.get_consonant_register("ប៉"), "a")
+        self.assertEqual(pe.get_consonant_register("ប៊"), "o")
+
+        # 4. Pure rhyme families (zero impure words)
+        for fam in pe.CURATED_RHYME_FAMILIES:
+            head = fam["words"][0]
+            for w in fam["words"][1:]:
+                self.assertTrue(pe.rhymes_match(head, w, strict_register=False), f"Impure rhyme in {fam['id']}: {head} vs {w}")
+
+        # 5. Rhyme skeleton avoids weak endings
+        skel = pe.build_rhyme_skeleton("peak_bram_pi", topic="គុណម្ដាយ", num_stanzas=2, seed=42)
+        self.assertEqual(skel["topic_domain"], "mother")
+        self.assertGreater(len(skel["rhyme_groups"]), 0)
+        for grp in skel["rhyme_groups"]:
+            for w in grp["locked_slots"].values():
+                self.assertNotIn(w, pe.WEAK_RHYME_ENDINGS)
+
+        # 6. Script guard (Lao/Thai/Myanmar blocked)
+        self.assertTrue(pe.has_unexpected_script("កំណាព្យລາວ"))
+        self.assertTrue(pe.has_unexpected_script("กวีខ្មែរ"))
+        self.assertTrue(pe.has_unexpected_script("မြန်မာ"))
+        self.assertFalse(pe.has_unexpected_script("ខិតខំប្រឹងប្រែង ស្វះស្វែងរៀន"))
+
+        # 7. Craft scoring prefers valid exemplar over weak/leaking/Lao draft
+        good_score = pe.score_poetic_craft(pe.parse_poem_stanzas(pe.POETRY_METERS["peak_bram_pi"]["exemplar"]), "peak_bram_pi", topic="ការសិក្សា")
+        bad_score = pe.score_poetic_craft([["សិក្សា វិជ្ជា គ្រូ នៃ", "ກំណាព្យ របស់ ដែល"]], "peak_bram_pi", topic="គុណម្ដាយ")
+        self.assertGreater(good_score["total_score"], bad_score["total_score"])
+
+        # 8. Telegram Quote HTML formatting (escaped, blockquote, zero `|`)
+        html_out = pe.format_poem_telegram_html(
+            "ពន្លឺ <ម្ដាយ> & កូន",
+            "បទពាក្យ ៧",
+            [["ខិត|ខំ ប្រឹង|ប្រែង <b>តេស្ត</b>", "វិជ្ជា ដូច ទៀន មាន តម្លៃ ។"]],
+        )
+        self.assertIn("<b>ពន្លឺ &lt;ម្ដាយ&gt; &amp; កូន (បទពាក្យ ៧)</b>", html_out)
+        self.assertIn("<blockquote>", html_out)
+        self.assertIn("</blockquote>", html_out)
+        self.assertNotIn("|", html_out)
+        self.assertIn("&lt;b&gt;តេស្ត&lt;/b&gt;", html_out)
+
+        # 9. Best-of-N + targeted repair round via mocked llm_fn
+        calls = []
+        valid_mother_poem = (
+            "គុណម្ដាយថ្លាថ្លៃ\n"
+            "រាល់ថ្ងៃចងចិត្ត\n"
+            "កក់ក្ដៅការពិត\n"
+            "ជីវិតសុខសាន្ត ។\n\n"
+            "ថ្នមថែដោយដៃ\n"
+            "ម្លប់ថ្លៃគ្រប់ស្ថាន\n"
+            "កូនសូមតបបាន\n"
+            "សងប្រាណជូនម៉ែ ។"
+        )
+        def _fake_llm(sp, up, temp):
+            calls.append((up, temp))
+            if len(calls) == 1:
+                return True, json.dumps({"title": "ម្ដាយ", "poem": "ខ្ញុំស្រឡាញ់ នៃ\nរបស់ ដែល"}, ensure_ascii=False), ""
+            return True, json.dumps({"title": "គុណម្ដាយ", "poem": valid_mother_poem}, ensure_ascii=False), ""
+
+        gen = pe.generate_poem("peak_buon", topic="គុណម្ដាយ", num_stanzas=2, n_drafts=2, llm_fn=_fake_llm)
+        self.assertTrue(gen["ok"])
+        self.assertEqual(gen["title"], "គុណម្ដាយ")
+        self.assertGreaterEqual(len(calls), 2)
+
+        # 10. Never send thinkingConfig to *-lite models
+        posted_payloads = []
+        class _FakeResp:
+            status_code = 200
+            text = ""
+            def json(self):
+                return {"candidates": [{"content": {"parts": [{"text": '{"title":"តេស្ត","poem":"ត្រងត្រាប់ចងចាំ"}'}]}}]}
+
+        with patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaFakeTestKey123456"]), \
+             patch("model_config.DEFAULT_SMART_MODELS", ("gemini-3.1-flash-lite",)), \
+             patch("http_client.http_post", side_effect=lambda url, **kw: posted_payloads.append(kw.get("json")) or _FakeResp()):
+            ok_g, _, _ = pe._call_gemini_text_once("sys", "usr", temperature=0.5)
+        self.assertTrue(ok_g)
+        self.assertEqual(len(posted_payloads), 1)
+        self.assertNotIn("thinkingConfig", posted_payloads[0].get("generationConfig", {}))
+
+        # 11. Natural trigger guards (never steal essays or questions)
+        self.assertTrue(pe.is_natural_poetry_trigger("តែងកំណាព្យបទពាក្យ ៧ ពីគុណម្ដាយ"))
+        self.assertFalse(pe.is_natural_poetry_trigger("តែងសេចក្ដីអំពីការសិក្សា"))
+        self.assertFalse(pe.is_natural_poetry_trigger("តើអាចតែងកំណាព្យបានអត់?"))
+
+        # 12. Router integration + custom exemplar persistence (/addpoem) + route audit
+        audit = feature_router.audit_route_integrity()
+        self.assertEqual(audit["duplicate_callbacks"], [])
+        self.assertEqual(audit["shadow_conflicts"], [])
+
+        bot, sent, _edited, answers, _katex = _make_mock_bot()
+        pqa.reset_memory_store()
+        with patch.dict(os.environ, {"PC_QUEUE_BACKEND": "memory"}):
+            self.assertTrue(feature_router.dispatch_slash_command(bot, "/poem", 777, 1, "/poem"))
+            self.assertTrue(feature_router.dispatch_slash_command(bot, "/poemrules", 777, 2, "/poemrules កាកគតិ"))
+            self.assertTrue(feature_router.dispatch_slash_command(bot, "/addpoem", 777, 3, "/addpoem បទតេស្ត | ត្រងត្រាប់ចងចាំ\nគ្រូផ្ដាំផ្ចង់គិត"))
+            self.assertTrue(feature_router.dispatch_callback(bot, "cq_p1", "poem:rules:pumnol", {}, 777, 4))
+            customs = pe.load_custom_meters(777)
+            self.assertEqual(len(customs), 1)
+            with patch("poetry_engine._call_gemini_text_once", return_value=(True, json.dumps({"title": "គុណម្ដាយ", "poem": pe.POETRY_METERS["peak_buon"]["exemplar"]}, ensure_ascii=False), "")):
+                self.assertTrue(feature_router.dispatch_force_reply_text(bot, 777, 5, "តែងកំណាព្យបទពាក្យ ៤ ពីគុណម្ដាយ"))
+        self.assertTrue(any("<blockquote>" in str(m[1]) for m in sent))
+        self.assertTrue(any(m[2].get("parse_mode") == "HTML" for m in sent))
+
+        # 13. Auto-discovery in help_registry
+        caps = help_registry.discover_module_capabilities()
+        cap_cmds = {c.get("command") for c in caps}
+        self.assertIn("/poem", cap_cmds)
+        self.assertIn("/poemrules", cap_cmds)
+        try:
+            tmp_cm = pe._custom_temp_path()
+            if os.path.exists(tmp_cm):
+                os.remove(tmp_cm)
+        except Exception:
+            pass
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

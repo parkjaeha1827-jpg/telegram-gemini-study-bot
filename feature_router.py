@@ -205,6 +205,7 @@ CALLBACK_ROUTES: Tuple[Tuple[str, Optional[str], str, str, str], ...] = (
     ("restore:", "torn_paper_reconstructor", "handle_restore_callback", "⚠️ មានបញ្ហាបណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត", "std"),
     ("ppt_tpl:", "ppt_slide_engine", "handle_ppt_template_callback", "⚠️ មុខងារបង្កើតស្លាយ PowerPoint មានបញ្ហាបណ្ដោះអាសន្ន", "ppt_cb"),
     ("essay_doc:", "khmer_essay_engine", "handle_essay_callback", "⚠️ មុខងារតែងសេចក្ដីមានបញ្ហាបណ្ដោះអាសន្ន", "essay_cb"),
+    ("poem:", "poetry_engine", "handle_poem_callback", "⚠️ មុខងារកំណាព្យខ្មែរមានបញ្ហាបណ្ដោះអាសន្ន", "std"),
     ("cs_act:", "code_sandbox_plugin", "handle_sandbox_callback", "⚠️ មុខងារ Code Sandbox មានបញ្ហាបណ្ដោះអាសន្ន", "std"),
     ("pc_act:", "pc_control_plugin", "handle_pc_callback", "⚠️ មុខងារបញ្ជាកុំព្យូទ័រមានបញ្ហាបណ្ដោះអាសន្ន", "pc_cb"),
     ("access_approve:", "access_control", "handle_access_callback", "⚠️ មុខងារអនុញ្ញាតសិទ្ធិមានបញ្ហាបណ្ដោះអាសន្ន", "pc_cb"),
@@ -734,6 +735,22 @@ def dispatch_slash_command(
             _safe_send_err(bot, chat_id, message_id, "⚠️ មិនអាចប្ដូរការកំណត់ភាសាបានទេ។")
         return True
 
+    # 18. Khmer Master Poetry Engine (`/poem`, `/poetry`, `/kumnap`, `/konap`, `/poemrules`, `/addpoem`)
+    if cmd in ("/poem", "/poetry", "/kumnap", "/konap", "/poemrules", "/poem_meters", "/meters", "/addpoem"):
+        try:
+            po_mod = importlib.import_module("poetry_engine")
+            po_mod.dispatch_poem_command(
+                bot,
+                chat_id=chat_id,
+                message_id=message_id,
+                raw_text=text,
+                reply_to_msg=reply_to_msg,
+            )
+        except Exception as e:
+            print(f"[PoetryEngine Command Error] {e}")
+            _safe_send_err(bot, chat_id, message_id, "⚠️ មុខងារតែងកំណាព្យខ្មែរកំពុងរវល់បណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត។")
+        return True
+
     return False
 
 
@@ -1055,6 +1072,23 @@ def dispatch_force_reply_text(
     """
     if reply_to_msg:
         try:
+            po_mod = importlib.import_module("poetry_engine")
+            if po_mod.is_poem_force_reply(reply_to_msg):
+                po_mod.dispatch_poem_command(
+                    bot,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    raw_text=text,
+                    reply_to_msg=reply_to_msg,
+                )
+                return True
+        except Exception as e:
+            print(f"[PoetryEngine ForceReply Error] {e}")
+            _safe_send_err(bot, chat_id, message_id, "⚠️ មុខងារតែងកំណាព្យខ្មែរមានបញ្ហាបណ្ដោះអាសន្ន។")
+            return True
+
+    if reply_to_msg:
+        try:
             pc_mod = importlib.import_module("pc_control_plugin")
             if pc_mod.is_pc_force_reply(reply_to_msg):
                 pc_mod.dispatch_pc_command(
@@ -1116,6 +1150,15 @@ def dispatch_force_reply_text(
             print(f"[{tag_prefix} Active Text Session Error] {e}")
             _safe_send_err(bot, chat_id, message_id, f"⚠️ {label_kh}មានបញ្ហា៖ {type(e).__name__}: {str(e)[:180]}")
         return True
+
+    # Mode C: Explicit natural-language Khmer poetry compose trigger (strictly excludes essays & questions)
+    if text:
+        try:
+            po_mod = importlib.import_module("poetry_engine")
+            if po_mod.try_dispatch_natural_poetry(bot, chat_id=chat_id, message_id=message_id, text=text):
+                return True
+        except Exception as e:
+            print(f"[PoetryEngine Natural Trigger Error] {e}")
 
     return False
 
