@@ -25,6 +25,10 @@
       "destination": "/api/index?route=live-avatar"
     },
     {
+      "source": "/api/live/turn",
+      "destination": "/api/index?route=live-turn"
+    },
+    {
       "source": "/api/live/reply",
       "destination": "/api/index?route=live-reply"
     },

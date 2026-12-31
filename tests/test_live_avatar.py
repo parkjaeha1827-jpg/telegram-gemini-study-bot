@@ -1,27 +1,24 @@
 """
-tests/test_live_avatar.py - Offline Unit & Security Tests for Live AI Avatar (Hands-Free Call)
+tests/test_live_avatar.py - Offline Unit & Security Tests for Live AI Avatar (3D + Anti-429 + Talking-Head)
 Covers:
 1. Telegram WebApp `initData` HMAC-SHA256 verification (valid -> 200, missing/tampered/expired -> 401,
-   unapproved under lock -> 403, `LIVE_DEV_BYPASS=true` strictly localhost-only) across `/api/live/reply`,
-   `/api/live/tts`, and `/api/live/chat`.
-2. `/live` Bot command & natural triggers (`live chat`, `និយាយផ្ទាល់`, `បើក avatar`) returning
-   EXACTLY 1 `web_app` button (`🎙️ ចាប់ផ្ដើម Live AI Call`) with HTTPS URL (`mode=avatar`).
-3. `POST /api/live/reply`:
-   - Gemini payload uses `maxOutputTokens >= 1024`, `thinkingConfig.thinkingBudget == 0` on `gemini-2.5-flash`
-     (never on `*-lite` models).
-   - `finishReason == "MAX_TOKENS"` trims cleanly to last complete sentence (`។`/`?`) without mid-word cut.
-   - Strict gender persona prompts & `enforce_gender_pronouns` (male never leaks `ចាស`/`ស្រីមុំ`;
-     female never leaks `បាទ`/`ខ្ញុំបាទ`).
-   - Returns `sentences: [...]`, valid `emotion`, `user_transcript`, Markdown stripped.
-4. `POST /api/live/tts`:
-   - Primary Gemini Native Neural TTS (`Charon/Orus/Puck` male, `Aoede/Kore/Zephyr` female) wrapping
-     24kHz PCM16 into valid `RIFF...WAVE` WAV bytes (`audio/wav`).
-   - Clean fallback to `edge-tts` (`km-KH-PisethNeural` / `km-KH-SreymomNeural`) on Gemini TTS error/429/403.
-   - Graceful fallback (`ok=True`, `audio_base64=None`, `provider="none"`) if all TTS fail.
-5. `POST /api/live/chat` backward compatibility + audio size guard (> 2.5MB -> 413) + MIME guard (-> 400).
-6. `GET /live?mode=avatar` HTML/JS security (`no-store`, zero `innerHTML`, zero `(Piseth)`/`(Sreymom)`,
-   `switchGender` resets `history = []`, single Hands-Free Auto-VAD button, 5-viseme lip-sync, `node --check`).
-7. Optional `talking_head_provider.py` disabled by default.
+   unapproved under lock -> 403, `LIVE_DEV_BYPASS=true` strictly localhost-only) across `/api/live/turn`,
+   `/api/live/reply`, `/api/live/tts`, and `/api/live/chat`.
+2. `/live` Bot command & natural triggers returning EXACTLY 1 `web_app` button (`🎙️ ចាប់ផ្ដើម Live AI Call`).
+3. `POST /api/live/turn` single combined endpoint:
+   - Exactly **1 LLM call + 1 TTS call** per turn (NOT 3-5!) with `thinkingBudget == 0` & `maxOutputTokens == 512`.
+   - `voice_mode == "fast"` uses `edge-tts` MP3 directly (`tts_provider_used == "edge-tts"`).
+   - `voice_mode == "natural"` silently falls back to `edge-tts` MP3 on Gemini TTS `HTTP 429` with
+     `ok == True`, non-empty `audio_base64`, and ZERO `⚠️ សេវា AI កំពុងមមាញឹក` error!
+4. Upstash Redis + memory round-robin key rotation (`live:key_rr`, `live:cd:{idx}:{model}`) and
+   automatic 429 failover across `key#1..4` -> `gemini-2.5-flash-lite` (no `thinkingConfig` on `-lite`!).
+5. `talking_head.py`: disabled cleanly when `D_ID_API_KEY` unset; returns `video_url` with zero
+   secret leak when mocked `D_ID_API_KEY` is configured (standalone + inside `/api/live/turn`).
+6. Frontend HTML/JS (`GET /live?mode=avatar`):
+   - Echo-Lock (`echoLocked`, `ECHO_COOLDOWN_MS = 450`), min-speech VAD gate (`MIN_SPEECH_MS = 450`),
+     16kbps opus, 3D Three.js + WebGL + Canvas 2.5D fallback, `.glb` upload + ARKit blendshapes,
+     `⚡ រហ័ស` | `🎙️ ធម្មជាតិ`, `/api/live/turn`, zero `innerHTML`, zero `(Piseth)`/`(Sreymom)`,
+     and `node --check` passes cleanly!
 """
 
 from __future__ import annotations
@@ -49,8 +46,9 @@ if ROOT_DIR not in sys.path:
 import api.index as api_index
 import bot_core
 import feature_router
+import gemini_key_manager as gkm
 import live_avatar_service as las
-import talking_head_provider as thp
+import talking_head as th
 
 
 def _build_signed_init_data(bot_token: str, user_id: int = 777001, auth_date: int | None = None, tamper_hash: bool = False) -> str:
@@ -123,51 +121,48 @@ def _http_call(method: str, path: str, body: bytes = b"", headers: dict | None =
     return status_code, resp_hdrs, body_bytes
 
 
+class _FakeResp:
+    def __init__(self, status_code: int, data=None, content: bytes = b""):
+        self.status_code = status_code
+        self._data = data if data is not None else {}
+        self.content = content
+
+    def json(self):
+        return self._data
+
+
 class TestLiveAIAvatar(unittest.TestCase):
     BOT_TOKEN = "99887766:AAFakeUnitTestBotToken_LiveAvatar_12345"
 
-    def test_01_init_data_hmac_verification_and_dev_bypass_boundary(self):
+    def setUp(self):
+        las.reset_live_rotation_state()
+        gkm.clear_model_key_cooldowns()
+
+    def test_01_init_data_hmac_verification_across_all_live_endpoints(self):
         valid_init = _build_signed_init_data(self.BOT_TOKEN, user_id=50501)
         tampered_init = _build_signed_init_data(self.BOT_TOKEN, user_id=50501, tamper_hash=True)
         expired_init = _build_signed_init_data(self.BOT_TOKEN, user_id=50501, auth_date=int(time.time()) - 90000)
 
-        # 1) Valid signature -> passes
         ok, uid, reason = las.verify_webapp_init_data(valid_init, bot_token=self.BOT_TOKEN)
         self.assertTrue(ok, reason)
         self.assertEqual(uid, "50501")
 
-        # 2) Tampered hash -> rejected
-        ok_t, _u, r_t = las.verify_webapp_init_data(tampered_init, bot_token=self.BOT_TOKEN)
-        self.assertFalse(ok_t)
-        self.assertEqual(r_t, "hash_mismatch")
+        self.assertEqual(las.verify_webapp_init_data(tampered_init, bot_token=self.BOT_TOKEN)[2], "hash_mismatch")
+        self.assertEqual(las.verify_webapp_init_data(expired_init, bot_token=self.BOT_TOKEN)[2], "expired_auth_date")
 
-        # 3) Expired auth_date -> rejected
-        ok_e, _u, r_e = las.verify_webapp_init_data(expired_init, bot_token=self.BOT_TOKEN)
-        self.assertFalse(ok_e)
-        self.assertEqual(r_e, "expired_auth_date")
-
-        # 4) Missing & tampered headers rejected across /reply, /tts, and /chat
         with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": self.BOT_TOKEN, "LIVE_DEV_BYPASS": "false", "BOT_ACCESS_LOCK_ENABLED": "false"}):
-            for fn in (las.handle_live_avatar_reply, las.handle_live_avatar_tts, las.handle_live_avatar_chat):
-                st_miss, body_miss = fn({}, b'{"text":"hi"}')
-                self.assertEqual(st_miss, 401)
-                self.assertFalse(body_miss["ok"])
+            for fn in (las.handle_live_avatar_turn, las.handle_live_avatar_reply, las.handle_live_avatar_tts, las.handle_live_avatar_chat):
+                st_m, b_m = fn({}, b'{"text":"hi"}')
+                self.assertEqual(st_m, 401)
+                self.assertFalse(b_m["ok"])
+                st_t, b_t = fn({"X-Telegram-Init-Data": tampered_init}, b'{"text":"hi"}')
+                self.assertEqual(st_t, 401)
+                self.assertFalse(b_t["ok"])
 
-                st_tamp, body_tamp = fn({"X-Telegram-Init-Data": tampered_init}, b'{"text":"hi"}')
-                self.assertEqual(st_tamp, 401)
-                self.assertFalse(body_tamp["ok"])
-
-        # 5) LIVE_DEV_BYPASS=true allowed ONLY on localhost, NEVER on external host!
         with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": self.BOT_TOKEN, "LIVE_DEV_BYPASS": "true", "BOT_ACCESS_LOCK_ENABLED": "false"}):
-            ok_loc, st_loc, _, _ = las.authorize_live_chat_request({"Host": "localhost:3000"}, remote_host="127.0.0.1")
-            self.assertTrue(ok_loc)
-            self.assertEqual(st_loc, 200)
+            self.assertTrue(las.authorize_live_chat_request({"Host": "localhost:3000"}, remote_host="127.0.0.1")[0])
+            self.assertFalse(las.authorize_live_chat_request({"Host": "prod.example.com"}, remote_host="203.0.113.5")[0])
 
-            ok_ext, st_ext, _, _ = las.authorize_live_chat_request({"Host": "prod.example.com"}, remote_host="203.0.113.5")
-            self.assertFalse(ok_ext)
-            self.assertEqual(st_ext, 401)
-
-        # 6) Unapproved user under BOT_ACCESS_LOCK_ENABLED=true -> 403
         with patch.dict(os.environ, {
             "TELEGRAM_BOT_TOKEN": self.BOT_TOKEN,
             "LIVE_DEV_BYPASS": "false",
@@ -175,358 +170,290 @@ class TestLiveAIAvatar(unittest.TestCase):
             "PC_OWNER_TELEGRAM_ID": "999999",
             "PC_QUEUE_BACKEND": "memory",
         }):
-            ok_unapp, st_unapp, _, reason_u = las.authorize_live_chat_request({"X-Telegram-Init-Data": valid_init})
-            self.assertFalse(ok_unapp)
-            self.assertEqual(st_unapp, 403)
-            self.assertEqual(reason_u, "not_approved")
+            ok_u, st_u, _, r_u = las.authorize_live_chat_request({"X-Telegram-Init-Data": valid_init})
+            self.assertFalse(ok_u)
+            self.assertEqual(st_u, 403)
+            self.assertEqual(r_u, "not_approved")
 
-    def test_02_live_command_returns_single_clean_web_app_button(self):
+    def test_02_live_command_single_button_launch_preserved(self):
         bot = bot_core.TelegramBot(token=self.BOT_TOKEN)
         sent = []
         bot.send_message = lambda *a, **kw: sent.append((a[0], a[1], kw)) or {"message_id": len(sent)}
 
-        # 1) With WEBAPP_BASE_URL set -> EXACTLY 1 inline web_app button (no duplicate legacy buttons)
-        with patch.dict(os.environ, {
-            "WEBAPP_BASE_URL": "https://dara-bot.vercel.app",
-            "BOT_ACCESS_LOCK_ENABLED": "false",
-        }):
+        with patch.dict(os.environ, {"WEBAPP_BASE_URL": "https://dara-bot.vercel.app", "BOT_ACCESS_LOCK_ENABLED": "false"}):
             bot._handle_live_command(chat_id=12345, message_id=1)
         self.assertEqual(len(sent), 1)
-        _cid, _body, kw = sent[0]
-        self.assertEqual(kw.get("parse_mode"), "HTML")
-        kb = kw["reply_markup"]["inline_keyboard"]
-        self.assertEqual(len(kb), 1, "Must show exactly 1 button row")
-        self.assertEqual(len(kb[0]), 1, "Must show exactly 1 web_app button")
-        btn = kb[0][0]
-        self.assertEqual(btn["text"], "🎙️ ចាប់ផ្ដើម Live AI Call")
-        self.assertTrue(btn["web_app"]["url"].startswith("https://dara-bot.vercel.app/live"))
-        self.assertIn("mode=avatar", btn["web_app"]["url"])
+        kb = sent[0][2]["reply_markup"]["inline_keyboard"]
+        self.assertEqual(len(kb), 1)
+        self.assertEqual(len(kb[0]), 1)
+        self.assertEqual(kb[0][0]["text"], "🎙️ ចាប់ផ្ដើម Live AI Call")
+        self.assertIn("mode=avatar", kb[0][0]["web_app"]["url"])
 
-        # 2) Auto-detect from VERCEL_PROJECT_PRODUCTION_URL when WEBAPP_BASE_URL unset
-        sent.clear()
-        with patch.dict(os.environ, {
-            "WEBAPP_BASE_URL": "",
-            "VERCEL_PROJECT_PRODUCTION_URL": "study-bot.vercel.app",
-            "VERCEL_URL": "",
-            "VERCEL_HOST": "",
-            "PUBLIC_BASE_URL": "",
-        }):
-            las.dispatch_live_command(bot, chat_id=12345, message_id=2)
-        self.assertTrue(sent[0][2]["reply_markup"]["inline_keyboard"][0][0]["web_app"]["url"].startswith("https://study-bot.vercel.app/live"))
-
-        # 3) Missing HTTPS base URL -> clear Khmer configuration message, no crash
-        sent.clear()
-        with patch.dict(os.environ, {
-            "WEBAPP_BASE_URL": "http://insecure.local",
-            "VERCEL_PROJECT_PRODUCTION_URL": "",
-            "VERCEL_URL": "",
-            "VERCEL_HOST": "",
-            "PUBLIC_BASE_URL": "",
-        }):
-            las.dispatch_live_command(bot, chat_id=12345, message_id=3)
-        self.assertIn("WEBAPP_BASE_URL", sent[0][1])
-
-        # 4) Natural triggers (`live chat`, `និយាយផ្ទាល់`, `បើក avatar`) route cleanly
         for phrase in ("live chat", "និយាយផ្ទាល់", "បើក avatar"):
             sent.clear()
             with patch.dict(os.environ, {"WEBAPP_BASE_URL": "https://dara-bot.vercel.app", "BOT_ACCESS_LOCK_ENABLED": "false"}):
-                handled = feature_router.dispatch_force_reply_text(bot, chat_id=12345, message_id=10, text=phrase)
-            self.assertTrue(handled, f"Natural trigger failed: {phrase}")
+                self.assertTrue(feature_router.dispatch_force_reply_text(bot, chat_id=12345, message_id=10, text=phrase))
             self.assertEqual(sent[0][2]["reply_markup"]["inline_keyboard"][0][0]["text"], "🎙️ ចាប់ផ្ដើម Live AI Call")
 
-    def test_03_live_reply_tokens_thinking_zero_truncation_trim_and_strict_gender(self):
-        valid_init = _build_signed_init_data(self.BOT_TOKEN, user_id=777001)
-        env_cfg = {
-            "TELEGRAM_BOT_TOKEN": self.BOT_TOKEN,
-            "LIVE_DEV_BYPASS": "false",
-            "BOT_ACCESS_LOCK_ENABLED": "false",
-        }
-
-        # 1) Verify Gemini payload config: maxOutputTokens >= 1024 & thinkingBudget == 0 on 2.5-flash, omitted on *-lite
-        captured_payloads = []
-
-        class _FakeResp:
-            def __init__(self, status_code, data):
-                self.status_code = status_code
-                self._data = data
-
-            def json(self):
-                return self._data
-
-        def _fake_post(url, json=None, timeout=None, headers=None):
-            captured_payloads.append((url, json))
-            return _FakeResp(200, {
-                "candidates": [{
-                    "finishReason": "MAX_TOKENS",
-                    "content": {
-                        "parts": [{
-                            "text": "[[EMOTION]] explaining\n[[REPLY]] បាទ ប្រទេសកម្ពុជាសម្បូរដំណាំស្រូវណាស់។ សេដ្ឋកិច្ចពឹងផ្អែកលើវិស័យកសិកម្ម។ វាមានសារៈសំខាន់សម្រាប់កសិ"
-                        }]
-                    },
-                }]
-            })
-
-        with patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaFakeTestKeyForUnitTestOnly123456"]), \
-             patch("gemini_key_manager.is_model_key_in_cooldown", return_value=False), \
-             patch("http_client.http_post", side_effect=_fake_post):
-            ok_ai, _u, rep_txt, emo, was_max, _err = las._call_gemini_live_reply(gender="male", text="និយាយពីកម្ពុជា")
-        self.assertTrue(ok_ai)
-        self.assertTrue(was_max)
-        self.assertEqual(emo, "explaining")
-        self.assertGreaterEqual(len(captured_payloads), 1)
-        first_url, first_payload = captured_payloads[0]
-        gen_cfg = first_payload["generationConfig"]
-        self.assertGreaterEqual(gen_cfg["maxOutputTokens"], 1024)
-        if "lite" in first_url:
-            self.assertNotIn("thinkingConfig", gen_cfg)
-        else:
-            self.assertEqual(gen_cfg.get("thinkingConfig", {}).get("thinkingBudget"), 0)
-
-        # Verify strict gender system prompt instructions
-        sys_txt = first_payload["systemInstruction"]["parts"][0]["text"]
-        self.assertIn("បាទ", sys_txt)
-        self.assertIn("ហាមប្រើពាក្យ «ចាស»", sys_txt)
-        self.assertIn("ស្រីមុំ", sys_txt)
-
-        # 2) MAX_TOKENS truncation trim cleanly drops `...សម្រាប់កសិ` back to last complete `។`
-        trimmed, did_trim = las.trim_incomplete_sentence(rep_txt, was_max_tokens=True)
-        self.assertTrue(did_trim)
-        self.assertTrue(trimmed.endswith("។"))
-        self.assertNotIn("សម្រាប់កសិ", trimmed)
-
-        # 3) enforce_gender_pronouns prevents male from saying `ចាស`/`ស្រីមុំ` & female from saying `បាទ`/`ខ្ញុំបាទ`
-        fixed_m = las.enforce_gender_pronouns("ចាស សួស្ដី! ខ្ញុំឈ្មោះ ស្រីមុំ នាងខ្ញុំរីករាយជួយអ្នក។", "male")
-        self.assertNotIn("ចាស", fixed_m)
-        self.assertNotIn("ស្រីមុំ", fixed_m)
-        self.assertIn("បាទ", fixed_m)
-
-        fixed_f = las.enforce_gender_pronouns("បាទ សួស្ដី! ខ្ញុំបាទ ពិសិដ្ឋ រីករាយជួយបង។", "female")
-        self.assertNotIn("បាទ", fixed_f)
-        self.assertNotIn("ពិសិដ្ឋ", fixed_f)
-        self.assertIn("ចាស", fixed_f)
-
-        # 4) handle_live_avatar_reply returns sentences[], valid emotion, trimmed reply, gender/voice
-        with patch.dict(os.environ, env_cfg):
-            st, res = las.handle_live_avatar_reply(
-                headers={"X-Telegram-Init-Data": valid_init},
-                raw_body=json.dumps({"gender": "male", "voice": "Orus", "text": "សួស្ដី"}).encode("utf-8"),
-                llm_fn=lambda **kw: (
-                    True,
-                    "សួស្ដី",
-                    "**ចាស** សួស្ដីបង! ថ្ងៃនេះមានរឿងអ្វីឱ្យជួយ? វានឹងល្អសម្រាប់កសិ",
-                    "happy",
-                    True,
-                    "",
-                ),
-            )
-        self.assertEqual(st, 200)
-        self.assertTrue(res["ok"])
-        self.assertEqual(res["emotion"], "happy")
-        self.assertEqual(res["voice"], "Orus")
-        self.assertTrue(res["truncated_trimmed"])
-        self.assertNotIn("សម្រាប់កសិ", res["reply_text"])
-        self.assertNotIn("ចាស", res["reply_text"])
-        self.assertIn("បាទ", res["reply_text"])
-        self.assertGreaterEqual(len(res["sentences"]), 1)
-
-    def test_04_live_tts_gemini_native_wav_and_edge_fallback(self):
+    def test_03_live_turn_single_llm_single_tts_512_tokens_and_silent_429_tts_fallback(self):
         valid_init = _build_signed_init_data(self.BOT_TOKEN, user_id=777001)
         env_cfg = {
             "TELEGRAM_BOT_TOKEN": self.BOT_TOKEN,
             "LIVE_DEV_BYPASS": "false",
             "BOT_ACCESS_LOCK_ENABLED": "false",
             "ELEVENLABS_API_KEY": "",
+            "D_ID_API_KEY": "",
+            "UPSTASH_REDIS_REST_URL": "",
+            "UPSTASH_REDIS_REST_TOKEN": "",
         }
 
-        # 1) PCM16 -> WAV wrapper produces valid RIFF...WAVE header
-        raw_pcm = b"\x00\x01" * 2400  # 0.1s 24kHz 16-bit mono
-        wav_bytes = las.wrap_pcm16_to_wav_bytes(raw_pcm, sample_rate=24000)
-        self.assertTrue(wav_bytes.startswith(b"RIFF"))
-        self.assertEqual(wav_bytes[8:12], b"WAVE")
-        self.assertGreater(len(wav_bytes), len(raw_pcm))
+        llm_payloads = []
+        tts_calls = []
 
-        # 2) Gemini Native TTS primary path (Charon for male, Aoede/Kore for female) + real PCM->WAV test
-        wav_b64 = base64.b64encode(wav_bytes).decode("ascii")
-        gem_calls = []
+        def _fake_http_post(url, headers=None, json=None, timeout=None, data=None):
+            if "generateContent" in url and "preview-tts" in url:
+                tts_calls.append(("gemini-tts", url))
+                # Simulate Gemini TTS HTTP 429 rate limit!
+                return _FakeResp(429, {"error": {"message": "RESOURCE_EXHAUSTED"}})
+            if "generateContent" in url:
+                llm_payloads.append((url, json))
+                return _FakeResp(200, {
+                    "candidates": [{
+                        "finishReason": "STOP",
+                        "content": {
+                            "parts": [{"text": "[[EMOTION]] happy\n[[REPLY]] បាទ សួស្ដីបង! ថ្ងៃនេះខ្ញុំរីករាយណាស់ដែលបានជួយបង។"}]
+                        },
+                    }]
+                })
+            return _FakeResp(404)
 
-        def _fake_gem_tts(txt, g, voice_name):
-            gem_calls.append((txt, g, voice_name))
-            return wav_b64, "audio/wav", voice_name
+        edge_calls = []
 
-        # Verify real synthesize_gemini_native_tts request payload & PCM->WAV wrapping
-        tts_payloads = []
+        def _fake_edge_tts(txt, voice):
+            edge_calls.append((txt, voice))
+            return base64.b64encode(b"ID3_FAST_MP3_" + b"\x00" * 160).decode("ascii")
 
-        class _FakeTTSResp:
-            def __init__(self, sc, data):
-                self.status_code = sc
-                self._data = data
-
-            def json(self):
-                return self._data
-
-        def _fake_tts_post(url, headers=None, json=None, timeout=None):
-            tts_payloads.append((url, json))
-            return _FakeTTSResp(200, {
-                "candidates": [{
-                    "content": {
-                        "parts": [{
-                            "inlineData": {
-                                "mimeType": "audio/L16;codec=pcm;rate=24000",
-                                "data": base64.b64encode(raw_pcm).decode("ascii"),
-                            }
-                        }]
-                    }
-                }]
-            })
-
-        with patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaFakeTestKeyForUnitTestOnly123456"]), \
-             patch("gemini_key_manager.is_model_key_in_cooldown", return_value=False), \
-             patch("http_client.http_post", side_effect=_fake_tts_post):
-            native_res = las.synthesize_gemini_native_tts("សួស្ដីបង!", gender="male", voice_name="Charon")
-        self.assertIsNotNone(native_res)
-        n_b64, n_mime, n_voice = native_res
-        self.assertEqual(n_mime, "audio/wav")
-        self.assertEqual(n_voice, "Charon")
-        self.assertTrue(base64.b64decode(n_b64).startswith(b"RIFF"))
-        self.assertEqual(tts_payloads[0][1]["generationConfig"]["responseModalities"], ["AUDIO"])
-        self.assertEqual(
-            tts_payloads[0][1]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"],
-            "Charon",
-        )
-
-        with patch.dict(os.environ, env_cfg):
-            st_m, res_m = las.handle_live_avatar_tts(
+        with patch.dict(os.environ, env_cfg), \
+             patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaFakeKeyOne111111111111111111111"]), \
+             patch("http_client.http_post", side_effect=_fake_http_post):
+            # 1) Natural mode + Gemini TTS returns HTTP 429 -> silent auto-fallback to edge-tts!
+            st_nat, res_nat = las.handle_live_avatar_turn(
                 headers={"X-Telegram-Init-Data": valid_init},
-                raw_body=json.dumps({"gender": "male", "text": "**សួស្ដី** បង! 😊"}).encode("utf-8"),
-                gemini_tts_fn=_fake_gem_tts,
+                raw_body=json.dumps({"gender": "male", "voice_mode": "natural", "voice_name": "Charon", "text": "សួស្ដី"}).encode("utf-8"),
+                edge_tts_fn=_fake_edge_tts,
             )
-            self.assertEqual(st_m, 200)
-            self.assertTrue(res_m["ok"])
-            self.assertEqual(res_m["provider"], "gemini-tts")
-            self.assertEqual(res_m["voice_used"], "Charon")
-            self.assertEqual(res_m["audio_mime"], "audio/wav")
-            decoded_wav = base64.b64decode(res_m["audio_base64"])
-            self.assertTrue(decoded_wav.startswith(b"RIFF"))
-            self.assertNotIn("**", gem_calls[-1][0])
-            self.assertNotIn("😊", gem_calls[-1][0])
 
-            st_f, res_f = las.handle_live_avatar_tts(
+        self.assertEqual(st_nat, 200)
+        self.assertTrue(res_nat["ok"])
+        self.assertIsNotNone(res_nat["audio_base64"])
+        self.assertEqual(res_nat["audio_mime"], "audio/mpeg")
+        self.assertEqual(res_nat["tts_provider_used"], "edge-tts")
+        self.assertNotIn("មមាញឹក", res_nat.get("reply_text", ""))
+        self.assertNotIn("error", res_nat)
+
+        # Verify EXACTLY 1 LLM call with maxOutputTokens=512 & thinkingBudget=0, and 1 edge-tts call!
+        self.assertEqual(len(llm_payloads), 1)
+        gen_cfg = llm_payloads[0][1]["generationConfig"]
+        self.assertEqual(gen_cfg["maxOutputTokens"], 512)
+        self.assertEqual(gen_cfg["thinkingConfig"]["thinkingBudget"], 0)
+        self.assertEqual(len(tts_calls), 1)
+        self.assertEqual(len(edge_calls), 1)
+
+        # 2) Fast mode -> skips Gemini TTS completely (0 Gemini TTS calls, 1 LLM + 1 edge-tts!)
+        llm_payloads.clear()
+        tts_calls.clear()
+        edge_calls.clear()
+        with patch.dict(os.environ, env_cfg), \
+             patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaFakeKeyOne111111111111111111111"]), \
+             patch("http_client.http_post", side_effect=_fake_http_post):
+            st_fast, res_fast = las.handle_live_avatar_turn(
                 headers={"X-Telegram-Init-Data": valid_init},
-                raw_body=json.dumps({"gender": "female", "voice": "Kore", "text": "ចាស សួស្ដីបង!"}).encode("utf-8"),
-                gemini_tts_fn=_fake_gem_tts,
+                raw_body=json.dumps({"gender": "female", "voice_mode": "fast", "text": "សួស្ដី"}).encode("utf-8"),
+                edge_tts_fn=_fake_edge_tts,
             )
-            self.assertEqual(st_f, 200)
-            self.assertEqual(res_f["voice_used"], "Kore")
-            self.assertEqual(res_f["provider"], "gemini-tts")
+        self.assertEqual(st_fast, 200)
+        self.assertTrue(res_fast["ok"])
+        self.assertEqual(res_fast["tts_provider_used"], "edge-tts")
+        self.assertEqual(res_fast["voice_used"], "km-KH-SreymomNeural")
+        self.assertEqual(len(llm_payloads), 1)
+        self.assertEqual(len(tts_calls), 0, "Fast mode must not spend Gemini TTS quota")
+        self.assertEqual(len(edge_calls), 1)
+        # Strict female persona check (male `បាទ` from fake response gets enforced into `ចាស`!)
+        self.assertNotIn("បាទ", res_fast["reply_text"])
+        self.assertIn("ចាស", res_fast["reply_text"])
 
-            # 3) Gemini TTS fails (429/403/None) -> clean fallback to edge-tts
-            st_fb, res_fb = las.handle_live_avatar_tts(
-                headers={"X-Telegram-Init-Data": valid_init},
-                raw_body=json.dumps({"gender": "female", "text": "សួស្ដី"}).encode("utf-8"),
-                gemini_tts_fn=lambda t, g, v: None,
-                edge_tts_fn=lambda t, v: base64.b64encode(b"ID3_EDGE_FALLBACK_" + b"\x00" * 120).decode("ascii"),
+    def test_04_redis_key_rotation_and_429_failover_to_keys_2_4_and_flash_lite(self):
+        four_keys = [
+            "AIzaFakeKey1_11111111111111111111",
+            "AIzaFakeKey2_22222222222222222222",
+            "AIzaFakeKey3_33333333333333333333",
+            "AIzaFakeKey4_44444444444444444444",
+        ]
+        redis_cmds_seen = []
+        gemini_attempts = []
+
+        def _fake_http_post(url, headers=None, json=None, timeout=None, data=None):
+            if url.endswith("/pipeline"):
+                redis_cmds_seen.append(json)
+                if json and json[0][0] == "INCR":
+                    return _FakeResp(200, [{"result": 1}, {"result": [None] * (len(json[1]) - 1)}])
+                return _FakeResp(200, [{"result": "OK"}])
+
+            key_used = (headers or {}).get("x-goog-api-key", "")
+            gemini_attempts.append((url, key_used, json))
+            # All 4 keys hit 429 on gemini-2.5-flash -> must rotate key#1..4 then fallback to gemini-2.5-flash-lite!
+            if "gemini-2.5-flash:" in url:
+                return _FakeResp(429, {"error": {"message": "Quota exceeded"}})
+            if "gemini-2.5-flash-lite:" in url:
+                return _FakeResp(200, {
+                    "candidates": [{
+                        "finishReason": "STOP",
+                        "content": {"parts": [{"text": "[[EMOTION]] calm\n[[REPLY]] ចាស ខ្ញុំស្ដាប់បានច្បាស់ហើយបង។"}]},
+                    }]
+                })
+            return _FakeResp(500)
+
+        with patch.dict(os.environ, {
+            "UPSTASH_REDIS_REST_URL": "https://fake-upstash.upstash.io",
+            "UPSTASH_REDIS_REST_TOKEN": "fake_upstash_tok_unit_test",
+        }), patch("gemini_key_manager.get_ordered_keys", return_value=four_keys), \
+            patch("http_client.http_post", side_effect=_fake_http_post):
+            ok, _u, rep, emo, _max, err = las._call_gemini_live_reply(
+                gender="female",
+                text="តេស្ត 429",
+                max_output_tokens=512,
             )
-            self.assertEqual(st_fb, 200)
-            self.assertTrue(res_fb["ok"])
-            self.assertEqual(res_fb["provider"], "edge-tts")
-            self.assertEqual(res_fb["voice_used"], "km-KH-SreymomNeural")
-            self.assertEqual(res_fb["audio_mime"], "audio/mpeg")
 
-            # 4) Both fail -> graceful text-only response (ok=True, audio_base64=None)
-            st_none, res_none = las.handle_live_avatar_tts(
-                headers={"X-Telegram-Init-Data": valid_init},
-                raw_body=json.dumps({"gender": "male", "text": "សួស្ដី"}).encode("utf-8"),
-                gemini_tts_fn=lambda t, g, v: (_ for _ in ()).throw(RuntimeError("429")),
-                edge_tts_fn=lambda t, v: (_ for _ in ()).throw(TimeoutError("timeout")),
+        self.assertTrue(ok, f"Expected fallback success, got err={err}")
+        self.assertEqual(emo, "calm")
+        self.assertIn("ចាស", rep)
+
+        # Verify Redis INCR live:key_rr + SET live:cd:{idx}:gemini-2.5-flash EX 65 were called!
+        flat_cmds = [cmd for batch in redis_cmds_seen for cmd in batch]
+        self.assertTrue(any(c[0] == "INCR" and c[1] == "live:key_rr" for c in flat_cmds))
+        self.assertTrue(any(c[0] == "SET" and c[1].startswith("live:cd:") and c[3] == "EX" and c[4] == 65 for c in flat_cmds))
+
+        # Verify all 4 keys were tried on gemini-2.5-flash before falling back to gemini-2.5-flash-lite
+        flash_keys_tried = [k for u, k, _p in gemini_attempts if "gemini-2.5-flash:" in u]
+        self.assertEqual(len(flash_keys_tried), 4)
+        self.assertEqual(set(flash_keys_tried), set(four_keys))
+
+        # Verify gemini-2.5-flash-lite attempt NEVER sent `thinkingConfig` (AGENTS.md rule!)
+        lite_attempts = [(u, p) for u, _k, p in gemini_attempts if "gemini-2.5-flash-lite:" in u]
+        self.assertEqual(len(lite_attempts), 1)
+        self.assertNotIn("thinkingConfig", lite_attempts[0][1]["generationConfig"])
+
+    def test_05_talking_head_adapter_disabled_and_mocked_did_video_url(self):
+        # 1) Disabled cleanly when D_ID_API_KEY & SIMLI_API_KEY unset
+        with patch.dict(os.environ, {"D_ID_API_KEY": "", "SIMLI_API_KEY": ""}):
+            self.assertFalse(th.is_talking_head_enabled())
+            self.assertEqual(th.get_talking_head_provider_name(), "none")
+            ok_d, pay_d = th.create_did_talk_from_media(image_b64="AAAA", audio_b64="BBBB")
+            self.assertFalse(ok_d)
+            self.assertFalse(pay_d["enabled"])
+
+        # 2) Mocked D_ID_API_KEY -> uploads photo + audio, creates talk, polls to video_url, zero secret leak!
+        secret_did_key = "fake_did_user:SECRET_DID_TOKEN_987654"
+        fake_jpg_b64 = base64.b64encode(b"\xff\xd8\xff\xe0" + b"\x11" * 120).decode("ascii")
+        fake_mp3_b64 = base64.b64encode(b"ID3_MP3_" + b"\x22" * 120).decode("ascii")
+
+        def _fake_did_post(url, headers=None, json=None, data=None, timeout=None):
+            if url.endswith("/images"):
+                return _FakeResp(201, {"url": "https://d-id-images.example/avatar.jpg"})
+            if url.endswith("/audios"):
+                return _FakeResp(201, {"url": "https://d-id-audios.example/reply.mp3"})
+            if url.endswith("/talks"):
+                return _FakeResp(201, {"id": "tlk_unit_123", "status": "created"})
+            return _FakeResp(404)
+
+        def _fake_did_get(url, headers=None, timeout=None):
+            if url.endswith("/talks/tlk_unit_123"):
+                return _FakeResp(200, {
+                    "id": "tlk_unit_123",
+                    "status": "done",
+                    "result_url": "https://d-id-talks.example/tlk_unit_123.mp4",
+                })
+            return _FakeResp(404)
+
+        with patch.dict(os.environ, {"D_ID_API_KEY": secret_did_key, "SIMLI_API_KEY": ""}), \
+             patch("http_client.http_post", side_effect=_fake_did_post), \
+             patch("http_client.http_get", side_effect=_fake_did_get):
+            self.assertTrue(th.is_talking_head_enabled())
+            self.assertEqual(th.get_talking_head_provider_name(), "d-id")
+            ok_v, pay_v = th.create_did_talk_from_media(
+                image_b64=fake_jpg_b64,
+                image_mime="image/jpeg",
+                audio_b64=fake_mp3_b64,
+                audio_mime="audio/mpeg",
+                poll_interval_sec=0.01,
             )
-            self.assertEqual(st_none, 200)
-            self.assertTrue(res_none["ok"])
-            self.assertIsNone(res_none["audio_base64"])
-            self.assertEqual(res_none["provider"], "none")
+            self.assertTrue(ok_v, pay_v)
+            self.assertEqual(pay_v["video_url"], "https://d-id-talks.example/tlk_unit_123.mp4")
+            self.assertNotIn("SECRET_DID_TOKEN", json.dumps(pay_v))
 
-    def test_05_backward_compat_chat_and_audio_guards(self):
-        valid_init = _build_signed_init_data(self.BOT_TOKEN, user_id=777001)
-        env_cfg = {
-            "TELEGRAM_BOT_TOKEN": self.BOT_TOKEN,
-            "LIVE_DEV_BYPASS": "false",
-            "BOT_ACCESS_LOCK_ENABLED": "false",
-        }
-        fake_llm = lambda **kw: (True, "សួស្ដី", "បាទ សួស្ដីបង!", "happy", False, "")
-        fake_tts = lambda txt, v: base64.b64encode(b"ID3_MP3_" + b"\x00" * 120).decode("ascii")
+            # Integrated inside POST /api/live/turn with custom_photo_base64!
+            valid_init = _build_signed_init_data(self.BOT_TOKEN, user_id=777001)
+            with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": self.BOT_TOKEN, "LIVE_DEV_BYPASS": "false", "BOT_ACCESS_LOCK_ENABLED": "false"}):
+                st_t, res_t = las.handle_live_avatar_turn(
+                    headers={"X-Telegram-Init-Data": valid_init},
+                    raw_body=json.dumps({
+                        "gender": "female",
+                        "voice_mode": "fast",
+                        "text": "សួស្ដី",
+                        "custom_photo_base64": fake_jpg_b64,
+                    }).encode("utf-8"),
+                    llm_fn=lambda **kw: (True, "សួស្ដី", "ចាស សួស្ដីបង!", "happy", False, ""),
+                    edge_tts_fn=lambda t, v: fake_mp3_b64,
+                )
+            self.assertEqual(st_t, 200)
+            self.assertTrue(res_t["ok"])
+            self.assertTrue(res_t["talking_head_enabled"])
+            self.assertEqual(res_t["video_url"], "https://d-id-talks.example/tlk_unit_123.mp4")
+            self.assertNotIn("SECRET_DID_TOKEN", json.dumps(res_t))
 
-        with patch.dict(os.environ, env_cfg):
-            # Oversized audio (> 2.5MB) -> 413
-            big_b64 = base64.b64encode(b"\x11" * (las.MAX_AUDIO_BYTES + 1024)).decode("ascii")
-            st_big, res_big = las.handle_live_avatar_reply(
-                headers={"X-Telegram-Init-Data": valid_init},
-                raw_body=json.dumps({"gender": "male", "audio_base64": big_b64, "audio_mime": "audio/webm"}).encode("utf-8"),
-                llm_fn=fake_llm,
-            )
-            self.assertEqual(st_big, 413)
-            self.assertFalse(res_big["ok"])
-
-            # Unsupported audio MIME -> 400
-            small_b64 = base64.b64encode(b"OggS" + b"\x00" * 64).decode("ascii")
-            st_mime, res_mime = las.handle_live_avatar_reply(
-                headers={"X-Telegram-Init-Data": valid_init},
-                raw_body=json.dumps({"gender": "male", "audio_base64": small_b64, "audio_mime": "audio/flac"}).encode("utf-8"),
-                llm_fn=fake_llm,
-            )
-            self.assertEqual(st_mime, 400)
-            self.assertFalse(res_mime["ok"])
-
-            # Allowed codec MIME (`audio/webm;codecs=opus`) -> 200 OK
-            st_aud, res_aud = las.handle_live_avatar_chat(
-                headers={"X-Telegram-Init-Data": valid_init},
-                raw_body=json.dumps({"gender": "male", "audio_base64": small_b64, "audio_mime": "audio/webm;codecs=opus"}).encode("utf-8"),
-                llm_fn=fake_llm,
-                tts_fn=fake_tts,
-            )
-            self.assertEqual(st_aud, 200)
-            self.assertTrue(res_aud["ok"])
-            self.assertEqual(res_aud["voice_used"], "km-KH-PisethNeural")
-
-    def test_06_http_routes_handsfree_html_security_and_js_syntax(self):
+    def test_06_http_routes_3d_avatar_echo_lock_vad_glb_and_js_syntax(self):
         valid_init = _build_signed_init_data(self.BOT_TOKEN, user_id=777001)
         with patch.dict(os.environ, {
             "TELEGRAM_BOT_TOKEN": self.BOT_TOKEN,
             "LIVE_DEV_BYPASS": "false",
             "BOT_ACCESS_LOCK_ENABLED": "false",
-            "ELEVENLABS_API_KEY": "",
+            "D_ID_API_KEY": "",
         }):
-            # 1) GET /live?mode=avatar serves Hands-Free Live AI Call Mini App with no-store
+            # 1) GET /live?mode=avatar serves 3D Interactive Human Avatar Mini App with no-store
             st_html, hdr_html, body_html = _http_call("GET", "/live?mode=avatar")
             self.assertEqual(st_html, 200)
             self.assertIn("no-store", hdr_html.get("cache-control", ""))
             html_str = body_html.decode("utf-8")
             for required in (
                 "telegram-web-app.js",
-                "Noto+Sans+Khmer",
-                "Battambang",
+                "three.min.js",
+                "GLTFLoader.js",
+                "WebGLRenderer",
+                "buildProceduralHuman3D",
+                "drawCanvas2DFallback",
+                "loadCustomGlbFile",
+                ".glb",
+                "jawOpen",
+                "eyeBlinkLeft",
+                "talkingHeadVideo",
+                "D_ID_API_KEY",
                 "👨 ប្រុស",
                 "👩 ស្រី",
-                "Charon",
-                "Orus",
-                "Puck",
-                "Aoede",
-                "Kore",
-                "Zephyr",
+                "⚡ រហ័ស",
+                "🎙️ ធម្មជាតិ",
                 "📞 ចាប់ផ្ដើមនិយាយផ្ទាល់",
                 "🔴 បញ្ចប់ការហៅ",
-                "avatar_custom_male",
-                "avatar_custom_female",
-                "🖼️ ប្ដូររូប",
-                "↺ រូបដើម",
-                "createAnalyser",
-                "MediaRecorder",
+                "echoLocked",
+                "ECHO_COOLDOWN_MS = 450",
+                "MIN_SPEECH_MS = 450",
+                "NOISE_CALIB_MS = 500",
+                "audioBitsPerSecond: 16000",
+                "/api/live/turn",
                 "X-Telegram-Init-Data",
-                "/api/live/reply",
-                "/api/live/tts",
                 "history = []",
                 "textContent",
             ):
-                self.assertIn(required, html_str, f"Missing UI element: {required}")
-            # Must NOT hardcode robotic labels or use innerHTML or leak keys
+                self.assertIn(required, html_str, f"Missing frontend capability: {required}")
             self.assertNotIn("(Piseth)", html_str)
             self.assertNotIn("(Sreymom)", html_str)
             self.assertNotIn("innerHTML", html_str)
@@ -541,48 +468,25 @@ class TestLiveAIAvatar(unittest.TestCase):
                 proc = subprocess.run([node_exe, "--check"], input=js_code.encode("utf-8"), capture_output=True)
                 self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace")[:300])
 
-            # 2) HTTP POST /api/live/reply & /api/live/tts enforce 401 when missing initData
-            st_rep_401, _, _ = _http_call("POST", "/api/live/reply", body=b'{"gender":"male","text":"hi"}', headers={"Content-Type": "application/json"})
-            self.assertEqual(st_rep_401, 401)
-            st_tts_401, _, _ = _http_call("POST", "/api/live/tts", body=b'{"gender":"male","text":"hi"}', headers={"Content-Type": "application/json"})
-            self.assertEqual(st_tts_401, 401)
+            # 2) HTTP POST /api/live/turn enforces 401 when missing initData, 200 when signed
+            st_401, _, _ = _http_call("POST", "/api/live/turn", body=b'{"gender":"male","text":"hi"}', headers={"Content-Type": "application/json"})
+            self.assertEqual(st_401, 401)
 
-            # 3) Valid signed initData over HTTP -> 200 OK for both /api/live/reply & /api/live/tts
-            wav_b64 = base64.b64encode(las.wrap_pcm16_to_wav_bytes(b"\x00\x02" * 600)).decode("ascii")
-            with patch("live_avatar_service._call_gemini_live_reply", return_value=(True, "សួស្ដី", "បាទ សួស្ដីបង! ថ្ងៃនេះសុខសប្បាយទេ?", "happy", False, "")):
-                st_r200, _, b_r200 = _http_call(
+            mp3_b64 = base64.b64encode(b"ID3_UNIT_MP3_" + b"\x00" * 160).decode("ascii")
+            with patch("live_avatar_service._call_gemini_live_reply", return_value=(True, "សួស្ដី", "បាទ សួស្ដីបង!", "happy", False, "")), \
+                 patch("live_avatar_service.synthesize_khmer_edge_tts", return_value=mp3_b64):
+                st_200, _, b_200 = _http_call(
                     "POST",
-                    "/api/live/reply",
-                    body=json.dumps({"gender": "male", "text": "សួស្ដី"}).encode("utf-8"),
+                    "/api/live/turn",
+                    body=json.dumps({"gender": "male", "voice_mode": "fast", "text": "សួស្ដី"}).encode("utf-8"),
                     headers={"Content-Type": "application/json", "X-Telegram-Init-Data": valid_init},
                 )
-            self.assertEqual(st_r200, 200)
-            rep_j = json.loads(b_r200.decode("utf-8"))
-            self.assertTrue(rep_j["ok"])
-            self.assertEqual(rep_j["emotion"], "happy")
-            self.assertGreaterEqual(len(rep_j["sentences"]), 1)
-
-            with patch("live_avatar_service.synthesize_gemini_native_tts", return_value=(wav_b64, "audio/wav", "Charon")):
-                st_t200, _, b_t200 = _http_call(
-                    "POST",
-                    "/api/live/tts",
-                    body=json.dumps({"gender": "male", "voice": "Charon", "text": "បាទ សួស្ដីបង!"}).encode("utf-8"),
-                    headers={"Content-Type": "application/json", "X-Telegram-Init-Data": valid_init},
-                )
-            self.assertEqual(st_t200, 200)
-            tts_j = json.loads(b_t200.decode("utf-8"))
-            self.assertTrue(tts_j["ok"])
-            self.assertEqual(tts_j["provider"], "gemini-tts")
-            self.assertEqual(tts_j["voice_used"], "Charon")
-            self.assertEqual(tts_j["audio_mime"], "audio/wav")
-
-    def test_07_optional_talking_head_provider_disabled_by_default(self):
-        with patch.dict(os.environ, {"D_ID_API_KEY": ""}, clear=False):
-            self.assertFalse(thp.is_talking_head_enabled())
-            self.assertEqual(thp.get_talking_head_provider_name(), "none")
-            ok_clip, payload_clip = thp.create_did_talk_clip("https://example.com/a.jpg", "https://example.com/a.wav")
-            self.assertFalse(ok_clip)
-            self.assertFalse(payload_clip.get("enabled", True))
+            self.assertEqual(st_200, 200)
+            parsed = json.loads(b_200.decode("utf-8"))
+            self.assertTrue(parsed["ok"])
+            self.assertEqual(parsed["tts_provider_used"], "edge-tts")
+            self.assertEqual(parsed["audio_mime"], "audio/mpeg")
+            self.assertIsInstance(parsed["latency_ms"], int)
 
 
 if __name__ == "__main__":

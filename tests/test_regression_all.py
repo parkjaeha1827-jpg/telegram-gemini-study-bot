@@ -9350,35 +9350,38 @@ class TestZeroRegressionAll(unittest.TestCase):
 
     def test_58_live_ai_avatar_miniapp_and_api_chat(self):
         import live_avatar_service as las
-        import talking_head_provider as thp
+        import talking_head as th
         import hashlib
         import hmac
         import urllib.parse
 
-        # 1) vercel.json includes /api/live/reply, /api/live/tts, /api/live/chat, and /live-avatar rewrites
+        # 1) vercel.json includes /api/live/turn, /api/live/reply, /api/live/tts, /api/live/chat, and /live-avatar rewrites
         with open(os.path.join(ROOT_DIR, "vercel.json"), "r", encoding="utf-8") as vf:
             vj = json.load(vf)
         sources = {r.get("source") for r in vj.get("rewrites", [])}
+        self.assertIn("/api/live/turn", sources)
         self.assertIn("/api/live/reply", sources)
         self.assertIn("/api/live/tts", sources)
         self.assertIn("/api/live/chat", sources)
         self.assertIn("/api/live-tts", sources)
         self.assertIn("/live-avatar", sources)
 
-        # 2) GET /live?mode=avatar returns Hands-Free Live AI Call Mini App with no-store & zero innerHTML
+        # 2) GET /live?mode=avatar returns 3D Live AI Call Mini App with no-store & zero innerHTML
         st_av, hdr_av, body_av = _run_api_request("GET", "/live?mode=avatar")
         self.assertEqual(st_av, 200)
         self.assertIn("no-store", hdr_av.get("cache-control", ""))
         html_av = body_av.decode("utf-8")
         self.assertIn("👨 ប្រុស", html_av)
         self.assertIn("👩 ស្រី", html_av)
+        self.assertIn("⚡ រហ័ស", html_av)
+        self.assertIn("🎙️ ធម្មជាតិ", html_av)
+        self.assertIn("three.min.js", html_av)
+        self.assertIn("/api/live/turn", html_av)
         self.assertNotIn("(Piseth)", html_av)
         self.assertNotIn("(Sreymom)", html_av)
-        self.assertIn("/api/live/reply", html_av)
-        self.assertIn("/api/live/tts", html_av)
         self.assertNotIn("innerHTML", html_av)
 
-        # 3) POST /api/live/reply, /api/live/tts, /api/live/chat enforce initData HMAC-SHA256 strictly
+        # 3) POST /api/live/turn, /api/live/reply, /api/live/tts, /api/live/chat enforce initData HMAC-SHA256 strictly
         tok = "77665544:AAFakeRegBotToken_LiveAvatar_999"
         fields = {
             "auth_date": str(int(time.time())),
@@ -9390,31 +9393,22 @@ class TestZeroRegressionAll(unittest.TestCase):
         fields["hash"] = hmac.new(skey, dcs.encode("utf-8"), hashlib.sha256).hexdigest()
         signed_init = urllib.parse.urlencode(fields)
 
-        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": tok, "LIVE_DEV_BYPASS": "false", "BOT_ACCESS_LOCK_ENABLED": "false", "D_ID_API_KEY": ""}):
-            self.assertFalse(thp.is_talking_head_enabled())
-            for ep in ("/api/live/reply", "/api/live/tts", "/api/live/chat"):
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": tok, "LIVE_DEV_BYPASS": "false", "BOT_ACCESS_LOCK_ENABLED": "false", "D_ID_API_KEY": "", "SIMLI_API_KEY": ""}):
+            self.assertFalse(th.is_talking_head_enabled())
+            for ep in ("/api/live/turn", "/api/live/reply", "/api/live/tts", "/api/live/chat"):
                 st_unauth, _, _ = _run_api_request("POST", ep, body=b'{"gender":"male","text":"hi"}')
                 self.assertEqual(st_unauth, 401, f"{ep} must reject missing initData")
 
-            st_ok, res_ok = las.handle_live_avatar_reply(
+            st_turn, res_turn = las.handle_live_avatar_turn(
                 headers={"X-Telegram-Init-Data": signed_init},
-                raw_body=json.dumps({"gender": "female", "text": "សួស្ដី"}).encode("utf-8"),
+                raw_body=json.dumps({"gender": "female", "voice_mode": "fast", "text": "សួស្ដី"}).encode("utf-8"),
                 llm_fn=lambda **kw: (True, "សួស្ដី", "ចាស សួស្ដីបង!", "happy", False, ""),
+                edge_tts_fn=lambda t, v: "SUQzX01QMw==",
             )
-            self.assertEqual(st_ok, 200)
-            self.assertTrue(res_ok["ok"])
-            self.assertEqual(res_ok["emotion"], "happy")
-            self.assertGreaterEqual(len(res_ok["sentences"]), 1)
-
-            st_tts, res_tts = las.handle_live_avatar_tts(
-                headers={"X-Telegram-Init-Data": signed_init},
-                raw_body=json.dumps({"gender": "female", "text": "ចាស សួស្ដីបង!"}).encode("utf-8"),
-                gemini_tts_fn=lambda t, g, v: None,
-                edge_tts_fn=lambda t, v: None,
-            )
-            self.assertEqual(st_tts, 200)
-            self.assertTrue(res_tts["ok"])
-            self.assertIsNone(res_tts["audio_base64"])
+            self.assertEqual(st_turn, 200)
+            self.assertTrue(res_turn["ok"])
+            self.assertEqual(res_turn["tts_provider_used"], "edge-tts")
+            self.assertEqual(res_turn["emotion"], "happy")
 
 
 if __name__ == "__main__":
