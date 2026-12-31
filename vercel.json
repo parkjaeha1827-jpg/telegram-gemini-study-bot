@@ -25,6 +25,10 @@
       "destination": "/api/index?route=live-avatar"
     },
     {
+      "source": "/api/live/avatar-image",
+      "destination": "/api/index?route=live-avatar-image"
+    },
+    {
       "source": "/api/live/diag",
       "destination": "/api/index?route=live-diag"
     },

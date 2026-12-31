@@ -45,6 +45,7 @@ _LAZY_EXPORTS = {
     "process_live_tts": "live_service",
     "process_live_think": "live_service",
     "get_live_avatar_html": "live_avatar_service",
+    "get_default_avatar_image_bytes": "live_avatar_service",
     "handle_live_avatar_diag": "live_avatar_service",
     "handle_live_avatar_turn": "live_avatar_service",
     "handle_live_avatar_reply": "live_avatar_service",
@@ -465,6 +466,21 @@ class handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
 
+    def _serve_live_avatar_image(self, query_params):
+        """Serves default front-facing Male/Female human portraits (/api/live/avatar-image?gender=male|female)."""
+        gender = ((query_params.get("gender") or ["female"])[0] or "female").strip().lower()
+        img_bytes, mime = _lazy("get_default_avatar_image_bytes")(gender)
+        if not img_bytes:
+            self.send_response(404)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(img_bytes)))
+        self.send_header("Cache-Control", "public, max-age=86400")
+        self.end_headers()
+        self.wfile.write(img_bytes)
+
     def _serve_live_avatar_diag(self):
         """Protected safe Live AI Call diagnostic endpoint (/api/live/diag) — zero secret leak."""
         remote_host = ""
@@ -726,6 +742,10 @@ class handler(BaseHTTPRequestHandler):
             if not self._check_live_access(query_params, is_html=False):
                 return
             self._serve_live_token()
+            return
+
+        if self._is_route("live-avatar-image", ("/api/live/avatar-image", "/live/avatar-image")):
+            self._serve_live_avatar_image(query_params)
             return
 
         if self._is_route("live-diag", ("/api/live/diag", "/live/diag")):
@@ -1011,6 +1031,10 @@ class handler(BaseHTTPRequestHandler):
             if not self._check_live_access(query_params, is_html=False):
                 return
             self._serve_live_token()
+            return
+
+        if self._is_route("live-avatar-image", ("/api/live/avatar-image", "/live/avatar-image")):
+            self._serve_live_avatar_image(query_params)
             return
 
         if self._is_route("live-diag", ("/api/live/diag", "/live/diag")):

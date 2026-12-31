@@ -1,30 +1,25 @@
 """
-live_avatar_service.py - Hands-Free Live AI Call (Anti-429 Multi-Key/Model + Hybrid STT + 3D Avatar)
+live_avatar_service.py - Hands-Free Live AI Call (Human Portraits + D-ID Talking-Head + Groq Backup)
 ====================================================================================================
 Standalone, fast-cold-start module for the daily Vercel Telegram Bot (`C:\\Users\\PC\\DARA`).
 Follows AGENTS.md strictly:
 - Pure Python stdlib at top-level; lazy imports of `gemini_key_manager`, `http_client`,
   `model_config`, `access_control`, `talking_head`, and `edge_tts` inside handlers.
 - Strict Telegram WebApp `initData` HMAC-SHA256 verification on `/api/live/turn`, `/api/live/reply`,
-  `/api/live/tts`, `/api/live/chat`, and `/api/live/diag` (dev bypass strictly localhost-only when
-  `LIVE_DEV_BYPASS=true`).
-- Shared Upstash Redis Key Rotation (`live:key_rr`) & Per-(key_idx, model) Cooldown
-  (`live:cd:{key_idx}:{model}`, TTL 65s for 429, 86400s for 404, 1800s for 403) with thread-safe
-  memory fallback across all deduplicated keys from `GEMINI_API_KEYS` + `GEMINI_API_KEY`.
-- Full Live Chat Model Fallback Chain (separate from Poetry Engine, bounded by 18s budget):
-  `gemini-2.5-flash` (`thinkingBudget: 0`) -> `gemini-2.5-flash-lite` -> `gemini-2.0-flash` ->
-  `gemini-2.0-flash-lite`, plus optional free `GROQ_API_KEY` (Whisper + Llama 3.3) backup!
-- Honest Error Source Separation:
-    * `error_source`: `"gemini_llm"` | `"gemini_tts"` | `"d_id"`
-    * `error_kind`: `"rpm"` (`retry_after_sec=12`) | `"daily_quota"` (`retry_after_sec=60`)
-    * D-ID failures/429/timeout (>10s) and Gemini TTS 429/403/timeout NEVER fail `/api/live/turn`!
-- Self-Contained 3D Interactive Human Avatar Mini App (`GET /live?mode=avatar` / `GET /live-avatar`):
-    * Strict `isRequestInFlight` lock + manual countdown retry (ZERO 3-second infinite retry storm!)
-    * Hybrid Voice Input: Browser `SpeechRecognition` (`km-KH`) first in `⚡ រហ័ស` mode -> `text`
-      payload (10x fewer tokens!), auto-fallback to `MediaRecorder` (`16kbps` opus) + Echo-Lock
-    * 100% isolated per-gender avatar storage (`live_avatar_male` vs `live_avatar_female`), distinct
-      3D Male vs 3D Female Human Avatars (Three.js + WebGL + `.glb` + Canvas 2.5D fallback)
-    * Zero `innerHTML` (100% `textContent`), zero raw secrets
+  `/api/live/tts`, `/api/live/chat`, and `/api/live/diag`.
+- Default Front-Facing Studio Human Portraits (`assets/avatars/avatar_male.jpg` & `avatar_female.jpg`)
+  served cleanly via `GET /api/live/avatar-image?gender=male|female` (ready for D-ID Talking-Head
+  out of the box!) + smooth 2.5D Living Portrait animation & equalizer bar (NO ugly primitive Three.js
+  spheres!). Three.js `GLTFLoader` is used ONLY when user uploads a real `.glb` 3D avatar.
+- Honest 429 Classification (`daily_quota` vs `rpm`, retry_after=15s) + Full Groq Free Backup
+  (`GROQ_API_KEY`: `whisper-large-v3-turbo` `language="km"` + `llama-3.3-70b-versatile` ->
+  `llama-3.1-8b-instant`, also supports `LIVE_LLM_PRIORITY=groq`).
+- Default Voice Mode = `⚡ រហ័ស` (`edge-tts` MP3, 0 Gemini TTS quota); `🎙️ ធម្មជាតិ` silently falls
+  back to `edge-tts` MP3 on any Gemini TTS 429/403/timeout. D-ID 429/402/timeout (>9s) silently falls
+  back to 2.5D Living Portrait + MP3 audio (NEVER fails the turn!).
+- Clean single-place countdown UI + `🩺` Status Diagnostics button (`GET /api/live/diag`) + Hybrid
+  Browser `SpeechRecognition` (`km-KH`) + 100% isolated `live_avatar_male` / `live_avatar_female`
+  storage + zero `innerHTML` (100% `textContent`).
 """
 
 from __future__ import annotations
@@ -55,7 +50,7 @@ BOT_CAPABILITIES = [
         "category": "ai",
         "command": "/avatar",
         "aliases": [],
-        "short_desc": "បើកផ្ទាំង Live AI Avatar Call (3D ប្រុស/ស្រី + Upload រូប/GLB + សំឡេងរហ័ស)",
+        "short_desc": "បើកផ្ទាំង Live AI Avatar Call (រូបមនុស្សស្អាតប្រុស/ស្រី + Upload រូប/.glb + សំឡេងរហ័ស)",
         "usage": "/live ឬ /avatar",
         "example": "/live",
         "menu_visible": False,
@@ -63,13 +58,17 @@ BOT_CAPABILITIES = [
     },
 ]
 
+_ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
+_AVATAR_ASSET_DIR = os.path.join(_ROOT_DIR, "assets", "avatars")
+_AVATAR_BYTES_CACHE: Dict[str, bytes] = {}
+
 MAX_AUDIO_BYTES = int(2.5 * 1024 * 1024)  # 2.5 MB
 MAX_HISTORY_TURNS = 4
 LIVE_TURN_MAX_OUTPUT_TOKENS = 512
 LIVE_MAX_OUTPUT_TOKENS = 1024  # Backward-compatible default for /api/live/reply
 LIVE_LLM_BUDGET_SEC = 18.0
 GEMINI_TTS_TIMEOUT_SEC = 4.5
-DID_TURN_TIMEOUT_SEC = 10.0
+DID_TURN_TIMEOUT_SEC = 9.0
 TTS_TIMEOUT_SEC = 7.5
 LIVE_REDIS_COOLDOWN_SEC = 65
 LIVE_MODEL_404_COOLDOWN_SEC = 86400  # 1 day for missing model
@@ -114,6 +113,11 @@ LIVE_AVATAR_MODELS: Tuple[str, ...] = (
     "gemini-2.0-flash-lite",
 )
 
+GROQ_CHAT_MODELS: Tuple[str, ...] = (
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
+)
+
 VALID_EMOTIONS = frozenset({"happy", "thinking", "calm", "explaining"})
 
 _LOCALHOST_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "[::1]"})
@@ -148,6 +152,35 @@ _PCM_RATE_RE = re.compile(r"rate\s*=\s*(\d{4,6})", flags=re.IGNORECASE)
 
 
 # ---------------------------------------------------------------------------
+# Default Clean Human Portrait Asset Serving (`assets/avatars/avatar_{gender}.jpg`)
+# ---------------------------------------------------------------------------
+
+def get_default_avatar_image_bytes(gender: str = "female") -> Tuple[bytes, str]:
+    """
+    Loads the default clean front-facing studio human portrait (`avatar_male.jpg` or
+    `avatar_female.jpg`) from `assets/avatars/` with in-memory caching.
+    Returns `(image_bytes, mime_type)`.
+    """
+    g = "male" if str(gender or "").strip().lower() == "male" else "female"
+    cached = _AVATAR_BYTES_CACHE.get(g)
+    if cached:
+        return cached, "image/jpeg"
+
+    fname = "avatar_male.jpg" if g == "male" else "avatar_female.jpg"
+    fpath = os.path.join(_AVATAR_ASSET_DIR, fname)
+    if os.path.isfile(fpath):
+        try:
+            with open(fpath, "rb") as fh:
+                raw = fh.read()
+            if raw:
+                _AVATAR_BYTES_CACHE[g] = raw
+                return raw, "image/jpeg"
+        except Exception:
+            pass
+    return b"", "image/jpeg"
+
+
+# ---------------------------------------------------------------------------
 # Safe Runtime Diagnostics & Shared Upstash Redis Key Rotation / Cooldown
 # ---------------------------------------------------------------------------
 
@@ -158,6 +191,7 @@ _LIVE_DIAG_STATE: Dict[str, Any] = {
     "last_error_source": "none",
     "last_error_kind": "",
     "last_model_used": "",
+    "last_status": "OK",
     "last_turn_ts": 0,
 }
 
@@ -171,6 +205,7 @@ def reset_live_rotation_state() -> None:
         _LIVE_DIAG_STATE["last_error_source"] = "none"
         _LIVE_DIAG_STATE["last_error_kind"] = ""
         _LIVE_DIAG_STATE["last_model_used"] = ""
+        _LIVE_DIAG_STATE["last_status"] = "OK"
         _LIVE_DIAG_STATE["last_turn_ts"] = 0
 
 
@@ -178,6 +213,7 @@ def _record_diag(
     error_source: Optional[str] = None,
     error_kind: Optional[str] = None,
     model_used: Optional[str] = None,
+    status_label: Optional[str] = None,
 ) -> None:
     with _LIVE_ROT_LOCK:
         if error_source is not None:
@@ -186,6 +222,8 @@ def _record_diag(
             _LIVE_DIAG_STATE["last_error_kind"] = str(error_kind)[:32]
         if model_used is not None:
             _LIVE_DIAG_STATE["last_model_used"] = str(model_used)[:48]
+        if status_label is not None:
+            _LIVE_DIAG_STATE["last_status"] = str(status_label)[:48]
         _LIVE_DIAG_STATE["last_turn_ts"] = int(time.time())
 
 
@@ -230,11 +268,7 @@ def _upstash_pipeline(commands: List[List[Any]], timeout_sec: float = 1.5) -> Op
 
 
 def get_live_gemini_keys() -> List[str]:
-    """
-    Collects & deduplicates ALL configured Gemini API keys (`GEMINI_API_KEYS` + `GEMINI_API_KEY` +
-    `GEMINI_API_KEY_1..10`) preserving order. Uses `gemini_key_manager.get_ordered_keys()` so
-    unit tests patching `get_ordered_keys` remain 100% compatible.
-    """
+    """Collects & deduplicates ALL configured Gemini API keys preserving order."""
     import gemini_key_manager as _gkm
 
     raw_keys = _gkm.get_ordered_keys() or []
@@ -252,11 +286,7 @@ def get_live_rotation_and_cooldowns(
     num_keys: int,
     models: Tuple[str, ...],
 ) -> Tuple[int, set]:
-    """
-    Returns `(start_offset, cooled_down_set)` where `cooled_down_set` holds `(key_idx, model)` tuples.
-    Uses a single batched Upstash Redis `/pipeline` (`INCR live:key_rr` + `MGET live:cd:...`) when
-    Upstash credentials are present, with seamless thread-safe in-memory fallback.
-    """
+    """Returns `(start_offset, cooled_down_set)` via batched Upstash Redis `/pipeline` + memory fallback."""
     global _LIVE_MEM_RR
     if num_keys <= 0:
         return 0, set()
@@ -305,7 +335,7 @@ def mark_live_key_model_cooldown(
     ttl_sec: int = LIVE_REDIS_COOLDOWN_SEC,
     reason: str = "429",
 ) -> None:
-    """Marks `(key_idx, model)` cooled down in both in-memory store and Upstash Redis (`live:cd:{idx}:{model}`)."""
+    """Marks `(key_idx, model)` cooled down in both memory and Upstash Redis (`live:cd:{idx}:{model}`)."""
     ttl = max(15, int(ttl_sec or LIVE_REDIS_COOLDOWN_SEC))
     rk = f"live:cd:{key_idx}:{model}"
     with _LIVE_ROT_LOCK:
@@ -318,22 +348,24 @@ def mark_live_key_model_cooldown(
 
 def _classify_429_kind(resp_text: str) -> Tuple[str, int]:
     """
-    Distinguishes per-minute rate limits (`rpm`, retry_after=12s) from daily quota exhaustion
-    (`daily_quota`, retry_after=60s) by inspecting Gemini's 429 error body safely.
+    Distinguishes daily quota exhaustion (`daily_quota`, retry_after=60s) from per-minute limits
+    (`rpm`, retry_after=15s) by inspecting Gemini's 429 error body honestly.
     """
     low = (resp_text or "").lower()
-    if any(tok in low for tok in ("perday", "per day", "per_day", "daily", "limit: 0", "free_tier_requests")):
+    if any(tok in low for tok in (
+        "perday",
+        "per day",
+        "per_day",
+        "daily",
+        "limit: 0",
+        "generaterequestsperday",
+        "free_tier_requests",
+    )):
         return "daily_quota", 60
-    return "rpm", 12
+    return "rpm", 15
 
 
 def _build_gemini_urls_for_key(model: str, api_key: str) -> List[str]:
-    """
-    Orders Gemini endpoints properly by key type:
-    - `AQ.` Vertex Express keys MUST try `aiplatform.googleapis.com` FIRST so they don't waste a call
-      or get mistakenly broken by a 400 from `generativelanguage.googleapis.com`!
-    - Standard `AIza` keys use `generativelanguage.googleapis.com`.
-    """
     ai_studio = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     if api_key.startswith("AQ."):
         vertex = f"https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent?key={api_key}"
@@ -346,7 +378,6 @@ def _build_gemini_urls_for_key(model: str, api_key: str) -> List[str]:
 # ---------------------------------------------------------------------------
 
 def resolve_webapp_base_url() -> str:
-    """Resolves an `https://` base URL for Telegram WebApp buttons."""
     for env_name in (
         "WEBAPP_BASE_URL",
         "VERCEL_PROJECT_PRODUCTION_URL",
@@ -368,7 +399,6 @@ def resolve_webapp_base_url() -> str:
 
 
 def is_live_avatar_natural_trigger(text: str) -> bool:
-    """Matches explicit natural triggers (`live chat`, `និយាយផ្ទាល់`, `បើក avatar`, `live avatar`)."""
     raw = (text or "").strip()
     if not raw or raw.startswith("/") or len(raw) > 80:
         return False
@@ -384,10 +414,7 @@ def dispatch_live_command(
     message_id: Optional[int],
     raw_text: str = "",
 ) -> bool:
-    """
-    Handles `/live` (and natural triggers): sends HTML message with **EXACTLY 1** `web_app` button
-    (`🎙️ ចាប់ផ្ដើម Live AI Call`) opening `{base_url}/live?mode=avatar` (+ signed access params).
-    """
+    """Sends HTML message with **EXACTLY 1** `web_app` button (`🎙️ ចាប់ផ្ដើម Live AI Call`)."""
     base_url = resolve_webapp_base_url()
     if not base_url:
         msg = (
@@ -414,11 +441,11 @@ def dispatch_live_command(
         ]
     }
     msg_text = (
-        "📞 <b>Live AI Call • 3D Human Avatar & Hands-Free Voice</b>\n\n"
+        "📞 <b>Live AI Call • Human Avatar & Hands-Free Voice</b>\n\n"
         "✨ <b>សមត្ថភាពថ្មី៖</b>\n"
-        "• 🧊 <b>3D Human Avatar ប្រុស/ស្រីដាច់ដោយឡែក៖</b> កម្រើកមាត់ ភ្នែក និងក្បាល 60fps + អាច Upload `.glb` ឬរូបមនុស្សពិត\n"
-        "• ⚡ <b>Hybrid STT + Multi-Key Failover៖</b> ប្រើសំឡេងរហ័សសន្សំ Quota 10x និងការពារជាប់ `429`\n"
-        "• 🔁 <b>Echo-Lock + Auto-VAD ឆ្លាតវៃ៖</b> ចុចហៅម្ដង និយាយឆ្លងឆ្លើយរលូនឥតដាច់\n\n"
+        "• 🧑‍💼 <b>រូប Avatar មនុស្សស្អាតប្រុស/ស្រី៖</b> គាំទ្រ D-ID Talking-Head ភ្លាមៗ + 2.5D Living Portrait & Upload រូប/`.glb`\n"
+        "• ⚡ <b>Hybrid STT + Gemini/Groq Failover៖</b> ឆ្លើយរហ័ស សន្សំ Quota 10x និងការពារជាប់ `429`\n"
+        "• 🩺 <b>ប៊ូតុងឆែកស្ថានភាព & Echo-Lock៖</b> ចុចហៅម្ដង និយាយឆ្លងឆ្លើយរលូនឥតដាច់\n\n"
         "👇 <i>ចុចប៊ូតុងខាងក្រោមដើម្បីចាប់ផ្ដើមការហៅផ្ទាល់៖</i>"
     )
     bot.send_message(
@@ -489,7 +516,6 @@ def verify_webapp_init_data(
     max_age_sec: int = 86400,
     now_ts: Optional[int] = None,
 ) -> Tuple[bool, Optional[str], str]:
-    """Officially verifies Telegram Mini App `initData` using HMAC-SHA256."""
     raw = (init_data or "").strip()
     if not raw:
         return False, None, "missing_init_data"
@@ -543,7 +569,6 @@ def authorize_live_chat_request(
     remote_host: str = "",
     bot_token: Optional[str] = None,
 ) -> Tuple[bool, int, Optional[str], str]:
-    """Enforces Telegram WebApp `initData` HMAC-SHA256 verification on `/api/live/*`."""
     init_data = _header_get(headers, "X-Telegram-Init-Data")
     if not init_data:
         dev_bypass = (os.environ.get("LIVE_DEV_BYPASS") or "").strip().lower() in ("1", "true", "yes")
@@ -555,7 +580,6 @@ def authorize_live_chat_request(
     if not ok_sig:
         return False, 401, None, reason
 
-    # Respect existing owner/approved access gate when BOT_ACCESS_LOCK_ENABLED is active
     try:
         import access_control as _ac
         if _ac.is_access_lock_enabled() and _ac.get_owner_ids():
@@ -585,7 +609,6 @@ def normalize_audio_mime(raw_mime: str) -> str:
 
 
 def validate_audio_payload(audio_b64: str, audio_mime: str) -> Tuple[bool, int, str, str]:
-    """Validates uploaded voice clip (MIME allowlist -> 400; decoded size <= 2.5MB -> 413)."""
     norm_mime = normalize_audio_mime(audio_mime)
     if norm_mime not in ALLOWED_AUDIO_MIMES:
         return False, 400, f"Unsupported audio MIME type: {norm_mime or 'empty'}", ""
@@ -614,7 +637,6 @@ def validate_audio_payload(audio_b64: str, audio_mime: str) -> Tuple[bool, int, 
 
 
 def parse_live_chat_payload(content_type: str, raw_body: bytes) -> Dict[str, Any]:
-    """Parses either `application/json` or `multipart/form-data` payload safely using stdlib."""
     ct = (content_type or "").lower()
     if "multipart/form-data" in ct and "boundary=" in ct:
         import email.parser
@@ -654,7 +676,6 @@ def parse_live_chat_payload(content_type: str, raw_body: bytes) -> Dict[str, Any
 
 
 def strip_markdown_for_speech(text: str) -> str:
-    """Strips Markdown formatting so spoken replies & TTS sound completely natural."""
     s = str(text or "")
     s = _MD_CODE_FENCE_RE.sub(" ", s)
     s = _MD_LINK_RE.sub(r"\1", s)
@@ -733,7 +754,6 @@ def split_spoken_sentences(text: str, max_chunks: int = 4) -> List[str]:
 
 
 def enforce_gender_pronouns(text: str, gender: str) -> str:
-    """Safety net ensuring male replies never leak `ចាស`/`ស្រីមុំ` and female replies never leak `បាទ`/`ខ្ញុំបាទ`."""
     s = str(text or "").strip()
     if not s:
         return ""
@@ -749,7 +769,7 @@ def enforce_gender_pronouns(text: str, gender: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Fast Gemini Spoken Reply (4-Model Fallback + Redis Rotation + Optional Groq Backup)
+# Fast Gemini Spoken Reply + Full Groq Free Backup (`LIVE_LLM_PRIORITY=groq` supported!)
 # ---------------------------------------------------------------------------
 
 def _build_live_avatar_system_prompt(gender: str, has_audio: bool, concise_turn: bool = True) -> str:
@@ -826,8 +846,9 @@ def _call_groq_live_backup(
     timeout_sec: float = 9.0,
 ) -> Optional[Tuple[str, str, str, str]]:
     """
-    Optional free ultra-fast backup (Groq Whisper + Llama 3.3 70B) used ONLY when ALL Gemini keys
-    and models fail with 429/unavailable AND `GROQ_API_KEY` is configured in Vercel env vars.
+    Groq Free Ultra-Fast Backup (`GROQ_API_KEY`):
+    1) Audio -> `whisper-large-v3-turbo` (`language="km"`, ~0.4s)
+    2) Chat -> `llama-3.3-70b-versatile` (fallback `llama-3.1-8b-instant`) strictly honoring gender!
     Returns `(user_transcript, reply_text, emotion, model_name)` or `None`.
     """
     groq_key = (os.environ.get("GROQ_API_KEY") or "").strip()
@@ -837,7 +858,6 @@ def _call_groq_live_backup(
     import http_client as _hc
 
     user_text = (text or "").strip()
-    # 1) Optional Whisper transcription if audio was sent
     if not user_text and audio_b64:
         try:
             raw_aud = base64.b64decode(audio_b64)
@@ -850,6 +870,8 @@ def _call_groq_live_backup(
                 raw_aud,
                 f"\r\n--{boundary}\r\n".encode("ascii"),
                 b'Content-Disposition: form-data; name="model"\r\n\r\nwhisper-large-v3-turbo\r\n',
+                f"--{boundary}\r\n".encode("ascii"),
+                b'Content-Disposition: form-data; name="language"\r\n\r\nkm\r\n',
                 f"--{boundary}--\r\n".encode("ascii"),
             ])
             w_resp = _hc.http_post(
@@ -870,7 +892,6 @@ def _call_groq_live_backup(
     if not user_text:
         return None
 
-    # 2) Llama 3.3 70B fast spoken reply
     sys_prompt = _build_live_avatar_system_prompt(gender, has_audio=False, concise_turn=True)
     msgs: List[Dict[str, str]] = [{"role": "system", "content": sys_prompt}]
     for turn in (history or [])[-MAX_HISTORY_TURNS:]:
@@ -882,31 +903,32 @@ def _call_groq_live_backup(
             msgs.append({"role": r, "content": c})
     msgs.append({"role": "user", "content": user_text[:900]})
 
-    try:
-        c_resp = _hc.http_post(
-            "https://api.groq.com/openai/v1/chat/completions",
-            headers={
-                "Authorization": f"Bearer {groq_key}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": "llama-3.3-70b-versatile",
-                "messages": msgs,
-                "temperature": 0.55,
-                "max_tokens": LIVE_TURN_MAX_OUTPUT_TOKENS,
-            },
-            timeout=(3.0, float(timeout_sec)),
-        )
-        if c_resp.status_code == 200:
-            cj = c_resp.json() or {}
-            choices = cj.get("choices") or []
-            if choices:
-                raw_txt = str(((choices[0].get("message") or {}).get("content")) or "").strip()
-                if raw_txt:
-                    _u, rep, emo = _parse_structured_live_reply(raw_txt, default_user=user_text)
-                    return user_text, rep, emo, "groq:llama-3.3-70b-versatile"
-    except Exception:
-        pass
+    for g_model in GROQ_CHAT_MODELS:
+        try:
+            c_resp = _hc.http_post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {groq_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": g_model,
+                    "messages": msgs,
+                    "temperature": 0.55,
+                    "max_tokens": LIVE_TURN_MAX_OUTPUT_TOKENS,
+                },
+                timeout=(3.0, float(timeout_sec)),
+            )
+            if c_resp.status_code == 200:
+                cj = c_resp.json() or {}
+                choices = cj.get("choices") or []
+                if choices:
+                    raw_txt = str(((choices[0].get("message") or {}).get("content")) or "").strip()
+                    if raw_txt:
+                        _u, rep, emo = _parse_structured_live_reply(raw_txt, default_user=user_text)
+                        return user_text, rep, emo, f"groq:{g_model}"
+        except Exception:
+            continue
     return None
 
 
@@ -921,20 +943,62 @@ def _call_gemini_live_reply_detailed(
     budget_sec: float = LIVE_LLM_BUDGET_SEC,
 ) -> Dict[str, Any]:
     """
-    Sweeps ALL `(model, key)` pairs across `LIVE_AVATAR_MODELS` (`gemini-2.5-flash` ->
-    `gemini-2.5-flash-lite` -> `gemini-2.0-flash` -> `gemini-2.0-flash-lite`) using Upstash Redis
-    round-robin rotation (`live:key_rr`) and per-(key_idx, model) cooldowns (`live:cd:{idx}:{model}`)
-    within `budget_sec` (18s), with optional `GROQ_API_KEY` free backup on total 429 exhaustion!
-    Returns structured dict with `ok`, `user_transcript`, `reply_text`, `emotion`, `was_max_tokens`,
-    `model_used`, `error_source`, `error_kind`, `error_code`, `retry_after_sec`.
+    Runs Live LLM with optional `LIVE_LLM_PRIORITY=groq` priority, full 4-model Gemini failover
+    (`2.5-flash` -> `2.5-flash-lite` -> `2.0-flash` -> `2.0-flash-lite`) with Redis key rotation,
+    automatic `GROQ_API_KEY` free backup on 429/403, and honest `daily_quota` vs `rpm` reporting!
     """
     import gemini_key_manager as _gkm
     import http_client as _hc
     import model_config as _mc
 
+    # Optional Groq-first priority when `LIVE_LLM_PRIORITY=groq` AND `GROQ_API_KEY` is configured!
+    llm_priority = (os.environ.get("LIVE_LLM_PRIORITY") or "gemini").strip().lower()
+    groq_tried = False
+    if llm_priority == "groq" and (os.environ.get("GROQ_API_KEY") or "").strip():
+        groq_tried = True
+        groq_first = _call_groq_live_backup(
+            gender=gender,
+            text=text,
+            audio_b64=audio_b64,
+            audio_mime=audio_mime,
+            history=history,
+        )
+        if groq_first:
+            g_user, g_reply, g_emo, g_model = groq_first
+            _record_diag(error_source="none", error_kind="", model_used=g_model, status_label="OK")
+            return {
+                "ok": True,
+                "user_transcript": g_user,
+                "reply_text": g_reply,
+                "emotion": g_emo,
+                "was_max_tokens": False,
+                "model_used": g_model,
+                "error_source": "none",
+                "error_kind": "",
+                "error_code": "",
+                "retry_after_sec": 0,
+            }
+
     keys = get_live_gemini_keys()
     if not keys:
-        _record_diag(error_source="gemini_llm", error_kind="no_key")
+        if not groq_tried:
+            groq_fb = _call_groq_live_backup(gender=gender, text=text, audio_b64=audio_b64, audio_mime=audio_mime, history=history)
+            if groq_fb:
+                g_user, g_reply, g_emo, g_model = groq_fb
+                _record_diag(error_source="none", error_kind="", model_used=g_model, status_label="OK")
+                return {
+                    "ok": True,
+                    "user_transcript": g_user,
+                    "reply_text": g_reply,
+                    "emotion": g_emo,
+                    "was_max_tokens": False,
+                    "model_used": g_model,
+                    "error_source": "none",
+                    "error_kind": "",
+                    "error_code": "",
+                    "retry_after_sec": 0,
+                }
+        _record_diag(error_source="gemini_llm", error_kind="no_key", status_label="NoGeminiKey")
         return {
             "ok": False,
             "user_transcript": "",
@@ -1042,7 +1106,6 @@ def _call_gemini_live_reply_detailed(
                             except Exception:
                                 body_txt = ""
 
-                        # If AQ. key failed on first endpoint with 400/401/403/404, try secondary endpoint
                         if url_idx + 1 < len(urls) and sc in (400, 401, 403, 404):
                             continue
 
@@ -1053,7 +1116,6 @@ def _call_gemini_live_reply_detailed(
                             last_err = f"HTTP{sc}"
                             break
                         if sc == 404:
-                            # Skip missing model across ALL keys for 1 day (86400s)
                             for all_i in range(num_keys):
                                 _gkm.report_model_key_error(model, keys[all_i], status_code=404, cooldown_sec=float(LIVE_MODEL_404_COOLDOWN_SEC))
                                 mark_live_key_model_cooldown(all_i, model, ttl_sec=LIVE_MODEL_404_COOLDOWN_SEC, reason="404")
@@ -1067,7 +1129,7 @@ def _call_gemini_live_reply_detailed(
                                 saw_daily_quota = True
                             _gkm.report_model_key_error(model, k, status_code=429, cooldown_sec=float(LIVE_REDIS_COOLDOWN_SEC))
                             mark_live_key_model_cooldown(key_idx, model, ttl_sec=LIVE_REDIS_COOLDOWN_SEC, reason=kind_429)
-                            last_err = "429 DAILY" if saw_daily_quota else "429 RPM"
+                            last_err = "429 daily_quota" if saw_daily_quota else "429 rpm"
                             break
 
                         _gkm.report_model_key_error(model, k, status_code=sc, cooldown_sec=30.0)
@@ -1087,7 +1149,7 @@ def _call_gemini_live_reply_detailed(
                     raw_out = "\n".join(parts).strip()
                     if raw_out:
                         user_tr, reply_txt, emo = _parse_structured_live_reply(raw_out, default_user=text.strip())
-                        _record_diag(error_source="none", error_kind="", model_used=model)
+                        _record_diag(error_source="none", error_kind="", model_used=model, status_label="OK")
                         return {
                             "ok": True,
                             "user_transcript": user_tr,
@@ -1110,44 +1172,45 @@ def _call_gemini_live_reply_detailed(
                         last_err = ename[:24]
                     continue
 
-    # Optional Free Ultra-Fast Backup (`GROQ_API_KEY`) when all Gemini keys/models fail!
-    groq_res = _call_groq_live_backup(
-        gender=gender,
-        text=text,
-        audio_b64=audio_b64,
-        audio_mime=audio_mime,
-        history=history,
-    )
-    if groq_res:
-        g_user, g_reply, g_emo, g_model = groq_res
-        _record_diag(error_source="none", error_kind="", model_used=g_model)
-        return {
-            "ok": True,
-            "user_transcript": g_user,
-            "reply_text": g_reply,
-            "emotion": g_emo,
-            "was_max_tokens": False,
-            "model_used": g_model,
-            "error_source": "none",
-            "error_kind": "",
-            "error_code": "",
-            "retry_after_sec": 0,
-        }
+    # Automatic Groq Free Ultra-Fast Fallback when all Gemini keys/models fail!
+    if not groq_tried:
+        groq_res = _call_groq_live_backup(
+            gender=gender,
+            text=text,
+            audio_b64=audio_b64,
+            audio_mime=audio_mime,
+            history=history,
+        )
+        if groq_res:
+            g_user, g_reply, g_emo, g_model = groq_res
+            _record_diag(error_source="none", error_kind="", model_used=g_model, status_label="OK")
+            return {
+                "ok": True,
+                "user_transcript": g_user,
+                "reply_text": g_reply,
+                "emotion": g_emo,
+                "was_max_tokens": False,
+                "model_used": g_model,
+                "error_source": "none",
+                "error_kind": "",
+                "error_code": "",
+                "retry_after_sec": 0,
+            }
 
     if saw_429:
         err_kind = "daily_quota" if saw_daily_quota else "rpm"
-        retry_after = 60 if saw_daily_quota else 12
-        err_code = "429 DAILY" if saw_daily_quota else "429 RPM"
+        retry_after = 60 if saw_daily_quota else 15
+        err_code = "429 daily_quota" if saw_daily_quota else "429 rpm"
     elif saw_timeout:
         err_kind = "timeout"
-        retry_after = 10
+        retry_after = 12
         err_code = "timeout"
     else:
         err_kind = "upstream"
-        retry_after = 12
+        retry_after = 15
         err_code = last_err
 
-    _record_diag(error_source="gemini_llm", error_kind=err_kind)
+    _record_diag(error_source="gemini_llm", error_kind=err_kind, status_label=err_code)
     return {
         "ok": False,
         "user_transcript": "",
@@ -1171,7 +1234,6 @@ def _call_gemini_live_reply(
     max_output_tokens: int = LIVE_MAX_OUTPUT_TOKENS,
     concise_turn: bool = True,
 ) -> Tuple[bool, str, str, str, bool, str]:
-    """Backward-compatible 6-tuple wrapper around `_call_gemini_live_reply_detailed`."""
     res = _call_gemini_live_reply_detailed(
         gender=gender,
         text=text,
@@ -1276,11 +1338,6 @@ def synthesize_gemini_native_tts(
     voice_name: str = "",
     timeout_sec: float = GEMINI_TTS_TIMEOUT_SEC,
 ) -> Optional[Tuple[str, str, str]]:
-    """
-    Human-Like Neural TTS using `gemini-2.5-flash-preview-tts` (`responseModalities: ["AUDIO"]`),
-    strict short timeout (`4.5s`), and Redis/memory key rotation + 429/403 skip.
-    On any failure returns `None` immediately so caller silently falls back to `edge-tts` MP3!
-    """
     clean_txt = clean_text_for_tts(text)
     if not clean_txt:
         return None
@@ -1423,14 +1480,14 @@ def synthesize_human_tts(
     text: str,
     gender: str = "female",
     voice_name: str = "",
-    voice_mode: str = "natural",
+    voice_mode: str = "fast",
     gemini_tts_fn: Optional[Any] = None,
     edge_tts_fn: Optional[Any] = None,
 ) -> Tuple[Optional[str], Optional[str], str, str]:
     norm_gender, target_voice = normalize_gender_and_voice(gender, voice_name)
-    mode = (voice_mode or "natural").strip().lower()
+    mode = (voice_mode or "fast").strip().lower()
     if mode not in ("fast", "natural"):
-        mode = "natural"
+        mode = "fast"
 
     clean_txt = clean_text_for_tts(text)
     if not clean_txt:
@@ -1462,7 +1519,7 @@ def synthesize_human_tts(
         print(f"[LiveAvatar GeminiTTS Exception] {type(exc).__name__}")
         _record_diag(error_source="gemini_tts", error_kind=type(exc).__name__)
 
-    # Silent auto-fallback to edge-tts MP3 (never fails the user turn!)
+    # Silent auto-fallback to edge-tts MP3 (NEVER fails the user turn!)
     try:
         mp3_b64 = e_caller(clean_txt, edge_voice)
         if mp3_b64:
@@ -1482,12 +1539,6 @@ def handle_live_avatar_diag(
     remote_host: str = "",
     bot_token: Optional[str] = None,
 ) -> Tuple[int, Dict[str, Any]]:
-    """
-    Protected diagnostic endpoint (`GET /api/live/diag`):
-    - Accepts valid Telegram `initData` HMAC-SHA256, localhost `LIVE_DEV_BYPASS=true`,
-      OR admin `X-Cron-Secret` matching `CRON_SECRET`.
-    - Returns ONLY safe operational telemetry (ZERO raw API keys/tokens!).
-    """
     cron_secret = (os.environ.get("CRON_SECRET") or "").strip()
     req_cron = _header_get(headers, "X-Cron-Secret")
     authorized = False
@@ -1516,10 +1567,12 @@ def handle_live_avatar_diag(
         "ok": True,
         "keys_count": len(keys),
         "live_model_chain": list(LIVE_AVATAR_MODELS),
+        "llm_priority": (os.environ.get("LIVE_LLM_PRIORITY") or "gemini").strip().lower(),
         "redis_enabled": bool(r_url and r_tok),
         "d_id_enabled": bool(_th.get_did_api_key()),
         "simli_enabled": bool(_th.get_simli_api_key()),
         "groq_enabled": bool((os.environ.get("GROQ_API_KEY") or "").strip()),
+        "last_status": diag_snap.get("last_status", "OK"),
         "last_error_source": diag_snap.get("last_error_source", "none"),
         "last_error_kind": diag_snap.get("last_error_kind", ""),
         "last_model_used": diag_snap.get("last_model_used", ""),
@@ -1541,15 +1594,6 @@ def handle_live_avatar_turn(
     edge_tts_fn: Optional[Any] = None,
     talking_head_fn: Optional[Any] = None,
 ) -> Tuple[int, Dict[str, Any]]:
-    """
-    Single Combined Endpoint (`POST /api/live/turn`) — 1 LLM call + 1 TTS call per turn:
-    - Enforces Telegram WebApp `initData` HMAC-SHA256 (`401`/`403`).
-    - Runs fast Gemini reply across ALL keys & 4 models (with optional Groq backup).
-    - Synthesizes ONE complete audio buffer (`edge-tts` direct in `fast` mode; Gemini TTS 4.5s +
-      silent `edge-tts` fallback in `natural` mode).
-    - Optional D-ID Talking-Head (`<= 10s` timeout): if D-ID fails/429s/times out, STILL returns
-      `200 ok=True` with `audio_base64` (graceful fallback to 2.5D Living Portrait!).
-    """
     t0 = time.monotonic()
     ok_auth, auth_status, _uid, auth_reason = authorize_live_chat_request(
         headers, remote_host=remote_host, bot_token=bot_token
@@ -1572,6 +1616,7 @@ def handle_live_avatar_turn(
     history_in = req.get("history") if isinstance(req.get("history"), list) else []
     custom_photo_b64 = str(req.get("custom_photo_base64") or "").strip()
     custom_photo_mime = str(req.get("custom_photo_mime") or "image/jpeg").strip()
+    use_default_portrait_did = bool(req.get("use_default_portrait_did", False))
 
     if audio_b64_in:
         ok_aud, aud_status, aud_err, norm_mime = validate_audio_payload(audio_b64_in, audio_mime_in)
@@ -1583,7 +1628,7 @@ def handle_live_avatar_turn(
     elif not text_in:
         return 400, {"ok": False, "error": "Missing text or audio_base64"}
 
-    # 1) Single LLM call (`maxOutputTokens=512`, `thinkingBudget=0`)
+    # 1) Single LLM call (Gemini 4-model + Redis rotation + Groq free backup / priority)
     if llm_fn is not None:
         res_tuple = llm_fn(
             gender=gender,
@@ -1604,9 +1649,9 @@ def handle_live_avatar_turn(
                 "was_max_tokens": w_max,
                 "model_used": "mock",
                 "error_source": "none" if ok_ai else "gemini_llm",
-                "error_kind": "rpm" if "429" in str(a_err) else "upstream",
+                "error_kind": "daily_quota" if "daily" in str(a_err).lower() else ("rpm" if "429" in str(a_err) else "upstream"),
                 "error_code": str(a_err or ""),
-                "retry_after_sec": 12 if "429" in str(a_err) else 10,
+                "retry_after_sec": 60 if "daily" in str(a_err).lower() else 15,
             }
         else:
             ok_ai, u_tr, r_txt, a_err = res_tuple
@@ -1620,7 +1665,7 @@ def handle_live_avatar_turn(
                 "error_source": "none" if ok_ai else "gemini_llm",
                 "error_kind": "rpm" if "429" in str(a_err) else "upstream",
                 "error_code": str(a_err or ""),
-                "retry_after_sec": 12 if "429" in str(a_err) else 10,
+                "retry_after_sec": 15,
             }
     else:
         llm_res = _call_gemini_live_reply_detailed(
@@ -1636,14 +1681,16 @@ def handle_live_avatar_turn(
     if not llm_res.get("ok") or not llm_res.get("reply_text"):
         err_source = str(llm_res.get("error_source") or "gemini_llm")
         err_kind = str(llm_res.get("error_kind") or "rpm")
-        err_code = str(llm_res.get("error_code") or "429 RPM")[:40]
-        retry_after = max(10, int(llm_res.get("retry_after_sec") or (60 if err_kind == "daily_quota" else 12)))
+        err_code = str(llm_res.get("error_code") or "429 rpm")[:40]
+        retry_after = max(10, int(llm_res.get("retry_after_sec") or (60 if err_kind == "daily_quota" else 15)))
         http_status = 429 if err_kind in ("rpm", "daily_quota") else 503
-        msg_kh = (
-            f"កូតាប្រចាំថ្ងៃរបស់ AI ពេញបណ្ដោះអាសន្ន — អាចសាកម្ដងទៀតក្នុង {retry_after} វិនាទី។"
-            if err_kind == "daily_quota"
-            else f"កូតា API កំពុងមមាញឹក — អាចនិយាយម្ដងទៀតក្នុង {retry_after} វិនាទី។"
-        )
+        if err_kind == "daily_quota":
+            msg_kh = (
+                "⚠️ កូតា Gemini ប្រចាំថ្ងៃអស់ហើយ — សូមបន្ថែម GROQ_API_KEY (ឥតគិតថ្លៃ) ក្នុង Vercel "
+                "ដើម្បីនិយាយបន្តបានរាប់ពាន់ដង/ថ្ងៃ!"
+            )
+        else:
+            msg_kh = "កូតា API កំពុងមមាញឹក — សូមរង់ចាំបន្តិចរួចសាកម្ដងទៀត។"
         return http_status, {
             "ok": False,
             "error": msg_kh,
@@ -1657,7 +1704,7 @@ def handle_live_avatar_turn(
     clean_reply, was_trimmed = trim_incomplete_sentence(clean_reply, was_max_tokens=bool(llm_res.get("was_max_tokens")))
     norm_emo = llm_res.get("emotion") if llm_res.get("emotion") in VALID_EMOTIONS else "calm"
 
-    # 2) Single TTS call (silent fallback on Gemini 429/403/timeout -> edge-tts MP3!)
+    # 2) Single TTS call (`edge-tts` in fast mode; Gemini TTS 4.5s + silent fallback in natural mode)
     audio_b64_out, audio_mime_out, voice_used, tts_provider = synthesize_human_tts(
         clean_reply,
         gender=gender,
@@ -1667,27 +1714,37 @@ def handle_live_avatar_turn(
         edge_tts_fn=edge_tts_fn,
     )
 
-    # 3) Optional Real Human Photo Talking-Head Video (`D_ID_API_KEY`, max 10s; NEVER fails the turn!)
+    # 3) Optional Real Human Photo Talking-Head Video (`D_ID_API_KEY`, max 9s; works on BOTH uploaded
+    #    photo AND default front-facing studio portrait! NEVER fails the turn on 429/402/timeout!)
     import talking_head as _th
 
     th_enabled = _th.is_talking_head_enabled()
     video_url: Optional[str] = None
     d_id_fallback = False
-    if custom_photo_b64 and audio_b64_out and (talking_head_fn is not None or _th.get_did_api_key()):
+
+    did_photo_b64 = custom_photo_b64
+    did_photo_mime = custom_photo_mime
+    if not did_photo_b64 and use_default_portrait_did and (talking_head_fn is not None or _th.get_did_api_key()):
+        def_bytes, def_mime = get_default_avatar_image_bytes(gender)
+        if def_bytes:
+            did_photo_b64 = base64.b64encode(def_bytes).decode("ascii")
+            did_photo_mime = def_mime
+
+    if did_photo_b64 and audio_b64_out and (talking_head_fn is not None or _th.get_did_api_key()):
         th_caller = talking_head_fn or _th.create_did_talk_from_media
         try:
             try:
                 ok_vid, vid_payload = th_caller(
-                    image_b64=custom_photo_b64,
-                    image_mime=custom_photo_mime,
+                    image_b64=did_photo_b64,
+                    image_mime=did_photo_mime,
                     audio_b64=audio_b64_out,
                     audio_mime=audio_mime_out or "audio/mpeg",
                     timeout_sec=DID_TURN_TIMEOUT_SEC,
                 )
             except TypeError:
                 ok_vid, vid_payload = th_caller(
-                    image_b64=custom_photo_b64,
-                    image_mime=custom_photo_mime,
+                    image_b64=did_photo_b64,
+                    image_mime=did_photo_mime,
                     audio_b64=audio_b64_out,
                     audio_mime=audio_mime_out or "audio/mpeg",
                 )
@@ -1733,7 +1790,6 @@ def handle_live_avatar_reply(
     bot_token: Optional[str] = None,
     llm_fn: Optional[Any] = None,
 ) -> Tuple[int, Dict[str, Any]]:
-    """Backward-compatible Step-1 Reply Endpoint (`POST /api/live/reply`)."""
     ok_auth, auth_status, _uid, auth_reason = authorize_live_chat_request(
         headers, remote_host=remote_host, bot_token=bot_token
     )
@@ -1782,7 +1838,7 @@ def handle_live_avatar_reply(
             "error_source": "gemini_llm",
             "error_kind": "rpm" if "429" in err_code else "upstream",
             "error_code": err_code,
-            "retry_after_sec": 12,
+            "retry_after_sec": 15,
         }
 
     clean_reply = enforce_gender_pronouns(strip_markdown_for_speech(raw_reply), gender)
@@ -1811,7 +1867,6 @@ def handle_live_avatar_tts(
     gemini_tts_fn: Optional[Any] = None,
     edge_tts_fn: Optional[Any] = None,
 ) -> Tuple[int, Dict[str, Any]]:
-    """Backward-compatible TTS Endpoint (`POST /api/live/tts`)."""
     ok_auth, auth_status, _uid, auth_reason = authorize_live_chat_request(
         headers, remote_host=remote_host, bot_token=bot_token
     )
@@ -1852,7 +1907,6 @@ def handle_live_avatar_chat(
     tts_fn: Optional[Any] = None,
     gemini_tts_fn: Optional[Any] = None,
 ) -> Tuple[int, Dict[str, Any]]:
-    """Backward-compatible Combined Endpoint (`POST /api/live/chat`)."""
     st_rep, rep = handle_live_avatar_reply(
         headers=headers,
         raw_body=raw_body,
@@ -1907,20 +1961,20 @@ def handle_live_avatar_chat(
 
 
 # ---------------------------------------------------------------------------
-# Self-Contained 3D Human Avatar & Anti-Storm Hands-Free Mini App (`GET /live?mode=avatar`)
+# Self-Contained Human Portrait Living Avatar & Clean Live Call Mini App (`GET /live?mode=avatar`)
 # ---------------------------------------------------------------------------
 
 def get_live_avatar_html() -> str:
     """
-    Returns self-contained 3D Interactive Human Avatar + Anti-429 Hands-Free Mini App:
-    - Strict `isRequestInFlight` single-flight lock + cooldown countdown + manual `🔄 សាកម្ដងទៀត`
-      button (ZERO 3-second infinite retry storm; Auto-VAD strictly paused during in-flight & cooldown!).
-    - Hybrid Voice Input: Browser `SpeechRecognition` (`km-KH`) first in `⚡ រហ័ស` mode -> sends plain
-      `text` (10x fewer tokens!), automatic fallback to `MediaRecorder` (`16kbps` opus) + Echo-Lock.
-    - 100% isolated per-gender storage: `live_avatar_male` vs `live_avatar_female` (photo + per-gender
-      `.glb`), instant stage re-render on `👨 ប្រុស` ↔ `👩 ស្រី` toggle, distinct 3D Female vs Male
-      human avatars + Canvas 2.5D shading fallback, and `↺ រូបដើម` resets ONLY current gender.
-    - Zero `innerHTML` (100% `textContent`), zero raw secrets!
+    Returns self-contained Human Portrait Living Avatar Mini App:
+    - ZERO primitive Three.js sphere head! Default portraits are clean front-facing studio human
+      portraits (`/api/live/avatar-image?gender=male|female`) ready for D-ID Talking-Head out of the
+      box + smooth 2.5D Living Portrait animation & sleek equalizer visualizer bar!
+    - Three.js WebGL `GLTFLoader` is reserved EXCLUSIVELY for real `.glb` 3D avatar uploads!
+    - Single-place countdown UI (no duplicated countdown text/buttons!) + `🩺` Diagnostics icon button
+      calling `GET /api/live/diag` (ZERO secrets!).
+    - Strict `isRequestInFlight` lock, Hybrid `SpeechRecognition` (`km-KH`) -> `MediaRecorder` (`16kbps`),
+      Echo-Lock (`450ms`), 100% isolated `live_avatar_male` / `live_avatar_female`, zero `innerHTML`.
     """
     try:
         import talking_head as _th
@@ -1938,7 +1992,7 @@ def get_live_avatar_html() -> str:
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
-<title>Live AI Call • 3D Avatar</title>
+<title>Live AI Call</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Battambang:wght@400;700&family=Noto+Sans+Khmer:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -1965,7 +2019,7 @@ def get_live_avatar_html() -> str:
     --glow: rgba(56, 189, 248, 0.46);
   }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-  html, body, button, div, span {
+  html, body, button, div, span, pre {
     font-family: "Noto Sans Khmer", "Battambang", "Khmer OS Battambang", sans-serif;
     letter-spacing: 0;
   }
@@ -1982,7 +2036,7 @@ def get_live_avatar_html() -> str:
     gap: 6px;
   }
   .top-header { display: flex; flex-direction: column; gap: 6px; flex-shrink: 0; }
-  .top-row { display: flex; align-items: center; gap: 7px; }
+  .top-row { display: flex; align-items: center; gap: 6px; }
   .pill-switch {
     display: grid; grid-template-columns: 1fr 1fr; flex: 1;
     background: var(--surface); border: 1px solid var(--border); border-radius: 999px; padding: 3px;
@@ -1998,12 +2052,10 @@ def get_live_avatar_html() -> str:
   }
   .icon-btn {
     border: 1px solid var(--border); background: var(--surface); color: var(--text);
-    border-radius: 999px; width: 38px; height: 38px; font-size: 16px; cursor: pointer;
+    border-radius: 999px; width: 37px; height: 37px; font-size: 15px; cursor: pointer;
     display: flex; align-items: center; justify-content: center; flex-shrink: 0;
   }
-  .mode-row {
-    display: flex; align-items: center; justify-content: center; gap: 6px; flex-wrap: wrap;
-  }
+  .mode-row { display: flex; align-items: center; justify-content: center; gap: 6px; flex-wrap: wrap; }
   .mode-switch {
     display: inline-flex; background: rgba(255,255,255,0.06);
     border: 1px solid var(--border); border-radius: 999px; padding: 2px; gap: 2px;
@@ -2023,48 +2075,55 @@ def get_live_avatar_html() -> str:
 
   .stage {
     flex: 1; min-height: 0; display: flex; flex-direction: column;
-    align-items: center; justify-content: center; gap: 9px; position: relative;
+    align-items: center; justify-content: center; gap: 10px; position: relative;
   }
   .avatar-wrap {
-    position: relative; width: min(62vw, 246px); height: min(62vw, 246px);
+    position: relative; width: min(63vw, 250px); height: min(63vw, 250px);
     display: flex; align-items: center; justify-content: center;
-    cursor: pointer; user-select: none; perspective: 680px;
+    cursor: pointer; user-select: none; perspective: 720px;
   }
   .halo {
-    position: absolute; inset: -13px; border-radius: 50%;
+    position: absolute; inset: -14px; border-radius: 50%;
     background: radial-gradient(circle, var(--glow) 0%, transparent 72%);
-    opacity: 0.42; transition: transform 0.08s linear, opacity 0.25s ease;
+    opacity: 0.44; transition: transform 0.08s linear, opacity 0.25s ease;
     pointer-events: none;
   }
   .halo-ring {
     position: absolute; inset: -5px; border-radius: 50%;
-    border: 2.5px solid var(--accent); opacity: 0.3;
+    border: 2.5px solid var(--accent); opacity: 0.34;
     transition: transform 0.08s linear, opacity 0.2s ease, border-color 0.25s ease;
     pointer-events: none;
   }
   .avatar-frame {
     position: relative; width: 100%; height: 100%; border-radius: 50%; overflow: hidden;
-    border: 3px solid rgba(255, 255, 255, 0.28);
-    background: radial-gradient(circle at 50% 24%, rgba(255,255,255,0.16), rgba(10,16,34,0.95));
-    box-shadow: 0 22px 54px rgba(0, 0, 0, 0.62), inset 0 0 28px rgba(255,255,255,0.08);
+    border: 3px solid rgba(255, 255, 255, 0.3);
+    background: radial-gradient(circle at 50% 24%, rgba(255,255,255,0.14), rgba(10,16,34,0.96));
+    box-shadow: 0 22px 54px rgba(0, 0, 0, 0.62), inset 0 0 24px rgba(255,255,255,0.08);
     transform-style: preserve-3d;
     transition: transform 0.14s ease-out;
   }
-  #avatarCanvas3d, #avatarCanvas2d, #customPhotoImg, #talkingHeadVideo {
+  #portraitImg, #talkingHeadVideo, #glbCanvas3d {
     position: absolute; inset: 0; width: 100%; height: 100%; display: block;
   }
-  #customPhotoImg, #talkingHeadVideo { object-fit: cover; display: none; }
-  #avatarCanvas2d { display: none; }
-  .avatar-badge {
-    position: absolute; bottom: 8px; left: 50%; transform: translateX(-50%);
-    background: rgba(8, 12, 24, 0.72); border: 1px solid rgba(255,255,255,0.2);
-    color: #e2e8f0; font-size: 10.5px; font-weight: 700; padding: 2px 9px;
-    border-radius: 999px; pointer-events: none; backdrop-filter: blur(6px); white-space: nowrap;
+  #portraitImg, #talkingHeadVideo { object-fit: cover; object-position: center 20%; }
+  #talkingHeadVideo, #glbCanvas3d { display: none; }
+
+  .viz-bar {
+    position: absolute; bottom: 10px; left: 50%; transform: translateX(-50%);
+    display: flex; align-items: flex-end; justify-content: center; gap: 3px;
+    height: 20px; padding: 3px 10px; border-radius: 999px;
+    background: rgba(8, 12, 24, 0.68); border: 1px solid rgba(255,255,255,0.18);
+    backdrop-filter: blur(6px); pointer-events: none;
+  }
+  .viz-stick {
+    width: 3px; height: 4px; border-radius: 3px;
+    background: linear-gradient(to top, var(--accent), #fff);
+    transition: height 0.06s linear;
   }
 
   .status-row { display: flex; align-items: center; justify-content: center; gap: 6px; flex-wrap: wrap; }
   .status-pill {
-    display: inline-flex; align-items: center; gap: 6px; padding: 4px 12px;
+    display: inline-flex; align-items: center; gap: 6px; padding: 5px 13px;
     border-radius: 999px; background: var(--surface); border: 1px solid var(--border);
     font-size: 12px; font-weight: 600; color: #e2e8f0;
   }
@@ -2081,22 +2140,18 @@ def get_live_avatar_html() -> str:
   .status-pill[data-state="cooldown"] .dot, .status-pill[data-state="error"] .dot { background: #f97316; box-shadow: 0 0 10px #f97316; }
 
   .subtitle-box {
-    width: 100%; min-height: 50px; max-height: 66px; padding: 8px 13px;
+    width: 100%; min-height: 50px; max-height: 76px; padding: 8px 13px;
     border-radius: 16px; background: rgba(255, 255, 255, 0.06);
     border: 1px solid rgba(255, 255, 255, 0.1);
-    text-align: center; font-size: 13.2px; line-height: 1.5; color: #f8fafc;
-    overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    text-align: center; font-size: 13px; line-height: 1.5; color: #f8fafc;
+    overflow: hidden; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical;
   }
-  .retry-bar {
-    display: none; align-items: center; justify-content: center; gap: 8px; width: 100%;
-  }
+  .retry-bar { display: none; align-items: center; justify-content: center; width: 100%; }
   .retry-bar.visible { display: flex; }
   .retry-btn {
-    border: 1px solid rgba(251, 146, 60, 0.55); background: rgba(251, 146, 60, 0.18);
-    color: #fed7aa; border-radius: 999px; padding: 6px 14px; font-size: 12px; font-weight: 700;
-    cursor: pointer;
+    border: 1px solid rgba(251, 146, 60, 0.6); background: rgba(251, 146, 60, 0.2);
+    color: #fed7aa; border-radius: 999px; padding: 6px 16px; font-size: 12.5px; font-weight: 700; cursor: pointer;
   }
-  .retry-btn:disabled { opacity: 0.45; cursor: not-allowed; }
   .notice-banner {
     display: none; width: 100%; padding: 6px 11px; border-radius: 11px;
     background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.3);
@@ -2122,15 +2177,9 @@ def get_live_avatar_html() -> str:
     border: 1px solid var(--border); background: var(--surface); color: #e2e8f0;
     border-radius: 999px; padding: 6px 12px; font-size: 12px; font-weight: 600; cursor: pointer;
   }
-  .photo-guide-inline {
-    display: none; width: 100%; padding: 5px 10px; border-radius: 10px;
-    background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.34);
-    color: #fde68a; font-size: 11px; line-height: 1.4; text-align: center;
-  }
-  .photo-guide-inline.visible { display: block; }
   .hint-line { font-size: 11px; color: var(--muted); text-align: center; }
 
-  .drawer-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.55); display: none; z-index: 40; }
+  .drawer-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.58); display: none; z-index: 40; }
   .drawer-backdrop.open { display: block; }
   .history-drawer {
     position: fixed; left: 50%; bottom: 0; transform: translate(-50%, 102%);
@@ -2160,6 +2209,19 @@ def get_live_avatar_html() -> str:
     border: 0; border-radius: 999px; padding: 0 16px; font-weight: 700; font-size: 13px;
     background: linear-gradient(135deg, var(--accent), var(--accent2)); color: #fff; cursor: pointer;
   }
+
+  .diag-modal {
+    position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%) scale(0.94);
+    width: min(92vw, 390px); z-index: 60; display: none;
+    background: #0f172a; border: 1px solid rgba(255,255,255,0.2);
+    border-radius: 18px; padding: 14px 16px; box-shadow: 0 24px 60px rgba(0,0,0,0.7);
+  }
+  .diag-modal.open { display: block; transform: translate(-50%, -50%) scale(1); }
+  .diag-pre {
+    margin: 10px 0 0; padding: 10px 12px; border-radius: 12px;
+    background: rgba(255,255,255,0.06); border: 1px solid var(--border);
+    font-size: 12.5px; line-height: 1.65; color: #e2e8f0; white-space: pre-wrap; word-break: break-word;
+  }
 </style>
 </head>
 <body data-gender="female">
@@ -2170,6 +2232,7 @@ def get_live_avatar_html() -> str:
         <button id="btnMale" class="pill-btn" type="button">👨 ប្រុស</button>
         <button id="btnFemale" class="pill-btn active" type="button">👩 ស្រី</button>
       </div>
+      <button id="btnDiag" class="icon-btn" type="button" title="ឆែកស្ថានភាពប្រព័ន្ធ">🩺</button>
       <button id="btnDrawer" class="icon-btn" type="button" title="ប្រវត្តិសន្ទនា & វាយអក្សរ">💬</button>
     </div>
 
@@ -2187,11 +2250,18 @@ def get_live_avatar_html() -> str:
       <div id="halo" class="halo"></div>
       <div id="haloRing" class="halo-ring"></div>
       <div id="avatarFrame" class="avatar-frame">
-        <canvas id="avatarCanvas3d"></canvas>
-        <canvas id="avatarCanvas2d"></canvas>
-        <img id="customPhotoImg" alt="Custom Avatar">
+        <img id="portraitImg" alt="AI Portrait" src="/api/live/avatar-image?gender=female">
         <video id="talkingHeadVideo" playsinline></video>
-        <div id="avatarBadge" class="avatar-badge">3D ស្រី</div>
+        <canvas id="glbCanvas3d"></canvas>
+        <div id="vizBar" class="viz-bar" aria-hidden="true">
+          <span class="viz-stick"></span>
+          <span class="viz-stick"></span>
+          <span class="viz-stick"></span>
+          <span class="viz-stick"></span>
+          <span class="viz-stick"></span>
+          <span class="viz-stick"></span>
+          <span class="viz-stick"></span>
+        </div>
       </div>
     </div>
 
@@ -2203,7 +2273,7 @@ def get_live_avatar_html() -> str:
       <div id="latencyBadge" class="latency-badge"></div>
     </div>
 
-    <div id="subtitleBox" class="subtitle-box">ចុច «📞 ចាប់ផ្ដើមនិយាយផ្ទាល់» ដើម្បីនិយាយឆ្លើយឆ្លងស្វ័យប្រវត្តិជាមួយ 3D AI Avatar!</div>
+    <div id="subtitleBox" class="subtitle-box">ចុច «📞 ចាប់ផ្ដើមនិយាយផ្ទាល់» ដើម្បីនិយាយឆ្លើយឆ្លងស្វ័យប្រវត្តិជាមួយ AI Avatar!</div>
     <div id="retryBar" class="retry-bar">
       <button id="btnManualRetry" class="retry-btn" type="button">🔄 សាកម្ដងទៀត</button>
     </div>
@@ -2217,7 +2287,6 @@ def get_live_avatar_html() -> str:
       <button id="btnResetPhoto" class="mini-btn" type="button">↺ រូបដើម</button>
       <input id="avatarFile" type="file" accept="image/jpeg,image/png,image/webp,.glb,model/gltf-binary" hidden>
     </div>
-    <div id="photoGuideInline" class="photo-guide-inline">ដើម្បីឱ្យរូបថតមនុស្សពិតកម្រើកមាត់និងទឹកមុខជាវីដេអូ សូមបន្ថែម D_ID_API_KEY ក្នុង Vercel ឬប្រើរូប 3D Avatar ដើម</div>
     <div class="hint-line">ចុចលើរូប AI ពេលកំពុងនិយាយ ដើម្បីកាត់សម្ដីភ្លាម • ការពារ Echo ស្វ័យប្រវត្តិ</div>
   </div>
 </div>
@@ -2235,6 +2304,14 @@ def get_live_avatar_html() -> str:
   </div>
 </div>
 
+<div id="diagModal" class="diag-modal" role="dialog" aria-label="System Diagnostics">
+  <div class="drawer-head">
+    <span>🩺 ស្ថានភាពប្រព័ន្ធ Live AI</span>
+    <button id="btnCloseDiag" class="mini-btn" type="button">✕ បិទ</button>
+  </div>
+  <pre id="diagText" class="diag-pre">កំពុងពិនិត្យស្ថានភាព...</pre>
+</div>
+
 <script>
 window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
 (function () {
@@ -2247,7 +2324,11 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
     male: ["Charon", "Orus", "Puck"],
     female: ["Aoede", "Kore", "Zephyr"],
   };
-  // 100% isolated per-gender avatar storage keys (`live_avatar_male` vs `live_avatar_female`)
+  const DEFAULT_PORTRAIT_URLS = {
+    male: "/api/live/avatar-image?gender=male",
+    female: "/api/live/avatar-image?gender=female",
+  };
+  // 100% isolated per-gender avatar storage (`live_avatar_male` vs `live_avatar_female`)
   const AVATAR_STORAGE_KEYS = {
     male: "live_avatar_male",
     female: "live_avatar_female",
@@ -2256,7 +2337,7 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
     male: "avatar_custom_male",
     female: "avatar_custom_female",
   };
-  const PREF_KEY = "live_avatar_prefs_v4";
+  const PREF_KEY = "live_avatar_prefs_v5";
   const MIN_SPEECH_MS = 450;
   const SILENCE_SEND_MS = 1050;
   const MAX_UTTERANCE_MS = 11000;
@@ -2269,10 +2350,9 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
   let history = [];
   let inCall = false;
   let state = "idle";
-  let currentEmotion = "calm";
-  let customPhotoActive = false;
+  let activeAvatarKind = "portrait"; // "portrait" | "glb"
 
-  // Strict single-flight request lock & cooldown guard (ZERO infinite retry storm!)
+  // Strict single-flight lock & single-place countdown guard (ZERO retry storm!)
   let isRequestInFlight = false;
   let echoLocked = false;
   let cooldownUntilMs = 0;
@@ -2280,12 +2360,11 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
   let lastFailedPayload = null;
   let activeTurnId = 0;
 
-  // Hybrid SpeechRecognition (client STT first in fast mode -> 10x less Gemini quota!)
+  // Hybrid Browser SpeechRecognition (`km-KH`) -> MediaRecorder fallback
   const SpeechRecCtor = window.SpeechRecognition || window.webkitSpeechRecognition || null;
   let speechRec = null;
   let browserSttFailed = false;
 
-  // MediaRecorder / Auto-VAD fallback state
   let micStream = null;
   let vadAudioCtx = null;
   let vadAnalyser = null;
@@ -2303,7 +2382,7 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
   let lastVoiceAt = 0;
   let recordStartedAt = 0;
 
-  // Playback state
+  // Audio playback & Living Portrait visualizer state
   let playAudioCtx = null;
   let playAnalyser = null;
   let playFreqData = null;
@@ -2313,24 +2392,32 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
   let playLevel = 0;
   let lipJaw = 0;
   let lipRound = 0;
-  let lipSmile = 0.14;
   let blinkVal = 0;
   let nextBlinkAt = performance.now() + 2600;
   let blinkPhase = 0;
 
+  // Three.js WebGL used EXCLUSIVELY when user uploads a real `.glb` 3D avatar!
+  let threeRenderer = null;
+  let threeScene = null;
+  let threeCamera = null;
+  let activeGlbRoot = null;
+  let customGlbByGender = { male: null, female: null };
+  let customGlbMorphsByGender = { male: [], female: [] };
+
   // DOM refs
   const btnMale = document.getElementById("btnMale");
   const btnFemale = document.getElementById("btnFemale");
+  const btnDiag = document.getElementById("btnDiag");
+  const btnDrawer = document.getElementById("btnDrawer");
   const btnModeFast = document.getElementById("btnModeFast");
   const btnModeNatural = document.getElementById("btnModeNatural");
   const voiceChips = document.getElementById("voiceChips");
   const avatarWrap = document.getElementById("avatarWrap");
   const avatarFrame = document.getElementById("avatarFrame");
-  const canvas3d = document.getElementById("avatarCanvas3d");
-  const canvas2d = document.getElementById("avatarCanvas2d");
-  const customPhotoImg = document.getElementById("customPhotoImg");
+  const portraitImg = document.getElementById("portraitImg");
   const talkingHeadVideo = document.getElementById("talkingHeadVideo");
-  const avatarBadge = document.getElementById("avatarBadge");
+  const glbCanvas3d = document.getElementById("glbCanvas3d");
+  const vizSticks = Array.from(document.querySelectorAll("#vizBar .viz-stick"));
   const halo = document.getElementById("halo");
   const haloRing = document.getElementById("haloRing");
   const statusPill = document.getElementById("statusPill");
@@ -2340,342 +2427,51 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
   const retryBar = document.getElementById("retryBar");
   const btnManualRetry = document.getElementById("btnManualRetry");
   const noticeBanner = document.getElementById("noticeBanner");
-  const photoGuideInline = document.getElementById("photoGuideInline");
   const btnCall = document.getElementById("btnCall");
   const btnUpload = document.getElementById("btnUpload");
   const btnResetPhoto = document.getElementById("btnResetPhoto");
   const avatarFile = document.getElementById("avatarFile");
-  const btnDrawer = document.getElementById("btnDrawer");
   const btnCloseDrawer = document.getElementById("btnCloseDrawer");
   const drawerBackdrop = document.getElementById("drawerBackdrop");
   const historyDrawer = document.getElementById("historyDrawer");
   const drawerList = document.getElementById("drawerList");
   const drawerInput = document.getElementById("drawerInput");
   const drawerSend = document.getElementById("drawerSend");
+  const diagModal = document.getElementById("diagModal");
+  const diagText = document.getElementById("diagText");
+  const btnCloseDiag = document.getElementById("btnCloseDiag");
 
   // -------------------------------------------------------------------------
-  // 3D Interactive Human Avatar Engine (Strictly Per-Gender Isolated!)
+  // On-Demand Three.js GLB Loader (ONLY for uploaded `.glb` 3D files!)
   // -------------------------------------------------------------------------
-  let useThree = false;
-  let threeRenderer = null;
-  let threeScene = null;
-  let threeCamera = null;
-  let rimLightRef = null;
-  let rigRoot = null;
-  let activeGlbRoot = null;
-  let customGlbByGender = { male: null, female: null };
-  let customGlbMorphsByGender = { male: [], female: [] };
-  let headParts = null;
-  let ctx2d = null;
-
-  function buildProceduralHuman3D(targetGender) {
-    const T = window.THREE;
-    const root = new T.Group();
-    const isMale = targetGender === "male";
-
-    const skinColor = isMale ? 0xd5a17a : 0xf1c7aa;
-    const hairColor = isMale ? 0x161925 : 0x2b1623;
-    const shirtColor = isMale ? 0x1e3a8a : 0xbe185d;
-    const lipColor = isMale ? 0xb4695c : 0xe14b7b;
-    const cheekColor = 0xf48fb1;
-
-    const skinMat = new T.MeshStandardMaterial({ color: skinColor, roughness: 0.54, metalness: 0.03 });
-    const hairMat = new T.MeshStandardMaterial({ color: hairColor, roughness: 0.38, metalness: 0.14 });
-    const shirtMat = new T.MeshStandardMaterial({ color: shirtColor, roughness: 0.56, metalness: 0.08 });
-    const lipMat = new T.MeshStandardMaterial({ color: lipColor, roughness: 0.3, metalness: 0.08 });
-    const scleraMat = new T.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.18, metalness: 0.04 });
-    const irisMat = new T.MeshStandardMaterial({ color: isMale ? 0x26487a : 0x5c2c2a, roughness: 0.16, metalness: 0.18 });
-    const pupilMat = new T.MeshStandardMaterial({ color: 0x090b10, roughness: 0.1 });
-    const catchMat = new T.MeshBasicMaterial({ color: 0xffffff });
-    const cavityMat = new T.MeshBasicMaterial({ color: 0x3b121b });
-    const teethMat = new T.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.3 });
-    const pearlMat = new T.MeshStandardMaterial({ color: 0xfff7ed, roughness: 0.18, metalness: 0.35 });
-
-    // Torso / Shoulders
-    const torsoGroup = new T.Group();
-    torsoGroup.position.set(0, -1.08, -0.04);
-    const shoulders = new T.Mesh(new T.SphereGeometry(isMale ? 1.06 : 0.84, 28, 20), shirtMat);
-    shoulders.scale.set(isMale ? 1.24 : 1.06, 0.58, 0.62);
-    torsoGroup.add(shoulders);
-
-    if (isMale) {
-      const collar = new T.Mesh(new T.TorusGeometry(0.32, 0.065, 12, 24), new T.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.45 }));
-      collar.rotation.x = Math.PI / 2;
-      collar.position.set(0, 0.34, 0.04);
-      torsoGroup.add(collar);
-    } else {
-      const necklace = new T.Mesh(new T.TorusGeometry(0.27, 0.022, 10, 24), pearlMat);
-      necklace.rotation.x = Math.PI / 2.25;
-      necklace.position.set(0, 0.31, 0.09);
-      torsoGroup.add(necklace);
-    }
-
-    const neck = new T.Mesh(new T.CylinderGeometry(isMale ? 0.25 : 0.18, isMale ? 0.29 : 0.21, 0.52, 20), skinMat);
-    neck.position.set(0, 0.45, 0.0);
-    torsoGroup.add(neck);
-    root.add(torsoGroup);
-
-    // Head group
-    const headGroup = new T.Group();
-    headGroup.position.set(0, 0.04, 0);
-
-    const cranium = new T.Mesh(new T.SphereGeometry(0.75, 36, 32), skinMat);
-    cranium.scale.set(isMale ? 0.96 : 0.86, isMale ? 1.09 : 1.04, 0.95);
-    headGroup.add(cranium);
-
-    const cheekL = new T.Mesh(new T.SphereGeometry(0.23, 18, 16), skinMat);
-    cheekL.position.set(-0.33, -0.08, 0.52);
-    cheekL.scale.set(1.0, 0.85, 0.7);
-    headGroup.add(cheekL);
-    const cheekR = cheekL.clone();
-    cheekR.position.x = 0.33;
-    headGroup.add(cheekR);
-
-    if (!isMale) {
-      const blushMat = new T.MeshBasicMaterial({ color: cheekColor, transparent: true, opacity: 0.2 });
-      const bL = new T.Mesh(new T.SphereGeometry(0.14, 14, 12), blushMat);
-      bL.position.set(-0.35, -0.06, 0.62);
-      bL.scale.set(1.15, 0.65, 0.3);
-      headGroup.add(bL);
-      const bR = bL.clone();
-      bR.position.x = 0.35;
-      headGroup.add(bR);
-    }
-
-    // Ears (+ pearl earrings for female)
-    const earGeo = new T.SphereGeometry(0.13, 14, 12);
-    const earL = new T.Mesh(earGeo, skinMat);
-    earL.position.set(isMale ? -0.71 : -0.64, -0.02, -0.02);
-    earL.scale.set(0.44, 1.12, 0.62);
-    headGroup.add(earL);
-    const earR = earL.clone();
-    earR.position.x = -earL.position.x;
-    headGroup.add(earR);
-
-    if (!isMale) {
-      const pearlGeo = new T.SphereGeometry(0.055, 14, 12);
-      const pL = new T.Mesh(pearlGeo, pearlMat);
-      pL.position.set(-0.65, -0.17, 0.04);
-      headGroup.add(pL);
-      const pR = pL.clone();
-      pR.position.x = 0.65;
-      headGroup.add(pR);
-    }
-
-    // Jaw / Chin + Lips
-    const jawGroup = new T.Group();
-    jawGroup.position.set(0, -0.26, 0.06);
-    const chin = new T.Mesh(new T.SphereGeometry(isMale ? 0.45 : 0.39, 24, 20), skinMat);
-    chin.position.set(0, -0.22, 0.2);
-    chin.scale.set(isMale ? 1.02 : 0.82, 0.82, 0.94);
-    jawGroup.add(chin);
-
-    const lowerLip = new T.Mesh(new T.SphereGeometry(isMale ? 0.13 : 0.145, 18, 12), lipMat);
-    lowerLip.position.set(0, -0.06, 0.6);
-    lowerLip.scale.set(isMale ? 1.32 : 1.44, isMale ? 0.38 : 0.48, 0.56);
-    jawGroup.add(lowerLip);
-    headGroup.add(jawGroup);
-
-    const mouthCavity = new T.Mesh(new T.SphereGeometry(0.14, 16, 12), cavityMat);
-    mouthCavity.position.set(0, -0.27, 0.61);
-    mouthCavity.scale.set(1.1, 0.28, 0.4);
-    headGroup.add(mouthCavity);
-
-    const teeth = new T.Mesh(new T.BoxGeometry(0.22, 0.045, 0.04), teethMat);
-    teeth.position.set(0, -0.23, 0.65);
-    headGroup.add(teeth);
-
-    const upperLip = new T.Mesh(new T.SphereGeometry(isMale ? 0.125 : 0.138, 18, 12), lipMat);
-    upperLip.position.set(0, -0.22, 0.66);
-    upperLip.scale.set(isMale ? 1.35 : 1.48, isMale ? 0.34 : 0.42, 0.55);
-    headGroup.add(upperLip);
-
-    // Nose
-    const noseBridge = new T.Mesh(new T.CylinderGeometry(isMale ? 0.044 : 0.032, isMale ? 0.072 : 0.056, 0.27, 14), skinMat);
-    noseBridge.position.set(0, 0.02, 0.72);
-    noseBridge.rotation.x = -0.26;
-    headGroup.add(noseBridge);
-    const noseTip = new T.Mesh(new T.SphereGeometry(isMale ? 0.068 : 0.054, 16, 14), skinMat);
-    noseTip.position.set(0, -0.09, 0.76);
-    noseTip.scale.set(1.1, 0.85, 0.9);
-    headGroup.add(noseTip);
-
-    // Eyes
-    function makeEye(sideSign) {
-      const eyeGroup = new T.Group();
-      eyeGroup.position.set(sideSign * 0.25, 0.14, 0.61);
-      const sclera = new T.Mesh(new T.SphereGeometry(isMale ? 0.12 : 0.132, 20, 16), scleraMat);
-      sclera.scale.set(1.08, isMale ? 0.84 : 0.94, 0.82);
-      eyeGroup.add(sclera);
-
-      const gazeGroup = new T.Group();
-      const iris = new T.Mesh(new T.SphereGeometry(isMale ? 0.062 : 0.072, 18, 14), irisMat);
-      iris.position.set(0, 0, 0.088);
-      iris.scale.set(1.0, 1.0, 0.45);
-      gazeGroup.add(iris);
-
-      const pupil = new T.Mesh(new T.SphereGeometry(0.036, 14, 12), pupilMat);
-      pupil.position.set(0, 0, 0.108);
-      pupil.scale.set(1.0, 1.0, 0.35);
-      gazeGroup.add(pupil);
-
-      const catchlight = new T.Mesh(new T.SphereGeometry(0.017, 10, 8), catchMat);
-      catchlight.position.set(0.022, 0.024, 0.122);
-      gazeGroup.add(catchlight);
-      eyeGroup.add(gazeGroup);
-
-      if (!isMale) {
-        const lash = new T.Mesh(new T.BoxGeometry(0.24, 0.026, 0.05), hairMat);
-        lash.position.set(sideSign * 0.015, 0.092, 0.075);
-        lash.rotation.z = -sideSign * 0.12;
-        eyeGroup.add(lash);
-      }
-
-      const lid = new T.Mesh(
-        new T.SphereGeometry(isMale ? 0.128 : 0.138, 20, 14, 0, Math.PI * 2, 0, Math.PI * 0.56),
-        skinMat
-      );
-      lid.scale.set(1.1, 0.94, 0.88);
-      lid.rotation.x = -0.58;
-      eyeGroup.add(lid);
-
-      return { eyeGroup: eyeGroup, gazeGroup: gazeGroup, lid: lid };
-    }
-    const eyeL = makeEye(-1);
-    const eyeR = makeEye(1);
-    headGroup.add(eyeL.eyeGroup);
-    headGroup.add(eyeR.eyeGroup);
-
-    // Eyebrows
-    const browGeo = new T.BoxGeometry(0.24, isMale ? 0.054 : 0.028, 0.05);
-    const browL = new T.Mesh(browGeo, hairMat);
-    browL.position.set(-0.25, isMale ? 0.30 : 0.32, 0.67);
-    browL.rotation.z = isMale ? 0.05 : 0.16;
-    headGroup.add(browL);
-    const browR = new T.Mesh(browGeo, hairMat);
-    browR.position.set(0.25, isMale ? 0.30 : 0.32, 0.67);
-    browR.rotation.z = isMale ? -0.05 : -0.16;
-    headGroup.add(browR);
-
-    // Distinct Sculpted Hair (clearly Male vs clearly Female!)
-    const hairCrown = new T.Mesh(new T.SphereGeometry(0.79, 32, 24, 0, Math.PI * 2, 0, Math.PI * 0.58), hairMat);
-    hairCrown.position.set(0, 0.12, -0.04);
-    hairCrown.scale.set(isMale ? 0.98 : 0.98, isMale ? 1.04 : 1.1, 1.02);
-    headGroup.add(hairCrown);
-
-    if (isMale) {
-      const quiff = new T.Mesh(new T.SphereGeometry(0.42, 20, 16), hairMat);
-      quiff.position.set(0.08, 0.70, 0.30);
-      quiff.scale.set(1.32, 0.50, 0.80);
-      quiff.rotation.z = -0.14;
-      headGroup.add(quiff);
-    } else {
-      // Flowing long layered hair framing BOTH sides of the face & shoulders
-      const sideL = new T.Mesh(new T.SphereGeometry(0.38, 22, 18), hairMat);
-      sideL.position.set(-0.68, -0.32, -0.04);
-      sideL.scale.set(0.68, 2.35, 0.96);
-      sideL.rotation.z = 0.08;
-      headGroup.add(sideL);
-
-      const sideR = sideL.clone();
-      sideR.position.x = 0.68;
-      sideR.rotation.z = -0.08;
-      headGroup.add(sideR);
-
-      const backHair = new T.Mesh(new T.SphereGeometry(0.84, 24, 20), hairMat);
-      backHair.position.set(0, -0.38, -0.36);
-      backHair.scale.set(1.16, 1.62, 0.78);
-      headGroup.add(backHair);
-
-      const sweepBangL = new T.Mesh(new T.SphereGeometry(0.46, 20, 14), hairMat);
-      sweepBangL.position.set(-0.24, 0.60, 0.38);
-      sweepBangL.scale.set(1.38, 0.44, 0.74);
-      sweepBangL.rotation.z = 0.28;
-      headGroup.add(sweepBangL);
-
-      const sweepBangR = new T.Mesh(new T.SphereGeometry(0.36, 18, 14), hairMat);
-      sweepBangR.position.set(0.34, 0.56, 0.38);
-      sweepBangR.scale.set(1.15, 0.42, 0.70);
-      sweepBangR.rotation.z = -0.34;
-      headGroup.add(sweepBangR);
-    }
-
-    root.add(headGroup);
-    return {
-      root: root,
-      headGroup: headGroup,
-      torsoGroup: torsoGroup,
-      jawGroup: jawGroup,
-      upperLip: upperLip,
-      lowerLip: lowerLip,
-      mouthCavity: mouthCavity,
-      teeth: teeth,
-      eyeL: eyeL,
-      eyeR: eyeR,
-      browL: browL,
-      browR: browR,
-    };
-  }
-
-  function initThreeEngine() {
-    if (!window.THREE || !canvas3d) return false;
+  function ensureGlbThreeRenderer() {
+    if (threeRenderer) return true;
+    if (!window.THREE || !window.THREE.GLTFLoader || !glbCanvas3d) return false;
     try {
       const T = window.THREE;
-      threeRenderer = new T.WebGLRenderer({ canvas: canvas3d, antialias: true, alpha: true, powerPreference: "high-performance" });
+      threeRenderer = new T.WebGLRenderer({ canvas: glbCanvas3d, antialias: true, alpha: true, powerPreference: "high-performance" });
       threeRenderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
       const rect = avatarFrame.getBoundingClientRect();
-      const sz = Math.max(220, Math.round(rect.width || 246));
+      const sz = Math.max(220, Math.round(rect.width || 250));
       threeRenderer.setSize(sz, sz, false);
 
       threeScene = new T.Scene();
       threeCamera = new T.PerspectiveCamera(34, 1, 0.1, 30);
-      threeCamera.position.set(0, 0.04, 3.25);
-
-      const hemi = new T.HemisphereLight(0xf8fafc, 0x1e293b, 0.96);
-      threeScene.add(hemi);
-
-      const keyLight = new T.DirectionalLight(0xfff1e6, 1.08);
-      keyLight.position.set(2.2, 2.8, 3.2);
-      threeScene.add(keyLight);
-
-      rimLightRef = new T.DirectionalLight(gender === "male" ? 0x38bdf8 : 0xf472b6, 0.78);
-      rimLightRef.position.set(-2.4, 1.6, -2.0);
-      threeScene.add(rimLightRef);
-
-      useThree = true;
-      syncThreeSceneForCurrentGender();
+      threeCamera.position.set(0, 0.04, 3.15);
+      threeScene.add(new T.HemisphereLight(0xf8fafc, 0x1e293b, 1.0));
+      const key = new T.DirectionalLight(0xfff5eb, 1.05);
+      key.position.set(2.2, 2.8, 3.2);
+      threeScene.add(key);
       return true;
     } catch (_) {
-      useThree = false;
-      canvas3d.style.display = "none";
-      canvas2d.style.display = "block";
-      ctx2d = canvas2d.getContext("2d");
+      threeRenderer = null;
       return false;
     }
   }
 
-  function syncThreeSceneForCurrentGender() {
-    if (!threeScene || !window.THREE) return;
-    if (rimLightRef) {
-      rimLightRef.color.setHex(gender === "male" ? 0x38bdf8 : 0xf472b6);
-    }
-    if (rigRoot) { threeScene.remove(rigRoot); rigRoot = null; headParts = null; }
-    if (activeGlbRoot) { threeScene.remove(activeGlbRoot); activeGlbRoot = null; }
-
-    const genderGlb = customGlbByGender[gender];
-    if (genderGlb) {
-      activeGlbRoot = genderGlb;
-      threeScene.add(activeGlbRoot);
-    } else {
-      headParts = buildProceduralHuman3D(gender);
-      rigRoot = headParts.root;
-      threeScene.add(rigRoot);
-    }
-  }
-
   function loadCustomGlbFile(file) {
-    if (!useThree || !window.THREE || !window.THREE.GLTFLoader) {
-      showNotice("ឧបករណ៍នេះមិនគាំទ្រ WebGL 3D .glb ទេ — កំពុងប្រើ 2.5D Avatar ជំនួស។");
+    if (!ensureGlbThreeRenderer()) {
+      showNotice("ឧបករណ៍នេះមិនគាំទ្រ WebGL 3D .glb ទេ — សូមប្រើរូបភាព JPG/PNG ឬរូបមនុស្សដើម!");
       return;
     }
     const targetG = gender;
@@ -2697,22 +2493,18 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
         const scale = 2.0 / maxDim;
         root.scale.setScalar(scale);
         root.position.set(-center.x * scale, -center.y * scale - (size.y > size.x * 1.6 ? 0.52 : 0.05), -center.z * scale);
-
         root.traverse(function (obj) {
           if (obj.isMesh && obj.morphTargetDictionary && obj.morphTargetInfluences) {
             morphs.push(obj);
           }
         });
-        // Store strictly under targetG (`male` or `female`) and clear photo for that gender only!
         customGlbByGender[targetG] = root;
         customGlbMorphsByGender[targetG] = morphs;
         try {
           localStorage.removeItem(AVATAR_STORAGE_KEYS[targetG]);
           localStorage.removeItem(LEGACY_PHOTO_KEYS[targetG]);
         } catch (_) {}
-
         if (gender === targetG) {
-          syncThreeSceneForCurrentGender();
           applyAvatarDisplay();
           showNotice("បានដាក់ 3D Human Avatar (.glb) សម្រាប់ភេទ" + (targetG === "male" ? "ប្រុស" : "ស្រី") + "រួចរាល់!");
         }
@@ -2728,9 +2520,8 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
   function applyGlbMorph(names, value) {
     const meshes = customGlbMorphsByGender[gender] || [];
     for (let i = 0; i < meshes.length; i++) {
-      const mesh = meshes[i];
-      const dict = mesh.morphTargetDictionary;
-      const inf = mesh.morphTargetInfluences;
+      const dict = meshes[i].morphTargetDictionary;
+      const inf = meshes[i].morphTargetInfluences;
       for (let j = 0; j < names.length; j++) {
         const idx = dict[names[j]];
         if (typeof idx === "number") inf[idx] = value;
@@ -2738,84 +2529,8 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
     }
   }
 
-  // Automatic Canvas 2.5D Fallback (distinct Male vs Female!)
-  function drawCanvas2DFallback(now) {
-    if (!ctx2d || !canvas2d) return;
-    if (canvas2d.width !== 280) { canvas2d.width = 280; canvas2d.height = 280; }
-    const w = canvas2d.width;
-    const h = canvas2d.height;
-    ctx2d.clearRect(0, 0, w, h);
-
-    const isMale = gender === "male";
-    const bgGrad = ctx2d.createRadialGradient(w * 0.5, h * 0.35, 18, w * 0.5, h * 0.5, w * 0.56);
-    bgGrad.addColorStop(0, isMale ? "#1e3a8a" : "#701a75");
-    bgGrad.addColorStop(1, "#090f22");
-    ctx2d.fillStyle = bgGrad;
-    ctx2d.fillRect(0, 0, w, h);
-
-    const breath = Math.sin(now * 0.0023) * 2.2;
-    const tilt = Math.sin(now * 0.0014) * (state === "speaking" ? 0.045 : 0.02);
-    ctx2d.save();
-    ctx2d.translate(w / 2, h / 2 + breath);
-    ctx2d.rotate(tilt);
-
-    ctx2d.fillStyle = isMale ? "#1d4ed8" : "#be185d";
-    ctx2d.beginPath();
-    ctx2d.ellipse(0, 108, isMale ? 88 : 74, 46, 0, Math.PI, 0);
-    ctx2d.fill();
-
-    ctx2d.fillStyle = isMale ? "#cfa07e" : "#eac0a2";
-    ctx2d.fillRect(isMale ? -18 : -14, 42, isMale ? 36 : 28, 40);
-
-    if (!isMale) {
-      ctx2d.fillStyle = "#2b1623";
-      ctx2d.beginPath();
-      ctx2d.ellipse(0, 12, 76, 92, 0, 0, Math.PI * 2);
-      ctx2d.fill();
-    }
-
-    const faceGrad = ctx2d.createRadialGradient(-16, -24, 12, 0, 0, 74);
-    faceGrad.addColorStop(0, isMale ? "#ecc09d" : "#fae0cb");
-    faceGrad.addColorStop(1, isMale ? "#bf8a66" : "#d9a585");
-    ctx2d.fillStyle = faceGrad;
-    ctx2d.beginPath();
-    ctx2d.ellipse(0, -4, isMale ? 55 : 50, 64, 0, 0, Math.PI * 2);
-    ctx2d.fill();
-
-    ctx2d.fillStyle = isMale ? "#161925" : "#2b1623";
-    ctx2d.beginPath();
-    ctx2d.arc(0, -20, 56, Math.PI * 1.05, Math.PI * 1.95);
-    ctx2d.fill();
-
-    const eyeH = Math.max(1.2, 8.5 * (1 - blinkVal));
-    [-20, 20].forEach(function (ex) {
-      ctx2d.fillStyle = "#f8fafc";
-      ctx2d.beginPath();
-      ctx2d.ellipse(ex, -10, 10, eyeH, 0, 0, Math.PI * 2);
-      ctx2d.fill();
-      if (eyeH > 2.5) {
-        ctx2d.fillStyle = isMale ? "#26487a" : "#5c2c2a";
-        ctx2d.beginPath();
-        ctx2d.arc(ex, -10, Math.min(5.2, eyeH), 0, Math.PI * 2);
-        ctx2d.fill();
-        ctx2d.fillStyle = "#090b10";
-        ctx2d.beginPath();
-        ctx2d.arc(ex, -10, Math.min(2.8, eyeH * 0.6), 0, Math.PI * 2);
-        ctx2d.fill();
-      }
-    });
-
-    const openH = 2.5 + lipJaw * 15;
-    const mouthW = 16 + lipSmile * 8 - lipRound * 5;
-    ctx2d.fillStyle = openH > 4 ? "#4c1422" : (isMale ? "#b4695c" : "#e14b7b");
-    ctx2d.beginPath();
-    ctx2d.ellipse(0, 30, mouthW, openH, 0, 0, Math.PI * 2);
-    ctx2d.fill();
-    ctx2d.restore();
-  }
-
   // -------------------------------------------------------------------------
-  // Preferences, Isolated Per-Gender Avatar Storage & Safe DOM (`textContent` ONLY!)
+  // Preferences, Isolated Per-Gender Portraits & Safe DOM (`textContent` ONLY!)
   // -------------------------------------------------------------------------
   function getSavedPhotoForGender(g) {
     try {
@@ -2919,46 +2634,28 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
   }
 
   function applyAvatarDisplay() {
-    // Strictly read ONLY the active gender's isolated asset (`live_avatar_male` vs `live_avatar_female`)
     talkingHeadVideo.style.display = "none";
     const genderGlb = customGlbByGender[gender];
+
+    if (threeScene && activeGlbRoot) {
+      threeScene.remove(activeGlbRoot);
+      activeGlbRoot = null;
+    }
+
+    if (genderGlb && threeScene && threeRenderer) {
+      activeAvatarKind = "glb";
+      activeGlbRoot = genderGlb;
+      threeScene.add(activeGlbRoot);
+      portraitImg.style.display = "none";
+      glbCanvas3d.style.display = "block";
+      return;
+    }
+
+    activeAvatarKind = "portrait";
+    glbCanvas3d.style.display = "none";
     const savedPhoto = getSavedPhotoForGender(gender);
-
-    if (genderGlb && useThree) {
-      customPhotoActive = false;
-      customPhotoImg.style.display = "none";
-      customPhotoImg.removeAttribute("src");
-      canvas3d.style.display = "block";
-      canvas2d.style.display = "none";
-      avatarBadge.textContent = gender === "male" ? "3D GLB ប្រុស" : "3D GLB ស្រី";
-      photoGuideInline.classList.remove("visible");
-      return;
-    }
-    if (savedPhoto) {
-      customPhotoActive = true;
-      customPhotoImg.src = savedPhoto;
-      customPhotoImg.style.display = "block";
-      canvas3d.style.display = "none";
-      canvas2d.style.display = "none";
-      avatarBadge.textContent = LIVE_CFG.talkingHeadEnabled ? "Real Talking-Head" : "2.5D Photo";
-      if (!LIVE_CFG.talkingHeadEnabled) photoGuideInline.classList.add("visible");
-      else photoGuideInline.classList.remove("visible");
-      return;
-    }
-
-    customPhotoActive = false;
-    customPhotoImg.style.display = "none";
-    customPhotoImg.removeAttribute("src");
-    photoGuideInline.classList.remove("visible");
-    if (useThree) {
-      canvas3d.style.display = "block";
-      canvas2d.style.display = "none";
-      avatarBadge.textContent = gender === "male" ? "3D ប្រុស" : "3D ស្រី";
-    } else {
-      canvas3d.style.display = "none";
-      canvas2d.style.display = "block";
-      avatarBadge.textContent = gender === "male" ? "2.5D ប្រុស" : "2.5D ស្រី";
-    }
+    portraitImg.src = savedPhoto || DEFAULT_PORTRAIT_URLS[gender];
+    portraitImg.style.display = "block";
   }
 
   function switchGender(newGender) {
@@ -2977,7 +2674,6 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
     }
     savePrefs();
     renderVoiceChips();
-    syncThreeSceneForCurrentGender();
     applyAvatarDisplay();
   }
 
@@ -2987,43 +2683,86 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
   }
 
   // -------------------------------------------------------------------------
-  // Cooldown Countdown & Single-Flight Playback Control (ZERO Retry Storm!)
+  // Clean Single-Place Countdown & Diagnostics Popup (`🩺` -> `GET /api/live/diag`)
   // -------------------------------------------------------------------------
   function clearCooldown() {
     cooldownUntilMs = 0;
     if (cooldownInterval) { clearInterval(cooldownInterval); cooldownInterval = null; }
     retryBar.classList.remove("visible");
-    btnManualRetry.disabled = false;
-    btnManualRetry.textContent = "🔄 សាកម្ដងទៀត";
   }
 
-  function startCooldownCountdown(seconds, reasonMsg, failedPayload) {
+  function startSingleCountdown(seconds, reasonMsg, errorKind, failedPayload) {
     stopListeningQuietly();
     clearCooldown();
     lastFailedPayload = failedPayload || null;
-    const waitSec = Math.max(5, Math.round(seconds || 12));
+
+    // Show clean reason in subtitle ONCE (zero duplicated countdown numbers!)
+    setSubtitle(reasonMsg);
+
+    if (errorKind === "daily_quota") {
+      setStatus("error", "អស់កូតា Gemini ប្រចាំថ្ងៃ");
+      retryBar.classList.add("visible");
+      return;
+    }
+
+    const waitSec = Math.max(5, Math.round(seconds || 15));
     cooldownUntilMs = Date.now() + waitSec * 1000;
-    retryBar.classList.add("visible");
+    // Keep retry button hidden during countdown so countdown appears in ONLY ONE place (status pill)!
+    retryBar.classList.remove("visible");
 
     function tick() {
       const rem = Math.max(0, Math.ceil((cooldownUntilMs - Date.now()) / 1000));
       if (rem > 0) {
-        setStatus("cooldown", "រង់ចាំ " + rem + " វិនាទី...");
-        setSubtitle("⏳ " + reasonMsg + " (" + rem + "s)");
-        btnManualRetry.disabled = true;
-        btnManualRetry.textContent = "⏳ រង់ចាំ " + rem + "s";
+        setStatus("cooldown", "⏳ រង់ចាំ " + rem + " វិនាទី...");
       } else {
         if (cooldownInterval) { clearInterval(cooldownInterval); cooldownInterval = null; }
         cooldownUntilMs = 0;
-        btnManualRetry.disabled = false;
-        btnManualRetry.textContent = "🔄 សាកម្ដងទៀត";
-        setStatus("idle", "អាចនិយាយ ឬចុច «សាកម្ដងទៀត» បានហើយ");
+        setStatus("idle", "អាចនិយាយ ឬសាកម្ដងទៀតបានហើយ");
+        retryBar.classList.add("visible");
       }
     }
     tick();
     cooldownInterval = setInterval(tick, 1000);
   }
 
+  async function openDiagModal() {
+    drawerBackdrop.classList.add("open");
+    diagModal.classList.add("open");
+    diagText.textContent = "កំពុងពិនិត្យស្ថានភាពប្រព័ន្ធ...";
+    try {
+      const resp = await fetch("/api/live/diag", {
+        method: "GET",
+        headers: { "X-Telegram-Init-Data": getInitDataHeader() },
+      });
+      const d = await resp.json().catch(function () { return {}; });
+      if (!resp.ok || !d.ok) {
+        diagText.textContent = "⚠️ មិនអាចទាញស្ថានភាពបានទេ (HTTP " + resp.status + ")";
+        return;
+      }
+      const lastLabel = d.last_status || (d.last_error_kind ? ("429 " + d.last_error_kind) : "OK");
+      const ttsLabel = voiceMode === "fast" ? "fast (edge-tts)" : "natural (gemini -> edge fallback)";
+      const lines = [
+        "Gemini keys: " + String(d.keys_count || 0) + " (last: " + lastLabel + ")",
+        "Groq backup: " + (d.groq_enabled ? "ACTIVE" : "NOT SET"),
+        "TTS mode: " + ttsLabel,
+        "D-ID Talking-Head: " + (d.d_id_enabled ? "ACTIVE" : "NOT SET"),
+        "Redis rotation: " + (d.redis_enabled ? "ACTIVE" : "MEMORY"),
+      ];
+      diagText.textContent = lines.join("\n");
+    } catch (_) {
+      diagText.textContent = "⚠️ មិនអាចភ្ជាប់ទៅ /api/live/diag បានទេ";
+    }
+  }
+
+  function closeAllOverlays() {
+    drawerBackdrop.classList.remove("open");
+    historyDrawer.classList.remove("open");
+    diagModal.classList.remove("open");
+  }
+
+  // -------------------------------------------------------------------------
+  // Audio + Talking-Head Playback & 2.5D Living Portrait Animation Loop
+  // -------------------------------------------------------------------------
   function ensurePlayAudioCtx() {
     if (!playAudioCtx) {
       const AC = window.AudioContext || window.webkitAudioContext;
@@ -3050,7 +2789,7 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
     if (currentVideoEl) {
       try { currentVideoEl.pause(); currentVideoEl.src = ""; } catch (_) {}
       talkingHeadVideo.style.display = "none";
-      if (customPhotoActive) customPhotoImg.style.display = "block";
+      if (activeAvatarKind === "portrait") portraitImg.style.display = "block";
       currentVideoEl = null;
     }
     if (currentObjUrl) {
@@ -3083,21 +2822,21 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
     echoLocked = true;
     stopListeningQuietly();
 
-    if (videoUrl && customPhotoActive) {
+    if (videoUrl && activeAvatarKind === "portrait") {
       setStatus("speaking", "កំពុងនិយាយ (Talking-Head)...");
-      customPhotoImg.style.display = "none";
+      portraitImg.style.display = "none";
       talkingHeadVideo.style.display = "block";
       talkingHeadVideo.src = videoUrl;
       currentVideoEl = talkingHeadVideo;
       talkingHeadVideo.onended = function () {
         talkingHeadVideo.style.display = "none";
-        customPhotoImg.style.display = "block";
+        portraitImg.style.display = "block";
         currentVideoEl = null;
         finishSpeakingCycle(turnId);
       };
       talkingHeadVideo.onerror = function () {
         talkingHeadVideo.style.display = "none";
-        customPhotoImg.style.display = "block";
+        portraitImg.style.display = "block";
         currentVideoEl = null;
         if (audioB64) playSingleTurnAudio(audioB64, audioMime, turnId);
         else finishSpeakingCycle(turnId);
@@ -3142,7 +2881,7 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
     }
   }
 
-  // 60fps 3D Avatar Animation Loop
+  // Smooth 60fps 2.5D Living Portrait + Equalizer Visualizer (and GLB when uploaded)
   function animateAvatar(now) {
     if (now >= nextBlinkAt && blinkPhase === 0) blinkPhase = 1;
     if (blinkPhase === 1) {
@@ -3159,7 +2898,7 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
 
     let targetJaw = 0;
     let targetRound = 0;
-    let targetSmile = currentEmotion === "happy" ? 0.55 : (currentEmotion === "explaining" ? 0.24 : 0.14);
+    const bandHeights = [4, 4, 4, 4, 4, 4, 4];
 
     if (state === "speaking" && playAnalyser && playFreqData && currentAudioEl && !currentAudioEl.paused) {
       playAnalyser.getByteFrequencyData(playFreqData);
@@ -3173,76 +2912,59 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
       playLevel = Math.min(1, low * 0.45 + mid * 0.45 + high * 0.25);
       targetJaw = Math.min(1, Math.max(0, (mid * 1.15 + low * 0.55 - 0.08) * 1.35));
       targetRound = Math.min(1, Math.max(0, (low - high * 0.65) * 1.25));
-      targetSmile = Math.min(0.85, targetSmile + high * 0.45);
+      for (let b = 0; b < 7; b++) {
+        const binVal = (playFreqData[2 + b * 4] || 0) / 255;
+        bandHeights[b] = Math.round(4 + binVal * 14);
+      }
+    } else if (state === "listening") {
+      playLevel *= 0.85;
+      for (let b = 0; b < 7; b++) {
+        bandHeights[b] = Math.round(4 + (Math.sin(now * 0.006 + b * 0.8) * 0.5 + 0.5) * 5);
+      }
     } else {
       playLevel *= 0.84;
     }
 
-    lipJaw += (targetJaw - lipJaw) * 0.38;
+    lipJaw += (targetJaw - lipJaw) * 0.36;
     lipRound += (targetRound - lipRound) * 0.3;
-    lipSmile += (targetSmile - lipSmile) * 0.14;
+
+    for (let s = 0; s < vizSticks.length; s++) {
+      vizSticks[s].style.height = bandHeights[s] + "px";
+    }
 
     const pulse = 1 + playLevel * 0.18 + (state === "listening" ? 0.04 : 0);
     halo.style.transform = "scale(" + pulse.toFixed(3) + ")";
-    halo.style.opacity = (0.36 + playLevel * 0.56).toFixed(2);
-    haloRing.style.transform = "scale(" + (1 + playLevel * 0.08).toFixed(3) + ")";
-    haloRing.style.opacity = (0.28 + playLevel * 0.65).toFixed(2);
+    halo.style.opacity = (0.38 + playLevel * 0.56).toFixed(2);
+    haloRing.style.transform = "scale(" + (1 + playLevel * 0.075).toFixed(3) + ")";
+    haloRing.style.opacity = (0.3 + playLevel * 0.65).toFixed(2);
 
-    if (customPhotoActive && talkingHeadVideo.style.display !== "block") {
-      const tiltY = Math.sin(now * 0.0016) * (state === "speaking" ? 4.2 : 1.8);
-      const tiltX = Math.cos(now * 0.0021) * (state === "speaking" ? 2.5 : 1.1) - (playLevel * 2.2);
-      const sc = 1.03 + playLevel * 0.045;
-      avatarFrame.style.transform = "rotateY(" + tiltY.toFixed(2) + "deg) rotateX(" + tiltX.toFixed(2) + "deg) scale(" + sc.toFixed(3) + ")";
+    // 2.5D Living Portrait breathing + gentle head tilt/nod
+    if (activeAvatarKind === "portrait" && talkingHeadVideo.style.display !== "block") {
+      const breathScale = 1.02 + Math.sin(now * 0.0021) * 0.012 + playLevel * 0.036;
+      const tiltY = Math.sin(now * 0.0014) * (state === "speaking" ? 3.8 : 1.5);
+      const tiltX = Math.cos(now * 0.0019) * (state === "speaking" ? 2.2 : 0.9) - playLevel * 1.9;
+      avatarFrame.style.transform = "rotateY(" + tiltY.toFixed(2) + "deg) rotateX(" + tiltX.toFixed(2) + "deg) scale(" + breathScale.toFixed(3) + ")";
     } else {
       avatarFrame.style.transform = "";
     }
 
-    if (useThree && threeRenderer && threeScene && threeCamera && !customPhotoActive) {
-      const breath = Math.sin(now * 0.0022) * 0.025;
-      const gazeX = Math.sin(now * 0.0009) * 0.024;
-      const gazeY = Math.cos(now * 0.0012) * 0.014;
-      const headYaw = Math.sin(now * 0.0013) * (state === "speaking" ? 0.12 : (state === "thinking" ? 0.16 : 0.05));
-      const headPitch = (state === "listening" ? -0.05 : (state === "thinking" ? -0.09 : 0.02)) + Math.sin(now * 0.0028) * (playLevel * 0.07);
-      const headRoll = Math.sin(now * 0.0011) * (state === "listening" ? 0.07 : 0.035);
-
-      if (activeGlbRoot) {
-        activeGlbRoot.rotation.set(headPitch, headYaw, headRoll);
-        applyGlbMorph(["jawOpen", "mouthOpen", "viseme_aa"], lipJaw * 0.85);
-        applyGlbMorph(["mouthFunnel", "viseme_O", "viseme_U"], lipRound * 0.7);
-        applyGlbMorph(["mouthSmileLeft", "mouthSmileRight", "mouthSmile"], lipSmile * 0.75);
-        applyGlbMorph(["eyeBlinkLeft", "eyeBlinkRight", "eyesClosed"], blinkVal);
-      } else if (headParts) {
-        headParts.torsoGroup.position.y = -1.08 + breath;
-        headParts.headGroup.position.y = 0.04 + breath * 0.7;
-        headParts.headGroup.rotation.set(headPitch, headYaw, headRoll);
-
-        headParts.jawGroup.position.y = -0.26 - lipJaw * 0.11;
-        headParts.jawGroup.rotation.x = lipJaw * 0.24;
-        headParts.mouthCavity.scale.set(1.05 - lipRound * 0.28 + lipSmile * 0.2, 0.22 + lipJaw * 0.95, 0.4);
-        headParts.upperLip.scale.set(1.42 + lipSmile * 0.22 - lipRound * 0.24, 0.36, 0.55);
-        headParts.lowerLip.scale.set(1.38 + lipSmile * 0.18 - lipRound * 0.24, 0.42 + lipJaw * 0.15, 0.58);
-        headParts.teeth.visible = lipJaw > 0.14;
-
-        headParts.eyeL.gazeGroup.position.set(gazeX, gazeY, 0);
-        headParts.eyeR.gazeGroup.position.set(gazeX, gazeY, 0);
-        const lidAngle = -0.58 + blinkVal * 0.95;
-        headParts.eyeL.lid.rotation.x = lidAngle;
-        headParts.eyeR.lid.rotation.x = lidAngle;
-
-        const browLift = currentEmotion === "happy" ? 0.04 : (currentEmotion === "explaining" ? 0.03 : (state === "thinking" ? -0.025 : 0));
-        headParts.browL.position.y = (gender === "male" ? 0.30 : 0.32) + browLift;
-        headParts.browR.position.y = (gender === "male" ? 0.30 : 0.32) + browLift;
-      }
+    // Uploaded `.glb` 3D avatar rendering ONLY when user uploaded a `.glb`
+    if (activeAvatarKind === "glb" && activeGlbRoot && threeRenderer && threeScene && threeCamera) {
+      const headYaw = Math.sin(now * 0.0013) * (state === "speaking" ? 0.12 : 0.05);
+      const headPitch = Math.sin(now * 0.0026) * (playLevel * 0.07);
+      const headRoll = Math.sin(now * 0.0011) * 0.035;
+      activeGlbRoot.rotation.set(headPitch, headYaw, headRoll);
+      applyGlbMorph(["jawOpen", "mouthOpen", "viseme_aa"], lipJaw * 0.85);
+      applyGlbMorph(["mouthFunnel", "viseme_O", "viseme_U"], lipRound * 0.7);
+      applyGlbMorph(["eyeBlinkLeft", "eyeBlinkRight", "eyesClosed"], blinkVal);
       threeRenderer.render(threeScene, threeCamera);
-    } else if (!useThree && !customPhotoActive) {
-      drawCanvas2DFallback(now);
     }
 
     requestAnimationFrame(animateAvatar);
   }
 
   // -------------------------------------------------------------------------
-  // Hybrid Voice Input: Browser SpeechRecognition (km-KH) -> MediaRecorder Fallback
+  // Hybrid Voice Input: Browser SpeechRecognition (`km-KH`) -> MediaRecorder Fallback
   // -------------------------------------------------------------------------
   function stopListeningQuietly() {
     if (vadRaf) { cancelAnimationFrame(vadRaf); vadRaf = 0; }
@@ -3323,9 +3045,7 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
           if (ev.results[i].isFinal) finalTranscript = (finalTranscript + " " + t).trim();
           else interim = (interim + " " + t).trim();
         }
-        if (interim || finalTranscript) {
-          setSubtitle("🎙️ " + (finalTranscript || interim));
-        }
+        if (interim || finalTranscript) setSubtitle("🎙️ " + (finalTranscript || interim));
       };
 
       rec.onerror = function (ev) {
@@ -3337,7 +3057,6 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
           }
           return;
         }
-        // Unsupported or blocked SpeechRecognition in WebView -> seamlessly fallback to MediaRecorder!
         browserSttFailed = true;
         if (inCall && !echoLocked && !isRequestInFlight && Date.now() >= cooldownUntilMs) {
           startMediaRecorderCycle();
@@ -3348,11 +3067,8 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
         speechRec = null;
         if (!inCall || echoLocked || isRequestInFlight || Date.now() < cooldownUntilMs) return;
         const spoken = finalTranscript.trim();
-        if (spoken.length >= 2) {
-          executeSingleTurn({ text: spoken });
-        } else {
-          setTimeout(startListeningCycle, 220);
-        }
+        if (spoken.length >= 2) executeSingleTurn({ text: spoken });
+        else setTimeout(startListeningCycle, 220);
       };
 
       speechRec = rec;
@@ -3366,11 +3082,8 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
   }
 
   function startListeningCycle() {
-    // Strictly refuse to open mic during in-flight request, AI speaking, or 429 cooldown!
     if (!inCall || echoLocked || isRequestInFlight || Date.now() < cooldownUntilMs) return;
     stopListeningQuietly();
-
-    // Hybrid Voice Input: prefer Browser SpeechRecognition (`km-KH`) in fast mode -> 10x less Gemini quota!
     if (voiceMode === "fast" && SpeechRecCtor && !browserSttFailed) {
       if (startBrowserSttCycle()) return;
     }
@@ -3420,10 +3133,7 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
         return;
       }
       const blob = new Blob(chunks, { type: recMime });
-      if (blob.size < 450) {
-        startListeningCycle();
-        return;
-      }
+      if (blob.size < 450) { startListeningCycle(); return; }
       sendAudioTurn(blob, recMime);
     };
 
@@ -3450,10 +3160,7 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
 
     const threshold = Math.max(0.022, noiseFloor * 2.2);
     if (rms > threshold) {
-      if (!speechDetected) {
-        speechDetected = true;
-        speechStartAt = now;
-      }
+      if (!speechDetected) { speechDetected = true; speechStartAt = now; }
       if (rms > peakRms) peakRms = rms;
       speechDurationMs = now - speechStartAt;
       lastVoiceAt = now;
@@ -3482,7 +3189,6 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
   }
 
   async function executeSingleTurn(payloadPart) {
-    // STRICT single in-flight lock: never overlap two /api/live/turn requests!
     if (isRequestInFlight) return;
     if (Date.now() < cooldownUntilMs) return;
 
@@ -3500,11 +3206,14 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
       history: history.slice(-4),
     }, payloadPart);
 
-    if (customPhotoActive && LIVE_CFG.talkingHeadEnabled) {
+    // Send uploaded photo OR enable default front-facing portrait for D-ID Talking-Head!
+    if (activeAvatarKind === "portrait" && LIVE_CFG.talkingHeadEnabled) {
       const savedPhoto = getSavedPhotoForGender(gender);
       if (savedPhoto) {
         bodyObj.custom_photo_base64 = savedPhoto;
         bodyObj.custom_photo_mime = "image/jpeg";
+      } else {
+        bodyObj.use_default_portrait_did = true;
       }
     }
 
@@ -3522,12 +3231,11 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
       isRequestInFlight = false;
 
       if (!resp.ok || !data.ok) {
-        const retrySec = Math.max(10, parseInt(data.retry_after_sec || (resp.status === 429 ? 12 : 10), 10) || 12);
-        const srcTag = data.error_source ? (" [" + data.error_source + "]") : "";
-        const errMsg = data.error || ("កូតា API កំពុងមមាញឹក" + srcTag);
+        const errKind = String(data.error_kind || (resp.status === 429 ? "rpm" : "upstream"));
+        const retrySec = Math.max(10, parseInt(data.retry_after_sec || (errKind === "daily_quota" ? 60 : 15), 10) || 15);
+        const errMsg = data.error || "កូតា API កំពុងមមាញឹក — សូមរង់ចាំបន្តិចរួចសាកម្ដងទៀត។";
         echoLocked = false;
-        // Stop VAD completely & show countdown + manual retry button (ZERO auto-retry storm!)
-        startCooldownCountdown(retrySec, errMsg, payloadPart);
+        startSingleCountdown(retrySec, errMsg, errKind, payloadPart);
         return;
       }
 
@@ -3543,19 +3251,18 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
       }
       if (history.length > 8) history = history.slice(-8);
 
-      currentEmotion = data.emotion || "calm";
       setLatencyBadge(data.latency_ms || 0, data.tts_provider_used || "edge-tts");
       playSingleTurnMedia(data.audio_base64, data.audio_mime, data.video_url, turnId);
     } catch (_) {
       if (turnId !== activeTurnId) return;
       isRequestInFlight = false;
       echoLocked = false;
-      startCooldownCountdown(10, "មិនអាចភ្ជាប់ទៅម៉ាស៊ីនមេបានទេ", payloadPart);
+      startSingleCountdown(12, "មិនអាចភ្ជាប់ទៅម៉ាស៊ីនមេបានទេ — សូមពិនិត្យអ៊ីនធឺណិត។", "network", payloadPart);
     }
   }
 
   // -------------------------------------------------------------------------
-  // Upload Photo (JPG/PNG) or 3D Human Avatar (.glb) — Strictly Per Gender!
+  // Upload Photo (JPG/PNG) or Real 3D `.glb` — Strictly Isolated Per Gender!
   // -------------------------------------------------------------------------
   function handleFileUpload(file) {
     if (!file) return;
@@ -3584,10 +3291,7 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
         try { localStorage.setItem(AVATAR_STORAGE_KEYS[targetG], compressed); } catch (_) {}
         customGlbByGender[targetG] = null;
         customGlbMorphsByGender[targetG] = [];
-        if (gender === targetG) {
-          syncThreeSceneForCurrentGender();
-          applyAvatarDisplay();
-        }
+        if (gender === targetG) applyAvatarDisplay();
       };
       img.src = String(ev.target.result || "");
     };
@@ -3599,6 +3303,8 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
   // -------------------------------------------------------------------------
   btnMale.addEventListener("click", function () { switchGender("male"); });
   btnFemale.addEventListener("click", function () { switchGender("female"); });
+  btnDiag.addEventListener("click", openDiagModal);
+  btnCloseDiag.addEventListener("click", closeAllOverlays);
 
   btnModeFast.addEventListener("click", function () {
     voiceMode = "fast";
@@ -3642,7 +3348,6 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
     handleFileUpload(f);
   });
 
-  // Reset ONLY the currently selected gender's uploaded photo / GLB!
   btnResetPhoto.addEventListener("click", function () {
     try {
       localStorage.removeItem(AVATAR_STORAGE_KEYS[gender]);
@@ -3650,25 +3355,23 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
     } catch (_) {}
     customGlbByGender[gender] = null;
     customGlbMorphsByGender[gender] = [];
-    customPhotoActive = false;
-    syncThreeSceneForCurrentGender();
     applyAvatarDisplay();
     showNotice("");
   });
 
-  function toggleDrawer(open) {
-    drawerBackdrop.classList.toggle("open", open);
-    historyDrawer.classList.toggle("open", open);
-  }
-  btnDrawer.addEventListener("click", function () { toggleDrawer(true); });
-  btnCloseDrawer.addEventListener("click", function () { toggleDrawer(false); });
-  drawerBackdrop.addEventListener("click", function () { toggleDrawer(false); });
+  btnDrawer.addEventListener("click", function () {
+    diagModal.classList.remove("open");
+    drawerBackdrop.classList.add("open");
+    historyDrawer.classList.add("open");
+  });
+  btnCloseDrawer.addEventListener("click", closeAllOverlays);
+  drawerBackdrop.addEventListener("click", closeAllOverlays);
 
   function submitDrawerText() {
     const txt = (drawerInput.value || "").trim();
     if (!txt || isRequestInFlight || Date.now() < cooldownUntilMs) return;
     drawerInput.value = "";
-    toggleDrawer(false);
+    closeAllOverlays();
     ensurePlayAudioCtx();
     interruptPlayback();
     executeSingleTurn({ text: txt });
@@ -3678,28 +3381,14 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
     if (e.key === "Enter") { e.preventDefault(); submitDrawerText(); }
   });
 
-  // Boot 3D Avatar with instant Canvas 2.5D fallback
+  // Boot Human Living Portrait immediately (zero WebGL sphere flicker!)
   loadPrefs();
   document.body.setAttribute("data-gender", gender);
   btnMale.classList.toggle("active", gender === "male");
   btnFemale.classList.toggle("active", gender === "female");
   applyVoiceModeUI();
-
-  function bootRenderer() {
-    if (!initThreeEngine()) {
-      canvas3d.style.display = "none";
-      canvas2d.style.display = "block";
-      ctx2d = canvas2d.getContext("2d");
-    }
-    applyAvatarDisplay();
-    requestAnimationFrame(animateAvatar);
-  }
-
-  if (document.readyState === "complete") {
-    bootRenderer();
-  } else {
-    window.addEventListener("load", bootRenderer, { once: true });
-  }
+  applyAvatarDisplay();
+  requestAnimationFrame(animateAvatar);
 })();
 </script>
 </body>

@@ -9355,10 +9355,11 @@ class TestZeroRegressionAll(unittest.TestCase):
         import hmac
         import urllib.parse
 
-        # 1) vercel.json includes /api/live/diag, /api/live/turn, /api/live/reply, /api/live/tts, /api/live/chat, and /live-avatar rewrites
+        # 1) vercel.json includes /api/live/avatar-image, /api/live/diag, /api/live/turn, /api/live/reply, /api/live/tts, /api/live/chat, and /live-avatar rewrites
         with open(os.path.join(ROOT_DIR, "vercel.json"), "r", encoding="utf-8") as vf:
             vj = json.load(vf)
         sources = {r.get("source") for r in vj.get("rewrites", [])}
+        self.assertIn("/api/live/avatar-image", sources)
         self.assertIn("/api/live/diag", sources)
         self.assertIn("/api/live/turn", sources)
         self.assertIn("/api/live/reply", sources)
@@ -9367,7 +9368,7 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertIn("/api/live-tts", sources)
         self.assertIn("/live-avatar", sources)
 
-        # 2) GET /live?mode=avatar returns 3D Live AI Call Mini App with isolated gender keys, single-flight lock & zero innerHTML
+        # 2) GET /live?mode=avatar serves Human Living Portrait (zero primitive SphereGeometry) + 🩺 diag button + zero innerHTML
         st_av, hdr_av, body_av = _run_api_request("GET", "/live?mode=avatar")
         self.assertEqual(st_av, 200)
         self.assertIn("no-store", hdr_av.get("cache-control", ""))
@@ -9376,14 +9377,23 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertIn("👩 ស្រី", html_av)
         self.assertIn("⚡ រហ័ស", html_av)
         self.assertIn("🎙️ ធម្មជាតិ", html_av)
+        self.assertIn("🩺", html_av)
+        self.assertIn("/api/live/avatar-image?gender=male", html_av)
+        self.assertIn("/api/live/avatar-image?gender=female", html_av)
         self.assertIn("isRequestInFlight", html_av)
         self.assertIn("live_avatar_male", html_av)
         self.assertIn("live_avatar_female", html_av)
-        self.assertIn("three.min.js", html_av)
         self.assertIn("/api/live/turn", html_av)
+        self.assertNotIn("SphereGeometry", html_av)
         self.assertNotIn("(Piseth)", html_av)
         self.assertNotIn("(Sreymom)", html_av)
         self.assertNotIn("innerHTML", html_av)
+
+        # Default Male & Female studio portrait endpoints return valid JPEGs
+        st_im, hdr_im, body_im = _run_api_request("GET", "/api/live/avatar-image?gender=female")
+        self.assertEqual(st_im, 200)
+        self.assertEqual(hdr_im.get("content-type"), "image/jpeg")
+        self.assertTrue(body_im.startswith(b"\xff\xd8\xff"))
 
         # 3) /api/live/diag, /api/live/turn, /api/live/reply, /api/live/tts, /api/live/chat enforce initData HMAC-SHA256 strictly
         tok = "77665544:AAFakeRegBotToken_LiveAvatar_999"
