@@ -2902,9 +2902,16 @@ class TelegramBot:
 
     def _handle_live_command(self, chat_id: int, message_id: int) -> None:
         """
-        Handles /live command: sends Telegram Mini App button opening https://<VERCEL_DOMAIN>/live
-        for real-time Google Gemini Live voice & 1fps camera interaction.
+        Handles /live command: delegates to `live_avatar_service.dispatch_live_command`
+        for Live AI Avatar + direct Gemini Live Mini App buttons (fallback preserves `/live?v=live130`).
         """
+        try:
+            import live_avatar_service as _live_av
+            if _live_av.dispatch_live_command(self, chat_id=chat_id, message_id=message_id, raw_text="/live"):
+                return
+        except Exception as _lav_err:
+            print(f"[LiveAvatar Command Error] {type(_lav_err).__name__}: {_lav_err}")
+
         live_url = f"{_lazy('get_public_base_url')()}/live?v=live130"
         try:
             import access_control as _ac_live

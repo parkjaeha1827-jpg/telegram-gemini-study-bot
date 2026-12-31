@@ -44,6 +44,8 @@ _LAZY_EXPORTS = {
     "process_live_khmer_turn": "live_service",
     "process_live_tts": "live_service",
     "process_live_think": "live_service",
+    "get_live_avatar_html": "live_avatar_service",
+    "handle_live_avatar_chat": "live_avatar_service",
     "flush_background_tasks": "gemini_solver",
     "is_authorized_proactive_request": "proactive_service",
     "run_proactive_broadcast": "proactive_service",
@@ -459,6 +461,47 @@ class handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
 
+    def _serve_live_chat(self):
+        """Live AI Avatar Voice & Text Chat endpoint (/api/live/chat) with strict initData HMAC auth."""
+        max_http_bytes = 5 * 1024 * 1024
+        try:
+            content_length = int(self.headers.get("Content-Length", 0) or 0)
+        except Exception:
+            content_length = 0
+        if content_length > max_http_bytes:
+            self.send_response(413)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.end_headers()
+            self.wfile.write(json.dumps({"ok": False, "error": "Payload too large"}, ensure_ascii=False).encode("utf-8"))
+            return
+
+        raw_body = self.rfile.read(content_length) if content_length > 0 else b""
+        content_type = str(self.headers.get("Content-Type") or "application/json")
+        remote_host = ""
+        try:
+            if getattr(self, "client_address", None):
+                remote_host = str(self.client_address[0] or "")
+        except Exception:
+            remote_host = ""
+
+        try:
+            status_code, result = _lazy("handle_live_avatar_chat")(
+                headers=self.headers,
+                raw_body=raw_body,
+                content_type=content_type,
+                remote_host=remote_host,
+            )
+        except Exception as exc:
+            status_code = 500
+            result = {"ok": False, "error": f"{type(exc).__name__}"}
+
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.end_headers()
+        self.wfile.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+
     def _serve_live_think(self, query_params=None):
         """Adaptive deep reasoning & AST-safe math verification endpoint (/api/live/think)."""
         if not self._check_live_access(query_params, is_html=False):
@@ -535,6 +578,10 @@ class handler(BaseHTTPRequestHandler):
             self._serve_live_token()
             return
 
+        if self._is_route("live-chat", ("/api/live/chat", "/live/chat")):
+            self._serve_live_chat()
+            return
+
         if self._is_route("live-think", ("/api/live/think", "/live/think")):
             self._serve_live_think(query_params)
             return
@@ -565,11 +612,25 @@ class handler(BaseHTTPRequestHandler):
             self.wfile.write(html_health.encode("utf-8"))
             return
 
-        # 4. Handle /live (Google Gemini Live Mini App UI — strictly no-store so UI updates apply immediately)
+        # 4. Handle /live (Gemini Live Mini App & Live AI Avatar UI — strictly no-store)
+        if self._is_route("live-avatar", ("/live-avatar", "/api/live-avatar")):
+            if not self._check_live_access(query_params, is_html=True):
+                return
+            html_avatar = _lazy("get_live_avatar_html")()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+            self.end_headers()
+            self.wfile.write(html_avatar.encode("utf-8"))
+            return
+
         if self._is_route("live", ("/live", "/api/live")):
             if not self._check_live_access(query_params, is_html=True):
                 return
-            html_live = _lazy("get_gemini_live_html")()
+            if (query_params.get("mode") or [""])[0].strip().lower() == "avatar":
+                html_live = _lazy("get_live_avatar_html")()
+            else:
+                html_live = _lazy("get_gemini_live_html")()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
@@ -784,6 +845,10 @@ class handler(BaseHTTPRequestHandler):
             if not self._check_live_access(query_params, is_html=False):
                 return
             self._serve_live_token()
+            return
+
+        if self._is_route("live-chat", ("/api/live/chat", "/live/chat")):
+            self._serve_live_chat()
             return
 
         if self._is_route("live-think", ("/api/live/think", "/live/think")):

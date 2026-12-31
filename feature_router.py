@@ -751,6 +751,16 @@ def dispatch_slash_command(
             _safe_send_err(bot, chat_id, message_id, "⚠️ មុខងារតែងកំណាព្យខ្មែរកំពុងរវល់បណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត។")
         return True
 
+    # 19. Live AI Avatar Mini App (`/avatar`)
+    if cmd in ("/avatar", "/live_avatar"):
+        try:
+            la_mod = importlib.import_module("live_avatar_service")
+            la_mod.dispatch_live_command(bot, chat_id=chat_id, message_id=message_id, raw_text=text)
+        except Exception as e:
+            print(f"[LiveAvatar Command Error] {e}")
+            _safe_send_err(bot, chat_id, message_id, "⚠️ មុខងារ Live AI Avatar មានបញ្ហាបណ្ដោះអាសន្ន។")
+        return True
+
     return False
 
 
@@ -1159,6 +1169,16 @@ def dispatch_force_reply_text(
                 return True
         except Exception as e:
             print(f"[PoetryEngine Natural Trigger Error] {e}")
+
+        # Natural trigger for Live AI Avatar (`live chat`, `និយាយផ្ទាល់`, `បើក avatar`)
+        low_t = text.strip().lower()
+        if any(k in low_t for k in ("live chat", "live avatar", "និយាយផ្ទាល់", "បើក avatar", "បើក live", "បើកlive")):
+            try:
+                la_mod = importlib.import_module("live_avatar_service")
+                if la_mod.try_dispatch_natural_live(bot, chat_id=chat_id, message_id=message_id, text=text):
+                    return True
+            except Exception as e:
+                print(f"[LiveAvatar Natural Trigger Error] {e}")
 
     return False
 

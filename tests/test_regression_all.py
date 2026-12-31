@@ -9348,6 +9348,55 @@ class TestZeroRegressionAll(unittest.TestCase):
         except Exception:
             pass
 
+    def test_58_live_ai_avatar_miniapp_and_api_chat(self):
+        import live_avatar_service as las
+        import hashlib
+        import hmac
+        import urllib.parse
+
+        # 1) vercel.json includes /api/live/chat and /live-avatar rewrites
+        with open(os.path.join(ROOT_DIR, "vercel.json"), "r", encoding="utf-8") as vf:
+            vj = json.load(vf)
+        sources = {r.get("source") for r in vj.get("rewrites", [])}
+        self.assertIn("/api/live/chat", sources)
+        self.assertIn("/live-avatar", sources)
+
+        # 2) GET /live?mode=avatar returns Live AI Avatar Mini App with no-store & zero innerHTML
+        st_av, hdr_av, body_av = _run_api_request("GET", "/live?mode=avatar")
+        self.assertEqual(st_av, 200)
+        self.assertIn("no-store", hdr_av.get("cache-control", ""))
+        html_av = body_av.decode("utf-8")
+        self.assertIn("👨 ប្រុស (Piseth)", html_av)
+        self.assertIn("👩 ស្រី (Sreymom)", html_av)
+        self.assertIn("/api/live/chat", html_av)
+        self.assertNotIn("innerHTML", html_av)
+
+        # 3) POST /api/live/chat enforces initData HMAC-SHA256 strictly (missing -> 401; valid -> 200)
+        tok = "77665544:AAFakeRegBotToken_LiveAvatar_999"
+        fields = {
+            "auth_date": str(int(time.time())),
+            "query_id": "AAHdF6IQAAAAAN0XohDhrOrc",
+            "user": json.dumps({"id": 888001, "first_name": "Reg"}, separators=(",", ":")),
+        }
+        dcs = "\n".join(f"{k}={fields[k]}" for k in sorted(fields.keys()))
+        skey = hmac.new(b"WebAppData", tok.encode("utf-8"), hashlib.sha256).digest()
+        fields["hash"] = hmac.new(skey, dcs.encode("utf-8"), hashlib.sha256).hexdigest()
+        signed_init = urllib.parse.urlencode(fields)
+
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": tok, "LIVE_DEV_BYPASS": "false", "BOT_ACCESS_LOCK_ENABLED": "false"}):
+            st_unauth, _, _ = _run_api_request("POST", "/api/live/chat", body=b'{"gender":"male","text":"hi"}')
+            self.assertEqual(st_unauth, 401)
+            st_ok, res_ok = las.handle_live_avatar_chat(
+                headers={"X-Telegram-Init-Data": signed_init},
+                raw_body=json.dumps({"gender": "female", "text": "សួស្ដី"}).encode("utf-8"),
+                llm_fn=lambda **kw: (True, "សួស្ដី", "ចាស សួស្ដី!", ""),
+                tts_fn=lambda txt, v: None,
+            )
+            self.assertEqual(st_ok, 200)
+            self.assertTrue(res_ok["ok"])
+            self.assertEqual(res_ok["voice_used"], "km-KH-SreymomNeural")
+            self.assertIsNone(res_ok["audio_base64"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
