@@ -25,6 +25,14 @@
       "destination": "/api/index?route=live-avatar"
     },
     {
+      "source": "/api/live/reply",
+      "destination": "/api/index?route=live-reply"
+    },
+    {
+      "source": "/api/live/tts",
+      "destination": "/api/index?route=live-avatar-tts"
+    },
+    {
       "source": "/api/live/chat",
       "destination": "/api/index?route=live-chat"
     },

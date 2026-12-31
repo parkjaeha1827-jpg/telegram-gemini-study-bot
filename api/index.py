@@ -45,6 +45,8 @@ _LAZY_EXPORTS = {
     "process_live_tts": "live_service",
     "process_live_think": "live_service",
     "get_live_avatar_html": "live_avatar_service",
+    "handle_live_avatar_reply": "live_avatar_service",
+    "handle_live_avatar_tts": "live_avatar_service",
     "handle_live_avatar_chat": "live_avatar_service",
     "flush_background_tasks": "gemini_solver",
     "is_authorized_proactive_request": "proactive_service",
@@ -461,6 +463,88 @@ class handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
 
+    def _serve_live_avatar_reply(self):
+        """Fast Step-1 Live AI Avatar reply endpoint (/api/live/reply) with strict initData HMAC auth."""
+        max_http_bytes = 5 * 1024 * 1024
+        try:
+            content_length = int(self.headers.get("Content-Length", 0) or 0)
+        except Exception:
+            content_length = 0
+        if content_length > max_http_bytes:
+            self.send_response(413)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.end_headers()
+            self.wfile.write(json.dumps({"ok": False, "error": "Payload too large"}, ensure_ascii=False).encode("utf-8"))
+            return
+
+        raw_body = self.rfile.read(content_length) if content_length > 0 else b""
+        content_type = str(self.headers.get("Content-Type") or "application/json")
+        remote_host = ""
+        try:
+            if getattr(self, "client_address", None):
+                remote_host = str(self.client_address[0] or "")
+        except Exception:
+            remote_host = ""
+
+        try:
+            status_code, result = _lazy("handle_live_avatar_reply")(
+                headers=self.headers,
+                raw_body=raw_body,
+                content_type=content_type,
+                remote_host=remote_host,
+            )
+        except Exception as exc:
+            status_code = 500
+            result = {"ok": False, "error": f"{type(exc).__name__}"}
+
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.end_headers()
+        self.wfile.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+
+    def _serve_live_avatar_tts(self):
+        """Fast Step-2 Sentence-Pipelined TTS endpoint (/api/live/tts) with strict initData HMAC auth."""
+        max_http_bytes = 64 * 1024
+        try:
+            content_length = int(self.headers.get("Content-Length", 0) or 0)
+        except Exception:
+            content_length = 0
+        if content_length > max_http_bytes:
+            self.send_response(413)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.end_headers()
+            self.wfile.write(json.dumps({"ok": False, "error": "Payload too large"}, ensure_ascii=False).encode("utf-8"))
+            return
+
+        raw_body = self.rfile.read(content_length) if content_length > 0 else b""
+        content_type = str(self.headers.get("Content-Type") or "application/json")
+        remote_host = ""
+        try:
+            if getattr(self, "client_address", None):
+                remote_host = str(self.client_address[0] or "")
+        except Exception:
+            remote_host = ""
+
+        try:
+            status_code, result = _lazy("handle_live_avatar_tts")(
+                headers=self.headers,
+                raw_body=raw_body,
+                content_type=content_type,
+                remote_host=remote_host,
+            )
+        except Exception as exc:
+            status_code = 500
+            result = {"ok": False, "error": f"{type(exc).__name__}"}
+
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.end_headers()
+        self.wfile.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+
     def _serve_live_chat(self):
         """Live AI Avatar Voice & Text Chat endpoint (/api/live/chat) with strict initData HMAC auth."""
         max_http_bytes = 5 * 1024 * 1024
@@ -576,6 +660,14 @@ class handler(BaseHTTPRequestHandler):
             if not self._check_live_access(query_params, is_html=False):
                 return
             self._serve_live_token()
+            return
+
+        if self._is_route("live-reply", ("/api/live/reply", "/live/reply")):
+            self._serve_live_avatar_reply()
+            return
+
+        if self._is_route("live-avatar-tts", ("/api/live/tts", "/live/tts")):
+            self._serve_live_avatar_tts()
             return
 
         if self._is_route("live-chat", ("/api/live/chat", "/live/chat")):
@@ -845,6 +937,14 @@ class handler(BaseHTTPRequestHandler):
             if not self._check_live_access(query_params, is_html=False):
                 return
             self._serve_live_token()
+            return
+
+        if self._is_route("live-reply", ("/api/live/reply", "/live/reply")):
+            self._serve_live_avatar_reply()
+            return
+
+        if self._is_route("live-avatar-tts", ("/api/live/tts", "/live/tts")):
+            self._serve_live_avatar_tts()
             return
 
         if self._is_route("live-chat", ("/api/live/chat", "/live/chat")):
