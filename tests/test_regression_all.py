@@ -9360,6 +9360,7 @@ class TestZeroRegressionAll(unittest.TestCase):
             vj = json.load(vf)
         sources = {r.get("source") for r in vj.get("rewrites", [])}
         self.assertIn("/api/live/reset-cooldown", sources)
+        self.assertIn("/api/live/probe", sources)
         self.assertIn("/api/live/avatar-image", sources)
         self.assertIn("/api/live/diag", sources)
         self.assertIn("/api/live/turn", sources)
@@ -9379,9 +9380,15 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertIn("⚡ រហ័ស", html_av)
         self.assertIn("🎙️ ធម្មជាតិ", html_av)
         self.assertIn("✋ ចុចនិយាយ", html_av)
-        self.assertIn("MIC_WARMUP_MS = 900", html_av)
+        self.assertIn("MIC_WARMUP_MS = 1500", html_av)
+        self.assertIn("VAD_FLOOR_MIN = 0.065", html_av)
+        self.assertIn("micMeterFill", html_av)
         self.assertIn("🩺", html_av)
         self.assertIn("🧹 សម្អាត Cooldown", html_av)
+        self.assertIn("🧪 តេស្ត API", html_av)
+        self.assertIn("/api/live/probe", html_av)
+        self.assertEqual(las.LIVE_AVATAR_MODELS, ("gemini-2.5-flash", "gemini-2.5-flash-lite"))
+        self.assertEqual(las.GROQ_USER_AGENT, "ai-agent-live/1.0")
         self.assertIn("/api/live/avatar-image?gender=male", html_av)
         self.assertIn("/api/live/avatar-image?gender=female", html_av)
         self.assertIn("isRequestInFlight", html_av)
@@ -9415,7 +9422,7 @@ class TestZeroRegressionAll(unittest.TestCase):
             self.assertFalse(th.is_talking_head_enabled())
             st_diag_401, _, _ = _run_api_request("GET", "/api/live/diag")
             self.assertEqual(st_diag_401, 401)
-            for ep in ("/api/live/reset-cooldown", "/api/live/turn", "/api/live/reply", "/api/live/tts", "/api/live/chat"):
+            for ep in ("/api/live/reset-cooldown", "/api/live/probe", "/api/live/turn", "/api/live/reply", "/api/live/tts", "/api/live/chat"):
                 st_unauth, _, _ = _run_api_request("POST", ep, body=b'{"gender":"male","text":"hi"}')
                 self.assertEqual(st_unauth, 401, f"{ep} must reject missing initData")
 

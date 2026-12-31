@@ -369,12 +369,16 @@ class TestLiveAIAvatar(unittest.TestCase):
             html_str = body_html.decode("utf-8")
 
             for required in (
-                "MIC_WARMUP_MS = 900",
-                "NOISE_CALIB_MS = 600",
-                "MIN_SPEECH_MS = 500",
-                "MIN_ACTIVE_FRAMES = 10",
-                "VAD_FLOOR_MIN = 0.04",
-                "VAD_NOISE_MULT = 3.0",
+                "MIC_WARMUP_MS = 1500",
+                "NOISE_CALIB_MS = 650",
+                "MIN_SPEECH_MS = 650",
+                "VAD_FLOOR_MIN = 0.065",
+                "VAD_NOISE_MULT = 3.5",
+                "micMeterFill",
+                "btnProbeApi",
+                "🧪 តេស្ត API",
+                "/api/live/probe",
+                "realWords.length >= 2",
                 "🎙️ ស្វ័យប្រវត្តិ",
                 "✋ ចុចនិយាយ",
                 "startPttPress",
@@ -411,6 +415,166 @@ class TestLiveAIAvatar(unittest.TestCase):
                 js_code = "\n;\n".join(s for s in scripts if s.strip())
                 proc = subprocess.run([node_exe, "--check"], input=js_code.encode("utf-8"), capture_output=True)
                 self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace")[:300])
+
+
+            # Start Call must make ZERO network calls: `startCall()` body contains no fetch()
+            m_start = re.search(r"async function startCall\(\) \{([\s\S]*?)\n  \}\n", html_str)
+            self.assertIsNotNone(m_start)
+            self.assertNotIn("fetch(", m_start.group(1))
+            self.assertNotIn("executeSingleTurn", m_start.group(1))
+            # no_speech handled silently (no countdown / retry bar)
+            m_ns = re.search(r"if \(resp\.ok && data\.ok && data\.no_speech\) \{([\s\S]*?)\n      \}", html_str)
+            self.assertIsNotNone(m_ns)
+            self.assertNotIn("startSingleCountdown", m_ns.group(1))
+            self.assertNotIn("retryBar.classList.add", m_ns.group(1))
+
+    def test_07_groq_user_agent_key_sanitize_and_exact_error_trace(self):
+        seen = []
+
+        def _fake_groq_403(url, headers=None, json=None, data=None, timeout=None):
+            seen.append((url, dict(headers or {})))
+            if "api.groq.com" in url:
+                return _FakeResp(403, {}, text="error code: 1010")
+            return _FakeResp(500, {"error": {"message": "x"}})
+
+        env_cfg = {
+            "GROQ_API_KEY": '  "gsk_fake_quoted_key"  ',
+            "LIVE_LLM_PRIORITY": "groq",
+            "UPSTASH_REDIS_REST_URL": "",
+            "UPSTASH_REDIS_REST_TOKEN": "",
+        }
+        with patch.dict(os.environ, env_cfg), \
+             patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaFakeKeyG_111111111111111111111"]), \
+             patch("http_client.http_post", side_effect=_fake_groq_403):
+            self.assertEqual(las.get_clean_groq_api_key(), "gsk_fake_quoted_key")
+            res = las._call_gemini_live_reply_detailed(gender="male", text="សួស្ដី")
+        self.assertFalse(res["ok"])
+        groq_calls = [h for (u, h) in seen if "api.groq.com" in u]
+        self.assertTrue(groq_calls)
+        for h in groq_calls:
+            self.assertEqual(h.get("User-Agent"), "ai-agent-live/1.0")
+            self.assertEqual(h.get("Authorization"), "Bearer gsk_fake_quoted_key")
+        # Groq called BEFORE Gemini when LIVE_LLM_PRIORITY=groq
+        self.assertIn("api.groq.com", seen[0][0])
+        trace = las._LIVE_DIAG_STATE["last_turn_trace"]
+        self.assertIn("groq:HTTP403_1010", trace)
+        self.assertNotIn("groq:failed", trace)
+
+        # Whisper: filename matches MIME + empty transcript -> no_speech (not a failure)
+        bodies = []
+
+        def _fake_whisper(url, headers=None, json=None, data=None, timeout=None):
+            if "audio/transcriptions" in url:
+                bodies.append((data or b"", dict(headers or {})))
+                return _FakeResp(200, {"text": " . "})
+            return _FakeResp(500)
+
+        audio_b64 = base64.b64encode(bytes(range(256)) * 8).decode("ascii")
+        with patch.dict(os.environ, {"GROQ_API_KEY": "gsk_x"}), patch("http_client.http_post", side_effect=_fake_whisper):
+            w = las._call_groq_live_backup_detailed(gender="female", audio_b64=audio_b64, audio_mime="audio/mp4")
+        self.assertTrue(w["ok"] and w["no_speech"])
+        self.assertEqual(w["trace_tag"], "groq:no_speech")
+        self.assertIn(b'filename="audio.mp4"', bodies[0][0])
+        self.assertEqual(bodies[0][1].get("User-Agent"), "ai-agent-live/1.0")
+        self.assertEqual(las._groq_audio_filename_and_mime("audio/webm;codecs=opus")[0], "audio.webm")
+        self.assertEqual(las._groq_audio_filename_and_mime("audio/ogg")[0], "audio.ogg")
+        self.assertEqual(las._groq_audio_filename_and_mime("audio/wav")[0], "audio.wav")
+
+    def test_08_gemini_404_never_cools_down_keys_and_skips_to_next_model(self):
+        keys = ["AIzaK1_11111111111111111111111", "AIzaK2_22222222222222222222222", "AIzaK3_33333333333333333333333", "AIzaK4_44444444444444444444444"]
+        self.assertEqual(las.LIVE_AVATAR_MODELS, ("gemini-2.5-flash", "gemini-2.5-flash-lite"))
+        self.assertEqual(
+            las._build_gemini_urls_for_key("models/gemini-2.5-flash", "AQ.fake")[0],
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+        )
+        calls = []
+
+        def _fake(url, headers=None, json=None, data=None, timeout=None):
+            calls.append(url)
+            if "gemini-2.5-flash-lite" in url:
+                return _FakeResp(200, {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "[[EMOTION]] calm\n[[REPLY]] ចាស សួស្ដី។"}]}}]})
+            return _FakeResp(404, {"error": {"message": "model not found"}})
+
+        env_cfg = {"GROQ_API_KEY": "", "LIVE_LLM_PRIORITY": "auto", "UPSTASH_REDIS_REST_URL": "", "UPSTASH_REDIS_REST_TOKEN": ""}
+        with patch.dict(os.environ, env_cfg), \
+             patch("gemini_key_manager.get_ordered_keys", return_value=keys), \
+             patch("http_client.http_post", side_effect=_fake):
+            res = las._call_gemini_live_reply_detailed(gender="female", text="សួស្ដី")
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["model_used"], "gemini-2.5-flash-lite")
+            # Only ONE 404 call on 2.5-flash, then next model on same key
+            self.assertEqual(sum(1 for u in calls if "gemini-2.5-flash:" in u), 1)
+            self.assertFalse(any("models/models/" in u for u in calls))
+            _o, cooled, _pg = las.get_live_rotation_and_cooldowns(len(keys), las.LIVE_AVATAR_MODELS)
+            self.assertEqual(cooled, {}, "HTTP 404 must mark 0 keys cooled down!")
+            for k in keys:
+                self.assertFalse(gkm.is_model_key_in_cooldown("gemini-2.5-flash", k))
+        # mark_live_key_model_cooldown ignores 404 reasons entirely
+        las.mark_live_key_model_cooldown(0, "gemini-2.5-flash", reason="404")
+        self.assertEqual(las.get_live_rotation_and_cooldowns(4, las.LIVE_AVATAR_MODELS)[1], {})
+        las.mark_live_key_model_cooldown(0, "gemini-2.5-flash", reason="429_rpm")
+        self.assertIn("live:v2:cd:0:gemini-2.5-flash", las._LIVE_MEM_CD)
+
+    def test_09_reset_cooldown_clears_legacy_and_v2_prefixes(self):
+        del_cmds = []
+
+        def _fake(url, headers=None, json=None, data=None, timeout=None):
+            if url.endswith("/pipeline") and json and json[0][0] == "DEL":
+                del_cmds.append(json[0])
+            return _FakeResp(200, [{"result": 1}])
+
+        with patch.dict(os.environ, {"UPSTASH_REDIS_REST_URL": "https://fake.upstash.io", "UPSTASH_REDIS_REST_TOKEN": "tok"}), \
+             patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaK1_11111111111111111111111"]), \
+             patch("http_client.http_post", side_effect=_fake):
+            las.clear_live_cooldowns()
+        self.assertTrue(del_cmds)
+        flat = del_cmds[0]
+        self.assertIn("live:cd:0:gemini-2.0-flash", flat)
+        self.assertIn("live:cd:0:gemini-2.5-flash", flat)
+        self.assertIn("live:v2:cd:0:gemini-2.5-flash", flat)
+
+    def test_10_probe_endpoint_auth_and_sanitized_results(self):
+        valid_init = _build_signed_init_data(self.BOT_TOKEN, user_id=777001)
+        secret_groq = "gsk_SECRET_probe_value_123"
+        secret_gem = "AIzaSECRETprobeKey_9999999999999"
+
+        def _fake(url, headers=None, json=None, data=None, timeout=None):
+            if "api.groq.com" in url:
+                return _FakeResp(200, {"choices": [{"message": {"content": "សួស្ដី"}}]})
+            return _FakeResp(200, {"candidates": [{"content": {"parts": [{"text": "សួស្ដី"}]}}]})
+
+        env_cfg = {
+            "TELEGRAM_BOT_TOKEN": self.BOT_TOKEN,
+            "LIVE_DEV_BYPASS": "false",
+            "BOT_ACCESS_LOCK_ENABLED": "false",
+            "GROQ_API_KEY": secret_groq,
+            "D_ID_API_KEY": "",
+            "UPSTASH_REDIS_REST_URL": "",
+            "UPSTASH_REDIS_REST_TOKEN": "",
+        }
+        with patch.dict(os.environ, env_cfg), \
+             patch("gemini_key_manager.get_ordered_keys", return_value=[secret_gem]), \
+             patch("http_client.http_post", side_effect=_fake), \
+             patch.object(las, "synthesize_khmer_edge_tts", return_value="SUQzX01QMw=="):
+            self.assertEqual(las.handle_live_avatar_probe({})[0], 401)
+            st_401, _, _ = _http_call("POST", "/api/live/probe", body=b"{}")
+            self.assertEqual(st_401, 401)
+            st, _, body = _http_call(
+                "POST", "/api/live/probe", body=b"{}",
+                headers={"Content-Type": "application/json", "X-Telegram-Init-Data": valid_init},
+            )
+        self.assertEqual(st, 200)
+        txt = body.decode("utf-8")
+        pj = json.loads(txt)
+        self.assertTrue(pj["ok"])
+        self.assertTrue(pj["groq"]["ok"] and pj["gemini"]["ok"] and pj["edge_tts"]["ok"])
+        self.assertIn("Groq LLM: OK (", pj["summary_text"])
+        self.assertIn("Gemini (2.5-flash): OK (", pj["summary_text"])
+        self.assertIn("Edge-TTS: OK (", pj["summary_text"])
+        self.assertIn("D-ID: NOT SET", pj["summary_text"])
+        self.assertNotIn(secret_groq, txt)
+        self.assertNotIn(secret_gem, txt)
+        self.assertNotIn(self.BOT_TOKEN, txt)
 
 
 if __name__ == "__main__":
