@@ -9355,10 +9355,11 @@ class TestZeroRegressionAll(unittest.TestCase):
         import hmac
         import urllib.parse
 
-        # 1) vercel.json includes /api/live/avatar-image, /api/live/diag, /api/live/turn, /api/live/reply, /api/live/tts, /api/live/chat, and /live-avatar rewrites
+        # 1) vercel.json includes /api/live/reset-cooldown, /api/live/avatar-image, /api/live/diag, /api/live/turn, /api/live/reply, /api/live/tts, /api/live/chat, and /live-avatar rewrites
         with open(os.path.join(ROOT_DIR, "vercel.json"), "r", encoding="utf-8") as vf:
             vj = json.load(vf)
         sources = {r.get("source") for r in vj.get("rewrites", [])}
+        self.assertIn("/api/live/reset-cooldown", sources)
         self.assertIn("/api/live/avatar-image", sources)
         self.assertIn("/api/live/diag", sources)
         self.assertIn("/api/live/turn", sources)
@@ -9368,7 +9369,7 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertIn("/api/live-tts", sources)
         self.assertIn("/live-avatar", sources)
 
-        # 2) GET /live?mode=avatar serves Human Living Portrait (zero primitive SphereGeometry) + 🩺 diag button + zero innerHTML
+        # 2) GET /live?mode=avatar serves Human Living Portrait + 900ms warmup + PTT + 🩺/🧹 + zero innerHTML
         st_av, hdr_av, body_av = _run_api_request("GET", "/live?mode=avatar")
         self.assertEqual(st_av, 200)
         self.assertIn("no-store", hdr_av.get("cache-control", ""))
@@ -9377,7 +9378,10 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertIn("👩 ស្រី", html_av)
         self.assertIn("⚡ រហ័ស", html_av)
         self.assertIn("🎙️ ធម្មជាតិ", html_av)
+        self.assertIn("✋ ចុចនិយាយ", html_av)
+        self.assertIn("MIC_WARMUP_MS = 900", html_av)
         self.assertIn("🩺", html_av)
+        self.assertIn("🧹 សម្អាត Cooldown", html_av)
         self.assertIn("/api/live/avatar-image?gender=male", html_av)
         self.assertIn("/api/live/avatar-image?gender=female", html_av)
         self.assertIn("isRequestInFlight", html_av)
@@ -9395,7 +9399,7 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertEqual(hdr_im.get("content-type"), "image/jpeg")
         self.assertTrue(body_im.startswith(b"\xff\xd8\xff"))
 
-        # 3) /api/live/diag, /api/live/turn, /api/live/reply, /api/live/tts, /api/live/chat enforce initData HMAC-SHA256 strictly
+        # 3) /api/live/reset-cooldown, /api/live/diag, /api/live/turn, /api/live/reply, /api/live/tts, /api/live/chat enforce initData HMAC-SHA256 strictly
         tok = "77665544:AAFakeRegBotToken_LiveAvatar_999"
         fields = {
             "auth_date": str(int(time.time())),
@@ -9411,7 +9415,7 @@ class TestZeroRegressionAll(unittest.TestCase):
             self.assertFalse(th.is_talking_head_enabled())
             st_diag_401, _, _ = _run_api_request("GET", "/api/live/diag")
             self.assertEqual(st_diag_401, 401)
-            for ep in ("/api/live/turn", "/api/live/reply", "/api/live/tts", "/api/live/chat"):
+            for ep in ("/api/live/reset-cooldown", "/api/live/turn", "/api/live/reply", "/api/live/tts", "/api/live/chat"):
                 st_unauth, _, _ = _run_api_request("POST", ep, body=b'{"gender":"male","text":"hi"}')
                 self.assertEqual(st_unauth, 401, f"{ep} must reject missing initData")
 

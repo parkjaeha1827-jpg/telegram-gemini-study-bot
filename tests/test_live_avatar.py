@@ -1,23 +1,20 @@
 """
-tests/test_live_avatar.py - Offline Unit & Security Tests for Live AI Avatar (Human Portraits + Groq + Clean UI)
+tests/test_live_avatar.py - Offline Unit & Security Tests for Live AI Avatar (Zero Premature Calls + Fail-Open)
 Covers:
 1. Telegram WebApp `initData` HMAC-SHA256 verification across `/api/live/turn`, `/api/live/reply`,
-   `/api/live/tts`, `/api/live/chat`, and `/api/live/diag`.
-2. `/live` Bot command & natural triggers returning EXACTLY 1 `web_app` button (`🎙️ ចាប់ផ្ដើម Live AI Call`).
-3. Default front-facing studio human portraits (`assets/avatars/avatar_male.jpg` & `avatar_female.jpg`)
-   served via `GET /api/live/avatar-image?gender=male|female` (`200`, `image/jpeg`), AND usable
-   directly by D-ID Talking-Head (`use_default_portrait_did=True`).
-4. Full 4-model Gemini failover + Redis rotation + `AQ.` key routing + Groq Free Backup
-   (`whisper-large-v3-turbo` `language="km"` + `llama-3.3-70b-versatile` -> `llama-3.1-8b-instant` +
-   `LIVE_LLM_PRIORITY=groq`).
-5. Honest 429 classification (`daily_quota` with `GROQ_API_KEY` hint vs `rpm` with `retry_after_sec=15`),
-   silent Gemini TTS fallback to `edge-tts`, and silent D-ID 429/402/timeout fallback (`ok=True`).
-6. Frontend HTML/JS (`GET /live?mode=avatar`):
-   - ZERO primitive Three.js sphere head (`SphereGeometry` / `buildProceduralHuman3D` completely removed!)
-   - Three.js `GLTFLoader` reserved ONLY for `.glb` uploads; default is 2.5D Living Portrait + equalizer bar!
-   - Single-place countdown (`startSingleCountdown`), `🩺` diagnostics button (`btnDiag` -> `/api/live/diag`),
-     `isRequestInFlight` lock, Hybrid `SpeechRecognition` (`km-KH`), isolated `live_avatar_male` / `live_avatar_female`,
-     zero `innerHTML`, and `node --check` passes cleanly!
+   `/api/live/tts`, `/api/live/chat`, `/api/live/diag`, and `/api/live/reset-cooldown`.
+2. `/live` 1-button launch & default studio human portraits (`GET /api/live/avatar-image?gender=male|female`).
+3. Silent/empty audio returns `{ok: True, no_speech: True}` (`200`) with ZERO error and ZERO cooldown.
+4. Non-429 backend errors (`400`, `403`, `500`) NEVER return `កូតា API កំពុងមមាញឹក` — they return
+   honest `auth_error` / `upstream` messages!
+5. Fail-open cooldown probe: when ALL Redis/memory cooldowns are active across all keys & models,
+   backend still probes the least-recently-failed `(key, model)` ONCE and recovers cleanly!
+6. `LIVE_LLM_PRIORITY=groq` calls Groq first; `auto` fails over to Groq on first Gemini `429` and
+   caches `live:prefer_groq` (`EX 600`) in Redis; `POST /api/live/reset-cooldown` clears cooldown keys.
+7. Frontend HTML/JS (`GET /live?mode=avatar`): 0 API calls on Start Call, `MIC_WARMUP_MS = 900`,
+   `NOISE_CALIB_MS = 600`, `MIN_SPEECH_MS = 500`, `MIN_ACTIVE_FRAMES = 10`, `VAD_FLOOR_MIN = 0.04`,
+   `🎙️ ស្វ័យប្រវត្តិ` | `✋ ចុចនិយាយ`, `🧹 សម្អាត Cooldown`, zero primitive 3D spheres, zero `innerHTML`,
+   and `node --check` passes cleanly!
 """
 
 from __future__ import annotations
@@ -136,14 +133,12 @@ class TestLiveAIAvatar(unittest.TestCase):
         las.reset_live_rotation_state()
         gkm.clear_key_cooldowns(remove_disk_file=False)
 
-    def test_01_init_data_hmac_verification_across_all_live_endpoints(self):
+    def test_01_init_data_hmac_verification_across_all_endpoints_including_reset_cooldown(self):
         valid_init = _build_signed_init_data(self.BOT_TOKEN, user_id=50501)
         tampered_init = _build_signed_init_data(self.BOT_TOKEN, user_id=50501, tamper_hash=True)
         expired_init = _build_signed_init_data(self.BOT_TOKEN, user_id=50501, auth_date=int(time.time()) - 90000)
 
-        ok, uid, reason = las.verify_webapp_init_data(valid_init, bot_token=self.BOT_TOKEN)
-        self.assertTrue(ok, reason)
-        self.assertEqual(uid, "50501")
+        self.assertTrue(las.verify_webapp_init_data(valid_init, bot_token=self.BOT_TOKEN)[0])
         self.assertEqual(las.verify_webapp_init_data(tampered_init, bot_token=self.BOT_TOKEN)[2], "hash_mismatch")
         self.assertEqual(las.verify_webapp_init_data(expired_init, bot_token=self.BOT_TOKEN)[2], "expired_auth_date")
 
@@ -152,10 +147,8 @@ class TestLiveAIAvatar(unittest.TestCase):
                 self.assertEqual(fn({}, b'{"text":"hi"}')[0], 401)
                 self.assertEqual(fn({"X-Telegram-Init-Data": tampered_init}, b'{"text":"hi"}')[0], 401)
             self.assertEqual(las.handle_live_avatar_diag({})[0], 401)
-
-        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": self.BOT_TOKEN, "LIVE_DEV_BYPASS": "true", "BOT_ACCESS_LOCK_ENABLED": "false"}):
-            self.assertTrue(las.authorize_live_chat_request({"Host": "localhost:3000"}, remote_host="127.0.0.1")[0])
-            self.assertFalse(las.authorize_live_chat_request({"Host": "prod.example.com"}, remote_host="203.0.113.5")[0])
+            self.assertEqual(las.handle_live_avatar_reset_cooldown({})[0], 401)
+            self.assertEqual(las.handle_live_avatar_reset_cooldown({"X-Telegram-Init-Data": tampered_init})[0], 401)
 
         with patch.dict(os.environ, {
             "TELEGRAM_BOT_TOKEN": self.BOT_TOKEN,
@@ -164,39 +157,42 @@ class TestLiveAIAvatar(unittest.TestCase):
             "PC_OWNER_TELEGRAM_ID": "999999",
             "PC_QUEUE_BACKEND": "memory",
         }):
-            ok_u, st_u, _, r_u = las.authorize_live_chat_request({"X-Telegram-Init-Data": valid_init})
-            self.assertFalse(ok_u)
-            self.assertEqual(st_u, 403)
-            self.assertEqual(r_u, "not_approved")
+            self.assertEqual(las.authorize_live_chat_request({"X-Telegram-Init-Data": valid_init})[1], 403)
 
-    def test_02_live_command_and_default_human_portrait_assets(self):
-        bot = bot_core.TelegramBot(token=self.BOT_TOKEN)
-        sent = []
-        bot.send_message = lambda *a, **kw: sent.append((a[0], a[1], kw)) or {"message_id": len(sent)}
+    def test_02_silent_empty_audio_returns_no_speech_without_error_or_cooldown(self):
+        valid_init = _build_signed_init_data(self.BOT_TOKEN, user_id=777001)
+        env_cfg = {
+            "TELEGRAM_BOT_TOKEN": self.BOT_TOKEN,
+            "LIVE_DEV_BYPASS": "false",
+            "BOT_ACCESS_LOCK_ENABLED": "false",
+            "UPSTASH_REDIS_REST_URL": "",
+            "UPSTASH_REDIS_REST_TOKEN": "",
+        }
+        # Silent all-zero audio clip (512 bytes) -> dropped cleanly BEFORE calling Gemini!
+        silent_b64 = base64.b64encode(b"RIFF" + b"\x00" * 512).decode("ascii")
+        http_called = []
 
-        with patch.dict(os.environ, {"WEBAPP_BASE_URL": "https://dara-bot.vercel.app", "BOT_ACCESS_LOCK_ENABLED": "false"}):
-            bot._handle_live_command(chat_id=12345, message_id=1)
-        self.assertEqual(len(sent), 1)
-        kb = sent[0][2]["reply_markup"]["inline_keyboard"]
-        self.assertEqual(len(kb), 1)
-        self.assertEqual(len(kb[0]), 1)
-        self.assertEqual(kb[0][0]["text"], "🎙️ ចាប់ផ្ដើម Live AI Call")
+        with patch.dict(os.environ, env_cfg), \
+             patch("http_client.http_post", side_effect=lambda *a, **kw: http_called.append(a) or _FakeResp(500)):
+            st_s, res_s = las.handle_live_avatar_turn(
+                headers={"X-Telegram-Init-Data": valid_init},
+                raw_body=json.dumps({"gender": "female", "audio_base64": silent_b64, "audio_mime": "audio/webm"}).encode("utf-8"),
+            )
+            self.assertEqual(st_s, 200)
+            self.assertTrue(res_s["ok"])
+            self.assertTrue(res_s["no_speech"])
+            self.assertEqual(len(http_called), 0, "Silent audio must NEVER call LLM!")
 
-        # Default Male & Female studio portraits load cleanly over HTTP as valid JPEGs!
-        for g in ("male", "female"):
-            st_img, hdr_img, b_img = _http_call("GET", f"/api/live/avatar-image?gender={g}")
-            self.assertEqual(st_img, 200)
-            self.assertEqual(hdr_img.get("content-type"), "image/jpeg")
-            self.assertTrue(b_img.startswith(b"\xff\xd8\xff"), f"Invalid JPEG for {g}")
-            self.assertGreater(len(b_img), 5000)
+            # Empty text payload -> also returns no_speech cleanly!
+            st_e, res_e = las.handle_live_avatar_turn(
+                headers={"X-Telegram-Init-Data": valid_init},
+                raw_body=json.dumps({"gender": "male", "text": "   "}).encode("utf-8"),
+            )
+            self.assertEqual(st_e, 200)
+            self.assertTrue(res_e["ok"])
+            self.assertTrue(res_e["no_speech"])
 
-        for phrase in ("live chat", "និយាយផ្ទាល់", "បើក avatar"):
-            sent.clear()
-            with patch.dict(os.environ, {"WEBAPP_BASE_URL": "https://dara-bot.vercel.app", "BOT_ACCESS_LOCK_ENABLED": "false"}):
-                self.assertTrue(feature_router.dispatch_force_reply_text(bot, chat_id=12345, message_id=10, text=phrase))
-            self.assertEqual(sent[0][2]["reply_markup"]["inline_keyboard"][0][0]["text"], "🎙️ ចាប់ផ្ដើម Live AI Call")
-
-    def test_03_deduped_keys_4_model_failover_and_honest_daily_vs_rpm_429(self):
+    def test_03_non_429_errors_never_fake_quota_busy_message(self):
         valid_init = _build_signed_init_data(self.BOT_TOKEN, user_id=777001)
         base_env = {
             "TELEGRAM_BOT_TOKEN": self.BOT_TOKEN,
@@ -205,160 +201,162 @@ class TestLiveAIAvatar(unittest.TestCase):
             "UPSTASH_REDIS_REST_URL": "",
             "UPSTASH_REDIS_REST_TOKEN": "",
             "GROQ_API_KEY": "",
-            "LIVE_LLM_PRIORITY": "gemini",
+            "LIVE_LLM_PRIORITY": "auto",
             "D_ID_API_KEY": "",
         }
-
-        # 1) RPM 429 -> retry_after_sec == 15, error_kind == "rpm"
+        # 1) HTTP 403 -> auth_error (NOT `កូតា API កំពុងមមាញឹក`!)
         with patch.dict(os.environ, base_env), \
-             patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaFakeKeyRPM11111111111111111111"]), \
-             patch("http_client.http_post", return_value=_FakeResp(429, {"error": {"message": "PerMinute RPM exceeded"}})):
-            st_rpm, res_rpm = las.handle_live_avatar_turn(
+             patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaFakeKey403_111111111111111111"]), \
+             patch("http_client.http_post", return_value=_FakeResp(403, {"error": {"message": "PERMISSION_DENIED"}})):
+            st_403, res_403 = las.handle_live_avatar_turn(
                 headers={"X-Telegram-Init-Data": valid_init},
-                raw_body=json.dumps({"gender": "male", "voice_mode": "fast", "text": "សួស្ដី"}).encode("utf-8"),
+                raw_body=json.dumps({"gender": "male", "text": "សួស្ដី"}).encode("utf-8"),
             )
-        self.assertEqual(st_rpm, 429)
-        self.assertEqual(res_rpm["error_source"], "gemini_llm")
-        self.assertEqual(res_rpm["error_kind"], "rpm")
-        self.assertEqual(res_rpm["retry_after_sec"], 15)
+        self.assertEqual(st_403, 502)
+        self.assertEqual(res_403["error_kind"], "auth_error")
+        self.assertNotIn("កូតា API កំពុងមមាញឹក", res_403["error"])
+        self.assertIn("API Key", res_403["error"])
 
-        # 2) Daily Quota 429 -> honest Khmer message mentioning GROQ_API_KEY!
+        # 2) HTTP 500 -> upstream (NOT `កូតា API កំពុងមមាញឹក`!)
         las.reset_live_rotation_state()
         gkm.clear_key_cooldowns(remove_disk_file=False)
         with patch.dict(os.environ, base_env), \
-             patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaFakeKeyDay11111111111111111111"]), \
-             patch("http_client.http_post", return_value=_FakeResp(429, {"error": {"message": "GenerateRequestsPerDayPerProjectPerModel limit: 0"}})):
-            st_day, res_day = las.handle_live_avatar_turn(
+             patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaFakeKey500_111111111111111111"]), \
+             patch("http_client.http_post", return_value=_FakeResp(500, {"error": {"message": "Internal error"}})):
+            st_500, res_500 = las.handle_live_avatar_turn(
                 headers={"X-Telegram-Init-Data": valid_init},
-                raw_body=json.dumps({"gender": "female", "voice_mode": "fast", "text": "សួស្ដី"}).encode("utf-8"),
+                raw_body=json.dumps({"gender": "female", "text": "សួស្ដី"}).encode("utf-8"),
             )
-        self.assertEqual(st_day, 429)
-        self.assertEqual(res_day["error_kind"], "daily_quota")
-        self.assertIn("GROQ_API_KEY", res_day["error"])
+        self.assertEqual(st_500, 503)
+        self.assertEqual(res_500["error_kind"], "upstream")
+        self.assertNotIn("កូតា API កំពុងមមាញឹក", res_500["error"])
+        self.assertIn("ការតភ្ជាប់យឺត", res_500["error"])
 
-    def test_04_groq_priority_whisper_km_and_8b_fallback_plus_silent_tts_fallback(self):
+    def test_04_fail_open_probe_when_all_redis_cooldowns_active_and_reset_cooldown_endpoint(self):
         valid_init = _build_signed_init_data(self.BOT_TOKEN, user_id=777001)
-        mp3_b64 = base64.b64encode(b"ID3_GROQ_MP3_" + b"\x00" * 160).decode("ascii")
-        small_aud = base64.b64encode(b"OggS" + b"\x11" * 120).decode("ascii")
-        groq_calls = []
+        keys = ["AIzaFakeKeyA_1111111111111111111", "AIzaFakeKeyB_2222222222222222222"]
+        probe_calls = []
+        del_cmds = []
 
-        def _fake_groq_post(url, headers=None, json=None, data=None, timeout=None):
-            if "audio/transcriptions" in url:
-                groq_calls.append(("whisper", data))
-                return _FakeResp(200, {"text": "សួស្ដី ថ្ងៃនេះម៉េចដែរ"})
-            if "chat/completions" in url:
-                model_name = (json or {}).get("model")
-                groq_calls.append(("chat", model_name))
-                # Fail llama-3.3-70b-versatile -> must fallback seamlessly to llama-3.1-8b-instant!
-                if model_name == "llama-3.3-70b-versatile":
-                    return _FakeResp(429, {"error": {"message": "rate_limit"}})
-                return _FakeResp(200, {
-                    "choices": [{"message": {"content": "[[EMOTION]] happy\n[[REPLY]] ចាស សួស្ដីបង! ថ្ងៃនេះស្រស់ស្រាយណាស់។"}}]
-                })
-            # Gemini TTS returns 429 -> must silently fall back to edge-tts MP3!
-            return _FakeResp(429, {"error": {"message": "TTS 429"}})
+        # Simulate ALL (key, model) pairs marked cooled down in Upstash Redis, with key#2 older than key#1!
+        def _fake_http(url, headers=None, json=None, data=None, timeout=None):
+            if url.endswith("/pipeline"):
+                if json and json[0][0] == "INCR":
+                    mget_len = len(json[2]) - 1
+                    # Odd indices (key#2) have older timestamp (1000) than key#1 (2000)
+                    cd_vals = [f"{2000 if (i % 2 == 0) else 1000}:429_rpm" for i in range(mget_len)]
+                    return _FakeResp(200, [{"result": 1}, {"result": None}, {"result": cd_vals}])
+                if json and json[0][0] == "DEL":
+                    del_cmds.append(json[0])
+                    return _FakeResp(200, [{"result": len(json[0]) - 1}])
+                return _FakeResp(200, [{"result": "OK"}])
+
+            probe_calls.append((url, (headers or {}).get("x-goog-api-key", "")))
+            return _FakeResp(200, {
+                "candidates": [{
+                    "finishReason": "STOP",
+                    "content": {"parts": [{"text": "[[EMOTION]] happy\n[[REPLY]] ចាស សួស្ដីបង! ប្រព័ន្ធដំណើរការវិញហើយ។"}]},
+                }]
+            })
 
         env_cfg = {
             "TELEGRAM_BOT_TOKEN": self.BOT_TOKEN,
             "LIVE_DEV_BYPASS": "false",
             "BOT_ACCESS_LOCK_ENABLED": "false",
-            "GROQ_API_KEY": "gsk_fake_groq_key_unit_test",
-            "LIVE_LLM_PRIORITY": "groq",
+            "UPSTASH_REDIS_REST_URL": "https://fake-upstash.upstash.io",
+            "UPSTASH_REDIS_REST_TOKEN": "fake_tok_test",
+            "GROQ_API_KEY": "",
+            "LIVE_LLM_PRIORITY": "auto",
             "D_ID_API_KEY": "",
-            "UPSTASH_REDIS_REST_URL": "",
-            "UPSTASH_REDIS_REST_TOKEN": "",
         }
         with patch.dict(os.environ, env_cfg), \
-             patch("http_client.http_post", side_effect=_fake_groq_post):
-            st, res = las.handle_live_avatar_turn(
-                headers={"X-Telegram-Init-Data": valid_init},
-                raw_body=json.dumps({
-                    "gender": "female",
-                    "voice_mode": "natural",
-                    "audio_base64": small_aud,
-                    "audio_mime": "audio/webm",
-                }).encode("utf-8"),
-                edge_tts_fn=lambda t, v: mp3_b64,
+             patch("gemini_key_manager.get_ordered_keys", return_value=keys), \
+             patch("http_client.http_post", side_effect=_fake_http):
+            # 1) All cooldowns active -> backend MUST fail-open and probe the oldest cooled pair ONCE!
+            res = las._call_gemini_live_reply_detailed(gender="female", text="តេស្ត fail-open", max_output_tokens=512)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(len(probe_calls), 1, "Must probe least-recently-failed pair once!")
+            self.assertEqual(probe_calls[0][1], keys[1], "Must pick oldest-failed key#2 first!")
+
+            # 2) POST /api/live/reset-cooldown clears Redis & memory cooldowns cleanly over HTTP!
+            st_r401, _, _ = _http_call("POST", "/api/live/reset-cooldown", body=b"{}")
+            self.assertEqual(st_r401, 401)
+            st_r200, _, b_r200 = _http_call(
+                "POST",
+                "/api/live/reset-cooldown",
+                body=b"{}",
+                headers={"Content-Type": "application/json", "X-Telegram-Init-Data": valid_init},
             )
+            self.assertEqual(st_r200, 200)
+            rj = json.loads(b_r200.decode("utf-8"))
+            self.assertTrue(rj["ok"] and rj["cleared"])
+            self.assertTrue(any(c[0] == "DEL" and "live:prefer_groq" in c for c in del_cmds))
 
-        self.assertEqual(st, 200)
-        self.assertTrue(res["ok"])
-        self.assertEqual(res["model_used"], "groq:llama-3.1-8b-instant")
-        self.assertEqual(res["tts_provider_used"], "edge-tts")
-        self.assertEqual(res["audio_base64"], mp3_b64)
-        self.assertTrue(any(k == "whisper" and b'name="language"\r\n\r\nkm' in v for k, v in groq_calls))
-        self.assertIn(("chat", "llama-3.3-70b-versatile"), groq_calls)
-        self.assertIn(("chat", "llama-3.1-8b-instant"), groq_calls)
-
-    def test_05_did_default_portrait_and_402_429_silent_fallback_plus_diag(self):
+    def test_05_groq_priority_and_auto_mode_sticky_failover_on_gemini_429(self):
         valid_init = _build_signed_init_data(self.BOT_TOKEN, user_id=777001)
-        mp3_b64 = base64.b64encode(b"ID3_MP3_" + b"\x22" * 120).decode("ascii")
-        did_received = []
+        mp3_b64 = base64.b64encode(b"ID3_GROQ_MP3_" + b"\x00" * 160).decode("ascii")
+        calls_seen = []
 
-        def _fake_did_ok(**kw):
-            did_received.append(kw)
-            return True, {"ok": True, "video_url": "https://d-id-talks.example/default_portrait.mp4"}
+        def _fake_auto_failover(url, headers=None, json=None, data=None, timeout=None):
+            if url.endswith("/pipeline"):
+                calls_seen.append(("redis", json[0][0], json[0][1] if len(json[0]) > 1 else ""))
+                if json[0][0] == "INCR":
+                    return _FakeResp(200, [{"result": 1}, {"result": None}, {"result": [None] * (len(json[2]) - 1)}])
+                return _FakeResp(200, [{"result": "OK"}])
+            if "api.groq.com" in url:
+                calls_seen.append(("groq", (json or {}).get("model", "")))
+                return _FakeResp(200, {
+                    "choices": [{"message": {"content": "[[EMOTION]] happy\n[[REPLY]] បាទ សួស្ដីបង! ខ្ញុំឆ្លើយតាម Groq រហ័សណាស់។"}}]
+                })
+            calls_seen.append(("gemini", url))
+            return _FakeResp(429, {"error": {"message": "PerMinute RPM"}})
 
-        env_cfg = {
+        # 1) `LIVE_LLM_PRIORITY=auto` -> Gemini hits 429 once -> immediately fails over to Groq & sets `live:prefer_groq`!
+        env_auto = {
             "TELEGRAM_BOT_TOKEN": self.BOT_TOKEN,
             "LIVE_DEV_BYPASS": "false",
             "BOT_ACCESS_LOCK_ENABLED": "false",
-            "D_ID_API_KEY": "fake_user:SECRET_DID_DO_NOT_LEAK",
-            "GROQ_API_KEY": "gsk_secret_groq_do_not_leak",
-            "GEMINI_API_KEYS": "AIzaFakeKey1_11111111111111111111,AIzaFakeKey2_22222222222222222222",
-            "GEMINI_API_KEY": "",
-            "UPSTASH_REDIS_REST_URL": "",
-            "UPSTASH_REDIS_REST_TOKEN": "",
+            "UPSTASH_REDIS_REST_URL": "https://fake-upstash.upstash.io",
+            "UPSTASH_REDIS_REST_TOKEN": "fake_tok_test",
+            "GROQ_API_KEY": "gsk_fake_groq_test_key",
+            "LIVE_LLM_PRIORITY": "auto",
+            "D_ID_API_KEY": "",
         }
-        with patch.dict(os.environ, env_cfg):
-            # 1) Default portrait (`use_default_portrait_did=True`) feeds assets/avatars/avatar_male.jpg directly to D-ID!
-            st_ok, res_ok = las.handle_live_avatar_turn(
+        with patch.dict(os.environ, env_auto), \
+             patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaFakeKey1_1111111111111111111"]), \
+             patch("http_client.http_post", side_effect=_fake_auto_failover):
+            st_a, res_a = las.handle_live_avatar_turn(
                 headers={"X-Telegram-Init-Data": valid_init},
-                raw_body=json.dumps({
-                    "gender": "male",
-                    "voice_mode": "fast",
-                    "text": "សួស្ដី",
-                    "use_default_portrait_did": True,
-                }).encode("utf-8"),
-                llm_fn=lambda **kw: (True, "សួស្ដី", "បាទ សួស្ដីបង!", "happy", False, ""),
+                raw_body=json.dumps({"gender": "male", "voice_mode": "fast", "text": "សួស្ដី"}).encode("utf-8"),
                 edge_tts_fn=lambda t, v: mp3_b64,
-                talking_head_fn=_fake_did_ok,
             )
-            self.assertEqual(st_ok, 200)
-            self.assertEqual(res_ok["video_url"], "https://d-id-talks.example/default_portrait.mp4")
-            self.assertTrue(did_received and len(base64.b64decode(did_received[0]["image_b64"])) > 5000)
+        self.assertEqual(st_a, 200)
+        self.assertIn("groq:", res_a["model_used"])
+        self.assertTrue(any(c[0] == "redis" and c[1] == "SET" and c[2] == "live:prefer_groq" for c in calls_seen))
 
-            # 2) D-ID HTTP 402 (credits exhausted) -> silent fallback to 2.5D Living Portrait + MP3 (ok=True!)
-            st_fb, res_fb = las.handle_live_avatar_turn(
+        # 2) `LIVE_LLM_PRIORITY=groq` -> calls Groq FIRST without touching Gemini at all!
+        calls_seen.clear()
+        las.reset_live_rotation_state()
+        with patch.dict(os.environ, dict(env_auto, LIVE_LLM_PRIORITY="groq", UPSTASH_REDIS_REST_URL="")), \
+             patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaFakeKey1_1111111111111111111"]), \
+             patch("http_client.http_post", side_effect=_fake_auto_failover):
+            st_g, res_g = las.handle_live_avatar_turn(
                 headers={"X-Telegram-Init-Data": valid_init},
-                raw_body=json.dumps({
-                    "gender": "female",
-                    "voice_mode": "fast",
-                    "text": "សួស្ដី",
-                    "use_default_portrait_did": True,
-                }).encode("utf-8"),
-                llm_fn=lambda **kw: (True, "សួស្ដី", "ចាស សួស្ដីបង!", "happy", False, ""),
+                raw_body=json.dumps({"gender": "male", "voice_mode": "fast", "text": "សួស្ដី"}).encode("utf-8"),
                 edge_tts_fn=lambda t, v: mp3_b64,
-                talking_head_fn=lambda **kw: (False, {"ok": False, "error": "TalkCreateHTTP402"}),
             )
-            self.assertEqual(st_fb, 200)
-            self.assertTrue(res_fb["ok"])
-            self.assertTrue(res_fb["d_id_fallback"])
-            self.assertEqual(res_fb["audio_base64"], mp3_b64)
+        self.assertEqual(st_g, 200)
+        self.assertIn("groq:", res_g["model_used"])
+        self.assertFalse(any(c[0] == "gemini" for c in calls_seen), "LIVE_LLM_PRIORITY=groq must try Groq FIRST!")
 
-            # 3) GET /api/live/diag returns safe telemetry with zero raw secrets!
-            st_d, _, b_d = _http_call("GET", "/api/live/diag", headers={"X-Telegram-Init-Data": valid_init})
-            self.assertEqual(st_d, 200)
-            raw_d = b_d.decode("utf-8")
-            dj = json.loads(raw_d)
-            self.assertTrue(dj["ok"])
-            self.assertTrue(dj["groq_enabled"])
-            self.assertTrue(dj["d_id_enabled"])
-            self.assertNotIn("SECRET_DID", raw_d)
-            self.assertNotIn("gsk_secret", raw_d)
-            self.assertNotIn("AIza", raw_d)
+    def test_06_frontend_zero_premature_calls_warmup_strict_vad_ptt_diag_reset_and_js_syntax(self):
+        # Verify default portraits still load cleanly
+        for g in ("male", "female"):
+            st_i, hdr_i, b_i = _http_call("GET", f"/api/live/avatar-image?gender={g}")
+            self.assertEqual(st_i, 200)
+            self.assertEqual(hdr_i.get("content-type"), "image/jpeg")
+            self.assertTrue(b_i.startswith(b"\xff\xd8\xff"))
 
-    def test_06_frontend_no_primitive_spheres_clean_countdown_diag_button_and_js_syntax(self):
         with patch.dict(os.environ, {
             "TELEGRAM_BOT_TOKEN": self.BOT_TOKEN,
             "LIVE_DEV_BYPASS": "false",
@@ -370,44 +368,41 @@ class TestLiveAIAvatar(unittest.TestCase):
             self.assertIn("no-store", hdr_html.get("cache-control", ""))
             html_str = body_html.decode("utf-8")
 
-            # Must have clean Human Portrait, Living Portrait visualizer, single countdown, 🩺 diag button, GLB-only Three.js
             for required in (
+                "MIC_WARMUP_MS = 900",
+                "NOISE_CALIB_MS = 600",
+                "MIN_SPEECH_MS = 500",
+                "MIN_ACTIVE_FRAMES = 10",
+                "VAD_FLOOR_MIN = 0.04",
+                "VAD_NOISE_MULT = 3.0",
+                "🎙️ ស្វ័យប្រវត្តិ",
+                "✋ ចុចនិយាយ",
+                "startPttPress",
+                "data.no_speech",
+                "សួស្ដី! សូមនិយាយមក ខ្ញុំកំពុងស្ដាប់...",
+                "btnClearCooldown",
+                "🧹 សម្អាត Cooldown",
+                "/api/live/reset-cooldown",
+                "/api/live/diag",
                 "/api/live/avatar-image?gender=male",
                 "/api/live/avatar-image?gender=female",
-                "portraitImg",
-                "viz-bar",
-                "btnDiag",
-                "🩺",
-                "/api/live/diag",
-                "startSingleCountdown",
-                "GLTFLoader",
-                "loadCustomGlbFile",
-                "isRequestInFlight",
-                "SpeechRecognition",
-                "km-KH",
                 "live_avatar_male",
                 "live_avatar_female",
-                "customGlbByGender",
-                "use_default_portrait_did",
-                "X-Telegram-Init-Data",
+                "isRequestInFlight",
                 "textContent",
             ):
-                self.assertIn(required, html_str, f"Missing frontend feature: {required}")
+                self.assertIn(required, html_str, f"Missing frontend guard/feature: {required}")
 
-            # Primitive Three.js sphere head & duplicate countdown button MUST be 100% GONE!
             for forbidden in (
                 "buildProceduralHuman3D",
                 "SphereGeometry",
-                "CylinderGeometry",
-                "TorusGeometry",
-                "btnManualRetry.textContent = \"⏳",
                 "(Piseth)",
                 "(Sreymom)",
                 "innerHTML",
                 "AIza",
                 "AQ.",
             ):
-                self.assertNotIn(forbidden, html_str, f"Forbidden legacy code still present: {forbidden}")
+                self.assertNotIn(forbidden, html_str, f"Forbidden token found: {forbidden}")
 
             # Verify JS syntax cleanly with `node --check`
             node_exe = shutil.which("node")

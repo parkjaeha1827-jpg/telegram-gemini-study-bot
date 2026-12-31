@@ -47,6 +47,7 @@ _LAZY_EXPORTS = {
     "get_live_avatar_html": "live_avatar_service",
     "get_default_avatar_image_bytes": "live_avatar_service",
     "handle_live_avatar_diag": "live_avatar_service",
+    "handle_live_avatar_reset_cooldown": "live_avatar_service",
     "handle_live_avatar_turn": "live_avatar_service",
     "handle_live_avatar_reply": "live_avatar_service",
     "handle_live_avatar_tts": "live_avatar_service",
@@ -481,6 +482,29 @@ class handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(img_bytes)
 
+    def _serve_live_avatar_reset_cooldown(self):
+        """Protected Live AI cooldown reset endpoint (/api/live/reset-cooldown)."""
+        remote_host = ""
+        try:
+            if getattr(self, "client_address", None):
+                remote_host = str(self.client_address[0] or "")
+        except Exception:
+            remote_host = ""
+        try:
+            status_code, result = _lazy("handle_live_avatar_reset_cooldown")(
+                headers=self.headers,
+                remote_host=remote_host,
+            )
+        except Exception as exc:
+            status_code = 500
+            result = {"ok": False, "error": f"{type(exc).__name__}"}
+
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.end_headers()
+        self.wfile.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+
     def _serve_live_avatar_diag(self):
         """Protected safe Live AI Call diagnostic endpoint (/api/live/diag) — zero secret leak."""
         remote_host = ""
@@ -750,6 +774,10 @@ class handler(BaseHTTPRequestHandler):
 
         if self._is_route("live-diag", ("/api/live/diag", "/live/diag")):
             self._serve_live_avatar_diag()
+            return
+
+        if self._is_route("live-reset-cooldown", ("/api/live/reset-cooldown", "/live/reset-cooldown")):
+            self._serve_live_avatar_reset_cooldown()
             return
 
         if self._is_route("live-turn", ("/api/live/turn", "/live/turn")):
@@ -1039,6 +1067,10 @@ class handler(BaseHTTPRequestHandler):
 
         if self._is_route("live-diag", ("/api/live/diag", "/live/diag")):
             self._serve_live_avatar_diag()
+            return
+
+        if self._is_route("live-reset-cooldown", ("/api/live/reset-cooldown", "/live/reset-cooldown")):
+            self._serve_live_avatar_reset_cooldown()
             return
 
         if self._is_route("live-turn", ("/api/live/turn", "/live/turn")):

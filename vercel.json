@@ -29,6 +29,10 @@
       "destination": "/api/index?route=live-avatar-image"
     },
     {
+      "source": "/api/live/reset-cooldown",
+      "destination": "/api/index?route=live-reset-cooldown"
+    },
+    {
       "source": "/api/live/diag",
       "destination": "/api/index?route=live-diag"
     },
