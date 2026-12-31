@@ -9355,10 +9355,11 @@ class TestZeroRegressionAll(unittest.TestCase):
         import hmac
         import urllib.parse
 
-        # 1) vercel.json includes /api/live/turn, /api/live/reply, /api/live/tts, /api/live/chat, and /live-avatar rewrites
+        # 1) vercel.json includes /api/live/diag, /api/live/turn, /api/live/reply, /api/live/tts, /api/live/chat, and /live-avatar rewrites
         with open(os.path.join(ROOT_DIR, "vercel.json"), "r", encoding="utf-8") as vf:
             vj = json.load(vf)
         sources = {r.get("source") for r in vj.get("rewrites", [])}
+        self.assertIn("/api/live/diag", sources)
         self.assertIn("/api/live/turn", sources)
         self.assertIn("/api/live/reply", sources)
         self.assertIn("/api/live/tts", sources)
@@ -9366,7 +9367,7 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertIn("/api/live-tts", sources)
         self.assertIn("/live-avatar", sources)
 
-        # 2) GET /live?mode=avatar returns 3D Live AI Call Mini App with no-store & zero innerHTML
+        # 2) GET /live?mode=avatar returns 3D Live AI Call Mini App with isolated gender keys, single-flight lock & zero innerHTML
         st_av, hdr_av, body_av = _run_api_request("GET", "/live?mode=avatar")
         self.assertEqual(st_av, 200)
         self.assertIn("no-store", hdr_av.get("cache-control", ""))
@@ -9375,13 +9376,16 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertIn("👩 ស្រី", html_av)
         self.assertIn("⚡ រហ័ស", html_av)
         self.assertIn("🎙️ ធម្មជាតិ", html_av)
+        self.assertIn("isRequestInFlight", html_av)
+        self.assertIn("live_avatar_male", html_av)
+        self.assertIn("live_avatar_female", html_av)
         self.assertIn("three.min.js", html_av)
         self.assertIn("/api/live/turn", html_av)
         self.assertNotIn("(Piseth)", html_av)
         self.assertNotIn("(Sreymom)", html_av)
         self.assertNotIn("innerHTML", html_av)
 
-        # 3) POST /api/live/turn, /api/live/reply, /api/live/tts, /api/live/chat enforce initData HMAC-SHA256 strictly
+        # 3) /api/live/diag, /api/live/turn, /api/live/reply, /api/live/tts, /api/live/chat enforce initData HMAC-SHA256 strictly
         tok = "77665544:AAFakeRegBotToken_LiveAvatar_999"
         fields = {
             "auth_date": str(int(time.time())),
@@ -9395,6 +9399,8 @@ class TestZeroRegressionAll(unittest.TestCase):
 
         with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": tok, "LIVE_DEV_BYPASS": "false", "BOT_ACCESS_LOCK_ENABLED": "false", "D_ID_API_KEY": "", "SIMLI_API_KEY": ""}):
             self.assertFalse(th.is_talking_head_enabled())
+            st_diag_401, _, _ = _run_api_request("GET", "/api/live/diag")
+            self.assertEqual(st_diag_401, 401)
             for ep in ("/api/live/turn", "/api/live/reply", "/api/live/tts", "/api/live/chat"):
                 st_unauth, _, _ = _run_api_request("POST", ep, body=b'{"gender":"male","text":"hi"}')
                 self.assertEqual(st_unauth, 401, f"{ep} must reject missing initData")
