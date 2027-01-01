@@ -699,8 +699,9 @@ def render_live_avatar_html() -> str:
   const MIN_AUDIO_BYTES = 1024;
   const PTT_MIN_MS = 250;
   const PTT_MIN_BYTES = 512;
-  const SILENCE_SEND_MS = 1350;
-  const MAX_UTTERANCE_MS = 15000;
+  const SILENCE_SEND_MS = 2000;
+  const AUDIO_REC_BITRATE = 32000;
+  const MAX_UTTERANCE_MS = 18000;
   const ECHO_COOLDOWN_MS = 450;
   const TURN_TIMEOUT_MS = 18000;
   const CAMERA_MAX_WIDTH = 512;
@@ -1154,10 +1155,16 @@ def render_live_avatar_html() -> str:
       const gemStatus = d.gemini_403_fast_fail
         ? ("HTTP403 (" + String(d.last_gemini_reason || "ប្ដូរ Key ថ្មីពី aistudio.google.com/apikey") + ")")
         : (String(d.keys_active || 0) + "/" + String(d.keys_count || 0) + " active (" + String(d.last_gemini_error || "OK") + ")");
+      const primaryModel = String(d.primary_llm_model || "gemini-3.5-flash-lite");
+      const groqModel = String(d.groq_backup_model || "");
+      const groqLine = d.groq_enabled
+        ? ("ACTIVE (" + (groqModel || "auto-discover") + ")")
+        : "NOT SET";
       const lines = [
-        "Gemini AI Studio: " + gemStatus,
+        "Primary LLM: Gemini AI Studio (" + primaryModel + ")",
+        "Gemini Keys: " + gemStatus,
+        "Backup LLM (Groq): " + groqLine,
         "ElevenLabs: " + (d.elevenlabs_enabled ? "ACTIVE (eleven_flash_v2_5)" : "NOT SET"),
-        "Groq LLM: " + (d.groq_enabled ? "ACTIVE" : "NOT SET") + " (model: " + String(d.last_model_used || "llama-3.3-70b-versatile") + ")",
         "Edge-TTS: " + edgeVoice + " (+8%)",
         "Voice Mode: " + (voiceMode === "studio" ? ("សំឡេងពិត (" + (selectedVoiceByGender[gender] || "") + ")") : "រហ័ស (edge-tts)"),
         "Camera Vision: " + (cameraEnabled ? ("ON (" + cameraFacing + ")") : "OFF"),
@@ -1197,9 +1204,9 @@ def render_live_avatar_html() -> str:
       const d = await resp.json().catch(function () { return {}; });
       if (resp.ok && d.ok) {
         const probeLines = [
-          "Gemini AI Studio: " + String((d.gemini && d.gemini.label) || "N/A"),
+          "Primary LLM (Gemini): " + String((d.gemini && d.gemini.label) || "N/A"),
           "Gemini TTS: " + String((d.gemini_tts && d.gemini_tts.label) || "N/A"),
-          "Groq LLM: " + String((d.groq && d.groq.label) || "N/A"),
+          "Backup LLM (Groq): " + String((d.groq && d.groq.label) || "N/A"),
           "Edge-TTS: " + String((d.edge_tts && d.edge_tts.label) || "N/A"),
         ];
         lastProbeSummary = probeLines.join("\n");
@@ -1779,7 +1786,7 @@ def render_live_avatar_html() -> str:
     recChunks = [];
     recordStartedAt = performance.now();
     try {
-      mediaRecorder = new MediaRecorder(micStream, { mimeType: recMime, audioBitsPerSecond: 16000 });
+      mediaRecorder = new MediaRecorder(micStream, { mimeType: recMime, audioBitsPerSecond: AUDIO_REC_BITRATE });
     } catch (_) {
       mediaRecorder = new MediaRecorder(micStream);
     }
@@ -1956,7 +1963,7 @@ def render_live_avatar_html() -> str:
     lastVadFrameAt = recordStartedAt;
 
     try {
-      mediaRecorder = new MediaRecorder(micStream, { mimeType: recMime, audioBitsPerSecond: 16000 });
+      mediaRecorder = new MediaRecorder(micStream, { mimeType: recMime, audioBitsPerSecond: AUDIO_REC_BITRATE });
     } catch (_) {
       mediaRecorder = new MediaRecorder(micStream);
     }
@@ -1984,7 +1991,7 @@ def render_live_avatar_html() -> str:
     };
 
     mediaRecorder.start(220);
-    setStatus("listening", "🎙️ កំពុងចាប់សំឡេង...");
+    setStatus("listening", "🎙️ កំពុងស្ដាប់អ្នកនិយាយ...");
     runActiveRecordLoop();
   }
 
@@ -2004,6 +2011,9 @@ def render_live_avatar_html() -> str:
       if (rms > peakRms) peakRms = rms;
       speechDurationMs += dt;
       lastVoiceAt = now;
+      if (statusText.textContent !== "🎙️ កំពុងស្ដាប់អ្នកនិយាយ...") {
+        setStatus("listening", "🎙️ កំពុងស្ដាប់អ្នកនិយាយ...");
+      }
     }
 
     const silenceFor = now - lastVoiceAt;
@@ -2013,6 +2023,10 @@ def render_live_avatar_html() -> str:
         try { mediaRecorder.stop(); } catch (_) {}
       }
       return;
+    }
+    if (silenceFor >= 350) {
+      const remSec = Math.max(0.1, (SILENCE_SEND_MS - silenceFor) / 1000).toFixed(1);
+      setStatus("listening", "⏳ ផ្ញើក្នុង " + remSec + "s...");
     }
     vadRaf = requestAnimationFrame(runActiveRecordLoop);
   }

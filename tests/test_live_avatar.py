@@ -322,8 +322,12 @@ class TestLiveAIAvatar(unittest.TestCase):
             "LIVE_LLM_PRIORITY": "auto",
             "D_ID_API_KEY": "",
         }
+        def _fake_groq_models_get(url, headers=None, timeout=None):
+            return _FakeResp(200, {"data": [{"id": "llama-3.3-70b-versatile", "active": True}]})
+
         with patch.dict(os.environ, env_auto), \
              patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaFakeKey1_1111111111111111111"]), \
+             patch("http_client.http_get", side_effect=_fake_groq_models_get), \
              patch("http_client.http_post", side_effect=_fake_auto_failover):
             st_a, res_a = las.handle_live_avatar_turn(
                 headers={"X-Telegram-Init-Data": valid_init},
@@ -334,11 +338,13 @@ class TestLiveAIAvatar(unittest.TestCase):
         self.assertIn("groq:", res_a["model_used"])
         self.assertTrue(any(c[0] == "redis" and c[1] == "SET" and c[2] == "live:prefer_groq" for c in calls_seen))
 
-        # 2) `LIVE_LLM_PRIORITY=groq` -> calls Groq FIRST without touching Gemini at all!
+        # 2) Even if `LIVE_LLM_PRIORITY=groq` is left in env, when Gemini has NO active keys -> Groq runs cleanly;
+        # when Gemini DOES have active keys -> Gemini ALWAYS runs FIRST (0 Groq calls)!
         calls_seen.clear()
         las.reset_live_rotation_state()
         with patch.dict(os.environ, dict(env_auto, LIVE_LLM_PRIORITY="groq", UPSTASH_REDIS_REST_URL="")), \
-             patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaFakeKey1_1111111111111111111"]), \
+             patch("gemini_key_manager.get_ordered_keys", return_value=[]), \
+             patch("http_client.http_get", side_effect=_fake_groq_models_get), \
              patch("http_client.http_post", side_effect=_fake_auto_failover):
             st_g, res_g = las.handle_live_avatar_turn(
                 headers={"X-Telegram-Init-Data": valid_init},
@@ -347,7 +353,7 @@ class TestLiveAIAvatar(unittest.TestCase):
             )
         self.assertEqual(st_g, 200)
         self.assertIn("groq:", res_g["model_used"])
-        self.assertFalse(any(c[0] == "gemini" for c in calls_seen), "LIVE_LLM_PRIORITY=groq must try Groq FIRST!")
+        self.assertFalse(any(c[0] == "gemini" for c in calls_seen))
 
     def test_06_frontend_zero_premature_calls_warmup_strict_vad_ptt_diag_reset_and_js_syntax(self):
         # Verify default portraits still load cleanly
@@ -388,7 +394,13 @@ class TestLiveAIAvatar(unittest.TestCase):
                 "MIN_AUDIO_BYTES = 1024",
                 "PTT_MIN_MS = 250",
                 "PTT_MIN_BYTES = 512",
-                "SILENCE_SEND_MS = 1350",
+                "SILENCE_SEND_MS = 2000",
+                "AUDIO_REC_BITRATE = 32000",
+                'let micMode = "auto"',
+                "Primary LLM: Gemini AI Studio (",
+                "Backup LLM (Groq): ",
+                "🎙️ កំពុងស្ដាប់អ្នកនិយាយ...",
+                "⏳ ផ្ញើក្នុង ",
                 "PRE_ROLL_MS = 350",
                 "TURN_TIMEOUT_MS = 18000",
                 "stripDisplayTimestamps",
@@ -441,7 +453,7 @@ class TestLiveAIAvatar(unittest.TestCase):
                 "btnProbeApi",
                 "🧪 តេស្ត API",
                 "/api/live/probe",
-                "Gemini AI Studio: ",
+                "Primary LLM (Gemini): ",
                 "Gemini TTS: ",
                 "realWords.length >= 2",
                 "🎙️ ស្វ័យប្រវត្តិ",
@@ -516,7 +528,8 @@ class TestLiveAIAvatar(unittest.TestCase):
             "UPSTASH_REDIS_REST_TOKEN": "",
         }
         with patch.dict(os.environ, env_cfg), \
-             patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaFakeKeyG_111111111111111111111"]), \
+             patch("gemini_key_manager.get_ordered_keys", return_value=[]), \
+             patch("http_client.http_get", return_value=_FakeResp(200, {"data": [{"id": "llama-3.3-70b-versatile", "active": True}]})), \
              patch("http_client.http_post", side_effect=_fake_groq_403):
             self.assertEqual(las.get_clean_groq_api_key(), "gsk_fake_quoted_key")
             res = las._call_gemini_live_reply_detailed(gender="male", text="សួស្ដី")
@@ -526,7 +539,6 @@ class TestLiveAIAvatar(unittest.TestCase):
         for h in groq_calls:
             self.assertEqual(h.get("User-Agent"), "ai-agent-live/1.0")
             self.assertEqual(h.get("Authorization"), "Bearer gsk_fake_quoted_key")
-        # Groq called BEFORE Gemini when LIVE_LLM_PRIORITY=groq
         self.assertIn("api.groq.com", seen[0][0])
         trace = las._LIVE_DIAG_STATE["last_turn_trace"]
         self.assertIn("groq:HTTP403_1010", trace)
@@ -628,6 +640,7 @@ class TestLiveAIAvatar(unittest.TestCase):
         }
         with patch.dict(os.environ, env_cfg), \
              patch("gemini_key_manager.get_ordered_keys", return_value=[secret_gem]), \
+             patch("http_client.http_get", return_value=_FakeResp(200, {"data": [{"id": "llama-3.3-70b-versatile", "active": True}]})), \
              patch("http_client.http_post", side_effect=_fake), \
              patch.object(las, "synthesize_khmer_edge_tts", return_value="SUQzX01QMw=="):
             self.assertEqual(las.handle_live_avatar_probe({})[0], 401)
@@ -746,6 +759,7 @@ class TestLiveAIAvatar(unittest.TestCase):
         }
         with patch.dict(os.environ, env_cfg), \
              patch("gemini_key_manager.get_ordered_keys", return_value=[leaked_gem]), \
+             patch("http_client.http_get", return_value=_FakeResp(200, {"data": [{"id": "llama-3.3-70b-versatile", "active": True}]})), \
              patch("http_client.http_post", side_effect=_fake_fail_post), \
              patch.object(las, "synthesize_khmer_edge_tts", return_value="SUQzX01QMw=="):
             st, _, body = _http_call(
@@ -768,8 +782,9 @@ class TestLiveAIAvatar(unittest.TestCase):
     def test_13_groq_khmer_safe_priority_penalties_160_tokens_and_whisper_turbo(self):
         self.assertLessEqual(las.GROQ_CHAT_MAX_TOKENS, 180)
         self.assertEqual(las.GROQ_CHAT_MAX_TOKENS, 160)
-        self.assertEqual(las.LIVE_TURN_MAX_OUTPUT_TOKENS, 200)
-        self.assertEqual(las.LIVE_STORY_MAX_OUTPUT_TOKENS, 520)
+        self.assertEqual(las.LIVE_TURN_MAX_OUTPUT_TOKENS, 220)
+        self.assertEqual(las.LIVE_STORY_MAX_OUTPUT_TOKENS, 480)
+        self.assertEqual(las.GEMINI_TTS_TIMEOUT_SEC, 4.5)
         self.assertGreaterEqual(las.GROQ_CHAT_FREQUENCY_PENALTY, 0.6)
         self.assertGreaterEqual(las.GROQ_CHAT_PRESENCE_PENALTY, 0.4)
         self.assertEqual(las.GROQ_CHAT_TEMPERATURE, 0.35)
@@ -990,7 +1005,7 @@ class TestLiveAIAvatar(unittest.TestCase):
             "UPSTASH_REDIS_REST_TOKEN": "",
         }
         with patch.dict(os.environ, env_cfg), \
-             patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaShouldNotBeCalled_11111111111"]), \
+             patch("gemini_key_manager.get_ordered_keys", return_value=[]), \
              patch("http_client.http_get", side_effect=_fake_get), \
              patch("http_client.http_post", side_effect=_fake_post):
             st, res = las.handle_live_avatar_turn(
@@ -1064,6 +1079,7 @@ class TestLiveAIAvatar(unittest.TestCase):
             "UPSTASH_REDIS_REST_TOKEN": "",
         }
         with patch.dict(os.environ, env_cfg), \
+             patch("gemini_key_manager.get_ordered_keys", return_value=[]), \
              patch("http_client.http_get", side_effect=_fake_get_models), \
              patch("http_client.http_post", side_effect=_fake_post_loop):
             st_l, res_l = las.handle_live_avatar_turn(
@@ -1112,6 +1128,7 @@ class TestLiveAIAvatar(unittest.TestCase):
 
         las.reset_live_rotation_state()
         with patch.dict(os.environ, env_cfg), \
+             patch("gemini_key_manager.get_ordered_keys", return_value=[]), \
              patch("http_client.http_get", side_effect=_fake_get_models), \
              patch("http_client.http_post", side_effect=_fake_vision_post):
             # Oversized > 300KB -> 413
@@ -1163,14 +1180,12 @@ class TestLiveAIAvatar(unittest.TestCase):
         self.assertIn("playful", sp)
         self.assertIn("playful", las.VALID_EMOTIONS)
 
-        # 3) Whisper-first Primary STT -> Gemini LLM (`maxOutputTokens=200`, text-only) -> Gemini Studio TTS!
+        # 3) Gemini Native Audio FIRST with `responseMimeType="application/json"` (0 Groq Whisper/LLM calls!) -> Studio TTS!
         gem_payloads = []
-        whisper_calls = []
 
         def _fake_gem_audio(url, headers=None, json=None, data=None, timeout=None):
-            if "audio/transcriptions" in url:
-                whisper_calls.append(url)
-                return _FakeResp(200, {"text": "តើថ្ងៃនេះមេឃស្អាតទេ?"})
+            if "api.groq.com" in url:
+                raise AssertionError(f"Groq must NOT be called when Gemini keys are active! url={url}")
             gem_payloads.append((url, dict(json or {})))
             if "tts" in url:
                 return _FakeResp(200, {
@@ -1189,7 +1204,9 @@ class TestLiveAIAvatar(unittest.TestCase):
                 "candidates": [{
                     "finishReason": "STOP",
                     "content": {
-                        "parts": [{"text": "[[EMOTION]] playful\n[[REPLY]] ចាស មេឃស្អាតដូចអ្នកសួរអ៊ីចឹងដែរតើ!"}]
+                        "parts": [{
+                            "text": '{"user_transcript": "តើថ្ងៃនេះមេឃស្អាតទេ?", "reply_text": "ចាស មេឃស្អាតដូចអ្នកសួរអ៊ីចឹងដែរតើ!", "emotion": "playful"}'
+                        }]
                     },
                 }]
             })
@@ -1199,8 +1216,8 @@ class TestLiveAIAvatar(unittest.TestCase):
             "TELEGRAM_BOT_TOKEN": self.BOT_TOKEN,
             "LIVE_DEV_BYPASS": "false",
             "BOT_ACCESS_LOCK_ENABLED": "false",
-            "LIVE_LLM_PRIORITY": "",
-            "GROQ_API_KEY": "gsk_whisper_primary_stt_key",
+            "LIVE_LLM_PRIORITY": "groq",  # Even if stale Vercel env says groq, active Gemini MUST run FIRST!
+            "GROQ_API_KEY": "gsk_backup_not_called_when_gemini_active",
             "ELEVENLABS_API_KEY": "",
             "D_ID_API_KEY": "",
             "UPSTASH_REDIS_REST_URL": "",
@@ -1221,7 +1238,6 @@ class TestLiveAIAvatar(unittest.TestCase):
                 edge_tts_fn=lambda t, v: mp3_b64,
             )
         self.assertEqual(st_st, 200)
-        self.assertEqual(len(whisper_calls), 1, "Audio turn must run Groq Whisper STT FIRST!")
         self.assertEqual(res_st["user_transcript"], "តើថ្ងៃនេះមេឃស្អាតទេ?")
         self.assertEqual(res_st["model_used"], "gemini-3.5-flash-lite")
         self.assertEqual(res_st["emotion"], "playful")
@@ -1229,7 +1245,8 @@ class TestLiveAIAvatar(unittest.TestCase):
         self.assertEqual(res_st["tts_badge"], "ai-studio")
         self.assertEqual(res_st["voice_used"], "Kore")
         self.assertEqual(res_st["audio_mime"], "audio/wav")
-        self.assertEqual(gem_payloads[0][1]["generationConfig"]["maxOutputTokens"], 200)
+        self.assertEqual(gem_payloads[0][1]["generationConfig"]["responseMimeType"], "application/json")
+        self.assertEqual(gem_payloads[0][1]["generationConfig"]["maxOutputTokens"], 480)
         self.assertNotIn("thinkingConfig", gem_payloads[0][1]["generationConfig"])
 
         # 4) `voice_mode="studio"` with `ELEVENLABS_API_KEY` calls `eleven_flash_v2_5` (`tts_badge == "eleven"`)
@@ -1317,6 +1334,7 @@ class TestLiveAIAvatar(unittest.TestCase):
         }
         with patch.dict(os.environ, env_cfg), \
              patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaBrandNewWorkingKey_11111111"]), \
+             patch("http_client.http_get", return_value=_FakeResp(200, {"data": [{"id": "llama-3.3-70b-versatile", "active": True}]})), \
              patch("http_client.http_post", side_effect=_fake_probe_post), \
              patch.object(las, "synthesize_khmer_edge_tts", return_value=mp3_b64):
             st_p, _, body_p = _http_call(
@@ -1347,6 +1365,7 @@ class TestLiveAIAvatar(unittest.TestCase):
             })
 
         with patch.dict(os.environ, env_cfg), \
+             patch("http_client.http_get", return_value=_FakeResp(200, {"data": [{"id": "llama-3.3-70b-versatile", "active": True}]})), \
              patch("http_client.http_post", side_effect=_fake_groq_empty):
             res_empty = las._probe_groq_provider()
         self.assertFalse(res_empty["ok"])
@@ -1464,12 +1483,10 @@ class TestLiveAIAvatar(unittest.TestCase):
         self.assertIn("gemini-3.5-flash-lite:generateContent", gem_first_urls[0])
 
     def test_21_groq_no_hardcoded_llama4_scout_and_realistic_vad_audio_fallback(self):
-        """Verifies retired llama-4-scout is NEVER hardcoded, /openai/v1/models ordering + 404 fallthrough works, and fallback uses only llama-3.3-70b."""
-        # 1) Neither retired llama-4 model is hardcoded anymore
-        self.assertNotIn("meta-llama/llama-4-scout-17b-16e-instruct", las.GROQ_PREFERRED_MODELS)
-        self.assertNotIn("meta-llama/llama-4-maverick-17b-128e-instruct", las.GROQ_PREFERRED_MODELS)
-        self.assertNotIn("meta-llama/llama-4-scout-17b-16e-instruct", las.GROQ_VISION_MODELS)
-        self.assertEqual(las.GROQ_PREFERRED_MODELS, ("llama-3.3-70b-versatile",))
+        """Verifies ZERO Groq models are hardcoded (never forces llama-3.3-70b/llama-4-scout into 404!), and NO CHAT MODELS AVAILABLE works."""
+        # 1) ZERO hardcoded Groq chat/vision models
+        self.assertEqual(las.GROQ_PREFERRED_MODELS, ())
+        self.assertEqual(las.GROQ_VISION_MODELS, ())
 
         # 2) Dynamic discovery orders ONLY models truly present in `GET /openai/v1/models` and probe recovers past 404!
         probed_models = []
@@ -1488,14 +1505,13 @@ class TestLiveAIAvatar(unittest.TestCase):
                     {"id": "groq/compound-mini", "active": True},
                     {"id": "mixtral-8x7b-32768", "active": True},
                     {"id": "gemma2-9b-it", "active": True},
-                    {"id": "llama-3.3-70b-versatile", "active": True},
                 ]
             })
 
         def _fake_post_404_then_ok(url, headers=None, json=None, data=None, timeout=None):
             m = (json or {}).get("model", "")
             probed_models.append(m)
-            if m == "llama-3.3-70b-versatile":
+            if m == "gemma2-9b-it":
                 return _FakeResp(404, {"error": {"code": "model_not_found", "message": "temporary 404"}})
             return _FakeResp(200, {"choices": [{"finish_reason": "stop", "message": {"content": "សួស្ដី"}}]})
 
@@ -1504,36 +1520,33 @@ class TestLiveAIAvatar(unittest.TestCase):
              patch("http_client.http_get", side_effect=_fake_get_real_catalog), \
              patch("http_client.http_post", side_effect=_fake_post_404_then_ok):
             ordered = las.discover_groq_chat_models("gsk_real_catalog_test_key", force_refresh=True)
-            self.assertEqual(ordered, ["llama-3.3-70b-versatile", "gemma2-9b-it", "mixtral-8x7b-32768"])
+            self.assertEqual(ordered, ["gemma2-9b-it", "mixtral-8x7b-32768"])
+            self.assertEqual(las.groq_get_available_model("gsk_real_catalog_test_key"), "gemma2-9b-it")
+            self.assertNotIn("llama-3.3-70b-versatile", ordered)
             self.assertNotIn("meta-llama/llama-4-scout-17b-16e-instruct", ordered)
 
             probe_res = las._probe_groq_provider()
         self.assertTrue(probe_res["ok"], probe_res)
-        self.assertEqual(probe_res["model"], "gemma2-9b-it")
-        self.assertEqual(probed_models, ["llama-3.3-70b-versatile", "gemma2-9b-it"])
-        self.assertNotIn("meta-llama/llama-4-scout-17b-16e-instruct", probed_models)
+        self.assertEqual(probe_res["model"], "mixtral-8x7b-32768")
+        self.assertEqual(probed_models, ["gemma2-9b-it", "mixtral-8x7b-32768"])
 
-        # 3) If `/openai/v1/models` fails completely -> fallback ONLY uses `llama-3.3-70b-versatile` (never llama-4-scout!)
-        fallback_models = []
+        # 3) If `/openai/v1/models` has ONLY non-chat models (whisper/tts/guard) -> returns NO CHAT MODELS AVAILABLE with 0 chat POST calls!
+        chat_post_called = []
 
-        def _fake_get_err(url, headers=None, timeout=None):
-            return _FakeResp(503, {"error": {"message": "models list unavailable"}})
-
-        def _fake_post_ok(url, headers=None, json=None, data=None, timeout=None):
-            m = (json or {}).get("model", "")
-            fallback_models.append(m)
-            return _FakeResp(200, {"choices": [{"finish_reason": "stop", "message": {"content": "សួស្ដី"}}]})
+        def _fake_get_only_nonchat(url, headers=None, timeout=None):
+            return _FakeResp(200, {"data": [{"id": "whisper-large-v3-turbo", "active": True}, {"id": "playai-tts", "active": True}]})
 
         las.reset_live_rotation_state()
-        with patch.dict(os.environ, {"GROQ_API_KEY": "gsk_fallback_only_70b_key"}), \
-             patch("http_client.http_get", side_effect=_fake_get_err), \
-             patch("http_client.http_post", side_effect=_fake_post_ok):
-            pr_fb = las._probe_groq_provider()
-        self.assertTrue(pr_fb["ok"], pr_fb)
-        self.assertEqual(fallback_models, ["llama-3.3-70b-versatile"])
+        with patch.dict(os.environ, {"GROQ_API_KEY": "gsk_no_chat_models_key"}), \
+             patch("http_client.http_get", side_effect=_fake_get_only_nonchat), \
+             patch("http_client.http_post", side_effect=lambda *a, **kw: chat_post_called.append(a) or _FakeResp(404)):
+            pr_none = las._probe_groq_provider()
+        self.assertFalse(pr_none["ok"])
+        self.assertEqual(pr_none["label"], "NO CHAT MODELS AVAILABLE")
+        self.assertEqual(len(chat_post_called), 0, "Must NEVER send HTTP 404 chat call when /models has 0 chat models!")
 
-    def test_22_whisper_primary_stt_timestamp_sanitizer_story_budget_and_spooky_mood(self):
-        """Verifies timestamp stripping, Whisper-first STT -> Gemini text LLM, adaptive 520-token story budget & spooky emotion."""
+    def test_22_gemini_native_audio_json_zero_groq_hard_45s_tts_timeout_and_story_mood(self):
+        """Verifies Gemini Native Audio FIRST + strict JSON (0 Groq calls!), empty user_transcript -> no_speech, and 4.5s 1-attempt TTS cap."""
         valid_init = _build_signed_init_data(self.BOT_TOKEN, user_id=777001)
         mp3_b64 = base64.b64encode(b"ID3_STORY_OK_" + b"\x00" * 160).decode("ascii")
 
@@ -1543,67 +1556,53 @@ class TestLiveAIAvatar(unittest.TestCase):
         self.assertEqual(las.strip_audio_timestamps("00:00 - 00:01"), "")
         self.assertEqual(las.strip_audio_timestamps("ម៉ោង 7:30 ព្រឹក"), "ម៉ោង 7:30 ព្រឹក")
 
-        # 2) Story intent detection boosts maxOutputTokens >= 450 & spooky prompt forbids off-topic joking
+        # 2) Story intent detection boosts maxOutputTokens = 480 & normal chat = 220
         intent_story = las.detect_live_turn_intent("ជួយបង្កើតរឿងខ្មោចនិយាយឱ្យស្ដាប់")
         self.assertTrue(intent_story["is_story"])
         self.assertTrue(intent_story["is_spooky"])
-        self.assertGreaterEqual(intent_story["max_output_tokens"], 450)
-        self.assertEqual(intent_story["max_output_tokens"], 520)
+        self.assertEqual(intent_story["max_output_tokens"], 480)
+        self.assertEqual(las.detect_live_turn_intent("តើថ្ងៃនេះសុខសប្បាយទេ?")["max_output_tokens"], 220)
 
-        intent_chat = las.detect_live_turn_intent("តើថ្ងៃនេះសុខសប្បាយទេ?")
-        self.assertFalse(intent_chat["is_story"])
-        self.assertEqual(intent_chat["max_output_tokens"], 200)
-
-        sp_story = las._build_live_avatar_system_prompt("male", has_audio=False, story_mode=True, spooky_mode=True)
-        self.assertIn("ធ្វើតាមសំណើ", sp_story)
-        self.assertIn("ហាមបង្វែរប្រធានបទ", sp_story)
-        self.assertIn("៤–៦ ប្រយោគ", sp_story)
-        self.assertIn("spooky", sp_story)
-
-        # 3) Audio turn runs Groq Whisper STT FIRST, sends pure Khmer text to Gemini (`maxOutputTokens=520`, NO raw audio!),
-        # strips any leaked timestamp, returns non-empty `user_transcript`, and forces `spooky` mood over accidental `playful`!
+        # 3) Audio turn with active Gemini keys calls Gemini Native Audio (`gemini-3.5-flash-lite`) FIRST with
+        # `responseMimeType="application/json"` & `responseSchema` -> 0 calls to Groq Whisper or Groq LLM!
         audio_b64 = base64.b64encode(bytes(range(256)) * 12).decode("ascii")
-        call_seq = []
         gem_bodies = []
 
-        def _fake_story_post(url, headers=None, json=None, data=None, timeout=None):
-            if "audio/transcriptions" in url:
-                call_seq.append("whisper")
-                return _FakeResp(200, {"text": "00:00 - 00:01 ជួយបង្កើតរឿងខ្មោចនិយាយឱ្យស្ដាប់"})
-            if "generativelanguage.googleapis.com" in url:
-                call_seq.append("gemini_llm")
-                gem_bodies.append(dict(json or {}))
-                return _FakeResp(200, {
-                    "candidates": [{
-                        "finishReason": "STOP",
-                        "content": {
-                            "parts": [{
-                                "text": (
-                                    "[[EMOTION]] playful\n"
-                                    "[[REPLY]] 00:00 - 00:01 កាលពីយប់ស្ងាត់មួយនៅជនបទ មានផ្ទះឈើចាស់មួយដែលគ្មានអ្នកហ៊ានដើរកាត់។ "
-                                    "យប់នោះសំឡេងទ្វារបើកយឺតៗទាំងគ្មានខ្យល់បក់។ "
-                                    "បុរសម្នាក់បានបំភ្លឺពិលមើល តែឃើញតែស្រមោលសៗឈរក្បែរជណ្ដើរ។ "
-                                    "លុះព្រឹកឡើង អ្នកភូមិទើបដឹងថាផ្ទះនោះទុកចោលជាងម្ភៃឆ្នាំមកហើយ។"
-                                )
-                            }]
-                        },
-                    }]
-                })
-            raise AssertionError(f"Unexpected URL in Whisper-first story turn: {url}")
+        def _fake_native_audio_post(url, headers=None, json=None, data=None, timeout=None):
+            if "api.groq.com" in url:
+                raise AssertionError(f"Groq Whisper/LLM MUST NOT be called on normal active-Gemini path! url={url}")
+            gem_bodies.append(dict(json or {}))
+            return _FakeResp(200, {
+                "candidates": [{
+                    "finishReason": "STOP",
+                    "content": {
+                        "parts": [{
+                            "text": (
+                                '{"user_transcript": "00:00 - 00:01 ជួយបង្កើតរឿងខ្មោចនិយាយឱ្យស្ដាប់", '
+                                '"reply_text": "00:00 - 00:01 កាលពីយប់ស្ងាត់មួយនៅជនបទ មានផ្ទះឈើចាស់មួយដែលគ្មានអ្នកហ៊ានដើរកាត់។ '
+                                'យប់នោះសំឡេងទ្វារបើកយឺតៗទាំងគ្មានខ្យល់បក់។ '
+                                'បុរសម្នាក់បានបំភ្លឺពិលមើល តែឃើញតែស្រមោលសៗឈរក្បែរជណ្ដើរ។ '
+                                'លុះព្រឹកឡើង អ្នកភូមិទើបដឹងថាផ្ទះនោះទុកចោលជាងម្ភៃឆ្នាំមកហើយ។", '
+                                '"emotion": "playful"}'
+                            )
+                        }]
+                    },
+                }]
+            })
 
         env_cfg = {
             "TELEGRAM_BOT_TOKEN": self.BOT_TOKEN,
             "LIVE_DEV_BYPASS": "false",
             "BOT_ACCESS_LOCK_ENABLED": "false",
-            "LIVE_LLM_PRIORITY": "",
-            "GROQ_API_KEY": "gsk_story_whisper_first_key",
+            "LIVE_LLM_PRIORITY": "groq",  # Stale Vercel env MUST NOT override active Gemini!
+            "GROQ_API_KEY": "gsk_must_not_be_called_on_normal_path",
             "UPSTASH_REDIS_REST_URL": "",
             "UPSTASH_REDIS_REST_TOKEN": "",
         }
         las.reset_live_rotation_state()
         with patch.dict(os.environ, env_cfg), \
              patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaStoryGemKey_11111111111111"]), \
-             patch("http_client.http_post", side_effect=_fake_story_post):
+             patch("http_client.http_post", side_effect=_fake_native_audio_post):
             st_s, res_s = las.handle_live_avatar_turn(
                 headers={"X-Telegram-Init-Data": valid_init},
                 raw_body=json.dumps({
@@ -1617,30 +1616,31 @@ class TestLiveAIAvatar(unittest.TestCase):
 
         self.assertEqual(st_s, 200)
         self.assertTrue(res_s["ok"])
-        self.assertEqual(call_seq, ["whisper", "gemini_llm"])
+        self.assertEqual(len(gem_bodies), 1)
+        self.assertEqual(gem_bodies[0]["generationConfig"]["responseMimeType"], "application/json")
+        self.assertIn("responseSchema", gem_bodies[0]["generationConfig"])
+        self.assertEqual(gem_bodies[0]["generationConfig"]["maxOutputTokens"], 480)
+        self.assertTrue(any("inlineData" in p for p in gem_bodies[0]["contents"][-1]["parts"]))
         self.assertEqual(res_s["user_transcript"], "ជួយបង្កើតរឿងខ្មោចនិយាយឱ្យស្ដាប់")
         self.assertNotIn("00:00", res_s["user_transcript"])
         self.assertNotIn("00:00", res_s["reply_text"])
         self.assertIn("ផ្ទះឈើចាស់", res_s["reply_text"])
-        # Accidental `playful` MUST be overridden to `spooky` on ghost stories!
         self.assertEqual(res_s["emotion"], "spooky")
-        self.assertEqual(gem_bodies[0]["generationConfig"]["maxOutputTokens"], 520)
-        # Gemini LLM received PURE TEXT (no raw audio inlineData!)
-        user_parts = gem_bodies[0]["contents"][-1]["parts"]
-        self.assertFalse(any("inlineData" in p for p in user_parts), "Gemini LLM should receive Whisper text, NOT raw audio!")
-        self.assertIn("stt ", res_s["timings"]["summary"])
-        self.assertIn("llm ", res_s["timings"]["summary"])
-        self.assertIn("tts ", res_s["timings"]["summary"])
 
-        # 4) If Whisper returns ONLY timestamp/noise (`"00:00 - 00:01"`) -> returns `no_speech: True` (0 LLM calls!)
-        def _fake_whisper_only_ts(url, headers=None, json=None, data=None, timeout=None):
-            if "audio/transcriptions" in url:
-                return _FakeResp(200, {"text": "00:00 - 00:01"})
-            raise AssertionError("LLM must NOT be called when Whisper hears only timestamp/silence!")
+        # 4) Empty `user_transcript: ""` in Gemini JSON -> returns `no_speech: true` cleanly!
+        def _fake_empty_tr_post(url, headers=None, json=None, data=None, timeout=None):
+            return _FakeResp(200, {
+                "candidates": [{
+                    "finishReason": "STOP",
+                    "content": {
+                        "parts": [{"text": '{"user_transcript": "", "reply_text": "", "emotion": "calm"}'}]
+                    },
+                }]
+            })
 
         with patch.dict(os.environ, env_cfg), \
              patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaStoryGemKey_11111111111111"]), \
-             patch("http_client.http_post", side_effect=_fake_whisper_only_ts):
+             patch("http_client.http_post", side_effect=_fake_empty_tr_post):
             st_ns, res_ns = las.handle_live_avatar_turn(
                 headers={"X-Telegram-Init-Data": valid_init},
                 raw_body=json.dumps({
@@ -1654,6 +1654,30 @@ class TestLiveAIAvatar(unittest.TestCase):
         self.assertEqual(st_ns, 200)
         self.assertTrue(res_ns["ok"])
         self.assertTrue(res_ns["no_speech"])
+
+        # 5) Gemini TTS hard 4.5s timeout + STRICT 1 ATTEMPT ONLY -> immediate Edge-TTS fallback (NEVER loops 5 keys / 16s!)
+        tts_timeouts_seen = []
+
+        def _fake_tts_timeout(url, headers=None, json=None, data=None, timeout=None):
+            tts_timeouts_seen.append((url, timeout))
+            raise TimeoutError("simulated Gemini TTS slow > 4.5s")
+
+        las.reset_live_rotation_state()
+        five_keys = [f"AIzaFiveKeyTest{i}_11111111111111" for i in range(5)]
+        with patch.dict(os.environ, env_cfg), \
+             patch("gemini_key_manager.get_ordered_keys", return_value=five_keys), \
+             patch("http_client.http_post", side_effect=_fake_tts_timeout):
+            out_b64, out_mime, out_voice, out_prov = las.synthesize_human_tts(
+                "បាទ នេះជារឿងខ្មោចខ្លីមួយ។",
+                gender="male",
+                voice_name="Charon",
+                voice_mode="studio",
+                edge_tts_fn=lambda t, v: mp3_b64,
+            )
+        self.assertEqual(len(tts_timeouts_seen), 1, "Gemini TTS MUST stop after 1 attempt on timeout (never loop 5 keys!)")
+        self.assertLessEqual(tts_timeouts_seen[0][1][1], 4.5)
+        self.assertEqual(out_prov, "edge-tts")
+        self.assertEqual(out_b64, mp3_b64)
 
 
 if __name__ == "__main__":

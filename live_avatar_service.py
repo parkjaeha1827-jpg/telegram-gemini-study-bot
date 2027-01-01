@@ -76,8 +76,8 @@ _AVATAR_BYTES_CACHE: Dict[str, bytes] = {}
 MAX_AUDIO_BYTES = int(2.5 * 1024 * 1024)  # 2.5 MB
 MAX_CAMERA_IMAGE_BYTES = 300 * 1024       # 300 KB max camera snapshot
 MAX_HISTORY_TURNS = 4
-LIVE_TURN_MAX_OUTPUT_TOKENS = 200
-LIVE_STORY_MAX_OUTPUT_TOKENS = 520
+LIVE_TURN_MAX_OUTPUT_TOKENS = 220
+LIVE_STORY_MAX_OUTPUT_TOKENS = 480
 LIVE_MAX_OUTPUT_TOKENS = 1024  # Backward-compatible default for /api/live/reply
 GROQ_CHAT_MAX_TOKENS = 160
 GROQ_STORY_MAX_TOKENS = 480
@@ -89,11 +89,11 @@ GROQ_USER_AGENT = "ai-agent-live/1.0"
 LIVE_CD_PREFIX = "live:v2:cd"
 LIVE_LEGACY_CD_PREFIX = "live:cd"
 LIVE_LLM_BUDGET_SEC = 18.0
-GEMINI_TTS_TIMEOUT_SEC = 5.0
+GEMINI_TTS_TIMEOUT_SEC = 4.5         # Strict 4.5s hard cap (1 attempt only!) -> instant Edge-TTS fallback!
 ELEVENLABS_TTS_TIMEOUT_SEC = 4.0
 GEMINI_ALL_403_TTL_SEC = 300         # 5-min fast-fail cache when Gemini keys return 403
 DID_TURN_TIMEOUT_SEC = 16.0          # Legacy D-ID timeout (disabled in default /api/live/turn)
-TTS_TIMEOUT_SEC = 6.5
+TTS_TIMEOUT_SEC = 3.5                # Fast Edge-TTS cap (never stalls 10-16s!)
 LIVE_REDIS_COOLDOWN_SEC = 65
 LIVE_KEY_403_COOLDOWN_SEC = 1800     # 30 min for invalid/forbidden key
 LIVE_GROQ_STICKY_SEC = 600           # 10 min sticky Groq failover after Gemini 429
@@ -183,14 +183,11 @@ GROQ_WHISPER_MODELS: Tuple[str, ...] = (
     "whisper-large-v3",
 )
 GROQ_WHISPER_KHMER_PROMPT = "សួស្ដី ភាសាខ្មែរ ជួយបង្កើតរឿងខ្មោច និទានរឿង ប្រទេសកម្ពុជា ភ្នំពេញ សៀមរាប"
-# Strict Groq Khmer Whitelist: ONLY verified live Groq default (`llama-3.3-70b-versatile`)!
-# Retired `llama-4-maverick` & `llama-4-scout` are NEVER hardcoded — extra models come ONLY from `GET /openai/v1/models`!
-# NEVER use `openai/gpt-oss*`, `allam-*`, `llama-3.1-8b-instant`, `deepseek-r1*`, or `qwen3*`!
+# ZERO hardcoded Groq chat models — EVERY Groq model ID MUST come live from `GET /openai/v1/models`!
+# Never force retired/absent `llama-3.3-70b-versatile`, `llama-4-scout`, or `llama-4-maverick` into HTTP 404!
 GROQ_VISION_MODELS: Tuple[str, ...] = ()
-GROQ_PREFERRED_MODELS: Tuple[str, ...] = (
-    "llama-3.3-70b-versatile",
-)
-GROQ_CHAT_MODELS: Tuple[str, ...] = GROQ_PREFERRED_MODELS
+GROQ_PREFERRED_MODELS: Tuple[str, ...] = ()
+GROQ_CHAT_MODELS: Tuple[str, ...] = ()
 
 _GROQ_KHMER_BLOCKED_MODELS = frozenset({
     "allam-2-7b",
@@ -239,6 +236,7 @@ _DANGLING_KH_END_WORDS: Tuple[str, ...] = (
 
 _GROQ_SKIP_MODEL_TOKENS: Tuple[str, ...] = (
     "whisper",
+    "distil-whisper",
     "guard",
     "tts",
     "playai",
@@ -250,6 +248,7 @@ _GROQ_SKIP_MODEL_TOKENS: Tuple[str, ...] = (
     "speech",
     "transcri",
     "compound",
+    "allam",
 )
 
 _SECRET_SCRUB_RE = re.compile(
@@ -842,6 +841,18 @@ def strip_thinking_and_meta_leaks(text: str) -> str:
     return s if s else no_think
 
 
+def _is_groq_secondary_chat_model(model_id: str) -> bool:
+    """Tier-2 chat model check used ONLY when an account has zero Tier-1 models in `/openai/v1/models`."""
+    mid = str(model_id or "").strip().lower()
+    if not mid:
+        return False
+    if any(tok in mid for tok in _GROQ_SKIP_MODEL_TOKENS):
+        return False
+    if any(bad in mid for bad in ("gpt-oss", "openai/gpt-oss", "deepseek-r1")):
+        return False
+    return True
+
+
 def _rank_groq_discovered_model(model_id: str) -> Tuple[int, str]:
     """Ranks models actually returned by `GET /openai/v1/models`: llama-3.3-70b -> other llama-3.* -> gemma/mixtral -> rest."""
     low = str(model_id or "").strip().lower()
@@ -861,20 +872,17 @@ def discover_groq_chat_models(
     require_vision: bool = False,
 ) -> List[str]:
     """
-    Single unified Groq model selector used by BOTH `/api/live/turn` AND `/api/live/probe`!
-    Strictly hard-blocks `openai/gpt-oss*`, `allam*`, `llama-3.1-8b-instant`, `deepseek-r1*`, `qwen3*`,
-    `whisper*`, `tts*`, `guard*`, `compound*`.
-    Dynamically queries `GET https://api.groq.com/openai/v1/models` (cached 15 min) and selects ONLY
-    models actually present in `data[]`, ordered:
-    1) `llama-3.3-70b-versatile`
-    2) Other standard non-8b `llama-3.*` chat models present in `data[]`
-    3) `gemma*` / `mixtral*` chat models present in `data[]`
-    4) Other non-thinking chat models present in `data[]`
-    Never hardcodes retired `llama-4-scout` or `llama-4-maverick`!
+    Zero-hardcode Groq model selector used by BOTH `/api/live/turn` (backup) AND `/api/live/probe`!
+    Queries `GET https://api.groq.com/openai/v1/models` (cached 15 min per key hash) and returns ONLY
+    model IDs that ACTUALLY EXIST in `data[]`!
+    - Always skips non-chat models (`whisper`, `distil-whisper`, `tts`, `guard`, `safeguard`, `playai`,
+      `allam`, `orpheus`, `embed`, `moderation`, `compound`, `gpt-oss`, `deepseek-r1`).
+    - Tier 1 prefers non-reasoning / larger chat models (`llama-3.3-70b-versatile`, `llama-3.*`, `gemma*`, `mixtral*`).
+    - Tier 2 falls back to other chat models present in `data[]` (e.g. `qwen3` / `8b`) ONLY if Tier 1 is empty.
+    - If `data[]` has ZERO chat models or `/models` fails -> returns `[]` (NEVER hardcodes a model into `HTTP 404`!).
     """
-    default_list = list(GROQ_VISION_MODELS) if require_vision else list(GROQ_PREFERRED_MODELS)
     if not groq_key:
-        return default_list
+        return []
 
     kh = hashlib.sha256(groq_key.encode("utf-8")).hexdigest()[:16]
     now = time.time()
@@ -882,51 +890,78 @@ def discover_groq_chat_models(
     if not force_refresh:
         with _LIVE_ROT_LOCK:
             cached = _GROQ_MODELS_CACHE.get(kh)
-            if cached and cached[0] > now and cached[1]:
+            if cached and cached[0] > now:
                 ordered_all = list(cached[1])
 
     if ordered_all is None:
         import http_client as _hc
 
-        if hasattr(_hc.http_post, "assert_called") and not hasattr(_hc.http_get, "assert_called"):
-            ordered_all = list(GROQ_PREFERRED_MODELS)
-        else:
-            discovered_ids: List[str] = []
-            try:
-                resp = _hc.http_get(
-                    GROQ_MODELS_URL,
-                    headers={
-                        "Authorization": f"Bearer {groq_key}",
-                        "User-Agent": GROQ_USER_AGENT,
-                        "Accept": "application/json",
-                    },
-                    timeout=(2.0, float(timeout_sec)),
-                )
-                if resp.status_code == 200:
-                    payload = resp.json() or {}
-                    items = payload.get("data") or []
-                    for item in items:
-                        if not isinstance(item, dict):
-                            continue
-                        if item.get("active") is False:
-                            continue
-                        mid = str(item.get("id") or "").strip()
-                        if mid and _is_groq_text_chat_model(mid) and not _is_groq_thinking_model(mid) and mid not in discovered_ids:
-                            discovered_ids.append(mid)
-            except Exception:
-                discovered_ids = []
+        tier1_ids: List[str] = []
+        tier2_ids: List[str] = []
+        got_200 = False
+        try:
+            resp = _hc.http_get(
+                GROQ_MODELS_URL,
+                headers={
+                    "Authorization": f"Bearer {groq_key}",
+                    "User-Agent": GROQ_USER_AGENT,
+                    "Accept": "application/json",
+                },
+                timeout=(2.0, float(timeout_sec)),
+            )
+            if resp.status_code == 200:
+                got_200 = True
+                payload = resp.json() or {}
+                items = payload.get("data") or []
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("active") is False:
+                        continue
+                    mid = str(item.get("id") or "").strip()
+                    if not mid:
+                        continue
+                    if _is_groq_text_chat_model(mid) and not _is_groq_thinking_model(mid):
+                        if mid not in tier1_ids:
+                            tier1_ids.append(mid)
+                    elif _is_groq_secondary_chat_model(mid):
+                        if mid not in tier2_ids:
+                            tier2_ids.append(mid)
+        except Exception:
+            tier1_ids = []
+            tier2_ids = []
 
-            if discovered_ids:
-                ordered = sorted(discovered_ids, key=_rank_groq_discovered_model)
-                with _LIVE_ROT_LOCK:
-                    _GROQ_MODELS_CACHE[kh] = (now + float(GROQ_MODELS_CACHE_TTL_SEC), list(ordered))
-                ordered_all = ordered
-            else:
-                ordered_all = list(GROQ_PREFERRED_MODELS)
+        if tier1_ids:
+            ordered = sorted(tier1_ids, key=_rank_groq_discovered_model)
+        elif tier2_ids:
+            ordered = sorted(tier2_ids, key=_rank_groq_discovered_model)
+        else:
+            ordered = []
+
+        if got_200:
+            with _LIVE_ROT_LOCK:
+                _GROQ_MODELS_CACHE[kh] = (now + float(GROQ_MODELS_CACHE_TTL_SEC), list(ordered))
+        ordered_all = ordered
 
     if require_vision:
         return [m for m in ordered_all if _is_groq_vision_model(m)]
     return ordered_all
+
+
+def groq_get_available_model(
+    groq_key: str,
+    timeout_sec: float = 3.5,
+    force_refresh: bool = False,
+    require_vision: bool = False,
+) -> Optional[str]:
+    """Returns the 1st real available Groq chat model ID from `GET /openai/v1/models`, or `None` if unavailable."""
+    models = discover_groq_chat_models(
+        groq_key=groq_key,
+        timeout_sec=timeout_sec,
+        force_refresh=force_refresh,
+        require_vision=require_vision,
+    )
+    return models[0] if models else None
 
 
 def select_groq_live_models(
@@ -1071,6 +1106,14 @@ def _post_gemini_generate_content(
                 with _LIVE_ROT_LOCK:
                     _GEMINI_NO_THINKING_MODELS.add(clean_m)
                 cur_payload["generationConfig"].pop("thinkingConfig", None)
+                resp = _hc.http_post(
+                    url,
+                    headers={"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": api_key},
+                    json=cur_payload,
+                    timeout=timeout,
+                )
+            if resp.status_code == 400 and isinstance(cur_payload.get("generationConfig"), dict) and "responseSchema" in cur_payload["generationConfig"]:
+                cur_payload["generationConfig"].pop("responseSchema", None)
                 resp = _hc.http_post(
                     url,
                     headers={"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": api_key},
@@ -1721,6 +1764,7 @@ def _build_live_avatar_system_prompt(
     has_image: bool = False,
     story_mode: bool = False,
     spooky_mode: bool = False,
+    json_mode: bool = False,
 ) -> str:
     if gender == "male":
         pronoun_rule = (
@@ -1737,18 +1781,18 @@ def _build_live_avatar_system_prompt(
 
     priority_one_rule = (
         "ច្បាប់ទី ១ (សំខាន់បំផុត — Instruction-Following First!)៖ "
-        "ត្រូវអានអ្វីដែលអ្នកប្រើនិយាយឱ្យយល់ច្បាស់ ហើយធ្វើតាមសំណើ ឬឆ្លើយឱ្យចំប្រធានបទ ១០០%! "
+        "ត្រូវអាន ឬស្ដាប់អ្វីដែលអ្នកប្រើនិយាយឱ្យយល់ច្បាស់ ហើយធ្វើតាមសំណើ ឬឆ្លើយឱ្យចំប្រធានបទ ១០០%! "
         "ដាច់ខាតហាមបង្វែរប្រធានបទ ឬឌឺដងក្រៅរឿងពេលអ្នកប្រើសុំឱ្យធ្វើអ្វីមួយ!"
     )
 
     context_mood_rule = (
         "ការបត់បែនអារម្មណ៍ និងប្រវែងចម្លើយតាមប្រភេទសំណើ៖\n"
         "- ពេលអ្នកប្រើសុំនិទានរឿង ឬបង្កើតរឿង (ដូចជា រឿងខ្មោច រឿងនិទាន រឿងកំប្លែង ឬកំណាព្យ)៖ "
-        "ត្រូវនិទានរឿងនោះភ្លាមៗឱ្យមានដើម កណ្ដាល និងចប់ច្បាស់លាស់ (៤ ទៅ ៦ ប្រយោគពេញន័យ) ដោយប្រើបរិយាកាសត្រូវតាមរឿង "
-        "(បើជារឿងខ្មោច ត្រូវប្រើសំនៀងភ័យរន្ធត់ គួរឱ្យព្រឺក្បាល ដាច់ខាតហាមនិយាយកំប្លែង ឬឌឺដងក្រៅរឿង ហើយរើស [[EMOTION]] spooky ឬ serious!)។\n"
+        "ត្រូវនិទានរឿងនោះភ្លាមៗឱ្យមានដើម កណ្ដាល និងចប់ច្បាស់លាស់ (៣ ទៅ ៥ ប្រយោគពេញន័យ) ដោយប្រើបរិយាកាសត្រូវតាមរឿង "
+        "(បើជារឿងខ្មោច ត្រូវប្រើសំនៀងភ័យរន្ធត់ គួរឱ្យព្រឺក្បាល ដាច់ខាតហាមនិយាយកំប្លែង ឬឌឺដងក្រៅរឿង ហើយរើស emotion spooky ឬ serious!)។\n"
         "- ពេលអ្នកប្រើសួរចំណេះដឹង ឬព័ត៌មាន៖ ត្រូវផ្ដល់ចម្លើយត្រឹមត្រូវតាមការពិត ១០០% ក្នុង ១ ទៅ ៣ ប្រយោគច្បាស់លាស់ "
         "(ដាច់ខាតហាមប្រឌិតឈ្មោះទីកន្លែង ឈ្មោះវត្ត ឬតួលេខផ្ដេសផ្ដាស!)។\n"
-        "- ពេលអ្នកប្រើជជែកលេង ឬសួរសុខទុក្ខធម្មតា៖ ទើបប្រើអារម្មណ៍រួសរាយ លេងសើច ឌឺដងស្រាលៗគួរឱ្យស្រឡាញ់ ([[EMOTION]] playful ឬ happy) ក្នុង ១ ទៅ ២ ប្រយោគខ្លី។"
+        "- ពេលអ្នកប្រើជជែកលេង ឬសួរសុខទុក្ខធម្មតា៖ ទើបប្រើអារម្មណ៍រួសរាយ លេងសើច ឌឺដងស្រាលៗគួរឱ្យស្រឡាញ់ (emotion playful ឬ happy) ក្នុង ១ ទៅ ២ ប្រយោគខ្លី។"
     )
 
     extra_focus = ""
@@ -1756,12 +1800,12 @@ def _build_live_avatar_system_prompt(
         if spooky_mode:
             extra_focus = (
                 "\n[បញ្ជាពិសេសសម្រាប់ជុំនេះ]៖ អ្នកប្រើកំពុងសុំរឿងខ្មោច/រន្ធត់ — "
-                "សូមនិទានរឿងខ្មោចពេញលេញ ៤–៦ ប្រយោគ (ដើម-កណ្ដាល-ចប់) ដោយសំនៀងព្រឺព្រួច គ្មានការលេងសើចឌឺដង ហើយដាក់ [[EMOTION]] spooky!"
+                "សូមនិទានរឿងខ្មោចពេញលេញ ៣–៥ ប្រយោគ (ដើម-កណ្ដាល-ចប់) ដោយសំនៀងព្រឺព្រួច គ្មានការលេងសើចឌឺដង ហើយដាក់ emotion spooky ឬ serious!"
             )
         else:
             extra_focus = (
                 "\n[បញ្ជាពិសេសសម្រាប់ជុំនេះ]៖ អ្នកប្រើកំពុងសុំនិទានរឿង/បង្កើត/ពន្យល់ — "
-                "សូមឆ្លើយ ឬនិទានឱ្យពេញលេញ ៤–៦ ប្រយោគ (ដើម-កណ្ដាល-ចប់) ត្រង់តាមសំណើ ១០០% ហាមបង្វែរប្រធានបទ!"
+                "សូមឆ្លើយ ឬនិទានឱ្យពេញលេញ ៣–៥ ប្រយោគ (ដើម-កណ្ដាល-ចប់) ត្រង់តាមសំណើ ១០០% ហាមបង្វែរប្រធានបទ!"
             )
 
     vision_rule = ""
@@ -1772,25 +1816,36 @@ def _build_live_avatar_system_prompt(
         )
 
     sentence_rule = (
-        "៤ ទៅ ៦ ប្រយោគពេញន័យមានដើម-កណ្ដាល-ចប់"
+        "៣ ទៅ ៥ ប្រយោគពេញន័យមានដើម-កណ្ដាល-ចប់"
         if story_mode
-        else ("១ ទៅ ៣ ប្រយោគខ្លីពេញន័យ (ធម្មជាតិ រលូន ច្បាស់លាស់)" if concise_turn else "២ ទៅ ៤ ប្រយោគពេញន័យ")
+        else ("១ ទៅ ២ ប្រយោគខ្លីពេញន័យ (ឬ ៣–៥ ប្រយោគបើអ្នកប្រើសុំនិទានរឿង)" if concise_turn else "២ ទៅ ៥ ប្រយោគពេញន័យ")
     )
-    fmt_block = (
-        "ឆ្លើយតាមទម្រង់នេះគត់ (គ្មាន Markdown គ្មានសញ្ញាក្បៀស , គ្មាន <think> គ្មានពាក្យ thinking គ្មាន timestamp 00:00 - 00:01)៖\n"
-        "[[EMOTION]] happy|playful|thinking|explaining|spooky|serious\n"
-    )
-    if has_audio:
-        fmt_block += (
-            "ប្រសិនបើសំឡេងស្ងាត់ ឬមិនច្បាស់គ្មានពាក្យមនុស្សនិយាយ សូមឆ្លើយតែ [[NO_SPEECH]] មួយម៉ាត់គត់! "
-            "ដាច់ខាតហាមដាក់ timestamp ដូច 00:00 - 00:01 ក្នុង [[USER]] ឬ [[REPLY]]!\n"
-            "[[USER]]\n<អក្សរខ្មែរសុទ្ធដែលអ្នកប្រើបាននិយាយពិតប្រាកដ គ្មាន timestamp>\n"
-            f"[[REPLY]]\n<ចម្លើយនិយាយ {sentence_rule} បញ្ចប់ពេញលេញដោយសញ្ញា «។» ឬ «?»>"
+
+    if json_mode:
+        fmt_block = (
+            "ត្រឡប់លទ្ធផលជា JSON សុទ្ធតាមទម្រង់នេះគត់ (គ្មានអក្សរក្រៅ JSON, គ្មាន Markdown, គ្មានសញ្ញា ',', គ្មាន timestamp 00:00 - 00:01)៖\n"
+            "{\n"
+            '  "user_transcript": "ពាក្យភាសាខ្មែរពិតដែលអ្នកប្រើនិយាយ (ហាមដាក់ម៉ោង 00:00 - 00:01! បើស្ងាត់ ឬស្ដាប់មិនឮពាក្យមនុស្ស សូមដាក់ទទេ \\"\\")",\n'
+            f'  "reply_text": "ចម្លើយភាសាខ្មែរធម្មជាតិ {sentence_rule} ធ្វើតាមសំណើ ១០០% បញ្ចប់ដោយ «។» ឬ «?» (ហាមដាក់ timestamp, ហាម markdown, ហាម \',\')",\n'
+            '  "emotion": "happy | playful | explaining | serious | spooky"\n'
+            "}"
         )
     else:
-        fmt_block += (
-            f"[[REPLY]]\n<ចម្លើយនិយាយ {sentence_rule} បញ្ចប់ពេញលេញដោយសញ្ញា «។» ឬ «?»>"
+        fmt_block = (
+            "ឆ្លើយតាមទម្រង់នេះគត់ (គ្មាន Markdown គ្មានសញ្ញាក្បៀស , គ្មាន <think> គ្មានពាក្យ thinking គ្មាន timestamp 00:00 - 00:01)៖\n"
+            "[[EMOTION]] happy|playful|thinking|explaining|spooky|serious\n"
         )
+        if has_audio:
+            fmt_block += (
+                "ប្រសិនបើសំឡេងស្ងាត់ ឬមិនច្បាស់គ្មានពាក្យមនុស្សនិយាយ សូមឆ្លើយតែ [[NO_SPEECH]] មួយម៉ាត់គត់! "
+                "ដាច់ខាតហាមដាក់ timestamp ដូច 00:00 - 00:01 ក្នុង [[USER]] ឬ [[REPLY]]!\n"
+                "[[USER]]\n<អក្សរខ្មែរសុទ្ធដែលអ្នកប្រើបាននិយាយពិតប្រាកដ គ្មាន timestamp>\n"
+                f"[[REPLY]]\n<ចម្លើយនិយាយ {sentence_rule} បញ្ចប់ពេញលេញដោយសញ្ញា «។» ឬ «?»>"
+            )
+        else:
+            fmt_block += (
+                f"[[REPLY]]\n<ចម្លើយនិយាយ {sentence_rule} បញ្ចប់ពេញលេញដោយសញ្ញា «។» ឬ «?»>"
+            )
 
     return (
         f"{priority_one_rule}\n"
@@ -1800,15 +1855,50 @@ def _build_live_avatar_system_prompt(
         f"1. ឆ្លើយជាភាសាខ្មែរធម្មជាតិ ច្បាស់ ពេញន័យ ត្រឹម {sentence_rule} ហើយបញ្ចប់ប្រយោគពេញលេញដោយសញ្ញា «។» ឬ «?» (ហាមដាច់ពាក្យកណ្ដាលទី!)។\n"
         "2. ហាមដាច់ខាតប្រើសញ្ញាក្បៀស (,) ឬ Markdown ដូច **, *, #, `, ```, bullet points, <think> ឬ code blocks។\n"
         "3. ប្រើតែអក្សរខ្មែរ Unicode សុទ្ធ (ហាមលាយអក្សរថៃ ឡាវ ឬភូមា ហាមដាក់ timestamp 00:00 - 00:01 និងហាមនិយាយពាក្យដដែលៗជាន់គ្នា)។\n"
-        "4. រើស [[EMOTION]] ឱ្យត្រូវតាមខ្លឹមសារ៖ spooky/serious (រឿងខ្មោច/ប្រធានបទធ្ងន់ធ្ងរ), explaining (ពន្យល់/ចំណេះដឹង), happy/playful (ជជែកលេង/សប្បាយ)។\n"
+        "4. រើស emotion ឱ្យត្រូវតាមខ្លឹមសារ៖ serious/spooky (រឿងខ្មោច/ប្រធានបទធ្ងន់ធ្ងរ), explaining (ពន្យល់/ចំណេះដឹង), happy/playful (ជជែកលេង/សប្បាយ)។\n"
         f"{vision_rule}\n"
         f"{fmt_block}"
     )
 
 
-def _parse_structured_live_reply(raw_text: str, default_user: str = "") -> Tuple[str, str, str, bool]:
-    """Strips `<think>...</think>` & bare thinking prefixes, then parses `[[NO_SPEECH]]`, `[[EMOTION]]`, `[[USER]]`, `[[REPLY]]`."""
+def _parse_structured_live_reply(raw_text: str, default_user: str = "", has_audio: bool = False) -> Tuple[str, str, str, bool]:
+    """
+    Parses Gemini Structured JSON `{user_transcript, reply_text, emotion}` FIRST,
+    and falls back cleanly to legacy `[[NO_SPEECH]]`/`[[EMOTION]]`/`[[USER]]`/`[[REPLY]]` markers!
+    Strips `<think>...</think>`, meta leaks, and `00:00 - 00:01` timestamps 100%.
+    """
     txt = _THINK_TAG_RE.sub("", str(raw_text or "")).strip()
+    if not txt:
+        return "", "", "calm", bool(has_audio)
+
+    # 1) Primary Strict JSON parser (`responseMimeType="application/json"`)
+    json_cand = txt
+    if json_cand.startswith("```"):
+        json_cand = re.sub(r"^```(?:json)?\s*|\s*```$", "", json_cand, flags=re.IGNORECASE).strip()
+    if json_cand.startswith("{") and json_cand.endswith("}"):
+        try:
+            obj = json.loads(json_cand)
+            if isinstance(obj, dict) and ("reply_text" in obj or "user_transcript" in obj):
+                raw_u = str(obj.get("user_transcript") or "").strip()
+                raw_r = str(obj.get("reply_text") or "").strip()
+                raw_e = str(obj.get("emotion") or "calm").strip().lower()
+                emo = raw_e if raw_e in VALID_EMOTIONS else "calm"
+                clean_u = strip_thinking_and_meta_leaks(strip_markdown_for_speech(raw_u))
+                clean_r = strip_thinking_and_meta_leaks(strip_markdown_for_speech(raw_r))
+                if not clean_u and default_user:
+                    clean_u = strip_thinking_and_meta_leaks(strip_markdown_for_speech(default_user))
+                if "[[NO_SPEECH]]" in raw_u.upper() or "[[NO_SPEECH]]" in raw_r.upper():
+                    return "", "", "calm", True
+                # If audio turn returned empty/unintelligible transcript -> return no_speech cleanly!
+                if has_audio:
+                    u_chars = re.sub(r"[\s.។,!?…\-]+", "", clean_u)
+                    if len(u_chars) < 2:
+                        return "", "", "calm", True
+                return clean_u, clean_r, emo, False
+        except Exception:
+            pass
+
+    # 2) Legacy marker parser (`[[NO_SPEECH]]`, `[[EMOTION]]`, `[[USER]]`, `[[REPLY]]`)
     if "[[NO_SPEECH]]" in txt.upper():
         return "", "", "calm", True
 
@@ -1834,6 +1924,10 @@ def _parse_structured_live_reply(raw_text: str, default_user: str = "") -> Tuple
 
     clean_reply = strip_thinking_and_meta_leaks(strip_markdown_for_speech(reply))
     clean_user = strip_thinking_and_meta_leaks(strip_markdown_for_speech(user_tr))
+    if has_audio:
+        u_chars = re.sub(r"[\s.។,!?…\-]+", "", clean_user)
+        if len(u_chars) < 2:
+            return "", "", "calm", True
     return clean_user, clean_reply, emotion, False
 
 
@@ -2143,6 +2237,22 @@ def _call_groq_live_backup_detailed(
         msgs.append({"role": "user", "content": user_text[:900]})
 
     candidate_models = select_groq_live_models(groq_key, require_vision=has_image)
+    if not candidate_models:
+        return {
+            "ok": False,
+            "no_speech": False,
+            "user_transcript": "",
+            "reply_text": "",
+            "emotion": "calm",
+            "was_max_tokens": False,
+            "model_used": "",
+            "trace_tag": "groq:no_models",
+            "error_kind": "upstream",
+            "error_code": "NO_MODELS",
+            "error_reason": "NO CHAT MODELS AVAILABLE",
+            "stt_ms": stt_ms,
+            "llm_ms": 0,
+        }
     last_tag = "groq:HTTP503"
     last_reason = ""
     t_llm = time.monotonic()
@@ -2333,12 +2443,13 @@ def _call_gemini_live_reply_detailed(
         )
     )
 
-    # Only call Groq BEFORE Gemini when:
-    # (a) `LIVE_LLM_PRIORITY=groq` is explicitly forced, OR
-    # (b) Gemini has NO active keys (cached 403 / all cooled down / sticky 429 failover)!
-    if has_groq and (
+    # STRICT GEMINI-FIRST ROUTING (100%):
+    # Whenever Gemini AI Studio has `active keys > 0` (`gemini_has_active_key`), ALWAYS call Gemini (`gemini-3.5-flash-lite`)
+    # FIRST — EVEN IF `LIVE_LLM_PRIORITY=groq` is left over in Vercel env!
+    # Groq runs ONLY as backup when Gemini has NO active keys (0 keys / cached 403 / all cooled down / sticky 429)!
+    if has_groq and not gemini_has_active_key and (
         llm_priority == "groq"
-        or (llm_priority == "auto" and (is_gem_403_ff or prefer_groq_sticky or not gemini_has_active_key))
+        or (llm_priority == "auto" and (is_gem_403_ff or prefer_groq_sticky or num_keys == 0))
     ):
         groq_tried = True
         g_res = _call_groq_live_backup_detailed(
@@ -2452,7 +2563,8 @@ def _call_gemini_live_reply_detailed(
     turn_intent_g = detect_live_turn_intent(text)
     eff_story_g = bool(story_mode or turn_intent_g["is_story"])
     eff_spooky_g = bool(spooky_mode or turn_intent_g["is_spooky"])
-    eff_max_out = max(int(max_output_tokens), LIVE_STORY_MAX_OUTPUT_TOKENS) if eff_story_g else int(max_output_tokens)
+    # For native audio turns we give 480 maxOutputTokens so ghost stories finish cleanly (short replies still stop at ~40 tokens!)
+    eff_max_out = max(int(max_output_tokens), LIVE_STORY_MAX_OUTPUT_TOKENS) if (eff_story_g or has_audio) else int(max_output_tokens)
     sys_prompt = _build_live_avatar_system_prompt(
         gender,
         has_audio=has_audio,
@@ -2460,6 +2572,7 @@ def _call_gemini_live_reply_detailed(
         has_image=has_image,
         story_mode=eff_story_g,
         spooky_mode=eff_spooky_g,
+        json_mode=True,
     )
 
     contents: List[Dict[str, Any]] = []
@@ -2477,8 +2590,9 @@ def _call_gemini_live_reply_detailed(
     if has_audio:
         cur_parts.append({"inlineData": {"mimeType": audio_mime, "data": audio_b64}})
         prompt_hint = text.strip() if text else (
-            "សូមស្ដាប់សំឡេងនេះ រួចឆ្លើយត្រង់តាមសំណើជាភាសាខ្មែរពេញលេញតាមទម្រង់ [[EMOTION]] / [[USER]] / [[REPLY]] "
-            "(ហាមដាក់ timestamp 00:00 - 00:01! ក្នុង [[USER]] សរសេរតែអក្សរខ្មែរសុទ្ធដែលអ្នកឮ ឬឆ្លើយ [[NO_SPEECH]] បើស្ងាត់/មិនច្បាស់)។"
+            "សូមស្ដាប់សំឡេងភាសាខ្មែរនេះឱ្យច្បាស់ រួចត្រឡប់ JSON {user_transcript, reply_text, emotion}។ "
+            "ក្នុង user_transcript សរសេរតែពាក្យខ្មែរពិតដែលឮ (ហាមដាក់ 00:00 - 00:01! បើស្ងាត់/មិនច្បាស់ដាក់ \"\")។ "
+            "ក្នុង reply_text ធ្វើតាមសំណើអ្នកប្រើ ១០០% ជាភាសាខ្មែរធម្មជាតិ!"
         )
         cur_parts.append({"text": prompt_hint})
     else:
@@ -2497,15 +2611,29 @@ def _call_gemini_live_reply_detailed(
     last_http_code = ""
     last_gemini_reason = ""
 
+    _live_json_schema: Dict[str, Any] = {
+        "type": "OBJECT",
+        "properties": {
+            "user_transcript": {"type": "STRING"},
+            "reply_text": {"type": "STRING"},
+            "emotion": {
+                "type": "STRING",
+                "enum": ["happy", "playful", "explaining", "serious", "spooky", "thinking", "calm"],
+            },
+        },
+        "required": ["user_transcript", "reply_text", "emotion"],
+    }
+
     def _try_one_pair(model: str, key_idx: int) -> Tuple[Optional[Dict[str, Any]], bool]:
-        """Attempts one `(model, key_idx)` pair using shared `_post_gemini_generate_content`."""
+        """Attempts one `(model, key_idx)` pair using shared `_post_gemini_generate_content` with strict JSON schema."""
         nonlocal real_http_calls, saw_429, saw_daily_quota, saw_auth_code, saw_timeout, last_http_code, last_gemini_reason
         clean_m = _clean_gemini_model_name(model)
         k = keys[key_idx]
-        is_lite = _mc.is_lite_model(clean_m) or ("gemini-2.0" in clean_m.lower())
         gen_cfg: Dict[str, Any] = {
             "temperature": 0.55,
             "maxOutputTokens": eff_max_out,
+            "responseMimeType": "application/json",
+            "responseSchema": _live_json_schema,
         }
         if _mc.supports_thinking_config(clean_m) and clean_m not in _GEMINI_NO_THINKING_MODELS:
             gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
@@ -2570,7 +2698,7 @@ def _call_gemini_live_reply_detailed(
         ]
         raw_out = "\n".join(parts).strip()
         if raw_out:
-            user_tr, reply_txt, emo, is_ns = _parse_structured_live_reply(raw_out, default_user=text.strip())
+            user_tr, reply_txt, emo, is_ns = _parse_structured_live_reply(raw_out, default_user=text.strip(), has_audio=has_audio)
             if not is_ns and is_degenerate_khmer_reply(reply_txt):
                 trace_steps.append(f"gemini:{clean_m}:degenerate")
                 last_http_code = "degenerate"
@@ -2932,8 +3060,7 @@ def synthesize_gemini_native_tts(
         return None
 
     num_keys = len(keys)
-    # Use cached discovered TTS models if warm; otherwise hit `GEMINI_TTS_MODELS` (`gemini-3.8-flash-tts` FIRST!)
-    # directly with 0 extra cold-start GET latency, and discover dynamically ONLY on `HTTP 404`!
+    # STRICT 4.5s HARD CAP & 1 ATTEMPT ONLY so Gemini TTS can NEVER stall a turn to 16s!
     kh0 = hashlib.sha256(keys[0].encode("utf-8")).hexdigest()[:16]
     cached_tts: List[str] = []
     with _LIVE_ROT_LOCK:
@@ -2950,91 +3077,95 @@ def synthesize_gemini_native_tts(
         f"(គ្រាន់តែអានអត្ថបទនេះ)៖\n{clean_txt}"
     )
 
-    eff_timeout = max(float(timeout_sec), 7.5) if len(clean_txt) > 180 else float(timeout_sec)
-    deadline = time.monotonic() + eff_timeout
-    dead_keys: set = set()
-    last_403_reason = ""
-    discovered_tts_extra = False
+    hard_timeout = min(float(GEMINI_TTS_TIMEOUT_SEC), max(1.0, float(timeout_sec)))
+    deadline = time.monotonic() + hard_timeout
+    attempts_made = 0
+    tried_models: set = set()
     t_idx = 0
 
     while t_idx < len(tts_models_list):
         model = tts_models_list[t_idx]
         t_idx += 1
+        if model in tried_models:
+            continue
+        tried_models.add(model)
+
+        picked_idx: Optional[int] = None
         for key_idx in rotated_indices:
-            if time.monotonic() >= deadline:
-                _record_diag(error_source="gemini_tts", error_kind="timeout")
-                return None
-            k = keys[key_idx]
-            if k in dead_keys or (key_idx, model) in cooled_map or _gkm.is_model_key_in_cooldown(model, k):
-                continue
+            k_cand = keys[key_idx]
+            if (key_idx, model) not in cooled_map and not _gkm.is_model_key_in_cooldown(model, k_cand):
+                picked_idx = key_idx
+                break
+        if picked_idx is None:
+            continue
 
-            rem = max(1.2, deadline - time.monotonic())
-            payload = {
-                "contents": [{"role": "user", "parts": [{"text": spoken_prompt}]}],
-                "generationConfig": {
-                    "responseModalities": ["AUDIO"],
-                    "speechConfig": {
-                        "voiceConfig": {
-                            "prebuiltVoiceConfig": {
-                                "voiceName": target_voice,
-                            }
+        rem = deadline - time.monotonic()
+        if rem < 1.0:
+            _record_diag(error_source="gemini_tts", error_kind="timeout")
+            return None
+
+        k = keys[picked_idx]
+        attempts_made += 1
+        payload = {
+            "contents": [{"role": "user", "parts": [{"text": spoken_prompt}]}],
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {
+                    "voiceConfig": {
+                        "prebuiltVoiceConfig": {
+                            "voiceName": target_voice,
                         }
-                    },
+                    }
                 },
-            }
-            ok_req, sc, data, err_reason = _post_gemini_generate_content(
-                model=model,
-                api_key=k,
-                payload=payload,
-                timeout=(min(2.0, rem), rem),
-            )
-            if not ok_req:
-                if sc == 404:
-                    _record_diag(error_source="gemini_tts", error_kind="HTTP404")
-                    if not discovered_tts_extra:
-                        discovered_tts_extra = True
-                        _dl, dyn_t = discover_gemini_models(k, timeout_sec=2.0)
-                        for dm_t in dyn_t:
-                            if dm_t not in tts_models_list:
-                                tts_models_list.append(dm_t)
-                    break
-                if sc in (401, 403):
-                    dead_keys.add(k)
-                    last_403_reason = err_reason or f"HTTP{sc}"
-                    _gkm.mark_key_cooldown(k, seconds=float(LIVE_KEY_403_COOLDOWN_SEC), reason=f"TTS_HTTP{sc}")
-                    mark_live_key_model_cooldown(key_idx, model, ttl_sec=600, reason=f"TTS{sc}")
+            },
+        }
+        ok_req, sc, data, err_reason = _post_gemini_generate_content(
+            model=model,
+            api_key=k,
+            payload=payload,
+            timeout=(min(1.8, rem), rem),
+        )
+        if not ok_req:
+            if sc == 404:
+                _record_diag(error_source="gemini_tts", error_kind="HTTP404")
+                # Only retry 1 fallback model if instant 404 left >= 2.2s on the strict 4.5s budget!
+                if attempts_made < 2 and (deadline - time.monotonic()) >= 2.2:
                     continue
-                if sc > 0:
-                    _gkm.report_model_key_error(model, k, status_code=sc, cooldown_sec=float(LIVE_REDIS_COOLDOWN_SEC))
-                    mark_live_key_model_cooldown(key_idx, model, ttl_sec=LIVE_REDIS_COOLDOWN_SEC, reason=f"TTS{sc}")
-                    _record_diag(error_source="gemini_tts", error_kind="rpm" if sc == 429 else f"HTTP{sc}")
-                else:
-                    _record_diag(error_source="gemini_tts", error_kind=err_reason or "error")
-                continue
+                return None
+            if sc in (401, 403):
+                _gkm.mark_key_cooldown(k, seconds=float(LIVE_KEY_403_COOLDOWN_SEC), reason=f"TTS_HTTP{sc}")
+                mark_live_key_model_cooldown(picked_idx, model, ttl_sec=600, reason=f"TTS{sc}")
+                mark_gemini_all_403(err_reason or f"HTTP{sc}")
+                _record_diag(error_source="gemini_tts", error_kind=f"HTTP{sc}", gemini_reason=err_reason or f"HTTP{sc}")
+            elif sc > 0:
+                _gkm.report_model_key_error(model, k, status_code=sc, cooldown_sec=float(LIVE_REDIS_COOLDOWN_SEC))
+                mark_live_key_model_cooldown(picked_idx, model, ttl_sec=LIVE_REDIS_COOLDOWN_SEC, reason=f"TTS{sc}")
+                _record_diag(error_source="gemini_tts", error_kind="rpm" if sc == 429 else f"HTTP{sc}")
+            else:
+                _record_diag(error_source="gemini_tts", error_kind=err_reason or "timeout")
+            # STRICT 1 ATTEMPT ONLY -> immediate Edge-TTS fallback (~0.5s)!
+            return None
 
-            for cand in (data.get("candidates") or []):
-                for part in ((cand.get("content") or {}).get("parts") or []):
-                    inline = part.get("inlineData") or part.get("inline_data")
-                    if not isinstance(inline, dict):
-                        continue
-                    b64_raw = str(inline.get("data") or "").strip()
-                    in_mime = str(inline.get("mimeType") or inline.get("mime_type") or "audio/L16;codec=pcm;rate=24000")
-                    if not b64_raw:
-                        continue
-                    raw_bytes = base64.b64decode(b64_raw)
-                    if len(raw_bytes) < 64:
-                        continue
-                    if raw_bytes[:4] == b"RIFF":
-                        return base64.b64encode(raw_bytes).decode("ascii"), "audio/wav", target_voice
-                    if "mpeg" in in_mime.lower() or "mp3" in in_mime.lower():
-                        return base64.b64encode(raw_bytes).decode("ascii"), "audio/mpeg", target_voice
-                    sample_rate = parse_pcm_sample_rate(in_mime, default=24000)
-                    wav_bytes = wrap_pcm16_to_wav_bytes(raw_bytes, sample_rate=sample_rate, channels=1)
-                    return base64.b64encode(wav_bytes).decode("ascii"), "audio/wav", target_voice
-
-    if dead_keys and len(dead_keys) >= num_keys:
-        mark_gemini_all_403(last_403_reason or "HTTP403")
-        _record_diag(error_source="gemini_tts", error_kind="HTTP403", gemini_error="HTTP403", gemini_reason=last_403_reason)
+        for cand in (data.get("candidates") or []):
+            for part in ((cand.get("content") or {}).get("parts") or []):
+                inline = part.get("inlineData") or part.get("inline_data")
+                if not isinstance(inline, dict):
+                    continue
+                b64_raw = str(inline.get("data") or "").strip()
+                in_mime = str(inline.get("mimeType") or inline.get("mime_type") or "audio/L16;codec=pcm;rate=24000")
+                if not b64_raw:
+                    continue
+                raw_bytes = base64.b64decode(b64_raw)
+                if len(raw_bytes) < 64:
+                    continue
+                if raw_bytes[:4] == b"RIFF":
+                    return base64.b64encode(raw_bytes).decode("ascii"), "audio/wav", target_voice
+                if "mpeg" in in_mime.lower() or "mp3" in in_mime.lower():
+                    return base64.b64encode(raw_bytes).decode("ascii"), "audio/mpeg", target_voice
+                sample_rate = parse_pcm_sample_rate(in_mime, default=24000)
+                wav_bytes = wrap_pcm16_to_wav_bytes(raw_bytes, sample_rate=sample_rate, channels=1)
+                return base64.b64encode(wav_bytes).decode("ascii"), "audio/wav", target_voice
+        return None
 
     return None
 
@@ -3068,7 +3199,7 @@ def synthesize_khmer_edge_tts(
                     buf.extend(chunk["data"])
             return bytes(buf)
 
-        return asyncio.run(asyncio.wait_for(_stream(), timeout=min(5.5, float(timeout_sec))))
+        return asyncio.run(asyncio.wait_for(_stream(), timeout=min(3.5, float(timeout_sec))))
 
     # Run directly without spawning a fresh ThreadPoolExecutor when no event loop is running (cuts latency!)
     has_running_loop = False
@@ -3084,7 +3215,7 @@ def synthesize_khmer_edge_tts(
                 raw_mp3 = _run_edge_once()
             else:
                 import http_client as _hc
-                raw_mp3 = _hc.SHARED_IO_POOL.submit(_run_edge_once).result(timeout=min(5.5, float(timeout_sec)) + 0.5)
+                raw_mp3 = _hc.SHARED_IO_POOL.submit(_run_edge_once).result(timeout=min(3.5, float(timeout_sec)) + 0.5)
             if raw_mp3 and len(raw_mp3) > 128:
                 return base64.b64encode(raw_mp3).decode("ascii")
         except Exception as exc:
@@ -3189,18 +3320,35 @@ def handle_live_avatar_diag(
     with _LIVE_ROT_LOCK:
         diag_snap = dict(_LIVE_DIAG_STATE)
 
+    g_key_d = get_clean_groq_api_key()
+    groq_cached_models: List[str] = []
+    if g_key_d:
+        kh_d = hashlib.sha256(g_key_d.encode("utf-8")).hexdigest()[:16]
+        with _LIVE_ROT_LOCK:
+            gc = _GROQ_MODELS_CACHE.get(kh_d)
+            if gc and gc[0] > time.time():
+                groq_cached_models = list(gc[1])
+    groq_backup_model = groq_cached_models[0] if groq_cached_models else ("auto-discover" if g_key_d else "")
+    primary_llm_model = LIVE_AVATAR_MODELS[0]
+    last_m = str(diag_snap.get("last_model_used") or "")
+    if last_m.startswith("gemini-"):
+        primary_llm_model = last_m
+
     return 200, {
         "ok": True,
         "keys_count": num_keys,
         "keys_active": max(0, num_keys - len(cooled_key_indices)),
         "keys_cooled_down": len(cooled_key_indices),
         "live_model_chain": list(LIVE_AVATAR_MODELS),
-        "llm_priority": ((os.environ.get("LIVE_LLM_PRIORITY") or "").strip().lower() or "auto"),
+        "primary_llm_model": primary_llm_model,
+        "groq_backup_model": groq_backup_model,
+        "groq_discovered_models": groq_cached_models,
+        "llm_priority": "gemini-first",
         "prefer_groq_sticky": prefer_groq_sticky,
         "redis_enabled": bool(r_url and r_tok),
         "d_id_enabled": bool(_th.get_did_api_key()),
         "simli_enabled": bool(_th.get_simli_api_key()),
-        "groq_enabled": bool(get_clean_groq_api_key()),
+        "groq_enabled": bool(g_key_d),
         "elevenlabs_enabled": bool((os.environ.get("ELEVENLABS_API_KEY") or "").strip()),
         "last_gemini_error": diag_snap.get("last_gemini_error", "200 OK"),
         "last_gemini_reason": diag_snap.get("last_gemini_reason", ""),
@@ -3241,8 +3389,18 @@ def _probe_groq_provider() -> Dict[str, Any]:
     import http_client as _hc
 
     t0 = time.monotonic()
-    # Uses fresh dynamic `GET /openai/v1/models` discovery (never hardcodes retired `llama-4-scout` or `gpt-oss*`!)
+    # Zero-hardcode dynamic `GET /openai/v1/models` discovery (NEVER hardcodes absent models into HTTP 404!)
     candidate_models = discover_groq_chat_models(g_key, timeout_sec=3.0, force_refresh=True, require_vision=False)
+    if not candidate_models:
+        ms_none = max(1, int((time.monotonic() - t0) * 1000))
+        return {
+            "ok": False,
+            "status": "NO CHAT MODELS AVAILABLE",
+            "error_code": "NO_MODELS",
+            "error_reason": "No chat models returned by /openai/v1/models",
+            "latency_ms": ms_none,
+            "label": "NO CHAT MODELS AVAILABLE",
+        }
 
     last_code = "HTTP503"
     last_reason = ""
@@ -3665,35 +3823,11 @@ def handle_live_avatar_turn(
             "latency_ms": int((time.monotonic() - t0) * 1000),
         }
 
-    # 0a) PRIMARY KHMER STT: Groq Whisper (`whisper-large-v3-turbo` -> `whisper-large-v3`) FIRST!
-    # Eliminates Gemini 1-shot `00:00 - 00:01` timestamp hallucination & guarantees accurate `🗣️ អ្នក៖ ...` transcript!
-    # Falls back cleanly to Gemini Audio STT ONLY if `GROQ_API_KEY` is missing or Whisper fails.
+    # 0a) GEMINI NATIVE AUDIO FIRST! (Zero Groq Whisper garbled Khmer on normal path!)
+    # Raw 32kbps audio goes straight to `gemini-3.5-flash-lite` in 1 call with strict JSON `{user_transcript, reply_text, emotion}`!
     stt_ms_pre = 0
-    if llm_fn is None and audio_b64_in and not text_in:
-        groq_stt_key = get_clean_groq_api_key()
-        if groq_stt_key:
-            w_res = _transcribe_audio_with_groq_whisper(
-                groq_key=groq_stt_key,
-                audio_b64=audio_b64_in,
-                audio_mime=audio_mime_in,
-                timeout_sec=6.5,
-            )
-            stt_ms_pre = int(w_res.get("stt_ms") or 0)
-            if w_res.get("ok") and w_res.get("no_speech"):
-                return 200, {
-                    "ok": True,
-                    "no_speech": True,
-                    "user_transcript": "",
-                    "reply_text": "",
-                    "audio_base64": None,
-                    "audio_mime": None,
-                    "latency_ms": int((time.monotonic() - t0) * 1000),
-                }
-            if w_res.get("ok") and str(w_res.get("transcript") or "").strip():
-                text_in = str(w_res["transcript"]).strip()
-                audio_b64_in = ""  # Verified Khmer text goes straight to LLM (0 raw-audio hallucination!)
 
-    # 0b) Instant Fast-Path Greeting (`< 0.6s`, 0 LLM calls + cached MP3!) when NO image attached
+    # 0b) Instant Fast-Path Greeting (`< 0.6s`, 0 LLM calls + cached MP3!) when text greeting & NO image attached
     if llm_fn is None and not audio_b64_in and not image_b64_in and text_in and match_fast_greeting(text_in):
         greet_reply = get_fast_greeting_reply(gender)
         t_tts_g = time.monotonic()
