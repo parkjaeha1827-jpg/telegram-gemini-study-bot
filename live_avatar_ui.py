@@ -118,16 +118,29 @@ def render_live_avatar_html() -> str:
     background: rgba(14, 165, 233, 0.8); color: #fff; white-space: nowrap;
     pointer-events: none;
   }
-  .mode-row { display: flex; align-items: center; justify-content: center; gap: 8px; }
+  .mode-row { display: flex; align-items: center; justify-content: center; gap: 6px; flex-wrap: wrap; }
   .mode-switch {
     display: inline-flex; background: rgba(255,255,255,0.06);
     border: 1px solid var(--border); border-radius: 999px; padding: 2px; gap: 2px;
   }
   .mode-chip {
     border: 0; background: transparent; color: var(--muted); border-radius: 999px;
-    padding: 5px 12px; font-size: 11.5px; font-weight: 700; cursor: pointer; transition: all 0.2s ease;
+    padding: 4.5px 10px; font-size: 11px; font-weight: 700; cursor: pointer; transition: all 0.2s ease;
   }
-  .mode-chip.active { background: rgba(255,255,255,0.17); color: #fff; }
+  .mode-chip.active { background: rgba(255,255,255,0.18); color: #fff; }
+  .voice-picker-row {
+    display: none; align-items: center; justify-content: center; gap: 5px;
+  }
+  .voice-picker-row.open { display: flex; }
+  .voice-chip {
+    border: 1px solid var(--border); background: rgba(255,255,255,0.05); color: var(--muted);
+    border-radius: 999px; padding: 3px 10px; font-size: 10.5px; font-weight: 700; cursor: pointer;
+    transition: all 0.18s ease;
+  }
+  .voice-chip.active {
+    background: linear-gradient(135deg, var(--accent), var(--accent2));
+    color: #fff; border-color: transparent; box-shadow: 0 2px 10px var(--glow);
+  }
 
   .stage {
     flex: 1; min-height: 0; display: flex; flex-direction: column;
@@ -344,7 +357,13 @@ def render_live_avatar_html() -> str:
         <button id="btnMicAuto" class="mode-chip active" type="button">🎙️ ស្វ័យប្រវត្តិ</button>
         <button id="btnMicPtt" class="mode-chip" type="button">✋ ចុចនិយាយ</button>
       </div>
+      <div class="mode-switch" role="group" aria-label="Voice provider mode">
+        <button id="btnVoiceFast" class="mode-chip active" type="button">⚡ រហ័ស</button>
+        <button id="btnVoiceStudio" class="mode-chip" type="button">🎙️ សំឡេងពិត</button>
+      </div>
     </div>
+
+    <div id="voicePickerRow" class="voice-picker-row" role="group" aria-label="Google AI Studio Voice"></div>
   </div>
 
   <div class="stage">
@@ -503,6 +522,21 @@ def render_live_avatar_html() -> str:
                 <path d="M101 134 Q114 120 127 134" fill="none" stroke="#1e1030" stroke-width="3.8" stroke-linecap="round"/>
                 <path d="M153 134 Q166 120 179 134" fill="none" stroke="#1e1030" stroke-width="3.8" stroke-linecap="round"/>
               </g>
+
+              <!-- Playful / Teasing Wink Eyes (`O ;)`) -->
+              <g id="playfulEyesGroup" style="display:none;">
+                <g id="playfulEyeL">
+                  <ellipse cx="114" cy="132" rx="14.5" ry="15" fill="#ffffff"/>
+                  <circle id="irisLPlayful" cx="116" cy="132" r="9.5" fill="url(#irisGradFemale)"/>
+                  <circle cx="116" cy="133" r="4.6" fill="#0f071c"/>
+                  <circle cx="112" cy="127.5" r="3.4" fill="#ffffff"/>
+                  <circle cx="119" cy="137" r="1.6" fill="#ffffff" opacity="0.9"/>
+                  <path d="M98 128 Q114 114 130 127" fill="none" stroke="#1e1030" stroke-width="3.6" stroke-linecap="round"/>
+                </g>
+                <!-- Cheeky wink right eye -->
+                <path d="M152 134 Q166 123 180 133" fill="none" stroke="#1e1030" stroke-width="4" stroke-linecap="round"/>
+                <path d="M155 137 Q166 131 177 137" fill="none" stroke="#1e1030" stroke-width="2" stroke-linecap="round" opacity="0.45"/>
+              </g>
             </g>
 
             <!-- Expressive Eyebrows -->
@@ -540,6 +574,11 @@ def render_live_avatar_html() -> str:
               <g id="viseme_teeth_ee" style="display:none;">
                 <path d="M124 165 Q140 162 156 165 Q154 176 140 176 Q126 176 124 165 Z" fill="#9f2b42" stroke="#b95663" stroke-width="1.8"/>
                 <path d="M127 166 L153 166 L151 170.5 L129 170.5 Z" fill="#ffffff"/>
+              </g>
+              <!-- 6) cheeky playful smirk -->
+              <g id="viseme_smirk" style="display:none;">
+                <path d="M128 168 Q142 174 155 162" fill="none" stroke="#b95663" stroke-width="3" stroke-linecap="round"/>
+                <path d="M151 163 Q156 161 157 165" fill="none" stroke="#b95663" stroke-width="2" stroke-linecap="round"/>
               </g>
             </g>
 
@@ -657,15 +696,24 @@ def render_live_avatar_html() -> str:
   const MIN_PEAK_RMS = 0.09;
   const VAD_NOISE_MULT = 4.0;
   const MIN_AUDIO_BYTES = 4096;
-  const SILENCE_SEND_MS = 900;
+  const SILENCE_SEND_MS = 850;
   const MAX_UTTERANCE_MS = 12000;
   const ECHO_COOLDOWN_MS = 450;
   const TURN_TIMEOUT_MS = 14000;
   const CAMERA_MAX_WIDTH = 512;
   const CAMERA_MAX_JPEG_BYTES = 120 * 1024;
+  // Disable Browser SpeechRecognition by default so Server AI (`gemini-2.5-flash` / `whisper-large-v3-turbo`)
+  // transcribes Khmer accurately with 16kbps Opus audio!
+  const USE_BROWSER_STT = false;
+  const STUDIO_VOICES = {
+    male: ["Charon", "Orus", "Puck"],
+    female: ["Aoede", "Kore", "Zephyr"],
+  };
 
   let gender = "female";
   let micMode = "auto";
+  let voiceMode = "fast";
+  let selectedVoiceByGender = { male: "Charon", female: "Aoede" };
   let emotion = "calm";
   let history = [];
   let inCall = false;
@@ -741,6 +789,9 @@ def render_live_avatar_html() -> str:
   const btnDrawer = document.getElementById("btnDrawer");
   const btnMicAuto = document.getElementById("btnMicAuto");
   const btnMicPtt = document.getElementById("btnMicPtt");
+  const btnVoiceFast = document.getElementById("btnVoiceFast");
+  const btnVoiceStudio = document.getElementById("btnVoiceStudio");
+  const voicePickerRow = document.getElementById("voicePickerRow");
   const avatarWrap = document.getElementById("avatarWrap");
   const cartoonAvatarSvg = document.getElementById("cartoonAvatarSvg");
   const customPhotoImg = document.getElementById("customPhotoImg");
@@ -755,6 +806,7 @@ def render_live_avatar_html() -> str:
   const outfitMaleGroup = document.getElementById("outfitMaleGroup");
   const irisL = document.getElementById("irisL");
   const irisR = document.getElementById("irisR");
+  const irisLPlayful = document.getElementById("irisLPlayful");
   const pupilL = document.getElementById("pupilL");
   const pupilR = document.getElementById("pupilR");
   const lidL = document.getElementById("lidL");
@@ -763,6 +815,7 @@ def render_live_avatar_html() -> str:
   const lashR = document.getElementById("lashR");
   const openEyesGroup = document.getElementById("openEyesGroup");
   const happyEyesGroup = document.getElementById("happyEyesGroup");
+  const playfulEyesGroup = document.getElementById("playfulEyesGroup");
   const browL = document.getElementById("browL");
   const browR = document.getElementById("browR");
   const blushL = document.getElementById("blushL");
@@ -773,6 +826,7 @@ def render_live_avatar_html() -> str:
     wide_aa: document.getElementById("viseme_wide_aa"),
     round_oo: document.getElementById("viseme_round_oo"),
     teeth_ee: document.getElementById("viseme_teeth_ee"),
+    smirk: document.getElementById("viseme_smirk"),
   };
   const vizSticks = Array.from(document.querySelectorAll("#vizBar .viz-stick"));
   const halo = document.getElementById("halo");
@@ -820,13 +874,48 @@ def render_live_avatar_html() -> str:
       const saved = JSON.parse(localStorage.getItem(PREF_KEY) || "{}");
       if (saved.gender === "male" || saved.gender === "female") gender = saved.gender;
       if (saved.micMode === "auto" || saved.micMode === "ptt") micMode = saved.micMode;
+      if (saved.voiceMode === "fast" || saved.voiceMode === "studio") voiceMode = saved.voiceMode;
+      if (saved.selectedVoiceByGender && typeof saved.selectedVoiceByGender === "object") {
+        if (STUDIO_VOICES.male.indexOf(saved.selectedVoiceByGender.male) >= 0) {
+          selectedVoiceByGender.male = saved.selectedVoiceByGender.male;
+        }
+        if (STUDIO_VOICES.female.indexOf(saved.selectedVoiceByGender.female) >= 0) {
+          selectedVoiceByGender.female = saved.selectedVoiceByGender.female;
+        }
+      }
     } catch (_) {}
   }
 
   function savePrefs() {
     try {
-      localStorage.setItem(PREF_KEY, JSON.stringify({ gender: gender, micMode: micMode }));
+      localStorage.setItem(PREF_KEY, JSON.stringify({
+        gender: gender,
+        micMode: micMode,
+        voiceMode: voiceMode,
+        selectedVoiceByGender: selectedVoiceByGender,
+      }));
     } catch (_) {}
+  }
+
+  function renderVoicePicker() {
+    if (!voicePickerRow) return;
+    while (voicePickerRow.firstChild) voicePickerRow.removeChild(voicePickerRow.firstChild);
+    const list = STUDIO_VOICES[gender] || STUDIO_VOICES.female;
+    const activeV = selectedVoiceByGender[gender] || list[0];
+    for (let i = 0; i < list.length; i++) {
+      const vName = list[i];
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "voice-chip" + (vName === activeV ? " active" : "");
+      b.textContent = vName;
+      b.addEventListener("click", function () {
+        selectedVoiceByGender[gender] = vName;
+        savePrefs();
+        renderVoicePicker();
+      });
+      voicePickerRow.appendChild(b);
+    }
+    voicePickerRow.classList.toggle("open", voiceMode === "studio");
   }
 
   function showNotice(msg) {
@@ -860,13 +949,14 @@ def render_live_avatar_html() -> str:
     subtitleBox.textContent = text || "";
   }
 
-  function setLatencyBadge(latencyMs, timingSummary) {
+  function setLatencyBadge(latencyMs, timingSummary, providerTag) {
     if (!latencyMs) {
       latencyBadge.classList.remove("visible");
       latencyBadge.textContent = "";
       return;
     }
-    latencyBadge.textContent = (latencyMs / 1000).toFixed(1) + "s";
+    const secTxt = (latencyMs / 1000).toFixed(1) + "s";
+    latencyBadge.textContent = providerTag ? (secTxt + " • " + providerTag) : secTxt;
     if (timingSummary) latencyBadge.title = timingSummary;
     latencyBadge.classList.add("visible");
   }
@@ -904,6 +994,7 @@ def render_live_avatar_html() -> str:
     lashR.style.display = isMale ? "none" : "block";
     irisL.setAttribute("fill", isMale ? "url(#irisGradMale)" : "url(#irisGradFemale)");
     irisR.setAttribute("fill", isMale ? "url(#irisGradMale)" : "url(#irisGradFemale)");
+    if (irisLPlayful) irisLPlayful.setAttribute("fill", isMale ? "url(#irisGradMale)" : "url(#irisGradFemale)");
     browL.setAttribute("stroke", isMale ? "#1e293b" : "#3b1d4a");
     browR.setAttribute("stroke", isMale ? "#1e293b" : "#3b1d4a");
     browL.setAttribute("stroke-width", isMale ? "3.5" : "2.8");
@@ -945,6 +1036,9 @@ def render_live_avatar_html() -> str:
   function applyModeUI() {
     btnMicAuto.classList.toggle("active", micMode === "auto");
     btnMicPtt.classList.toggle("active", micMode === "ptt");
+    btnVoiceFast.classList.toggle("active", voiceMode === "fast");
+    btnVoiceStudio.classList.toggle("active", voiceMode === "studio");
+    renderVoicePicker();
     updateCallButtonUI();
   }
 
@@ -965,6 +1059,7 @@ def render_live_avatar_html() -> str:
       setSubtitle(gender === "male" ? "បាទ បានប្ដូរទៅតុក្កតា AI ភេទប្រុសរួចរាល់។" : "ចាស បានប្ដូរទៅតុក្កតា AI ភេទស្រីរួចរាល់។");
     }
     savePrefs();
+    applyModeUI();
     applyAvatarDisplay();
   }
 
@@ -1026,10 +1121,15 @@ def render_live_avatar_html() -> str:
         return;
       }
       const edgeVoice = (gender === "male") ? "km-KH-PisethNeural" : "km-KH-SreymomNeural";
+      const gemStatus = d.gemini_403_fast_fail
+        ? ("HTTP403 (" + String(d.last_gemini_reason || "ប្ដូរ Key ថ្មីពី aistudio.google.com/apikey") + ")")
+        : (String(d.keys_active || 0) + "/" + String(d.keys_count || 0) + " active (" + String(d.last_gemini_error || "OK") + ")");
       const lines = [
-        "Groq STT: whisper-large-v3-turbo (" + (d.groq_enabled ? "ACTIVE" : "NOT SET") + ")",
-        "Groq LLM: " + (d.groq_enabled ? "ACTIVE" : "NOT SET") + " (model: " + String(d.last_model_used || "meta-llama/llama-4-scout-17b-16e-instruct") + ")",
+        "Gemini AI Studio: " + gemStatus,
+        "ElevenLabs: " + (d.elevenlabs_enabled ? "ACTIVE (eleven_flash_v2_5)" : "NOT SET"),
+        "Groq LLM: " + (d.groq_enabled ? "ACTIVE" : "NOT SET") + " (model: " + String(d.last_model_used || "llama-3.3-70b-versatile") + ")",
         "Edge-TTS: " + edgeVoice + " (+8%)",
+        "Voice Mode: " + (voiceMode === "studio" ? ("សំឡេងពិត (" + (selectedVoiceByGender[gender] || "") + ")") : "រហ័ស (edge-tts)"),
         "Camera Vision: " + (cameraEnabled ? ("ON (" + cameraFacing + ")") : "OFF"),
         "Last turn: " + String(d.last_turn_timing || "idle"),
         "Last trace: " + String(d.last_turn_trace || "idle"),
@@ -1336,26 +1436,34 @@ def render_live_avatar_html() -> str:
         headRot = -4.2 + Math.sin(now * 0.0016) * 1.2;
         headY -= 1.5;
       } else if (state === "speaking") {
-        headRot = Math.sin(now * 0.0042) * (1.8 + playLevel * 3.8);
+        const teasingBias = (emotion === "playful") ? -4.5 : 0;
+        headRot = teasingBias + Math.sin(now * 0.0042) * (1.8 + playLevel * 3.8);
         headY += Math.sin(now * 0.0075) * (playLevel * 3.4);
+      } else if (emotion === "playful") {
+        headRot = -5.2 + Math.sin(now * 0.0022) * 1.8;
       }
       avHead.setAttribute("transform", "translate(0," + headY.toFixed(2) + ") rotate(" + headRot.toFixed(2) + " 140 175)");
 
-      // Happy curved eyes when emotion === "happy" and resting / gentle speaking
-      const showHappyEyes = (emotion === "happy" && state !== "thinking" && playLevel < 0.28);
-      openEyesGroup.style.display = showHappyEyes ? "none" : "block";
+      // Expressive eyes: Playful wink (`emotion === "playful"`), Happy curved (`^ ^`), or normal open w/ saccades & blink
+      const showPlayfulEyes = (emotion === "playful" && state !== "thinking");
+      const showHappyEyes = (!showPlayfulEyes && emotion === "happy" && state !== "thinking" && playLevel < 0.28);
+      if (playfulEyesGroup) playfulEyesGroup.style.display = showPlayfulEyes ? "block" : "none";
+      openEyesGroup.style.display = (showPlayfulEyes || showHappyEyes) ? "none" : "block";
       happyEyesGroup.style.display = showHappyEyes ? "block" : "none";
 
-      if (!showHappyEyes) {
+      if (!showHappyEyes && !showPlayfulEyes) {
         pupilL.setAttribute("transform", "translate(" + gazeX.toFixed(2) + "," + gazeY.toFixed(2) + ")");
         pupilR.setAttribute("transform", "translate(" + gazeX.toFixed(2) + "," + gazeY.toFixed(2) + ")");
         lidL.setAttribute("transform", "translate(0," + (114 * (1 - blinkVal)).toFixed(2) + ") scale(1," + blinkVal.toFixed(3) + ")");
         lidR.setAttribute("transform", "translate(0," + (114 * (1 - blinkVal)).toFixed(2) + ") scale(1," + blinkVal.toFixed(3) + ")");
       }
 
-      // Eyebrow dynamics (raise while speaking, curious tilt while thinking)
+      // Eyebrow dynamics (cheeky asymmetric raise for playful, raise while speaking, tilt while thinking)
       let browLY = 0, browRY = 0;
-      if (state === "speaking") {
+      if (emotion === "playful" && state !== "thinking") {
+        browLY = -4.2 - (playLevel * 3.0);
+        browRY = 2.2 - (playLevel * 1.8);
+      } else if (state === "speaking") {
         browLY = -(playLevel * 5.2);
         browRY = -(playLevel * 5.2);
       } else if (state === "thinking") {
@@ -1369,12 +1477,13 @@ def render_live_avatar_html() -> str:
       browR.setAttribute("transform", "translate(0," + browRY.toFixed(2) + ")");
 
       // Cheek blush warmth
-      const blushOp = (emotion === "happy") ? "0.92" : "0.62";
+      const blushOp = (emotion === "happy" || emotion === "playful") ? "0.92" : "0.62";
       blushL.setAttribute("opacity", blushOp);
       blushR.setAttribute("opacity", blushOp);
 
-      // 5-Viseme mouth sync
-      setMouthViseme(nextViseme);
+      // 5-Viseme lip-sync + cheeky smirk when playful at rest
+      const finalViseme = (emotion === "playful" && nextViseme === "closed_smile") ? "smirk" : nextViseme;
+      setMouthViseme(finalViseme);
     }
 
     requestAnimationFrame(animateAvatar);
@@ -1673,7 +1782,8 @@ def render_live_avatar_html() -> str:
   function startListeningCycle() {
     if (!inCall || micMode !== "auto" || echoLocked || isRequestInFlight || isCalibratingMic || Date.now() < cooldownUntilMs) return;
     stopListeningQuietly();
-    if (SpeechRecCtor && !browserSttFailed) {
+    // Always prefer compact 16kbps Opus audio -> Server AI STT (`USE_BROWSER_STT = false`) for accurate Khmer!
+    if (USE_BROWSER_STT && SpeechRecCtor && !browserSttFailed) {
       if (startBrowserSttCycle()) return;
     }
     startIdleVadMonitor();
@@ -1915,7 +2025,8 @@ def render_live_avatar_html() -> str:
     const camSnap = captureCameraFrame();
     const bodyObj = Object.assign({
       gender: gender,
-      voice_mode: "fast",
+      voice_mode: voiceMode,
+      voice_name: selectedVoiceByGender[gender] || "",
       history: history.slice(-4),
     }, camSnap || {}, payloadPart);
 
@@ -1974,7 +2085,7 @@ def render_live_avatar_html() -> str:
       if (history.length > 8) history = history.slice(-8);
 
       showNotice("");
-      setLatencyBadge(data.latency_ms || 0, (data.timings && data.timings.summary) ? data.timings.summary : "");
+      setLatencyBadge(data.latency_ms || 0, (data.timings && data.timings.summary) ? data.timings.summary : "", data.tts_badge || "");
       playSingleTurnAudio(data.audio_base64, data.audio_mime, turnId);
     } catch (err) {
       clearTimeout(fetchTimer);
@@ -2050,6 +2161,19 @@ def render_live_avatar_html() -> str:
     savePrefs();
     applyModeUI();
     setStatus("idle", "របៀបចុចនិយាយ — ចុចម្ដងចាប់ផ្ដើមថត រួចចុចម្ដងទៀតផ្ញើ");
+  });
+
+  btnVoiceFast.addEventListener("click", function () {
+    if (voiceMode === "fast") return;
+    voiceMode = "fast";
+    savePrefs();
+    applyModeUI();
+  });
+  btnVoiceStudio.addEventListener("click", function () {
+    if (voiceMode === "studio") return;
+    voiceMode = "studio";
+    savePrefs();
+    applyModeUI();
   });
 
   btnCall.addEventListener("click", function () {

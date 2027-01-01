@@ -76,9 +76,9 @@ _AVATAR_BYTES_CACHE: Dict[str, bytes] = {}
 MAX_AUDIO_BYTES = int(2.5 * 1024 * 1024)  # 2.5 MB
 MAX_CAMERA_IMAGE_BYTES = 300 * 1024       # 300 KB max camera snapshot
 MAX_HISTORY_TURNS = 4
-LIVE_TURN_MAX_OUTPUT_TOKENS = 140
+LIVE_TURN_MAX_OUTPUT_TOKENS = 220
 LIVE_MAX_OUTPUT_TOKENS = 1024  # Backward-compatible default for /api/live/reply
-GROQ_CHAT_MAX_TOKENS = 140
+GROQ_CHAT_MAX_TOKENS = 130
 GROQ_CHAT_TEMPERATURE = 0.35
 GROQ_CHAT_FREQUENCY_PENALTY = 0.7
 GROQ_CHAT_PRESENCE_PENALTY = 0.5
@@ -86,10 +86,11 @@ GROQ_USER_AGENT = "ai-agent-live/1.0"
 LIVE_CD_PREFIX = "live:v2:cd"
 LIVE_LEGACY_CD_PREFIX = "live:cd"
 LIVE_LLM_BUDGET_SEC = 18.0
-GEMINI_TTS_TIMEOUT_SEC = 4.5
+GEMINI_TTS_TIMEOUT_SEC = 5.0
+ELEVENLABS_TTS_TIMEOUT_SEC = 4.0
 GEMINI_ALL_403_TTL_SEC = 300         # 5-min fast-fail cache when Gemini keys return 403
 DID_TURN_TIMEOUT_SEC = 16.0          # Legacy D-ID timeout (disabled in default /api/live/turn)
-TTS_TIMEOUT_SEC = 7.5
+TTS_TIMEOUT_SEC = 6.5
 LIVE_REDIS_COOLDOWN_SEC = 65
 LIVE_KEY_403_COOLDOWN_SEC = 1800     # 30 min for invalid/forbidden key
 LIVE_GROQ_STICKY_SEC = 600           # 10 min sticky Groq failover after Gemini 429
@@ -171,24 +172,32 @@ GROQ_WHISPER_MODELS: Tuple[str, ...] = (
     "whisper-large-v3-turbo",
     "whisper-large-v3",
 )
-GROQ_WHISPER_KHMER_PROMPT = "សួស្ដី ភាសាខ្មែរ ប្រទេសកម្ពុជា សូមជួយប្រាប់"
-# Khmer-safe & Vision-first Groq priority: NEVER use `llama-3.1-8b-instant` for Khmer!
+GROQ_WHISPER_KHMER_PROMPT = "សួស្ដី ភាសាខ្មែរ ប្រទេសកម្ពុជា ខេត្តកំពង់ចាម ភ្នំពេញ សៀមរាប"
+# Strict Groq Khmer Whitelist: llama-3.3-70b FIRST for Khmer facts; llama-4-scout FIRST for Vision!
+# NEVER use `allam-2-7b`, `llama-3.1-8b-instant`, or `qwen3` (thinking leak & hallucination)!
 GROQ_VISION_MODELS: Tuple[str, ...] = (
     "meta-llama/llama-4-scout-17b-16e-instruct",
     "meta-llama/llama-4-maverick-17b-128e-instruct",
 )
 GROQ_PREFERRED_MODELS: Tuple[str, ...] = (
+    "llama-3.3-70b-versatile",
     "meta-llama/llama-4-scout-17b-16e-instruct",
     "meta-llama/llama-4-maverick-17b-128e-instruct",
-    "llama-3.3-70b-versatile",
-    "qwen/qwen3-32b",
 )
 GROQ_CHAT_MODELS: Tuple[str, ...] = GROQ_PREFERRED_MODELS
 
 _GROQ_KHMER_BLOCKED_MODELS = frozenset({
+    "allam-2-7b",
     "llama-3.1-8b-instant",
     "llama3-8b-8192",
 })
+_GROQ_KHMER_BLOCKED_SUBSTRINGS: Tuple[str, ...] = (
+    "allam",
+    "qwen3",
+    "qwen-3",
+    "deepseek-r1",
+    "qwq",
+)
 
 _GROQ_THINKING_TOKENS: Tuple[str, ...] = (
     "qwen3",
@@ -238,7 +247,7 @@ _SECRET_SCRUB_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
-VALID_EMOTIONS = frozenset({"happy", "thinking", "calm", "explaining"})
+VALID_EMOTIONS = frozenset({"happy", "playful", "thinking", "calm", "explaining"})
 
 _LOCALHOST_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "[::1]"})
 
@@ -395,12 +404,14 @@ def is_gemini_403_fast_fail_active() -> Tuple[bool, str]:
     redis_url, redis_tok = _get_upstash_redis_config()
     if redis_url and redis_tok:
         res = _upstash_pipeline([["GET", "live:v2:gem403"]], timeout_sec=1.0)
-        if res and res[0] is not None and str(res[0]).strip():
-            clean_r = sanitize_api_error_reason(str(res[0]), max_len=180)
-            with _LIVE_ROT_LOCK:
-                _LIVE_MEM_GEMINI_403_UNTIL = now + 60.0
-                _LIVE_MEM_GEMINI_403_REASON = clean_r
-            return True, clean_r
+        if res and res[0] is not None:
+            raw_v = str(res[0]).strip()
+            if raw_v and raw_v.upper() not in ("OK", "0", "FALSE", "NONE"):
+                clean_r = sanitize_api_error_reason(raw_v, max_len=180)
+                with _LIVE_ROT_LOCK:
+                    _LIVE_MEM_GEMINI_403_UNTIL = now + 60.0
+                    _LIVE_MEM_GEMINI_403_REASON = clean_r
+                return True, clean_r
     return False, ""
 
 
@@ -684,6 +695,8 @@ def _is_groq_text_chat_model(model_id: str) -> bool:
         return False
     if mid in _GROQ_KHMER_BLOCKED_MODELS:
         return False
+    if any(bad in mid for bad in _GROQ_KHMER_BLOCKED_SUBSTRINGS):
+        return False
     return not any(tok in mid for tok in _GROQ_SKIP_MODEL_TOKENS)
 
 
@@ -697,9 +710,29 @@ def _is_groq_thinking_model(model_id: str) -> bool:
     return any(tok in mid for tok in _GROQ_THINKING_TOKENS)
 
 
+_LEADING_META_LEAK_RE = re.compile(
+    r"^(?:\s*(?:thinking|thought|reasoning|analysis|emotion|reply|user|happy|playful|calm|explaining)"
+    r"(?:\s*[:\-–—|]\s*|\s+|(?=\s*[\u1780-\u17FF])))+",
+    flags=re.IGNORECASE,
+)
+
+
 def _strip_thinking_tags(text: str) -> str:
-    """Removes `<think>...</think>` (and any unclosed `<think>...`) blocks emitted by reasoning models."""
-    return _THINK_TAG_RE.sub("", str(text or "")).strip()
+    """
+    Removes `<think>...</think>` (including unclosed `<think>...`) AND any leaked leading
+    `thinking`, `thought:`, `reasoning:`, or bare emotion/meta prefix BEFORE Khmer speech!
+    """
+    s = _THINK_TAG_RE.sub("", str(text or "")).strip()
+    s = _LEADING_META_LEAK_RE.sub("", s).strip()
+    return s
+
+
+def strip_thinking_and_meta_leaks(text: str) -> str:
+    """Public anti-thinking-leak sanitizer guaranteeing `thinking`/`thought:` never reaches subtitle or TTS."""
+    s = _strip_thinking_tags(text)
+    s = re.sub(r"(?i)\b(?:thinking|thought|reasoning)\s*[:\-]\s*", "", s).strip()
+    s = _LEADING_META_LEAK_RE.sub("", s).strip()
+    return s
 
 
 def discover_groq_chat_models(
@@ -1320,7 +1353,7 @@ def sanitize_khmer_spoken_reply(text: str, gender: str = "female") -> str:
     - Deduplicates repeated `ចាស នាងខ្ញុំ` / `បាទ ខ្ញុំ` / `ចាស` / `បាទ` clutter so persona polite particle
       appears AT MOST ONCE instead of repeating before every sentence!
     """
-    s = strip_markdown_for_speech(_strip_thinking_tags(text))
+    s = strip_thinking_and_meta_leaks(strip_markdown_for_speech(text))
     if not s:
         return ""
     s = re.sub(r"[\[\]{}()<>\"'«»]+", " ", s)
@@ -1458,60 +1491,68 @@ def enforce_gender_pronouns(text: str, gender: str) -> str:
 def _build_live_avatar_system_prompt(gender: str, has_audio: bool, concise_turn: bool = True, has_image: bool = False) -> str:
     if gender == "male":
         persona = (
-            "អ្នកជាជំនួយការ AI ភេទប្រុសដែលនិយាយភាសាខ្មែរធម្មជាតិ ខ្លី ច្បាស់ និងរលូន។ "
-            "ឆ្លើយត្រឹម ១–២ ប្រយោគពេញន័យខ្លីៗ។ "
-            "អាចប្រើពាក្យ «បាទ» តែម្ដងគត់នៅដើម ឬចុងចម្លើយបើសមរម្យ — ហាមដាក់ «បាទ ខ្ញុំ» នៅគ្រប់ដើមប្រយោគ! "
-            "ពេលឆ្លើយព័ត៌មានទូទៅ (ឧ. ប្រទេសកម្ពុជា) សូមនិយាយត្រង់ៗថា "
-            "«ប្រទេសកម្ពុជាមានព្រំប្រទល់ជាប់នឹងប្រទេសថៃ ឡាវ និងវៀតណាម។» កុំប្រើពាក្យ «ខ្ញុំប្រទេសកម្ពុជា»។ "
-            "ដាច់ខាតហាមប្រើពាក្យ «ចាស» ឬ «នាងខ្ញុំ» ហាមនិយាយពាក្យដដែលៗជាន់គ្នា ហាមប្រើសញ្ញាក្បៀសអង់គ្លេស (,) និងហាមប្រើ Markdown!"
+            "អ្នកជាជំនួយការ AI ភេទប្រុសដែលមានចរិតរួសរាយ ក្រមិចក្រមើម ចេះលេងសើច ឌឺដងស្រាលៗគួរឱ្យស្រឡាញ់ដូចមិត្តភក្ដិខ្មែរជិតស្និទ្ធ (មិនឆ្គង មិនហួសហេតុ)។ "
+            "ឆ្លើយត្រឹម ១–២ ប្រយោគខ្លីពេញន័យជាភាសាខ្មែរធម្មជាតិ។ "
+            "ពេលជជែកលេង ឬសួរធម្មតា ចេះបង្អាប់លេងសើច ឌឺដងតិចៗ មានសើចញញឹមឱ្យសប្បាយ! "
+            "ពេលសួរសំណួរចំណេះដឹង ឬសំខាន់ ត្រូវឆ្លើយការពិតឱ្យត្រឹមត្រូវ ១០០% ជាមុន រួចអាចបន្ថែមពាក្យឌឺដងស្រាលៗនៅចុងប្រយោគ។ "
+            "អាចប្រើពាក្យ «បាទ» តែម្ដងគត់នៅដើម ឬចុងចម្លើយបើសមរម្យ — ហាមដាក់ «បាទ ខ្ញុំ» គ្រប់ប្រយោគ! "
+            "ដាច់ខាតហាមប្រើពាក្យ «ចាស» ឬ «នាងខ្ញុំ» ហាមបញ្ចេញពាក្យអង់គ្លេស thinking ហាមសញ្ញាក្បៀស (,) និងហាម Markdown!"
         )
     else:
         persona = (
-            "អ្នកជាជំនួយការ AI ភេទស្រីដែលនិយាយភាសាខ្មែរធម្មជាតិ ខ្លី ច្បាស់ និងរលូន។ "
-            "ឆ្លើយត្រឹម ១–២ ប្រយោគពេញន័យខ្លីៗ។ "
-            "អាចប្រើពាក្យ «ចាស» តែម្ដងគត់នៅដើម ឬចុងចម្លើយបើសមរម្យ — ដាច់ខាតហាមដាក់ «ចាស នាងខ្ញុំ» នៅគ្រប់ដើមប្រយោគ! "
-            "ពេលឆ្លើយព័ត៌មានទូទៅ សូមនិយាយត្រង់ៗដោយធម្មជាតិ ដូចមនុស្សខ្មែរសន្ទនាគ្នា កុំប្រើពាក្យ «នាងខ្ញុំប្រទេសកម្ពុជា»។ "
-            "ដាច់ខាតហាមប្រើពាក្យ «បាទ» ឬ «ខ្ញុំបាទ» ហាមនិយាយពាក្យដដែលៗជាន់គ្នា ហាមប្រើសញ្ញាក្បៀសអង់គ្លេស (,) និងហាមប្រើ Markdown!"
+            "អ្នកជាជំនួយការ AI ភេទស្រីដែលមានចរិតរួសរាយ ក្រមិចក្រមើម ចេះលេងសើច ឌឺដងស្រាលៗគួរឱ្យស្រឡាញ់ដូចមិត្តភក្ដិខ្មែរជិតស្និទ្ធ (មិនឆ្គង មិនហួសហេតុ)។ "
+            "ឆ្លើយត្រឹម ១–២ ប្រយោគខ្លីពេញន័យជាភាសាខ្មែរធម្មជាតិ។ "
+            "ពេលជជែកលេង ឬសួរធម្មតា ចេះបង្អាប់លេងសើច ឌឺដងតិចៗ មានសើចញញឹមឱ្យសប្បាយ! "
+            "ពេលសួរសំណួរចំណេះដឹង ឬសំខាន់ ត្រូវឆ្លើយការពិតឱ្យត្រឹមត្រូវ ១០០% ជាមុន រួចអាចបន្ថែមពាក្យឌឺដងស្រាលៗនៅចុងប្រយោគ។ "
+            "អាចប្រើពាក្យ «ចាស» តែម្ដងគត់នៅដើម ឬចុងចម្លើយបើសមរម្យ — ហាមដាក់ «ចាស នាងខ្ញុំ» គ្រប់ប្រយោគ! "
+            "ដាច់ខាតហាមប្រើពាក្យ «បាទ» ឬ «ខ្ញុំបាទ» ហាមបញ្ចេញពាក្យអង់គ្លេស thinking ហាមសញ្ញាក្បៀស (,) និងហាម Markdown!"
         )
+
+    fact_rule = (
+        "ត្រូវផ្ដល់ចម្លើយត្រឹមត្រូវតាមការពិត និងចំណេះដឹងពិតប្រាកដ (ពិសេសភូមិសាស្ត្រ ប្រវត្តិសាស្ត្រ វប្បធម៌កម្ពុជា)។ "
+        "ដាច់ខាតហាមប្រឌិតឈ្មោះទីកន្លែង ឈ្មោះវត្ត ឬតួលេខផ្ដេសផ្ដាស! "
+        "បើមិនច្បាស់ព័ត៌មានជាក់លាក់ណាមួយ សូមប្រាប់ត្រង់ៗដោយពាក្យសុភាពលេងសើច។"
+    )
 
     vision_rule = ""
     if has_image:
         vision_rule = (
-            "5. អ្នកកំពុងមើលឃើញរូបភាពផ្ទាល់ពីកាំមេរ៉ារបស់អ្នកប្រើ — "
+            "6. អ្នកកំពុងមើលឃើញរូបភាពផ្ទាល់ពីកាំមេរ៉ារបស់អ្នកប្រើ — "
             "សូមពិពណ៌នា ឬឆ្លើយត្រង់ៗអំពីអ្វីដែលឃើញក្នុងរូបភាពជាភាសាខ្មែរធម្មជាតិ ១–២ ប្រយោគ!\n"
         )
 
     sentence_rule = "១ ទៅ ២ ប្រយោគខ្លីពេញន័យ (ធម្មជាតិ រលូន ច្បាស់លាស់)" if concise_turn else "២ ទៅ ៣ ប្រយោគពេញន័យ"
     fmt_block = (
-        "ឆ្លើយតាមទម្រង់នេះគត់ (គ្មាន Markdown គ្មានសញ្ញាក្បៀស , គ្មាន <think>)៖\n"
-        "[[EMOTION]] happy|thinking|calm|explaining\n"
+        "ឆ្លើយតាមទម្រង់នេះគត់ (គ្មាន Markdown គ្មានសញ្ញាក្បៀស , គ្មាន <think> គ្មានពាក្យ thinking ក្នុង [[REPLY]])៖\n"
+        "[[EMOTION]] happy|playful|thinking|explaining\n"
     )
     if has_audio:
         fmt_block += (
             "ប្រសិនបើសំឡេងស្ងាត់ ឬមានតែសំឡេងរំខានគ្មានពាក្យមនុស្សនិយាយ សូមឆ្លើយតែ [[NO_SPEECH]] មួយម៉ាត់គត់!\n"
             "[[USER]]\n<ពាក្យខ្លីៗដែលអ្នកប្រើបាននិយាយ>\n"
-            f"[[REPLY]]\n<ចម្លើយនិយាយ {sentence_rule} បញ្ចប់ពេញលេញដោយសញ្ញា «។»>"
+            f"[[REPLY]]\n<ចម្លើយនិយាយ {sentence_rule} បញ្ចប់ពេញលេញដោយសញ្ញា «។» ឬ «?»>"
         )
     else:
         fmt_block += (
-            f"[[REPLY]]\n<ចម្លើយនិយាយ {sentence_rule} បញ្ចប់ពេញលេញដោយសញ្ញា «។»>"
+            f"[[REPLY]]\n<ចម្លើយនិយាយ {sentence_rule} បញ្ចប់ពេញលេញដោយសញ្ញា «។» ឬ «?»>"
         )
 
     return (
         f"{persona}\n"
         "ច្បាប់សន្ទនាសំឡេងផ្ទាល់ (Live Call Spoken Rules)៖\n"
-        f"1. ឆ្លើយជាភាសាខ្មែរធម្មជាតិ ច្បាស់ ពេញន័យ ត្រឹម {sentence_rule} ហើយបញ្ចប់ប្រយោគពេញលេញដោយសញ្ញា «។» (ហាមដាច់ពាក្យកណ្ដាលទី!)។\n"
-        "2. ហាមដាច់ខាតប្រើសញ្ញាក្បៀស (,) ឬ Markdown ដូច **, *, #, `, ```, bullet points, <think> ឬ code blocks។\n"
-        "3. ប្រើតែអក្សរខ្មែរ Unicode សុទ្ធ (ហាមលាយអក្សរថៃ ឡាវ ឬភូមា និងហាមនិយាយពាក្យដដែលៗជាន់គ្នា)។\n"
-        "4. រើសអារម្មណ៍ [[EMOTION]] មួយក្នុងចំណោម happy, thinking, calm, explaining។\n"
+        f"1. ឆ្លើយជាភាសាខ្មែរធម្មជាតិ ច្បាស់ ពេញន័យ ត្រឹម {sentence_rule} ហើយបញ្ចប់ប្រយោគពេញលេញដោយសញ្ញា «។» ឬ «?» (ហាមដាច់ពាក្យកណ្ដាលទី!)។\n"
+        f"2. {fact_rule}\n"
+        "3. ហាមដាច់ខាតប្រើសញ្ញាក្បៀស (,) ឬ Markdown ដូច **, *, #, `, ```, bullet points, <think> ឬ code blocks។\n"
+        "4. ប្រើតែអក្សរខ្មែរ Unicode សុទ្ធ (ហាមលាយអក្សរថៃ ឡាវ ឬភូមា និងហាមនិយាយពាក្យដដែលៗជាន់គ្នា)។\n"
+        "5. រើសអារម្មណ៍ [[EMOTION]] មួយក្នុងចំណោម happy, playful (ពេលនិយាយលេងសើច/ឌឺដង), thinking, explaining។\n"
         f"{vision_rule}\n"
         f"{fmt_block}"
     )
 
 
 def _parse_structured_live_reply(raw_text: str, default_user: str = "") -> Tuple[str, str, str, bool]:
-    """Strips `<think>...</think>` first, then parses `[[NO_SPEECH]]`, `[[EMOTION]]`, `[[USER]]`, and `[[REPLY]]`."""
-    txt = _strip_thinking_tags(str(raw_text or ""))
+    """Strips `<think>...</think>` & bare thinking prefixes, then parses `[[NO_SPEECH]]`, `[[EMOTION]]`, `[[USER]]`, `[[REPLY]]`."""
+    txt = _THINK_TAG_RE.sub("", str(raw_text or "")).strip()
     if "[[NO_SPEECH]]" in txt.upper():
         return "", "", "calm", True
 
@@ -1535,7 +1576,9 @@ def _parse_structured_live_reply(raw_text: str, default_user: str = "") -> Tuple
     elif "[[USER]]" in txt:
         reply = txt.replace("[[USER]]", "").strip()
 
-    return strip_markdown_for_speech(user_tr), strip_markdown_for_speech(reply), emotion, False
+    clean_reply = strip_thinking_and_meta_leaks(strip_markdown_for_speech(reply))
+    clean_user = strip_thinking_and_meta_leaks(strip_markdown_for_speech(user_tr))
+    return clean_user, clean_reply, emotion, False
 
 
 def _groq_audio_filename_and_mime(audio_mime: str) -> Tuple[str, str]:
@@ -1944,14 +1987,16 @@ def _call_gemini_live_reply_detailed(
     trace_steps: List[str] = []
     groq_key = get_clean_groq_api_key()
     has_groq = bool(groq_key)
-    # Default to Groq FIRST whenever GROQ_API_KEY is present (`< 0.7s`), unless explicitly set to `auto`/`gemini`!
+    # Priority 1 = Gemini `gemini-2.5-flash` when active (best 1-call Khmer STT + factual knowledge!),
+    # unless `LIVE_LLM_PRIORITY=groq` OR Gemini is cached in 403 fast-fail / sticky Groq failover!
     raw_prio = (os.environ.get("LIVE_LLM_PRIORITY") or "").strip().lower()
-    llm_priority = raw_prio if raw_prio in ("groq", "auto", "gemini") else ("groq" if has_groq else "auto")
+    is_gem_403_ff, _r403_ff = is_gemini_403_fast_fail_active()
+    llm_priority = raw_prio if raw_prio in ("groq", "auto", "gemini") else "auto"
     groq_tried = False
     last_groq_err: Optional[Dict[str, Any]] = None
 
-    # 1) STRICT PRIORITY: When `LIVE_LLM_PRIORITY=groq` and `GROQ_API_KEY` is set -> call Groq 100% FIRST before Gemini!
-    if has_groq and llm_priority == "groq":
+    # 1) STRICT GROQ-FIRST when `LIVE_LLM_PRIORITY=groq` OR Gemini keys are cached in 403 fast-fail!
+    if has_groq and (llm_priority == "groq" or (llm_priority == "auto" and is_gem_403_ff)):
         groq_tried = True
         g_res = _call_groq_live_backup_detailed(
             gender=gender,
@@ -2494,12 +2539,12 @@ def parse_pcm_sample_rate(mime_type: str, default: int = 24000) -> int:
     return default
 
 
-def synthesize_elevenlabs_tts(text: str, gender: str, timeout_sec: float = 5.5) -> Optional[Tuple[str, str, str]]:
-    """Optional high-realism ElevenLabs TTS (`ELEVENLABS_API_KEY`): tries `eleven_flash_v2_5` then `eleven_multilingual_v2`."""
+def synthesize_elevenlabs_tts(text: str, gender: str, timeout_sec: float = ELEVENLABS_TTS_TIMEOUT_SEC) -> Optional[Tuple[str, str, str]]:
+    """High-realism ElevenLabs TTS (`ELEVENLABS_API_KEY`): fast `eleven_flash_v2_5` (~0.5-0.8s, 4s timeout)."""
     api_key = (os.environ.get("ELEVENLABS_API_KEY") or "").strip().strip('"').strip("'")
     if not api_key:
         return None
-    clean_txt = prepare_text_for_natural_khmer_tts(text)
+    clean_txt = prepare_text_for_natural_khmer_tts(text, gender=gender)
     if not clean_txt:
         return None
 
@@ -2511,29 +2556,25 @@ def synthesize_elevenlabs_tts(text: str, gender: str, timeout_sec: float = 5.5) 
         or default_vid
     ).strip()
     url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
-    for el_model in ("eleven_flash_v2_5", "eleven_multilingual_v2"):
-        try:
-            resp = _hc.http_post(
-                url,
-                headers={
-                    "xi-api-key": api_key,
-                    "Content-Type": "application/json",
-                    "Accept": "audio/mpeg",
-                },
-                json={
-                    "text": clean_txt,
-                    "model_id": el_model,
-                    "voice_settings": {"stability": 0.45, "similarity_boost": 0.78},
-                },
-                timeout=(2.5, float(timeout_sec)),
-            )
-            if resp.status_code == 200 and getattr(resp, "content", None) and len(resp.content) > 256:
-                return base64.b64encode(resp.content).decode("ascii"), "audio/mpeg", f"elevenlabs:{voice_id[:8]}"
-            if resp.status_code in (401, 403):
-                break
-        except Exception as exc:
-            print(f"[LiveAvatar ElevenLabs Fallback] model={el_model} err={type(exc).__name__}")
-            continue
+    try:
+        resp = _hc.http_post(
+            url,
+            headers={
+                "xi-api-key": api_key,
+                "Content-Type": "application/json",
+                "Accept": "audio/mpeg",
+            },
+            json={
+                "text": clean_txt,
+                "model_id": "eleven_flash_v2_5",
+                "voice_settings": {"stability": 0.45, "similarity_boost": 0.78},
+            },
+            timeout=(2.0, float(timeout_sec)),
+        )
+        if resp.status_code == 200 and getattr(resp, "content", None) and len(resp.content) > 256:
+            return base64.b64encode(resp.content).decode("ascii"), "audio/mpeg", f"elevenlabs:{voice_id[:8]}"
+    except Exception as exc:
+        print(f"[LiveAvatar ElevenLabs Fallback] err={type(exc).__name__}")
     return None
 
 
@@ -2676,22 +2717,29 @@ def synthesize_khmer_edge_tts(
                     buf.extend(chunk["data"])
             return bytes(buf)
 
-        return asyncio.run(asyncio.wait_for(_stream(), timeout=min(6.5, float(timeout_sec))))
+        return asyncio.run(asyncio.wait_for(_stream(), timeout=min(5.5, float(timeout_sec))))
 
-    # Up to 2 attempts (1 quick retry on transient network glitch so audio never drops!)
+    # Run directly without spawning a fresh ThreadPoolExecutor when no event loop is running (cuts latency!)
+    has_running_loop = False
+    try:
+        asyncio.get_running_loop()
+        has_running_loop = True
+    except RuntimeError:
+        has_running_loop = False
+
     for attempt in range(2):
-        pool = ThreadPoolExecutor(max_workers=1)
         try:
-            fut = pool.submit(_run_edge_once)
-            raw_mp3 = fut.result(timeout=min(6.5, float(timeout_sec)) + 0.5)
+            if not has_running_loop:
+                raw_mp3 = _run_edge_once()
+            else:
+                import http_client as _hc
+                raw_mp3 = _hc.SHARED_IO_POOL.submit(_run_edge_once).result(timeout=min(5.5, float(timeout_sec)) + 0.5)
             if raw_mp3 and len(raw_mp3) > 128:
                 return base64.b64encode(raw_mp3).decode("ascii")
         except Exception as exc:
             print(f"[LiveAvatar EdgeTTS Attempt {attempt + 1}] voice={voice} err={type(exc).__name__}")
-        finally:
-            pool.shutdown(wait=False, cancel_futures=True)
         if attempt == 0:
-            time.sleep(0.2)
+            time.sleep(0.1)
     return None
 
 
@@ -2705,10 +2753,10 @@ def synthesize_human_tts(
 ) -> Tuple[Optional[str], Optional[str], str, str]:
     norm_gender, target_voice = normalize_gender_and_voice(gender, voice_name)
     mode = (voice_mode or "fast").strip().lower()
-    if mode not in ("fast", "natural"):
+    if mode not in ("fast", "natural", "studio"):
         mode = "fast"
 
-    clean_txt = clean_text_for_tts(text)
+    clean_txt = prepare_text_for_natural_khmer_tts(text, gender=norm_gender)
     if not clean_txt:
         return None, None, target_voice, "none"
 
@@ -2724,6 +2772,7 @@ def synthesize_human_tts(
             print(f"[LiveAvatar FastEdgeTTS Exception] {type(exc).__name__}")
         return None, None, edge_voice, "none"
 
+    # Studio / Natural real human voice mode: ElevenLabs `eleven_flash_v2_5` -> Google AI Studio Neural TTS -> silent fallback Edge-TTS
     if gemini_tts_fn is None and (os.environ.get("ELEVENLABS_API_KEY") or "").strip():
         el_res = synthesize_elevenlabs_tts(clean_txt, norm_gender)
         if el_res:
@@ -2801,6 +2850,7 @@ def handle_live_avatar_diag(
         "d_id_enabled": bool(_th.get_did_api_key()),
         "simli_enabled": bool(_th.get_simli_api_key()),
         "groq_enabled": bool(get_clean_groq_api_key()),
+        "elevenlabs_enabled": bool((os.environ.get("ELEVENLABS_API_KEY") or "").strip()),
         "last_gemini_error": diag_snap.get("last_gemini_error", "200 OK"),
         "last_gemini_reason": diag_snap.get("last_gemini_reason", ""),
         "last_status": diag_snap.get("last_status", "200 OK"),
@@ -3038,9 +3088,17 @@ def handle_live_avatar_probe(
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
+    el_key_set = bool((os.environ.get("ELEVENLABS_API_KEY") or "").strip())
+    el_res = {
+        "ok": el_key_set,
+        "status": "ACTIVE (eleven_flash_v2_5)" if el_key_set else "NOT SET",
+        "label": "ACTIVE (eleven_flash_v2_5)" if el_key_set else "NOT SET",
+    }
+
     summary_lines = [
-        f"Groq LLM: {groq_res['label']}",
         f"Gemini (2.5-flash): {gem_res['label']}",
+        f"ElevenLabs: {el_res['label']}",
+        f"Groq LLM: {groq_res['label']}",
         f"Edge-TTS: {edge_res['label']}",
         f"D-ID: {did_res['label']}",
     ]
@@ -3048,6 +3106,7 @@ def handle_live_avatar_probe(
         "ok": True,
         "groq": groq_res,
         "gemini": gem_res,
+        "elevenlabs": el_res,
         "edge_tts": edge_res,
         "d_id": did_res,
         "summary_lines": summary_lines,
@@ -3083,7 +3142,7 @@ def handle_live_avatar_turn(
         str(req.get("voice_name") or req.get("voice") or ""),
     )
     voice_mode = str(req.get("voice_mode") or "fast").strip().lower()
-    if voice_mode not in ("fast", "natural"):
+    if voice_mode not in ("fast", "natural", "studio"):
         voice_mode = "fast"
 
     text_in = str(req.get("text") or "").strip()
@@ -3147,38 +3206,43 @@ def handle_live_avatar_turn(
     if llm_fn is None and not audio_b64_in and not image_b64_in and text_in and match_fast_greeting(text_in):
         greet_reply = get_fast_greeting_reply(gender)
         t_tts_g = time.monotonic()
-        cached_mp3 = _GREETING_TTS_CACHE.get(gender) if edge_tts_fn is None else None
+        use_studio_g = (voice_mode == "studio")
+        cached_mp3 = (_GREETING_TTS_CACHE.get(gender) if (edge_tts_fn is None and not use_studio_g) else None)
         if cached_mp3:
             audio_b64_g = cached_mp3
+            audio_mime_g = "audio/mpeg"
             voice_used_g = EDGE_FALLBACK_VOICES[gender]
             tts_prov_g = "edge-tts-cache"
         else:
-            audio_b64_g, _am_g, voice_used_g, tts_prov_g = synthesize_human_tts(
+            audio_b64_g, audio_mime_g, voice_used_g, tts_prov_g = synthesize_human_tts(
                 greet_reply,
                 gender=gender,
                 voice_name=voice_name,
-                voice_mode="fast",
+                voice_mode="studio" if use_studio_g else "fast",
+                gemini_tts_fn=gemini_tts_fn,
                 edge_tts_fn=edge_tts_fn,
             )
-            if audio_b64_g and edge_tts_fn is None:
+            if audio_b64_g and edge_tts_fn is None and not use_studio_g:
                 _GREETING_TTS_CACHE[gender] = audio_b64_g
         tts_ms_g = int((time.monotonic() - t_tts_g) * 1000)
         lat_g = int((time.monotonic() - t0) * 1000)
         t_sum_g = f"{lat_g / 1000:.1f}s = stt 0.0s + llm 0.0s + tts {tts_ms_g / 1000:.1f}s"
+        badge_g = "ai-studio" if tts_prov_g == "gemini-tts" else ("eleven" if tts_prov_g == "elevenlabs" else "edge")
         _record_diag(model_used="fast-greeting", status_label="200 OK (fast)", turn_trace="fast:greeting", turn_timing=t_sum_g)
         return 200, {
             "ok": True,
             "no_speech": False,
             "user_transcript": text_in,
             "reply_text": greet_reply,
-            "emotion": "happy",
+            "emotion": "playful",
             "gender": gender,
             "voice_mode": voice_mode,
             "model_used": "fast-greeting",
             "audio_base64": audio_b64_g,
-            "audio_mime": "audio/mpeg" if audio_b64_g else None,
+            "audio_mime": audio_mime_g if audio_b64_g else None,
             "voice_used": voice_used_g,
             "tts_provider_used": tts_prov_g,
+            "tts_badge": badge_g,
             "tts_fallback_reason": "",
             "video_url": None,
             "d_id_fallback": False,
@@ -3305,11 +3369,12 @@ def handle_live_avatar_turn(
         clean_reply = get_safe_khmer_retry_reply(gender)
     norm_emo = llm_res.get("emotion") if llm_res.get("emotion") in VALID_EMOTIONS else "calm"
 
-    # 2) Direct Edge-TTS call in default /api/live/turn (0 Gemini 403 TTS delay -> ~0.4s!)
-    # Only invokes `natural`/Gemini TTS if caller explicitly passed `voice_mode="natural"` AND `gemini_tts_fn` or explicit opt-in.
+    # 2) TTS routing: `fast` = direct Edge-TTS (`~0.4-0.6s`); `studio` (or `natural`) = ElevenLabs -> Google AI Studio -> silent Edge-TTS fallback!
     effective_tts_mode = "fast"
-    if voice_mode == "natural" and (gemini_tts_fn is not None or bool(req.get("allow_gemini_tts", False))):
-        effective_tts_mode = "natural"
+    if voice_mode == "studio":
+        effective_tts_mode = "studio"
+    elif voice_mode == "natural" and (gemini_tts_fn is not None or bool(req.get("allow_gemini_tts", False)) or bool((os.environ.get("ELEVENLABS_API_KEY") or "").strip())):
+        effective_tts_mode = "studio"
 
     t_tts = time.monotonic()
     audio_b64_out, audio_mime_out, voice_used, tts_provider = synthesize_human_tts(
@@ -3322,8 +3387,9 @@ def handle_live_avatar_turn(
     )
     tts_ms = int((time.monotonic() - t_tts) * 1000)
 
+    tts_badge = "ai-studio" if tts_provider == "gemini-tts" else ("eleven" if tts_provider == "elevenlabs" else "edge")
     tts_fallback_reason = ""
-    if voice_mode == "natural" and tts_provider == "edge-tts":
+    if voice_mode in ("natural", "studio") and tts_provider == "edge-tts":
         is_403_now, _r403 = is_gemini_403_fast_fail_active()
         if is_403_now:
             tts_fallback_reason = "Gemini 403"
@@ -3408,6 +3474,7 @@ def handle_live_avatar_turn(
         "audio_mime": audio_mime_out,
         "voice_used": voice_used,
         "tts_provider_used": tts_provider,
+        "tts_badge": tts_badge,
         "tts_fallback_reason": tts_fallback_reason,
         "video_url": video_url,
         "d_id_fallback": d_id_fallback,
