@@ -91,16 +91,16 @@ LIVE_LEGACY_CD_PREFIX = "live:cd"
 LIVE_LLM_BUDGET_SEC = 10.0
 LIVE_LLM_TEMPERATURE = 0.15          # Low-hallucination factual & numeric precision (`181,035` km², `1953`)
 LIVE_LLM_TOP_P = 0.85
-GEMINI_TTS_TIMEOUT_SEC = 2.8         # Strict 2.8s hard cap (1 Key, 1 Attempt ONLY!) -> instant Edge-TTS fallback!
+GEMINI_TTS_TIMEOUT_SEC = 3.0         # Strict 3.0s hard cap (1 Key, 1 Attempt ONLY!) -> instant Edge-TTS fallback!
 GEMINI_TTS_COOLDOWN_SEC = 180        # 180s cooldown after slow/failed Gemini TTS so turns stay ~2s!
 ELEVENLABS_TTS_TIMEOUT_SEC = 3.5
 GEMINI_ALL_403_TTL_SEC = 300         # 5-min fast-fail cache when Gemini keys return 403
 DID_TURN_TIMEOUT_SEC = 16.0          # Legacy D-ID timeout (disabled in default /api/live/turn)
-TTS_TIMEOUT_SEC = 3.0                # Fast Edge-TTS cap (`~0.5s` MP3, never stalls 15s!)
+TTS_TIMEOUT_SEC = 3.0                # Fast Edge-TTS cap (`~0.5s` MP3, never stalls!)
 LIVE_REDIS_COOLDOWN_SEC = 65
 LIVE_KEY_403_COOLDOWN_SEC = 1800     # 30 min for invalid/forbidden key
 LIVE_GROQ_STICKY_SEC = 600           # 10 min sticky Groq failover after Gemini 429
-EDGE_TTS_RATE = "+8%"
+EDGE_TTS_RATE = "+6%"
 EDGE_TTS_PITCH = "+0Hz"
 
 ALLOWED_AUDIO_MIMES = frozenset({
@@ -357,9 +357,11 @@ _LIVE_MEM_CD: Dict[str, Tuple[float, float, str]] = {}
 _GROQ_MODELS_CACHE: Dict[str, Tuple[float, List[str]]] = {}
 _GEMINI_MODELS_CACHE: Dict[str, Tuple[float, List[str], List[str]]] = {}
 _GEMINI_NO_THINKING_MODELS: set = set()
+_GEMINI_NO_SCHEMA_MODELS: set = set()
 _LIVE_MEM_PREFER_GROQ_UNTIL: float = 0.0
 _LIVE_MEM_GEMINI_403_UNTIL: float = 0.0
 _LIVE_MEM_GEMINI_403_REASON: str = ""
+_LIVE_MEM_GEMINI_403_NEG_UNTIL: float = 0.0
 _LIVE_MEM_GEMINI_TTS_CD_UNTIL: float = 0.0
 _LIVE_MEM_GEMINI_TTS_CD_REASON: str = ""
 _LIVE_DIAG_STATE: Dict[str, Any] = {
@@ -378,16 +380,18 @@ _LIVE_DIAG_STATE: Dict[str, Any] = {
 def reset_live_rotation_state() -> None:
     """Clears local in-memory rotation, cooldown, Groq model cache, Gemini 403 fast-fail, sticky Groq & diagnostic state."""
     global _LIVE_MEM_RR, _LIVE_MEM_PREFER_GROQ_UNTIL, _LIVE_MEM_GEMINI_403_UNTIL, _LIVE_MEM_GEMINI_403_REASON
-    global _LIVE_MEM_GEMINI_TTS_CD_UNTIL, _LIVE_MEM_GEMINI_TTS_CD_REASON
+    global _LIVE_MEM_GEMINI_TTS_CD_UNTIL, _LIVE_MEM_GEMINI_TTS_CD_REASON, _LIVE_MEM_GEMINI_403_NEG_UNTIL
     with _LIVE_ROT_LOCK:
         _LIVE_MEM_RR = 0
         _LIVE_MEM_CD.clear()
         _GROQ_MODELS_CACHE.clear()
         _GEMINI_MODELS_CACHE.clear()
         _GEMINI_NO_THINKING_MODELS.clear()
+        _GEMINI_NO_SCHEMA_MODELS.clear()
         _LIVE_MEM_PREFER_GROQ_UNTIL = 0.0
         _LIVE_MEM_GEMINI_403_UNTIL = 0.0
         _LIVE_MEM_GEMINI_403_REASON = ""
+        _LIVE_MEM_GEMINI_403_NEG_UNTIL = 0.0
         _LIVE_MEM_GEMINI_TTS_CD_UNTIL = 0.0
         _LIVE_MEM_GEMINI_TTS_CD_REASON = ""
         _LIVE_DIAG_STATE["last_error_source"] = "none"
@@ -514,15 +518,17 @@ def clear_gemini_403_fast_fail() -> None:
 
 
 def is_gemini_403_fast_fail_active() -> Tuple[bool, str]:
-    """Returns `(True, reason)` when Gemini 403 5-min fast-fail circuit breaker is active."""
-    global _LIVE_MEM_GEMINI_403_UNTIL, _LIVE_MEM_GEMINI_403_REASON
+    """Returns `(True, reason)` when Gemini 403 5-min fast-fail circuit breaker is active (negative-cached 30s to save Redis RTT!)."""
+    global _LIVE_MEM_GEMINI_403_UNTIL, _LIVE_MEM_GEMINI_403_REASON, _LIVE_MEM_GEMINI_403_NEG_UNTIL
     now = time.time()
     with _LIVE_ROT_LOCK:
         if _LIVE_MEM_GEMINI_403_UNTIL > now:
             return True, _LIVE_MEM_GEMINI_403_REASON or "HTTP403"
+        if _LIVE_MEM_GEMINI_403_NEG_UNTIL > now:
+            return False, ""
     redis_url, redis_tok = _get_upstash_redis_config()
     if redis_url and redis_tok:
-        res = _upstash_pipeline([["GET", "live:v2:gem403"]], timeout_sec=1.0)
+        res = _upstash_pipeline([["GET", "live:v2:gem403"]], timeout_sec=0.9)
         if res and res[0] is not None:
             raw_v = str(res[0]).strip()
             if raw_v and raw_v.upper() not in ("OK", "0", "FALSE", "NONE"):
@@ -531,6 +537,8 @@ def is_gemini_403_fast_fail_active() -> Tuple[bool, str]:
                     _LIVE_MEM_GEMINI_403_UNTIL = now + 60.0
                     _LIVE_MEM_GEMINI_403_REASON = clean_r
                 return True, clean_r
+        with _LIVE_ROT_LOCK:
+            _LIVE_MEM_GEMINI_403_NEG_UNTIL = now + 30.0
     return False, ""
 
 
@@ -1143,6 +1151,8 @@ def _post_gemini_generate_content(
             if "thinkingConfig" in cur_payload["generationConfig"]:
                 if ("-lite" in clean_m.lower()) or clean_m.lower().endswith("lite") or (clean_m in _GEMINI_NO_THINKING_MODELS):
                     cur_payload["generationConfig"].pop("thinkingConfig", None)
+            if "responseSchema" in cur_payload["generationConfig"] and clean_m in _GEMINI_NO_SCHEMA_MODELS:
+                cur_payload["generationConfig"].pop("responseSchema", None)
         try:
             resp = _hc.http_post(
                 url,
@@ -1161,6 +1171,8 @@ def _post_gemini_generate_content(
                     timeout=timeout,
                 )
             if resp.status_code == 400 and isinstance(cur_payload.get("generationConfig"), dict) and "responseSchema" in cur_payload["generationConfig"]:
+                with _LIVE_ROT_LOCK:
+                    _GEMINI_NO_SCHEMA_MODELS.add(clean_m)
                 cur_payload["generationConfig"].pop("responseSchema", None)
                 resp = _hc.http_post(
                     url,
@@ -1554,6 +1566,33 @@ def is_degenerate_khmer_reply(text: str) -> bool:
     return False
 
 
+def is_gibberish_khmer_transcript(text: str) -> bool:
+    """
+    Detects garbled phonetic Khmer audio transcripts (e.g. `។ក្កងាងកលលុននមាវចះ...`) so audio turns
+    return `{ok: true, no_speech: true}` silently instead of scolding the user or showing nonsense!
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return True
+    if is_degenerate_khmer_reply(raw):
+        return True
+    # Leading Khmer full-stop (`។`/`៕`) directly before Khmer letters is a classic corrupted-audio artifact
+    if re.match(r"^[\u17D4\u17D5]+\s*[\u1780-\u17FF]", raw):
+        return True
+    compact = re.sub(r"[\s។៕,.!?…\-:;\"'()\[\]]+", "", raw)
+    if len(compact) < 2:
+        return True
+    # Check doubled/tripled bare identical Khmer consonants without vowel/coeng (`លល`, `នន`, `កក`, `ងង`, etc.)
+    if len(compact) >= 12:
+        bare_doubles = len(re.findall(r"([\u1780-\u17A2])\1", compact))
+        if bare_doubles >= 2:
+            return True
+    # Repeated Khmer full-stops inside short utterance (`។...។...។`)
+    if raw.count("។") >= 3 and len(compact) < 40:
+        return True
+    return False
+
+
 def get_safe_khmer_retry_reply(gender: str = "female") -> str:
     if str(gender or "").strip().lower() == "male":
         return "បាទ សូមអធ្យាស្រ័យ ខ្ញុំសុំឱ្យអ្នកសួរម្ដងទៀតបានទេ?"
@@ -1942,10 +1981,10 @@ def _parse_structured_live_reply(raw_text: str, default_user: str = "", has_audi
                     clean_u = strip_thinking_and_meta_leaks(strip_markdown_for_speech(default_user))
                 if "[[NO_SPEECH]]" in raw_u.upper() or "[[NO_SPEECH]]" in raw_r.upper():
                     return "", "", "calm", True
-                # If audio turn returned empty/unintelligible transcript -> return no_speech cleanly!
+                # If audio turn returned empty, unintelligible, or garbled phonetic gibberish -> return no_speech cleanly!
                 if has_audio:
                     u_chars = re.sub(r"[\s.។,!?…\-]+", "", clean_u)
-                    if len(u_chars) < 2:
+                    if len(u_chars) < 2 or is_gibberish_khmer_transcript(clean_u):
                         return "", "", "calm", True
                 return clean_u, clean_r, emo, False
         except Exception:
@@ -1979,7 +2018,7 @@ def _parse_structured_live_reply(raw_text: str, default_user: str = "", has_audi
     clean_user = strip_thinking_and_meta_leaks(strip_markdown_for_speech(user_tr))
     if has_audio:
         u_chars = re.sub(r"[\s.។,!?…\-]+", "", clean_user)
-        if len(u_chars) < 2:
+        if len(u_chars) < 2 or is_gibberish_khmer_transcript(clean_user):
             return "", "", "calm", True
     return clean_user, clean_reply, emotion, False
 
@@ -3833,6 +3872,8 @@ def handle_live_avatar_turn(
         image_b64_in = clean_img_b64
         image_mime_in = norm_img_mime
 
+    in_audio_bytes = 0
+    in_audio_mime = ""
     if audio_b64_in:
         ok_aud, aud_status, aud_err, norm_mime = validate_audio_payload(audio_b64_in, audio_mime_in)
         if not ok_aud:
@@ -3840,22 +3881,23 @@ def handle_live_avatar_turn(
         if "," in audio_b64_in and audio_b64_in.lower().startswith("data:"):
             audio_b64_in = audio_b64_in.split(",", 1)[1].strip()
         audio_mime_in = norm_mime
-        # Drop silent / empty audio cleanly WITHOUT calling LLM or triggering cooldown!
-        if llm_fn is None:
-            try:
-                raw_aud_bytes = base64.b64decode(audio_b64_in)
-                if is_silent_or_empty_audio_bytes(raw_aud_bytes):
-                    return 200, {
-                        "ok": True,
-                        "no_speech": True,
-                        "user_transcript": "",
-                        "reply_text": "",
-                        "audio_base64": None,
-                        "audio_mime": None,
-                        "latency_ms": int((time.monotonic() - t0) * 1000),
-                    }
-            except Exception:
-                pass
+        in_audio_mime = norm_mime
+        try:
+            raw_aud_bytes = base64.b64decode(audio_b64_in)
+            in_audio_bytes = len(raw_aud_bytes)
+            # Drop silent / empty audio cleanly WITHOUT calling LLM or triggering cooldown!
+            if llm_fn is None and is_silent_or_empty_audio_bytes(raw_aud_bytes):
+                return 200, {
+                    "ok": True,
+                    "no_speech": True,
+                    "user_transcript": "",
+                    "reply_text": "",
+                    "audio_base64": None,
+                    "audio_mime": None,
+                    "latency_ms": int((time.monotonic() - t0) * 1000),
+                }
+        except Exception:
+            pass
     elif not text_in and not image_b64_in:
         return 200, {
             "ok": True,
@@ -4041,6 +4083,16 @@ def handle_live_avatar_turn(
     if is_degenerate_khmer_reply(clean_reply):
         clean_reply = get_safe_khmer_retry_reply(gender)
     clean_user_transcript = strip_audio_timestamps(strip_markdown_for_speech(llm_res.get("user_transcript") or text_in))
+    if in_audio_bytes > 0 and is_gibberish_khmer_transcript(clean_user_transcript):
+        return 200, {
+            "ok": True,
+            "no_speech": True,
+            "user_transcript": "",
+            "reply_text": "",
+            "audio_base64": None,
+            "audio_mime": None,
+            "latency_ms": int((time.monotonic() - t0) * 1000),
+        }
     final_intent = detect_live_turn_intent(clean_user_transcript or text_in)
     norm_emo = llm_res.get("emotion") if llm_res.get("emotion") in VALID_EMOTIONS else "calm"
     if final_intent["is_spooky"] and norm_emo in ("playful", "happy"):
@@ -4132,12 +4184,13 @@ def handle_live_avatar_turn(
     latency_ms = int((time.monotonic() - t0) * 1000)
     stt_ms = stt_ms_pre + int(llm_res.get("stt_ms") or 0)
     llm_ms = int(llm_res.get("llm_ms") or max(0, latency_ms - stt_ms - tts_ms - did_ms))
+    audio_meta_suffix = f", audio_bytes={in_audio_bytes}, mime={in_audio_mime}" if in_audio_bytes > 0 else ""
     if did_requested:
-        timing_summary = f"{latency_ms / 1000:.1f}s = stt {stt_ms / 1000:.1f}s + llm {llm_ms / 1000:.1f}s + tts {tts_ms / 1000:.1f}s + did {did_ms / 1000:.1f}s"
+        timing_summary = f"{latency_ms / 1000:.1f}s = stt {stt_ms / 1000:.1f}s + gemini {llm_ms / 1000:.1f}s + tts {tts_ms / 1000:.1f}s + did {did_ms / 1000:.1f}s{audio_meta_suffix}"
     elif stt_ms > 0:
-        timing_summary = f"{latency_ms / 1000:.1f}s = stt {stt_ms / 1000:.1f}s + llm {llm_ms / 1000:.1f}s + tts {tts_ms / 1000:.1f}s"
+        timing_summary = f"{latency_ms / 1000:.1f}s = stt {stt_ms / 1000:.1f}s + gemini {llm_ms / 1000:.1f}s + tts {tts_ms / 1000:.1f}s{audio_meta_suffix}"
     else:
-        timing_summary = f"{latency_ms / 1000:.1f}s = llm {llm_ms / 1000:.1f}s + tts {tts_ms / 1000:.1f}s"
+        timing_summary = f"{latency_ms / 1000:.1f}s = gemini {llm_ms / 1000:.1f}s + tts {tts_ms / 1000:.1f}s{audio_meta_suffix}"
     _record_diag(turn_timing=timing_summary)
 
     return 200, {

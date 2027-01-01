@@ -245,11 +245,18 @@ def render_live_avatar_html() -> str:
     text-align: center; font-size: 13px; line-height: 1.5; color: #f8fafc;
     overflow: hidden; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical;
   }
-  .retry-bar { display: none; align-items: center; justify-content: center; width: 100%; }
+  .retry-bar { display: none; align-items: center; justify-content: center; gap: 8px; width: 100%; flex-wrap: wrap; }
   .retry-bar.visible { display: flex; }
   .retry-btn {
     border: 1px solid rgba(251, 146, 60, 0.6); background: rgba(251, 146, 60, 0.2);
     color: #fed7aa; border-radius: 999px; padding: 6px 16px; font-size: 12.5px; font-weight: 700; cursor: pointer;
+  }
+  .tap-play-bar { display: none; align-items: center; justify-content: center; width: 100%; }
+  .tap-play-bar.visible { display: flex; }
+  .tap-play-btn {
+    border: 1px solid rgba(16, 185, 129, 0.65); background: linear-gradient(135deg, #10b981, #059669);
+    color: #fff; border-radius: 999px; padding: 7px 18px; font-size: 13px; font-weight: 700; cursor: pointer;
+    box-shadow: 0 6px 18px rgba(16, 185, 129, 0.35);
   }
   .notice-banner {
     display: none; width: 100%; padding: 6px 11px; border-radius: 11px;
@@ -653,6 +660,9 @@ def render_live_avatar_html() -> str:
     <div id="retryBar" class="retry-bar">
       <button id="btnManualRetry" class="retry-btn" type="button">🔄 សាកម្ដងទៀត</button>
     </div>
+    <div id="tapPlayBar" class="tap-play-bar">
+      <button id="btnTapPlayAudio" class="tap-play-btn" type="button">🔊 ចុចដើម្បីស្ដាប់សំឡេង</button>
+    </div>
     <div id="noticeBanner" class="notice-banner"></div>
   </div>
 
@@ -691,6 +701,7 @@ def render_live_avatar_html() -> str:
   </div>
   <pre id="diagText" class="diag-pre">កំពុងពិនិត្យស្ថានភាព...</pre>
   <div class="diag-actions">
+    <button id="btnTestSpeaker" class="diag-probe-btn" type="button">🔊 តេស្តសំឡេង</button>
     <button id="btnProbeApi" class="diag-probe-btn" type="button">🧪 តេស្ត API</button>
     <button id="btnClearCooldown" class="diag-clear-btn" type="button">🧹 សម្អាត Cooldown</button>
   </div>
@@ -708,21 +719,21 @@ def render_live_avatar_html() -> str:
   };
   const PREF_KEY = "live_avatar_prefs_v9";
 
-  // Smooth Hands-Free Auto-VAD & Anti-Freeze Timing Constants
+  // Smooth Hands-Free Auto-VAD + Clean 16kHz PCM WAV Recorder Constants
   const MIC_CALIB_MS = 1200;
-  const PRE_ROLL_MS = 400;
+  const PRE_ROLL_MS = 350;
   const VAD_TRIGGER_MS = 180;
   const MIN_SPEECH_MS = 300;
   const VAD_THRESH_MIN = 0.014;
   const VAD_THRESH_MAX = 0.04;
   const VAD_NOISE_MULT = 2.2;
   const VAD_NOISE_OFFSET = 0.007;
-  const MIN_AUDIO_BYTES = 1024;
-  const SILENCE_SEND_MS = 1300;
-  const AUDIO_REC_BITRATE = 32000;
-  const MAX_UTTERANCE_MS = 18000;
+  const PCM_TARGET_RATE = 16000;
+  const MIN_AUDIO_BYTES = 3200;
+  const SILENCE_SEND_MS = 1400;
+  const MAX_UTTERANCE_MS = 12000;
   const ECHO_COOLDOWN_MS = 450;
-  const TURN_TIMEOUT_MS = 10000;
+  const TURN_TIMEOUT_MS = 12000;
   const CAMERA_MAX_WIDTH = 512;
   const CAMERA_MAX_JPEG_BYTES = 120 * 1024;
   // Disable Browser SpeechRecognition by default so Server AI (`gemini-2.5-flash` / `whisper-large-v3-turbo`)
@@ -765,9 +776,12 @@ def render_live_avatar_html() -> str:
   let cameraFacing = "user";
   let vadAudioCtx = null;
   let vadAnalyser = null;
-  let mediaRecorder = null;
-  let recChunks = [];
-  let recMime = "audio/webm";
+  let pcmProcessor = null;
+  let pcmSilentGain = null;
+  let isRecordingPcm = false;
+  let pcmPreRollChunks = [];
+  let pcmPreRollSamples = 0;
+  let pcmActiveChunks = [];
   let vadRaf = 0;
   let meterRaf = 0;
   let calibRaf = 0;
@@ -785,12 +799,11 @@ def render_live_avatar_html() -> str:
   let lastVoiceAt = 0;
   let recordStartedAt = 0;
 
-  // Audio playback & 60fps 2D Cartoon Avatar animation state
-  let playAudioCtx = null;
-  let playAnalyser = null;
-  let playFreqData = null;
+  // Native Direct <audio> Playback + Detached 30Hz Envelope Lip-Sync State (ZERO WebAudio hijack!)
+  let decodeAudioCtx = null;
+  let activeEnvelope = null;
   let currentAudioEl = null;
-  let currentBufSource = null;
+  let pendingPlayTurnId = 0;
   let currentObjUrl = null;
   let playLevel = 0;
   let blinkVal = 0;
@@ -865,6 +878,8 @@ def render_live_avatar_html() -> str:
   const subtitleBox = document.getElementById("subtitleBox");
   const retryBar = document.getElementById("retryBar");
   const btnManualRetry = document.getElementById("btnManualRetry");
+  const tapPlayBar = document.getElementById("tapPlayBar");
+  const btnTapPlayAudio = document.getElementById("btnTapPlayAudio");
   const noticeBanner = document.getElementById("noticeBanner");
   const mainTextInput = document.getElementById("mainTextInput");
   const btnMainSend = document.getElementById("btnMainSend");
@@ -881,6 +896,7 @@ def render_live_avatar_html() -> str:
   const diagModal = document.getElementById("diagModal");
   const diagText = document.getElementById("diagText");
   const btnCloseDiag = document.getElementById("btnCloseDiag");
+  const btnTestSpeaker = document.getElementById("btnTestSpeaker");
   const btnProbeApi = document.getElementById("btnProbeApi");
   const btnClearCooldown = document.getElementById("btnClearCooldown");
 
@@ -1173,7 +1189,7 @@ def render_live_avatar_html() -> str:
         "Gemini Keys: " + gemStatus,
         "Backup LLM (Groq): " + groqLine,
         "ElevenLabs: " + (d.elevenlabs_enabled ? "ACTIVE (eleven_flash_v2_5)" : "NOT SET"),
-        "Edge-TTS: " + edgeVoice + " (+8%)",
+        "Edge-TTS: " + edgeVoice + " (+6%)",
         "Voice Mode: " + (voiceMode === "studio" ? ("សំឡេងពិត (" + (selectedVoiceByGender[gender] || "") + ")") : "រហ័ស (edge-tts)"),
         "Camera Vision: " + (cameraEnabled ? ("ON (" + cameraFacing + ")") : "OFF"),
         "Last turn: " + String(d.last_turn_timing || "idle"),
@@ -1266,35 +1282,115 @@ def render_live_avatar_html() -> str:
   }
 
   // -------------------------------------------------------------------------
-  // Audio Playback + Watchdog + 60fps 2D Cartoon Face/Eyes/Brows/5-Viseme Lip-Sync
+  // Clean 16kHz Mono PCM WAV Encoder + Native Direct <audio> Playback & Detached 60fps Lip-Sync
   // -------------------------------------------------------------------------
+  function downsampleTo16k(floatBuf, srcRate) {
+    const targetRate = PCM_TARGET_RATE;
+    if (!srcRate || srcRate <= targetRate) return new Float32Array(floatBuf);
+    const ratio = srcRate / targetRate;
+    const outLen = Math.max(1, Math.floor(floatBuf.length / ratio));
+    const out = new Float32Array(outLen);
+    let offsetResult = 0;
+    let offsetBuffer = 0;
+    while (offsetResult < outLen) {
+      const nextOffsetBuffer = Math.min(floatBuf.length, Math.round((offsetResult + 1) * ratio));
+      let accum = 0;
+      let count = 0;
+      for (let i = offsetBuffer; i < nextOffsetBuffer; i++) {
+        accum += floatBuf[i];
+        count += 1;
+      }
+      out[offsetResult] = count > 0 ? (accum / count) : 0;
+      offsetResult += 1;
+      offsetBuffer = nextOffsetBuffer;
+    }
+    return out;
+  }
+
+  function encodePcm16Wav(samples, sampleRate) {
+    const sr = sampleRate || PCM_TARGET_RATE;
+    const numSamples = samples.length;
+    const buffer = new ArrayBuffer(44 + numSamples * 2);
+    const view = new DataView(buffer);
+    function writeStr(off, s) {
+      for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
+    }
+    writeStr(0, "RIFF");
+    view.setUint32(4, 36 + numSamples * 2, true);
+    writeStr(8, "WAVE");
+    writeStr(12, "fmt ");
+    view.setUint32(16, 16, true);         // PCM chunk size
+    view.setUint16(20, 1, true);          // Linear PCM format
+    view.setUint16(22, 1, true);          // Mono
+    view.setUint32(24, sr, true);         // 16000 Hz
+    view.setUint32(28, sr * 2, true);     // Byte rate
+    view.setUint16(32, 2, true);          // Block align
+    view.setUint16(34, 16, true);         // Bits per sample
+    writeStr(36, "data");
+    view.setUint32(40, numSamples * 2, true);
+    let offset = 44;
+    for (let i = 0; i < numSamples; i++) {
+      let s = samples[i];
+      if (s > 1) s = 1;
+      else if (s < -1) s = -1;
+      view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+      offset += 2;
+    }
+    return buffer;
+  }
+
   function ensurePlayAudioCtx() {
-    if (!playAudioCtx) {
+    // Only unlocks optional detached decoder context — NEVER routes <audio> through WebAudio!
+    if (!decodeAudioCtx) {
       const AC = window.AudioContext || window.webkitAudioContext;
       if (AC) {
-        playAudioCtx = new AC();
-        playAnalyser = playAudioCtx.createAnalyser();
-        playAnalyser.fftSize = 256;
-        playAnalyser.smoothingTimeConstant = 0.52;
-        playFreqData = new Uint8Array(playAnalyser.frequencyBinCount);
+        try { decodeAudioCtx = new AC(); } catch (_) { decodeAudioCtx = null; }
       }
     }
-    if (playAudioCtx && playAudioCtx.state === "suspended") {
-      try { playAudioCtx.resume(); } catch (_) {}
+    if (decodeAudioCtx && decodeAudioCtx.state === "suspended") {
+      try { decodeAudioCtx.resume(); } catch (_) {}
     }
+  }
+
+  function extractAmplitudeEnvelope(rawBytes, turnId) {
+    activeEnvelope = null;
+    if (!rawBytes || rawBytes.byteLength < 64) return;
+    try {
+      const AC = window.OfflineAudioContext || window.webkitOfflineAudioContext || window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      const ctx = decodeAudioCtx || new AC(1, 1, 16000);
+      if (!ctx || !ctx.decodeAudioData) return;
+      const ab = rawBytes.buffer.slice(rawBytes.byteOffset, rawBytes.byteOffset + rawBytes.byteLength);
+      ctx.decodeAudioData(ab).then(function (decoded) {
+        if (turnId !== activeTurnId || !decoded) return;
+        const ch = decoded.getChannelData(0);
+        const sr = decoded.sampleRate || 24000;
+        const hop = Math.max(1, Math.floor(sr / 30)); // 30Hz envelope
+        const frames = Math.max(1, Math.floor(ch.length / hop));
+        const env = new Float32Array(frames);
+        for (let f = 0; f < frames; f++) {
+          let sq = 0;
+          const base = f * hop;
+          const end = Math.min(ch.length, base + hop);
+          for (let j = base; j < end; j++) sq += ch[j] * ch[j];
+          env[f] = Math.min(1, Math.sqrt(sq / Math.max(1, end - base)) * 4.2);
+        }
+        activeEnvelope = env;
+      }).catch(function () {
+        // Detached decode optional — smooth cadence lip-sync runs automatically!
+      });
+    } catch (_) {}
+  }
+
+  function hideTapPlayBar() {
+    if (tapPlayBar) tapPlayBar.classList.remove("visible");
+    pendingPlayTurnId = 0;
   }
 
   function clearPlaybackWatchdog() {
     if (playbackWatchdogTimer) {
       clearTimeout(playbackWatchdogTimer);
       playbackWatchdogTimer = null;
-    }
-  }
-
-  function stopCurrentBufSource() {
-    if (currentBufSource) {
-      try { currentBufSource.onended = null; currentBufSource.stop(); currentBufSource.disconnect(); } catch (_) {}
-      currentBufSource = null;
     }
   }
 
@@ -1308,7 +1404,8 @@ def render_live_avatar_html() -> str:
         try { currentAudioEl.pause(); currentAudioEl.src = ""; } catch (_) {}
         currentAudioEl = null;
       }
-      stopCurrentBufSource();
+      activeEnvelope = null;
+      hideTapPlayBar();
       finishSpeakingCycle(turnId);
     }, safeMs);
   }
@@ -1316,6 +1413,7 @@ def render_live_avatar_html() -> str:
   function interruptPlayback() {
     activeTurnId += 1;
     clearPlaybackWatchdog();
+    hideTapPlayBar();
     if (activeFetchController) {
       try { activeFetchController.abort(); } catch (_) {}
       activeFetchController = null;
@@ -1325,7 +1423,7 @@ def render_live_avatar_html() -> str:
       try { currentAudioEl.pause(); currentAudioEl.src = ""; } catch (_) {}
       currentAudioEl = null;
     }
-    stopCurrentBufSource();
+    activeEnvelope = null;
     if (currentObjUrl) {
       try { URL.revokeObjectURL(currentObjUrl); } catch (_) {}
       currentObjUrl = null;
@@ -1338,6 +1436,8 @@ def render_live_avatar_html() -> str:
   function finishSpeakingCycle(turnId) {
     if (turnId !== activeTurnId) return;
     clearPlaybackWatchdog();
+    hideTapPlayBar();
+    activeEnvelope = null;
     playLevel = 0;
     setMouthViseme("closed_smile");
     setTimeout(async function () {
@@ -1355,12 +1455,12 @@ def render_live_avatar_html() -> str:
   function playSingleTurnAudio(audioB64, audioMime, turnId) {
     echoLocked = true;
     stopListeningQuietly();
+    hideTapPlayBar();
     if (!audioB64) {
       finishSpeakingCycle(turnId);
       return;
     }
     try {
-      ensurePlayAudioCtx();
       const binStr = atob(audioB64);
       const bytes = new Uint8Array(binStr.length);
       for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
@@ -1368,59 +1468,19 @@ def render_live_avatar_html() -> str:
       if (currentObjUrl) { try { URL.revokeObjectURL(currentObjUrl); } catch (_) {} }
       currentObjUrl = URL.createObjectURL(blob);
 
-      let audioStarted = false;
-      let fallbackTried = false;
+      // Extract decoupled 30Hz amplitude envelope asynchronously (NEVER blocks or hijacks <audio>!)
+      extractAmplitudeEnvelope(bytes, turnId);
 
-      function playViaAudioContext() {
-        if (turnId !== activeTurnId) return;
-        if (!playAudioCtx || !playAnalyser || !playAudioCtx.decodeAudioData) {
-          finishSpeakingCycle(turnId);
-          return;
-        }
-        try {
-          if (playAudioCtx.state === "suspended") {
-            try { playAudioCtx.resume(); } catch (_) {}
-          }
-          const ab = bytes.buffer.slice(0);
-          playAudioCtx.decodeAudioData(ab).then(function (decoded) {
-            if (turnId !== activeTurnId) return;
-            stopCurrentBufSource();
-            const bufSrc = playAudioCtx.createBufferSource();
-            bufSrc.buffer = decoded;
-            bufSrc.connect(playAnalyser);
-            playAnalyser.connect(playAudioCtx.destination);
-            currentBufSource = bufSrc;
-            const d = Number(decoded && decoded.duration);
-            if (isFinite(d) && d > 0) startPlaybackWatchdog((d + 3) * 1000, turnId);
-            bufSrc.onended = function () {
-              if (turnId !== activeTurnId) return;
-              currentBufSource = null;
-              finishSpeakingCycle(turnId);
-            };
-            bufSrc.start(0);
-          }).catch(function () {
-            if (turnId === activeTurnId) finishSpeakingCycle(turnId);
-          });
-        } catch (_) {
-          if (turnId === activeTurnId) finishSpeakingCycle(turnId);
-        }
-      }
-
+      // Native direct <audio> playback to OS/Telegram speaker (100% immune to suspended AudioContext!)
       const audio = new Audio(currentObjUrl);
-      audio.crossOrigin = "anonymous";
+      audio.volume = 1.0;
+      audio.muted = false;
+      audio.playsInline = true;
+      audio.setAttribute("playsinline", "");
       currentAudioEl = audio;
-      if (playAudioCtx && playAnalyser) {
-        try {
-          const src = playAudioCtx.createMediaElementSource(audio);
-          src.connect(playAnalyser);
-          playAnalyser.connect(playAudioCtx.destination);
-        } catch (_) {}
-      }
+
       setStatus("speaking", "🗣️ កំពុងនិយាយ...");
       startPlaybackWatchdog(25000, turnId);
-      audio.onplaying = function () {
-        audioStarted = true;
-      };
       audio.onloadedmetadata = function () {
         if (turnId !== activeTurnId) return;
         const d = Number(audio.duration);
@@ -1431,24 +1491,56 @@ def render_live_avatar_html() -> str:
         currentAudioEl = null;
         finishSpeakingCycle(turnId);
       };
-      const fallbackOrDone = function () {
-        if (turnId !== activeTurnId) return;
-        if (!audioStarted && !fallbackTried) {
-          fallbackTried = true;
-          try { audio.pause(); audio.src = ""; } catch (_) {}
-          currentAudioEl = null;
-          playViaAudioContext();
-          return;
-        }
-        doneAudio();
-      };
       audio.onended = doneAudio;
-      audio.onerror = fallbackOrDone;
+      audio.onerror = doneAudio;
       audio.onstalled = doneAudio;
       audio.onabort = doneAudio;
-      audio.play().catch(fallbackOrDone);
+
+      const playPromise = audio.play();
+      if (playPromise && typeof playPromise.catch === "function") {
+        playPromise.catch(function (err) {
+          if (turnId !== activeTurnId) return;
+          const errName = String((err && err.name) || "");
+          // Browser autoplay block (`NotAllowedError`) -> show explicit 1-tap speaker button instead of silent failure!
+          if (errName === "NotAllowedError" || errName === "AbortError" || true) {
+            clearPlaybackWatchdog();
+            pendingPlayTurnId = turnId;
+            if (tapPlayBar) tapPlayBar.classList.add("visible");
+            setStatus("idle", "🔇 ចុច «🔊 ចុចដើម្បីស្ដាប់សំឡេង» ដើម្បីបើកសំឡេង");
+          }
+        });
+      }
     } catch (_) {
       finishSpeakingCycle(turnId);
+    }
+  }
+
+  function handleTestSpeakerClick() {
+    // Plays a short pleasant 0.45s native WAV chime directly via <audio> to verify Telegram speaker!
+    try {
+      const sr = 16000;
+      const len = Math.floor(sr * 0.45);
+      const samples = new Float32Array(len);
+      for (let i = 0; i < len; i++) {
+        const t = i / sr;
+        const freq = t < 0.22 ? 523.25 : 659.25;
+        const env = Math.sin(Math.PI * (t / 0.45)) * 0.45;
+        samples[i] = Math.sin(2 * Math.PI * freq * t) * env;
+      }
+      const wavBuf = encodePcm16Wav(samples, sr);
+      const url = URL.createObjectURL(new Blob([wavBuf], { type: "audio/wav" }));
+      const a = new Audio(url);
+      a.volume = 1.0;
+      a.muted = false;
+      a.playsInline = true;
+      a.onended = function () { try { URL.revokeObjectURL(url); } catch (_) {} };
+      a.play().then(function () {
+        showTransientNotice("🔊 តេស្តសំឡេងជោគជ័យ — Speaker ដំណើរការល្អ!", 2500);
+      }).catch(function (err) {
+        showTransientNotice("⚠️ Speaker ត្រូវបានរារាំង៖ " + String((err && err.name) || "blocked"), 3000);
+      });
+    } catch (_) {
+      showTransientNotice("⚠️ មិនអាចតេស្តសំឡេងបានទេ", 2500);
     }
   }
 
@@ -1479,37 +1571,41 @@ def render_live_avatar_html() -> str:
     gazeX += (targetGazeX - gazeX) * 0.14;
     gazeY += (targetGazeY - gazeY) * 0.14;
 
-    // 3) Real-Time AudioContext AnalyserNode -> 5-Viseme Lip-Sync & Equalizer
+    // 3) Decoupled 60fps Envelope / Cadence -> 5-Viseme Lip-Sync & Equalizer (NEVER mutes <audio>!)
     const bandHeights = [4, 4, 4, 4, 4, 4, 4];
     let nextViseme = "closed_smile";
 
-    if (state === "speaking" && playAnalyser && playFreqData && ((currentAudioEl && !currentAudioEl.paused) || Boolean(currentBufSource))) {
-      playAnalyser.getByteFrequencyData(playFreqData);
-      let lowSum = 0, midSum = 0, highSum = 0;
-      for (let i = 1; i < 8; i++) lowSum += playFreqData[i];
-      for (let i = 8; i < 24; i++) midSum += playFreqData[i];
-      for (let i = 24; i < 48; i++) highSum += playFreqData[i];
-      const low = (lowSum / 7) / 255;
-      const mid = (midSum / 16) / 255;
-      const high = (highSum / 24) / 255;
-      const rmsLvl = Math.min(1, low * 0.45 + mid * 0.45 + high * 0.25);
+    if (state === "speaking" && currentAudioEl && !currentAudioEl.paused) {
+      const ct = Number(currentAudioEl.currentTime || 0);
+      let rmsLvl = 0;
+      if (activeEnvelope && activeEnvelope.length > 0) {
+        const idx = Math.min(activeEnvelope.length - 1, Math.max(0, Math.floor(ct * 30)));
+        rmsLvl = activeEnvelope[idx] || 0;
+      } else {
+        // Smooth natural speech cadence fallback when detached decode is unavailable
+        const syll = Math.abs(Math.sin(ct * 11.5)) * (0.45 + 0.55 * Math.abs(Math.sin(ct * 4.3 + 0.6)));
+        rmsLvl = Math.min(0.88, 0.12 + syll * 0.68);
+      }
       playLevel += (rmsLvl - playLevel) * 0.42;
 
+      const phase = Math.floor(ct * 7.5) % 4;
       if (playLevel < 0.08) {
         nextViseme = "closed_smile";
-      } else if (playLevel < 0.18) {
+      } else if (playLevel < 0.19) {
         nextViseme = "small_open";
-      } else if (low > mid * 1.12 && low > high * 1.25) {
-        nextViseme = "round_oo";
-      } else if (high > low * 0.85 && mid > 0.22) {
+      } else if (playLevel > 0.52) {
+        nextViseme = (phase === 1) ? "round_oo" : "wide_aa";
+      } else if (phase === 2) {
         nextViseme = "teeth_ee";
+      } else if (phase === 3) {
+        nextViseme = "round_oo";
       } else {
         nextViseme = "wide_aa";
       }
 
       for (let b = 0; b < 7; b++) {
-        const binVal = (playFreqData[2 + b * 4] || 0) / 255;
-        bandHeights[b] = Math.round(4 + binVal * 13);
+        const shape = 0.55 + 0.45 * Math.sin(ct * (9 + b * 1.9) + b * 1.1);
+        bandHeights[b] = Math.round(4 + Math.min(1, playLevel * shape * 1.35) * 13);
       }
     } else if (state === "listening") {
       playLevel *= 0.85;
@@ -1650,11 +1746,8 @@ def render_live_avatar_html() -> str:
       try { speechRec.onend = null; speechRec.onerror = null; speechRec.onresult = null; speechRec.abort(); } catch (_) {}
       speechRec = null;
     }
-    if (mediaRecorder && mediaRecorder.state === "recording") {
-      try { mediaRecorder.onstop = null; mediaRecorder.stop(); } catch (_) {}
-    }
-    mediaRecorder = null;
-    recChunks = [];
+    isRecordingPcm = false;
+    pcmActiveChunks = [];
     speechDetected = false;
     activeStreakStartAt = 0;
     pttRecording = false;
@@ -1665,7 +1758,7 @@ def render_live_avatar_html() -> str:
     if (micStream) {
       const tracks = micStream.getAudioTracks ? micStream.getAudioTracks() : [];
       const isLive = tracks.length > 0 && tracks[0].readyState === "live";
-      if (isLive && vadAnalyser) {
+      if (isLive && vadAnalyser && pcmProcessor) {
         if (vadAudioCtx && vadAudioCtx.state === "suspended") {
           try { vadAudioCtx.resume(); } catch (_) {}
         }
@@ -1674,6 +1767,8 @@ def render_live_avatar_html() -> str:
       }
       try { micStream.getTracks().forEach(function (t) { t.stop(); }); } catch (_) {}
       micStream = null;
+      if (pcmProcessor) { try { pcmProcessor.disconnect(); } catch (_) {} pcmProcessor = null; }
+      if (pcmSilentGain) { try { pcmSilentGain.disconnect(); } catch (_) {} pcmSilentGain = null; }
       if (vadAudioCtx) {
         try { vadAudioCtx.close(); } catch (_) {}
         vadAudioCtx = null;
@@ -1681,7 +1776,7 @@ def render_live_avatar_html() -> str:
       }
     }
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      showNotice("Browser នេះមិនគាំទ្រមីក្រូហ្វូនទេ — សូមប្រើប្រអប់ 💬 ដើម្បីវាយអក្សរជំនួស។");
+      showNotice("Browser នេះមិនគាំទ្រមីក្រូហ្វូនទេ — សូមវាយសំណួរក្នុងប្រអប់ខាងក្រោមជំនួស។");
       return false;
     }
     try {
@@ -1694,10 +1789,35 @@ def render_live_avatar_html() -> str:
       vadAnalyser = vadAudioCtx.createAnalyser();
       vadAnalyser.fftSize = 2048;
       src.connect(vadAnalyser);
+
+      // Clean 16kHz Mono PCM Ring Buffer (REAL 350ms pre-roll, ZERO WebM header corruption!)
+      pcmProcessor = vadAudioCtx.createScriptProcessor(2048, 1, 1);
+      pcmSilentGain = vadAudioCtx.createGain();
+      pcmSilentGain.gain.value = 0;
+      const maxPreRollSamples = Math.round((PCM_TARGET_RATE * PRE_ROLL_MS) / 1000);
+      pcmProcessor.onaudioprocess = function (ev) {
+        if (!inCall || echoLocked || isRequestInFlight || isCalibratingMic) return;
+        const input = ev.inputBuffer.getChannelData(0);
+        const ds = downsampleTo16k(input, vadAudioCtx ? vadAudioCtx.sampleRate : 48000);
+        if (isRecordingPcm) {
+          pcmActiveChunks.push(ds);
+        } else {
+          pcmPreRollChunks.push(ds);
+          pcmPreRollSamples += ds.length;
+          while (pcmPreRollSamples > maxPreRollSamples && pcmPreRollChunks.length > 1) {
+            const dropped = pcmPreRollChunks.shift();
+            pcmPreRollSamples -= dropped.length;
+          }
+        }
+      };
+      src.connect(pcmProcessor);
+      pcmProcessor.connect(pcmSilentGain);
+      pcmSilentGain.connect(vadAudioCtx.destination);
+
       startMicMeterLoop();
       return true;
     } catch (_) {
-      showNotice("មិនអាចបើកមីក្រូហ្វូនបានទេ — សូមអនុញ្ញាត Microphone ឬប្រើប្រអប់ 💬។");
+      showNotice("មិនអាចបើកមីក្រូហ្វូនបានទេ — សូមអនុញ្ញាត Microphone ឬវាយសំណួរខាងក្រោម។");
       return false;
     }
   }
@@ -1763,6 +1883,11 @@ def render_live_avatar_html() -> str:
       try { micStream.getTracks().forEach(function (t) { t.stop(); }); } catch (_) {}
       micStream = null;
     }
+    if (pcmProcessor) { try { pcmProcessor.disconnect(); } catch (_) {} pcmProcessor = null; }
+    if (pcmSilentGain) { try { pcmSilentGain.disconnect(); } catch (_) {} pcmSilentGain = null; }
+    pcmPreRollChunks = [];
+    pcmPreRollSamples = 0;
+    pcmActiveChunks = [];
     if (vadAudioCtx) {
       try { vadAudioCtx.close(); } catch (_) {}
       vadAudioCtx = null;
@@ -1846,7 +1971,7 @@ def render_live_avatar_html() -> str:
     setStatus("listening", "👂 កំពុងស្ដាប់...");
 
     function monitorLoop() {
-      if (!inCall || micMode !== "auto" || !vadAnalyser || echoLocked || isRequestInFlight || mediaRecorder) {
+      if (!inCall || !vadAnalyser || echoLocked || isRequestInFlight || isRecordingPcm) {
         vadRaf = 0;
         return;
       }
@@ -1886,17 +2011,45 @@ def render_live_avatar_html() -> str:
     vadRaf = requestAnimationFrame(monitorLoop);
   }
 
-  function startActiveSpeechRecording(initialSpeechMs, initialPeakRms) {
-    if (!inCall || micMode !== "auto" || !micStream || echoLocked || isRequestInFlight || Date.now() < cooldownUntilMs) return;
-    const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus"];
-    recMime = "audio/webm";
-    for (let i = 0; i < candidates.length; i++) {
-      if (window.MediaRecorder && MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(candidates[i])) {
-        recMime = candidates[i];
-        break;
-      }
+  function finalizePcmWavRecording() {
+    isRecordingPcm = false;
+    const chunks = pcmActiveChunks.slice();
+    pcmActiveChunks = [];
+    pcmPreRollChunks = [];
+    pcmPreRollSamples = 0;
+    const dur = speechDurationMs;
+    const pk = peakRms;
+    const gate = getCurrentStartGate();
+    if (!inCall || echoLocked || isRequestInFlight || Date.now() < cooldownUntilMs) return;
+
+    let totalSamples = 0;
+    for (let i = 0; i < chunks.length; i++) totalSamples += chunks[i].length;
+    const merged = new Float32Array(totalSamples);
+    let pos = 0;
+    for (let j = 0; j < chunks.length; j++) {
+      merged.set(chunks[j], pos);
+      pos += chunks[j].length;
     }
-    recChunks = [];
+    const wavBuf = encodePcm16Wav(merged, PCM_TARGET_RATE);
+    const audioBlob = new Blob([wavBuf], { type: "audio/wav" });
+    const okSpeech = (dur >= MIN_SPEECH_MS && pk >= gate * 0.85 && audioBlob.size >= MIN_AUDIO_BYTES);
+    lastMicDebug = "wav rms=" + pk.toFixed(3) + " / thresh=" + gate.toFixed(3) + " / blob=" + audioBlob.size + "B / sent=" + (okSpeech ? "yes" : "no");
+    if (!okSpeech) {
+      showTransientNotice("🔇 សំឡេងតិចពេក — សាកនិយាយឱ្យជិតមីក្រូហ្វូន ឬវាយសំណួរខាងក្រោម", 2000);
+      startIdleVadMonitor();
+      return;
+    }
+    setStatus("thinking", "📤 កំពុងផ្ញើទៅ AI...");
+    sendAudioTurn(audioBlob, "audio/wav");
+  }
+
+  function startActiveSpeechRecording(initialSpeechMs, initialPeakRms) {
+    if (!inCall || !micStream || echoLocked || isRequestInFlight || Date.now() < cooldownUntilMs) return;
+    // Start active PCM WAV capture prepending REAL 350ms PCM pre-roll (0 lost opening syllables!)
+    pcmActiveChunks = pcmPreRollChunks.slice();
+    pcmPreRollChunks = [];
+    pcmPreRollSamples = 0;
+    isRecordingPcm = true;
     speechDetected = true;
     speechDurationMs = Math.max(0, initialSpeechMs || 0);
     peakRms = Math.max(0, initialPeakRms || 0);
@@ -1904,41 +2057,12 @@ def render_live_avatar_html() -> str:
     lastVoiceAt = recordStartedAt;
     lastVadFrameAt = recordStartedAt;
 
-    try {
-      mediaRecorder = new MediaRecorder(micStream, { mimeType: recMime, audioBitsPerSecond: AUDIO_REC_BITRATE });
-    } catch (_) {
-      mediaRecorder = new MediaRecorder(micStream);
-    }
-    mediaRecorder.ondataavailable = function (ev) {
-      if (ev.data && ev.data.size > 0) recChunks.push(ev.data);
-    };
-    mediaRecorder.onstop = function () {
-      const chunks = recChunks.slice();
-      recChunks = [];
-      mediaRecorder = null;
-      const dur = speechDurationMs;
-      const pk = peakRms;
-      const gate = getCurrentStartGate();
-      if (!inCall || micMode !== "auto" || echoLocked || isRequestInFlight || Date.now() < cooldownUntilMs) return;
-      const audioBlob = new Blob(chunks, { type: recMime });
-      const okSpeech = (dur >= MIN_SPEECH_MS && pk >= gate * 0.85 && audioBlob.size >= MIN_AUDIO_BYTES);
-      lastMicDebug = "rms=" + pk.toFixed(3) + " / thresh=" + gate.toFixed(3) + " / blob=" + audioBlob.size + "B / sent=" + (okSpeech ? "yes" : "no");
-      if (!okSpeech) {
-        showTransientNotice("🔇 សំឡេងតិចពេក — សាកនិយាយឱ្យជិតមីក្រូហ្វូន ឬវាយសំណួរខាងក្រោម", 2000);
-        startIdleVadMonitor();
-        return;
-      }
-      setStatus("thinking", "📤 កំពុងផ្ញើទៅ AI...");
-      sendAudioTurn(audioBlob, recMime);
-    };
-
-    mediaRecorder.start(220);
     setStatus("listening", "🎙️ កំពុងស្ដាប់អ្នកនិយាយ...");
     runActiveRecordLoop();
   }
 
   function runActiveRecordLoop() {
-    if (!inCall || micMode !== "auto" || !vadAnalyser || !mediaRecorder || mediaRecorder.state !== "recording" || echoLocked || isRequestInFlight) return;
+    if (!inCall || !vadAnalyser || !isRecordingPcm || echoLocked || isRequestInFlight) return;
     const buf = new Float32Array(vadAnalyser.fftSize);
     vadAnalyser.getFloatTimeDomainData(buf);
     let sumSq = 0;
@@ -1961,9 +2085,8 @@ def render_live_avatar_html() -> str:
     const silenceFor = now - lastVoiceAt;
     const totalFor = now - recordStartedAt;
     if (silenceFor >= SILENCE_SEND_MS || totalFor >= MAX_UTTERANCE_MS) {
-      if (mediaRecorder && mediaRecorder.state === "recording") {
-        try { mediaRecorder.stop(); } catch (_) {}
-      }
+      vadRaf = 0;
+      finalizePcmWavRecording();
       return;
     }
     if (silenceFor >= 350) {
@@ -2213,8 +2336,20 @@ def render_live_avatar_html() -> str:
   btnCameraClose.addEventListener("click", stopCameraStream);
   btnDiag.addEventListener("click", openDiagModal);
   btnCloseDiag.addEventListener("click", closeAllOverlays);
+  btnTestSpeaker.addEventListener("click", handleTestSpeakerClick);
   btnProbeApi.addEventListener("click", handleProbeApiClick);
   btnClearCooldown.addEventListener("click", handleClearCooldownClick);
+
+  btnTapPlayAudio.addEventListener("click", function () {
+    const tid = pendingPlayTurnId;
+    hideTapPlayBar();
+    if (!currentAudioEl || !tid || tid !== activeTurnId) return;
+    setStatus("speaking", "🗣️ កំពុងនិយាយ...");
+    startPlaybackWatchdog(25000, tid);
+    currentAudioEl.play().catch(function () {
+      finishSpeakingCycle(tid);
+    });
+  });
 
   btnVoiceFast.addEventListener("click", function () {
     if (voiceMode === "fast") return;

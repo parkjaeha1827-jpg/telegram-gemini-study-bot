@@ -383,7 +383,9 @@ class TestLiveAIAvatar(unittest.TestCase):
                 "viseme_teeth_ee",
                 "lidL",
                 "browL",
-                "playAnalyser",
+                "encodePcm16Wav",
+                "downsampleTo16k",
+                "PCM_TARGET_RATE = 16000",
                 "MIC_CALIB_MS = 1200",
                 "VAD_TRIGGER_MS = 180",
                 "MIN_SPEECH_MS = 300",
@@ -391,9 +393,8 @@ class TestLiveAIAvatar(unittest.TestCase):
                 "VAD_THRESH_MAX = 0.04",
                 "VAD_NOISE_MULT = 2.2",
                 "VAD_NOISE_OFFSET = 0.007",
-                "MIN_AUDIO_BYTES = 1024",
-                "SILENCE_SEND_MS = 1300",
-                "AUDIO_REC_BITRATE = 32000",
+                "MIN_AUDIO_BYTES = 3200",
+                "SILENCE_SEND_MS = 1400",
                 'let micMode = "auto"',
                 'let voiceMode = "fast"',
                 "dual-input-bar",
@@ -403,12 +404,21 @@ class TestLiveAIAvatar(unittest.TestCase):
                 "submitMainText",
                 "🎙️",
                 "🔴",
+                "btnTestSpeaker",
+                "🔊 តេស្តសំឡេង",
+                "btnTapPlayAudio",
+                "🔊 ចុចដើម្បីស្ដាប់សំឡេង",
+                "NotAllowedError",
+                "extractAmplitudeEnvelope",
+                "audio.volume = 1.0",
+                "audio.muted = false",
+                "audio.playsInline = true",
                 "Primary LLM: Gemini AI Studio (",
                 "Backup LLM (Groq): ",
                 "🎙️ កំពុងស្ដាប់អ្នកនិយាយ...",
                 "⏳ ផ្ញើក្នុង ",
-                "PRE_ROLL_MS = 400",
-                "TURN_TIMEOUT_MS = 10000",
+                "PRE_ROLL_MS = 350",
+                "TURN_TIMEOUT_MS = 12000",
                 "stripDisplayTimestamps",
                 "isSeriousOrSpooky",
                 "USE_BROWSER_STT = false",
@@ -416,7 +426,6 @@ class TestLiveAIAvatar(unittest.TestCase):
                 "💭 AI កំពុងគិត...",
                 "🔇 សំឡេងតិចពេក",
                 "Last mic debug: ",
-                "playViaAudioContext",
                 "decodeAudioData",
                 "playfulEyesGroup",
                 "viseme_smirk",
@@ -472,6 +481,8 @@ class TestLiveAIAvatar(unittest.TestCase):
                 self.assertIn(required, html_str, f"Missing frontend guard/feature: {required}")
 
             for forbidden in (
+                "createMediaElementSource",
+                "MediaRecorder",
                 "buildProceduralHuman3D",
                 "SphereGeometry",
                 "three.min.js",
@@ -785,8 +796,9 @@ class TestLiveAIAvatar(unittest.TestCase):
         self.assertEqual(las.GROQ_CHAT_MAX_TOKENS, 160)
         self.assertEqual(las.LIVE_TURN_MAX_OUTPUT_TOKENS, 220)
         self.assertEqual(las.LIVE_STORY_MAX_OUTPUT_TOKENS, 480)
-        self.assertEqual(las.GEMINI_TTS_TIMEOUT_SEC, 2.8)
+        self.assertEqual(las.GEMINI_TTS_TIMEOUT_SEC, 3.0)
         self.assertEqual(las.GEMINI_TTS_COOLDOWN_SEC, 180)
+        self.assertEqual(las.EDGE_TTS_RATE, "+6%")
         self.assertLessEqual(las.LIVE_LLM_TEMPERATURE, 0.2)
         self.assertEqual(las.LIVE_LLM_TEMPERATURE, 0.15)
         self.assertEqual(las.LIVE_LLM_TOP_P, 0.85)
@@ -1614,7 +1626,7 @@ class TestLiveAIAvatar(unittest.TestCase):
                     "gender": "male",
                     "voice_mode": "fast",
                     "audio_base64": audio_b64,
-                    "audio_mime": "audio/webm",
+                    "audio_mime": "audio/wav",
                 }).encode("utf-8"),
                 edge_tts_fn=lambda t, v: mp3_b64,
             )
@@ -1631,41 +1643,50 @@ class TestLiveAIAvatar(unittest.TestCase):
         self.assertNotIn("00:00", res_s["reply_text"])
         self.assertIn("ផ្ទះឈើចាស់", res_s["reply_text"])
         self.assertEqual(res_s["emotion"], "spooky")
+        self.assertEqual(res_s["tts_provider_used"], "edge-tts")
+        self.assertIn("mime=audio/wav", res_s["timings"]["summary"])
+        self.assertIn("audio_bytes=", res_s["timings"]["summary"])
 
-        # 4) Empty `user_transcript: ""` in Gemini JSON -> returns `no_speech: true` cleanly!
-        def _fake_empty_tr_post(url, headers=None, json=None, data=None, timeout=None):
-            return _FakeResp(200, {
-                "candidates": [{
-                    "finishReason": "STOP",
-                    "content": {
-                        "parts": [{"text": '{"user_transcript": "", "reply_text": "", "emotion": "calm"}'}]
-                    },
-                }]
-            })
+        # 4) Empty OR gibberish Khmer `user_transcript` (`"។ក្កងាងកលលុននមាវចះ..."`) -> returns `no_speech: true` silently!
+        self.assertTrue(las.is_gibberish_khmer_transcript("។ក្កងាងកលលុននមាវចះ"))
+        self.assertFalse(las.is_gibberish_khmer_transcript("ជួយបង្កើតរឿងខ្មោចនិយាយឱ្យស្ដាប់"))
+        self.assertFalse(las.is_gibberish_khmer_transcript("ផ្ទៃដីកម្ពុជាប៉ុន្មាន?"))
 
-        with patch.dict(os.environ, env_cfg), \
-             patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaStoryGemKey_11111111111111"]), \
-             patch("http_client.http_post", side_effect=_fake_empty_tr_post):
-            st_ns, res_ns = las.handle_live_avatar_turn(
-                headers={"X-Telegram-Init-Data": valid_init},
-                raw_body=json.dumps({
-                    "gender": "male",
-                    "voice_mode": "fast",
-                    "audio_base64": audio_b64,
-                    "audio_mime": "audio/webm",
-                }).encode("utf-8"),
-                edge_tts_fn=lambda t, v: mp3_b64,
-            )
-        self.assertEqual(st_ns, 200)
-        self.assertTrue(res_ns["ok"])
-        self.assertTrue(res_ns["no_speech"])
+        for bad_tr_json in (
+            '{"user_transcript": "", "reply_text": "", "emotion": "calm"}',
+            '{"user_transcript": "។ក្កងាងកលលុននមាវចះ", "reply_text": "អត្ថបទមិនអាចអានយល់", "emotion": "calm"}',
+        ):
+            def _fake_bad_tr_post(url, headers=None, json=None, data=None, timeout=None, _txt=bad_tr_json):
+                return _FakeResp(200, {
+                    "candidates": [{
+                        "finishReason": "STOP",
+                        "content": {"parts": [{"text": _txt}]},
+                    }]
+                })
 
-        # 5) Gemini TTS hard 2.8s timeout + STRICT 1 ATTEMPT ONLY + 180s cooldown -> immediate Edge-TTS fallback (NEVER loops 5 keys / 15.5s!)
+            with patch.dict(os.environ, env_cfg), \
+                 patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaStoryGemKey_11111111111111"]), \
+                 patch("http_client.http_post", side_effect=_fake_bad_tr_post):
+                st_ns, res_ns = las.handle_live_avatar_turn(
+                    headers={"X-Telegram-Init-Data": valid_init},
+                    raw_body=json.dumps({
+                        "gender": "male",
+                        "voice_mode": "fast",
+                        "audio_base64": audio_b64,
+                        "audio_mime": "audio/wav",
+                    }).encode("utf-8"),
+                    edge_tts_fn=lambda t, v: mp3_b64,
+                )
+            self.assertEqual(st_ns, 200)
+            self.assertTrue(res_ns["ok"])
+            self.assertTrue(res_ns["no_speech"], f"Expected no_speech for {bad_tr_json}")
+
+        # 5) Gemini TTS hard 3.0s timeout + STRICT 1 ATTEMPT ONLY + 180s cooldown -> immediate Edge-TTS fallback!
         tts_timeouts_seen = []
 
         def _fake_tts_timeout(url, headers=None, json=None, data=None, timeout=None):
             tts_timeouts_seen.append((url, timeout))
-            raise TimeoutError("simulated Gemini TTS slow > 2.8s")
+            raise TimeoutError("simulated Gemini TTS slow > 3.0s")
 
         las.reset_live_rotation_state()
         five_keys = [f"AIzaFiveKeyTest{i}_11111111111111" for i in range(5)]
@@ -1681,7 +1702,6 @@ class TestLiveAIAvatar(unittest.TestCase):
             )
             self.assertEqual(len(tts_timeouts_seen), 1, "Gemini TTS MUST stop after 1 attempt on timeout (never loop 5 keys!)")
             self.assertLessEqual(tts_timeouts_seen[0][1][1], 3.0)
-            self.assertLessEqual(tts_timeouts_seen[0][1][1], 2.8)
             self.assertEqual(out_prov, "edge-tts")
             self.assertEqual(out_b64, mp3_b64)
             self.assertTrue(las.is_gemini_tts_cooldown_active()[0], "Slow/failed Gemini TTS must activate 180s cooldown!")
