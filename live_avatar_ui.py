@@ -82,6 +82,41 @@ def render_live_avatar_html() -> str:
     border: 1px solid var(--border); background: var(--surface); color: var(--text);
     border-radius: 999px; width: 37px; height: 37px; font-size: 15px; cursor: pointer;
     display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+    transition: all 0.2s ease;
+  }
+  .icon-btn.cam-active {
+    background: linear-gradient(135deg, #0ea5e9, #6366f1);
+    border-color: rgba(186, 230, 253, 0.72);
+    box-shadow: 0 0 14px rgba(56, 189, 248, 0.55);
+  }
+  .camera-pip {
+    position: absolute; top: 4px; right: 2px; z-index: 15;
+    width: 104px; height: 136px; border-radius: 16px; overflow: hidden;
+    display: none; border: 2px solid rgba(255, 255, 255, 0.42);
+    background: #020617; box-shadow: 0 14px 32px rgba(0, 0, 0, 0.65);
+  }
+  .camera-pip.open { display: block; }
+  .camera-pip video {
+    width: 100%; height: 100%; object-fit: cover; display: block;
+  }
+  .camera-pip video.mirror { transform: scaleX(-1); }
+  .camera-pip-actions {
+    position: absolute; top: 5px; left: 5px; right: 5px;
+    display: flex; justify-content: space-between; align-items: center;
+    pointer-events: none;
+  }
+  .pip-btn {
+    pointer-events: auto; border: 1px solid rgba(255, 255, 255, 0.28);
+    background: rgba(15, 23, 42, 0.68); color: #f8fafc;
+    border-radius: 999px; width: 26px; height: 26px; font-size: 12px;
+    display: flex; align-items: center; justify-content: center;
+    cursor: pointer; backdrop-filter: blur(4px); padding: 0; line-height: 1;
+  }
+  .camera-pip-badge {
+    position: absolute; bottom: 5px; left: 50%; transform: translateX(-50%);
+    padding: 2px 7px; border-radius: 999px; font-size: 9.5px; font-weight: 700;
+    background: rgba(14, 165, 233, 0.8); color: #fff; white-space: nowrap;
+    pointer-events: none;
   }
   .mode-row { display: flex; align-items: center; justify-content: center; gap: 8px; }
   .mode-switch {
@@ -299,6 +334,7 @@ def render_live_avatar_html() -> str:
         <button id="btnMale" class="pill-btn" type="button">👨 ប្រុស</button>
         <button id="btnFemale" class="pill-btn active" type="button">👩 ស្រី</button>
       </div>
+      <button id="btnCamera" class="icon-btn" type="button" title="បើក/បិទកាំមេរ៉ាផ្ទាល់ (AI Vision)">📷</button>
       <button id="btnDiag" class="icon-btn" type="button" title="ឆែកស្ថានភាពប្រព័ន្ធ">🩺</button>
       <button id="btnDrawer" class="icon-btn" type="button" title="ប្រវត្តិសន្ទនា & វាយអក្សរ">💬</button>
     </div>
@@ -312,6 +348,15 @@ def render_live_avatar_html() -> str:
   </div>
 
   <div class="stage">
+    <div id="cameraPip" class="camera-pip" aria-label="Camera Preview">
+      <video id="cameraVideo" autoplay playsinline muted></video>
+      <div class="camera-pip-actions">
+        <button id="btnCameraFlip" class="pip-btn" type="button" title="ប្ដូរកាំមេរ៉ាមុខ/ក្រោយ">🔄</button>
+        <button id="btnCameraClose" class="pip-btn" type="button" title="បិទកាំមេរ៉ា">✕</button>
+      </div>
+      <div class="camera-pip-badge">👁️ AI កំពុងមើល</div>
+    </div>
+
     <div id="avatarWrap" class="avatar-wrap" title="ចុចដើម្បីនិយាយកាត់ AI">
       <div id="halo" class="halo"></div>
       <div id="haloRing" class="halo-ring"></div>
@@ -612,10 +657,12 @@ def render_live_avatar_html() -> str:
   const MIN_PEAK_RMS = 0.09;
   const VAD_NOISE_MULT = 4.0;
   const MIN_AUDIO_BYTES = 4096;
-  const SILENCE_SEND_MS = 1300;
+  const SILENCE_SEND_MS = 900;
   const MAX_UTTERANCE_MS = 12000;
   const ECHO_COOLDOWN_MS = 450;
   const TURN_TIMEOUT_MS = 14000;
+  const CAMERA_MAX_WIDTH = 512;
+  const CAMERA_MAX_JPEG_BYTES = 120 * 1024;
 
   let gender = "female";
   let micMode = "auto";
@@ -642,6 +689,9 @@ def render_live_avatar_html() -> str:
   let browserSttFailed = false;
 
   let micStream = null;
+  let cameraStream = null;
+  let cameraEnabled = false;
+  let cameraFacing = "user";
   let vadAudioCtx = null;
   let vadAnalyser = null;
   let mediaRecorder = null;
@@ -682,6 +732,11 @@ def render_live_avatar_html() -> str:
   // DOM refs
   const btnMale = document.getElementById("btnMale");
   const btnFemale = document.getElementById("btnFemale");
+  const btnCamera = document.getElementById("btnCamera");
+  const cameraPip = document.getElementById("cameraPip");
+  const cameraVideo = document.getElementById("cameraVideo");
+  const btnCameraFlip = document.getElementById("btnCameraFlip");
+  const btnCameraClose = document.getElementById("btnCameraClose");
   const btnDiag = document.getElementById("btnDiag");
   const btnDrawer = document.getElementById("btnDrawer");
   const btnMicAuto = document.getElementById("btnMicAuto");
@@ -805,13 +860,14 @@ def render_live_avatar_html() -> str:
     subtitleBox.textContent = text || "";
   }
 
-  function setLatencyBadge(latencyMs) {
+  function setLatencyBadge(latencyMs, timingSummary) {
     if (!latencyMs) {
       latencyBadge.classList.remove("visible");
       latencyBadge.textContent = "";
       return;
     }
     latencyBadge.textContent = (latencyMs / 1000).toFixed(1) + "s";
+    if (timingSummary) latencyBadge.title = timingSummary;
     latencyBadge.classList.add("visible");
   }
 
@@ -971,9 +1027,10 @@ def render_live_avatar_html() -> str:
       }
       const edgeVoice = (gender === "male") ? "km-KH-PisethNeural" : "km-KH-SreymomNeural";
       const lines = [
-        "Groq STT: whisper-large-v3 (" + (d.groq_enabled ? "ACTIVE" : "NOT SET") + ")",
-        "Groq LLM: " + (d.groq_enabled ? "ACTIVE" : "NOT SET") + " (model: " + String(d.last_model_used || "llama-3.3-70b-versatile") + ")",
-        "Edge-TTS: " + edgeVoice + " (+4%)",
+        "Groq STT: whisper-large-v3-turbo (" + (d.groq_enabled ? "ACTIVE" : "NOT SET") + ")",
+        "Groq LLM: " + (d.groq_enabled ? "ACTIVE" : "NOT SET") + " (model: " + String(d.last_model_used || "meta-llama/llama-4-scout-17b-16e-instruct") + ")",
+        "Edge-TTS: " + edgeVoice + " (+8%)",
+        "Camera Vision: " + (cameraEnabled ? ("ON (" + cameraFacing + ")") : "OFF"),
         "Last turn: " + String(d.last_turn_timing || "idle"),
         "Last trace: " + String(d.last_turn_trace || "idle"),
       ];
@@ -1758,6 +1815,92 @@ def render_live_avatar_html() -> str:
     reader.readAsDataURL(blob);
   }
 
+  // -------------------------------------------------------------------------
+  // Independent Camera PiP Stream (`📷`) + JPEG Frame Capture (`<= 120KB`) for AI Vision
+  // -------------------------------------------------------------------------
+  function stopCameraStream() {
+    cameraEnabled = false;
+    if (cameraStream) {
+      try { cameraStream.getTracks().forEach(function (t) { t.stop(); }); } catch (_) {}
+      cameraStream = null;
+    }
+    if (cameraVideo) {
+      try { cameraVideo.srcObject = null; } catch (_) {}
+    }
+    if (cameraPip) cameraPip.classList.remove("open");
+    if (btnCamera) btnCamera.classList.remove("cam-active");
+  }
+
+  async function startCameraStream(facing) {
+    const targetFacing = (facing === "environment") ? "environment" : "user";
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      showNotice("⚠️ សូមអនុញ្ញាតសិទ្ធិប្រើកាំមេរ៉ាក្នុង Telegram");
+      return false;
+    }
+    if (cameraStream) {
+      try { cameraStream.getTracks().forEach(function (t) { t.stop(); }); } catch (_) {}
+      cameraStream = null;
+    }
+    try {
+      cameraStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: targetFacing, width: { ideal: 640 }, height: { ideal: 480 } },
+        audio: false,
+      });
+      cameraFacing = targetFacing;
+      cameraEnabled = true;
+      if (cameraVideo) {
+        cameraVideo.srcObject = cameraStream;
+        cameraVideo.classList.toggle("mirror", cameraFacing === "user");
+        try { await cameraVideo.play(); } catch (_) {}
+      }
+      if (cameraPip) cameraPip.classList.add("open");
+      if (btnCamera) btnCamera.classList.add("cam-active");
+      showNotice("");
+      return true;
+    } catch (_) {
+      stopCameraStream();
+      showNotice("⚠️ សូមអនុញ្ញាតសិទ្ធិប្រើកាំមេរ៉ាក្នុង Telegram");
+      return false;
+    }
+  }
+
+  async function toggleCamera() {
+    if (cameraEnabled) stopCameraStream();
+    else await startCameraStream(cameraFacing);
+  }
+
+  async function flipCameraFacing() {
+    const nextFacing = (cameraFacing === "user") ? "environment" : "user";
+    await startCameraStream(nextFacing);
+  }
+
+  function captureCameraFrame() {
+    if (!cameraEnabled || !cameraStream || !cameraVideo) return null;
+    const vw = cameraVideo.videoWidth || 0;
+    const vh = cameraVideo.videoHeight || 0;
+    if (cameraVideo.readyState < 2 || vw < 16 || vh < 16) return null;
+    try {
+      const scale = Math.min(1, CAMERA_MAX_WIDTH / vw);
+      const cw = Math.max(64, Math.round(vw * scale));
+      const ch = Math.max(64, Math.round(vh * scale));
+      const c = document.createElement("canvas");
+      c.width = cw;
+      c.height = ch;
+      const ctx = c.getContext("2d");
+      ctx.drawImage(cameraVideo, 0, 0, cw, ch);
+      let dataUrl = c.toDataURL("image/jpeg", 0.70);
+      let b64 = dataUrl.includes(",") ? dataUrl.split(",")[1] : dataUrl;
+      if ((b64.length * 3) / 4 > CAMERA_MAX_JPEG_BYTES) {
+        dataUrl = c.toDataURL("image/jpeg", 0.52);
+        b64 = dataUrl.includes(",") ? dataUrl.split(",")[1] : dataUrl;
+      }
+      if (!b64 || (b64.length * 3) / 4 > CAMERA_MAX_JPEG_BYTES) return null;
+      return { image_base64: b64, image_mime: "image/jpeg" };
+    } catch (_) {
+      return null;
+    }
+  }
+
   async function executeSingleTurn(payloadPart) {
     if (isRequestInFlight) return;
     if (Date.now() < cooldownUntilMs) return;
@@ -1767,13 +1910,14 @@ def render_live_avatar_html() -> str:
     echoLocked = true;
     clearCooldown();
     stopListeningQuietly();
-    setStatus("thinking", "💭 កំពុងគិត...");
+    setStatus("thinking", cameraEnabled ? "👁️ កំពុងមើល & គិត..." : "💭 កំពុងគិត...");
 
+    const camSnap = captureCameraFrame();
     const bodyObj = Object.assign({
       gender: gender,
       voice_mode: "fast",
       history: history.slice(-4),
-    }, payloadPart);
+    }, camSnap || {}, payloadPart);
 
     const ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
     activeFetchController = ctrl;
@@ -1830,7 +1974,7 @@ def render_live_avatar_html() -> str:
       if (history.length > 8) history = history.slice(-8);
 
       showNotice("");
-      setLatencyBadge(data.latency_ms || 0);
+      setLatencyBadge(data.latency_ms || 0, (data.timings && data.timings.summary) ? data.timings.summary : "");
       playSingleTurnAudio(data.audio_base64, data.audio_mime, turnId);
     } catch (err) {
       clearTimeout(fetchTimer);
@@ -1883,6 +2027,9 @@ def render_live_avatar_html() -> str:
   // -------------------------------------------------------------------------
   btnMale.addEventListener("click", function () { switchGender("male"); });
   btnFemale.addEventListener("click", function () { switchGender("female"); });
+  btnCamera.addEventListener("click", toggleCamera);
+  btnCameraFlip.addEventListener("click", flipCameraFacing);
+  btnCameraClose.addEventListener("click", stopCameraStream);
   btnDiag.addEventListener("click", openDiagModal);
   btnCloseDiag.addEventListener("click", closeAllOverlays);
   btnProbeApi.addEventListener("click", handleProbeApiClick);
@@ -1967,6 +2114,8 @@ def render_live_avatar_html() -> str:
   drawerInput.addEventListener("keydown", function (e) {
     if (e.key === "Enter") { e.preventDefault(); submitDrawerText(); }
   });
+
+  window.addEventListener("pagehide", stopCameraStream);
 
   loadPrefs();
   document.body.setAttribute("data-gender", gender);

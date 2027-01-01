@@ -210,7 +210,7 @@ class TestLiveAIAvatar(unittest.TestCase):
              patch("http_client.http_post", return_value=_FakeResp(403, {"error": {"message": "PERMISSION_DENIED"}})):
             st_403, res_403 = las.handle_live_avatar_turn(
                 headers={"X-Telegram-Init-Data": valid_init},
-                raw_body=json.dumps({"gender": "male", "text": "សួស្ដី"}).encode("utf-8"),
+                raw_body=json.dumps({"gender": "male", "text": "តើមេឃពណ៌អ្វី?"}).encode("utf-8"),
             )
         self.assertEqual(st_403, 502)
         self.assertEqual(res_403["error_kind"], "auth_error")
@@ -225,7 +225,7 @@ class TestLiveAIAvatar(unittest.TestCase):
              patch("http_client.http_post", return_value=_FakeResp(500, {"error": {"message": "Internal error"}})):
             st_500, res_500 = las.handle_live_avatar_turn(
                 headers={"X-Telegram-Init-Data": valid_init},
-                raw_body=json.dumps({"gender": "female", "text": "សួស្ដី"}).encode("utf-8"),
+                raw_body=json.dumps({"gender": "female", "text": "តើមេឃពណ៌អ្វី?"}).encode("utf-8"),
             )
         self.assertEqual(st_500, 503)
         self.assertEqual(res_500["error_kind"], "upstream")
@@ -327,7 +327,7 @@ class TestLiveAIAvatar(unittest.TestCase):
              patch("http_client.http_post", side_effect=_fake_auto_failover):
             st_a, res_a = las.handle_live_avatar_turn(
                 headers={"X-Telegram-Init-Data": valid_init},
-                raw_body=json.dumps({"gender": "male", "voice_mode": "fast", "text": "សួស្ដី"}).encode("utf-8"),
+                raw_body=json.dumps({"gender": "male", "voice_mode": "fast", "text": "តើកម្ពុជានៅទ្វីបណា?"}).encode("utf-8"),
                 edge_tts_fn=lambda t, v: mp3_b64,
             )
         self.assertEqual(st_a, 200)
@@ -342,7 +342,7 @@ class TestLiveAIAvatar(unittest.TestCase):
              patch("http_client.http_post", side_effect=_fake_auto_failover):
             st_g, res_g = las.handle_live_avatar_turn(
                 headers={"X-Telegram-Init-Data": valid_init},
-                raw_body=json.dumps({"gender": "male", "voice_mode": "fast", "text": "សួស្ដី"}).encode("utf-8"),
+                raw_body=json.dumps({"gender": "male", "voice_mode": "fast", "text": "តើកម្ពុជានៅទ្វីបណា?"}).encode("utf-8"),
                 edge_tts_fn=lambda t, v: mp3_b64,
             )
         self.assertEqual(st_g, 200)
@@ -385,9 +385,18 @@ class TestLiveAIAvatar(unittest.TestCase):
                 "MIN_PEAK_RMS = 0.09",
                 "VAD_NOISE_MULT = 4.0",
                 "MIN_AUDIO_BYTES = 4096",
-                "SILENCE_SEND_MS = 1300",
+                "SILENCE_SEND_MS = 900",
                 "PRE_ROLL_MS = 350",
                 "TURN_TIMEOUT_MS = 14000",
+                "btnCamera",
+                "📷",
+                "cameraPip",
+                "cameraVideo",
+                "btnCameraFlip",
+                "🔄",
+                "btnCameraClose",
+                "captureCameraFrame",
+                "image_base64",
                 "AbortController",
                 "startPlaybackWatchdog",
                 "onstalled",
@@ -605,7 +614,7 @@ class TestLiveAIAvatar(unittest.TestCase):
         self.assertTrue(pj["ok"])
         self.assertTrue(pj["groq"]["ok"] and pj["gemini"]["ok"] and pj["edge_tts"]["ok"])
         self.assertIn("Groq LLM: OK (", pj["summary_text"])
-        self.assertIn("llama-3.3-70b-versatile", pj["summary_text"])
+        self.assertIn("meta-llama/llama-4-scout-17b-16e-instruct", pj["summary_text"])
         self.assertIn("Gemini (2.5-flash): OK (", pj["summary_text"])
         self.assertIn("Edge-TTS: OK (", pj["summary_text"])
         self.assertIn("D-ID: NOT SET", pj["summary_text"])
@@ -628,9 +637,11 @@ class TestLiveAIAvatar(unittest.TestCase):
                     {"id": "whisper-large-v3-turbo", "active": True},
                     {"id": "llama-guard-3-8b", "active": True},
                     {"id": "playai-tts", "active": True},
+                    {"id": "llama-3.1-8b-instant", "active": True},
                     {"id": "openai/gpt-oss-20b", "active": True},
                     {"id": "qwen/qwen3-32b", "active": True},
                     {"id": "llama-3.3-70b-versatile", "active": True},
+                    {"id": "meta-llama/llama-4-scout-17b-16e-instruct", "active": True},
                 ]
             })
 
@@ -639,7 +650,7 @@ class TestLiveAIAvatar(unittest.TestCase):
             self.assertEqual((headers or {}).get("User-Agent"), "ai-agent-live/1.0")
             m = (json or {}).get("model", "")
             post_models.append(m)
-            if m == "llama-3.3-70b-versatile":
+            if m == "meta-llama/llama-4-scout-17b-16e-instruct":
                 return _FakeResp(404, {"error": {"code": "model_not_found", "message": "The model does not exist"}})
             return _FakeResp(200, {"choices": [{"message": {"content": "[[EMOTION]] happy\n[[REPLY]] បាទ សួស្ដីបង!"}}]})
 
@@ -647,8 +658,17 @@ class TestLiveAIAvatar(unittest.TestCase):
              patch("http_client.http_get", side_effect=_fake_get), \
              patch("http_client.http_post", side_effect=_fake_post):
             discovered = las.discover_groq_chat_models("gsk_disc_test_key_123456")
-            # Non-thinking models (`llama-3.3-70b-versatile`, `openai/gpt-oss-20b`) MUST rank BEFORE `qwen/qwen3-32b`!
-            self.assertEqual(discovered, ["llama-3.3-70b-versatile", "openai/gpt-oss-20b", "qwen/qwen3-32b"])
+            # `llama-3.1-8b-instant` MUST be excluded; `llama-4-scout` -> `llama-3.3-70b` -> `qwen3-32b` -> other active!
+            self.assertNotIn("llama-3.1-8b-instant", discovered)
+            self.assertEqual(
+                discovered,
+                [
+                    "meta-llama/llama-4-scout-17b-16e-instruct",
+                    "llama-3.3-70b-versatile",
+                    "qwen/qwen3-32b",
+                    "openai/gpt-oss-20b",
+                ],
+            )
             self.assertEqual(get_calls[0][0], "https://api.groq.com/openai/v1/models")
             self.assertEqual(get_calls[0][1].get("User-Agent"), "ai-agent-live/1.0")
 
@@ -656,11 +676,11 @@ class TestLiveAIAvatar(unittest.TestCase):
             _ = las.discover_groq_chat_models("gsk_disc_test_key_123456")
             self.assertEqual(len(get_calls), 1)
 
-            # Model #1 returns 404 -> seamlessly falls back to next non-thinking model (`openai/gpt-oss-20b`)!
-            res = las._call_groq_live_backup_detailed(gender="male", text="សួស្ដី")
+            # Model #1 returns 404 -> seamlessly falls back to `llama-3.3-70b-versatile`!
+            res = las._call_groq_live_backup_detailed(gender="male", text="តើមេឃពណ៌អ្វី?")
             self.assertTrue(res["ok"], res)
-            self.assertEqual(res["model_used"], "groq:openai/gpt-oss-20b")
-            self.assertEqual(post_models, ["llama-3.3-70b-versatile", "openai/gpt-oss-20b"])
+            self.assertEqual(res["model_used"], "groq:llama-3.3-70b-versatile")
+            self.assertEqual(post_models, ["meta-llama/llama-4-scout-17b-16e-instruct", "llama-3.3-70b-versatile"])
 
     def test_12_probe_exposes_sanitized_error_reasons_and_scrubs_all_secrets(self):
         valid_init = _build_signed_init_data(self.BOT_TOKEN, user_id=777001)
@@ -713,11 +733,15 @@ class TestLiveAIAvatar(unittest.TestCase):
         self.assertNotIn("AIzaSy", raw_txt)
         self.assertNotIn("gsk_", raw_txt)
 
-    def test_13_groq_non_thinking_priority_512_tokens_think_strip_and_whisper_v3(self):
-        self.assertEqual(las.GROQ_CHAT_MAX_TOKENS, 512)
-        self.assertEqual(las.LIVE_TURN_MAX_OUTPUT_TOKENS, 512)
-        self.assertEqual(las.GROQ_CHAT_TEMPERATURE, 0.45)
-        self.assertEqual(las.GROQ_WHISPER_MODELS[0], "whisper-large-v3")
+    def test_13_groq_khmer_safe_priority_penalties_140_tokens_and_whisper_turbo(self):
+        self.assertLessEqual(las.GROQ_CHAT_MAX_TOKENS, 180)
+        self.assertEqual(las.GROQ_CHAT_MAX_TOKENS, 140)
+        self.assertEqual(las.LIVE_TURN_MAX_OUTPUT_TOKENS, 140)
+        self.assertGreaterEqual(las.GROQ_CHAT_FREQUENCY_PENALTY, 0.6)
+        self.assertGreaterEqual(las.GROQ_CHAT_PRESENCE_PENALTY, 0.4)
+        self.assertEqual(las.GROQ_CHAT_TEMPERATURE, 0.35)
+        self.assertEqual(las.GROQ_WHISPER_MODELS[0], "whisper-large-v3-turbo")
+        self.assertNotIn("llama-3.1-8b-instant", las.GROQ_PREFERRED_MODELS)
 
         whisper_bodies = []
         chat_payloads = []
@@ -725,9 +749,10 @@ class TestLiveAIAvatar(unittest.TestCase):
         def _fake_get(url, headers=None, timeout=None):
             return _FakeResp(200, {
                 "data": [
+                    {"id": "llama-3.1-8b-instant", "active": True},
                     {"id": "qwen/qwen3-32b", "active": True},
                     {"id": "llama-3.3-70b-versatile", "active": True},
-                    {"id": "llama-3.1-8b-instant", "active": True},
+                    {"id": "meta-llama/llama-4-scout-17b-16e-instruct", "active": True},
                 ]
             })
 
@@ -756,12 +781,14 @@ class TestLiveAIAvatar(unittest.TestCase):
              patch("http_client.http_post", side_effect=_fake_post):
             res = las._call_groq_live_backup_detailed(gender="male", audio_b64=audio_b64, audio_mime="audio/webm")
         self.assertTrue(res["ok"], res)
-        self.assertEqual(res["model_used"], "groq:llama-3.3-70b-versatile")
+        self.assertEqual(res["model_used"], "groq:meta-llama/llama-4-scout-17b-16e-instruct")
         self.assertNotIn("<think>", res["reply_text"])
         self.assertTrue(res["reply_text"].endswith("។"))
-        self.assertEqual(chat_payloads[0]["max_tokens"], 512)
-        self.assertEqual(chat_payloads[0]["temperature"], 0.45)
-        self.assertIn(b"whisper-large-v3", whisper_bodies[0])
+        self.assertEqual(chat_payloads[0]["max_tokens"], 140)
+        self.assertEqual(chat_payloads[0]["temperature"], 0.35)
+        self.assertGreaterEqual(chat_payloads[0]["frequency_penalty"], 0.6)
+        self.assertGreaterEqual(chat_payloads[0]["presence_penalty"], 0.4)
+        self.assertIn(b"whisper-large-v3-turbo", whisper_bodies[0])
         self.assertIn("ប្រទេសកម្ពុជា".encode("utf-8"), whisper_bodies[0])
 
         # Dangling cut protection (`ផ្ទៃដីប្រទេសកម្ពុជា ប្រហែល`) NEVER leaks mid-word!
@@ -960,6 +987,122 @@ class TestLiveAIAvatar(unittest.TestCase):
         self.assertNotIn("**", tts_ready)
         self.assertNotIn("នាងខ្ញុំប្រទេសកម្ពុជា", tts_ready)
         self.assertLessEqual(tts_ready.count("ចាស"), 1)
+
+    def test_17_degenerate_khmer_loop_guard_fast_greeting_and_camera_vision_validation(self):
+        """Verifies anti-gibberish loop guard, 0-LLM fast greeting, and Camera Vision multimodal & validation."""
+        valid_init = _build_signed_init_data(self.BOT_TOKEN, user_id=777001)
+        mp3_b64 = base64.b64encode(b"ID3_GUARD_OK_" + b"\x00" * 160).decode("ascii")
+
+        # 1) Degenerate Khmer loop detector catches real gibberish & passes clean Khmer
+        gibberish = "គឺអាចនាងខ្វាងសញ្ញាងសួដូងនាងសញ្ញាងសួជីនាងសួជីនាងសួជីនាងសួជីនាងសួជី"
+        self.assertTrue(las.is_degenerate_khmer_reply(gibberish))
+        self.assertFalse(las.is_degenerate_khmer_reply("ចាស ប្រទេសកម្ពុជាមានផ្ទៃដីប្រមាណ ១៨១០៣៥ គីឡូម៉ែត្រការ៉េ។"))
+
+        # When Groq model #1 emits gibberish -> auto-retries model #2 and NEVER sends gibberish to TTS!
+        models_tried = []
+        tts_inputs = []
+
+        def _fake_get_models(url, headers=None, timeout=None):
+            return _FakeResp(200, {
+                "data": [
+                    {"id": "llama-3.1-8b-instant", "active": True},
+                    {"id": "meta-llama/llama-4-scout-17b-16e-instruct", "active": True},
+                    {"id": "llama-3.3-70b-versatile", "active": True},
+                ]
+            })
+
+        def _fake_post_loop(url, headers=None, json=None, data=None, timeout=None):
+            m = (json or {}).get("model", "")
+            models_tried.append(m)
+            if m == "meta-llama/llama-4-scout-17b-16e-instruct":
+                return _FakeResp(200, {"choices": [{"message": {"content": f"[[EMOTION]] calm\n[[REPLY]] {gibberish}"}}]})
+            return _FakeResp(200, {"choices": [{"message": {"content": "[[EMOTION]] happy\n[[REPLY]] ចាស ភ្នំពេញជារាជធានីនៃប្រទេសកម្ពុជា។"}}]})
+
+        env_cfg = {
+            "TELEGRAM_BOT_TOKEN": self.BOT_TOKEN,
+            "LIVE_DEV_BYPASS": "false",
+            "BOT_ACCESS_LOCK_ENABLED": "false",
+            "GROQ_API_KEY": "gsk_loop_guard_test_key",
+            "LIVE_LLM_PRIORITY": "",
+            "D_ID_API_KEY": "",
+            "UPSTASH_REDIS_REST_URL": "",
+            "UPSTASH_REDIS_REST_TOKEN": "",
+        }
+        with patch.dict(os.environ, env_cfg), \
+             patch("http_client.http_get", side_effect=_fake_get_models), \
+             patch("http_client.http_post", side_effect=_fake_post_loop):
+            st_l, res_l = las.handle_live_avatar_turn(
+                headers={"X-Telegram-Init-Data": valid_init},
+                raw_body=json.dumps({"gender": "female", "text": "តើរាជធានីកម្ពុជាឈ្មោះអ្វី?"}).encode("utf-8"),
+                edge_tts_fn=lambda t, v: (tts_inputs.append(t) or mp3_b64),
+            )
+        self.assertEqual(st_l, 200)
+        self.assertEqual(models_tried, ["meta-llama/llama-4-scout-17b-16e-instruct", "llama-3.3-70b-versatile"])
+        self.assertNotIn("នាងសួជី", res_l["reply_text"])
+        self.assertIn("ភ្នំពេញ", res_l["reply_text"])
+        self.assertFalse(any("នាងសួជី" in s for s in tts_inputs))
+
+        # 2) Fast-path greeting (`"សួស្ដី."`, NO image) -> 0 LLM calls, gendered Khmer greeting!
+        http_called = []
+        with patch.dict(os.environ, env_cfg), \
+             patch("http_client.http_post", side_effect=lambda *a, **kw: http_called.append(a) or _FakeResp(500)):
+            st_gm, res_gm = las.handle_live_avatar_turn(
+                headers={"X-Telegram-Init-Data": valid_init},
+                raw_body=json.dumps({"gender": "male", "text": "សួស្ដី."}).encode("utf-8"),
+                edge_tts_fn=lambda t, v: mp3_b64,
+            )
+            st_gf, res_gf = las.handle_live_avatar_turn(
+                headers={"X-Telegram-Init-Data": valid_init},
+                raw_body=json.dumps({"gender": "female", "text": "ជម្រាបសួរ!"}).encode("utf-8"),
+                edge_tts_fn=lambda t, v: mp3_b64,
+            )
+        self.assertEqual(st_gm, 200)
+        self.assertEqual(st_gf, 200)
+        self.assertEqual(res_gm["model_used"], "fast-greeting")
+        self.assertEqual(res_gf["model_used"], "fast-greeting")
+        self.assertIn("បាទ សួស្ដី", res_gm["reply_text"])
+        self.assertIn("ចាស សួស្ដី", res_gf["reply_text"])
+        self.assertEqual(len(http_called), 0, "Fast-path greeting must make 0 LLM HTTP calls!")
+
+        # 3) Camera Vision multimodal payload + strict 300KB & MIME validation
+        tiny_jpg_b64 = base64.b64encode(b"\xff\xd8\xff\xe0" + b"\x11" * 128).decode("ascii")
+        oversized_jpg_b64 = base64.b64encode(b"\xff\xd8\xff\xe0" + b"\x22" * (320 * 1024)).decode("ascii")
+        vision_payloads = []
+
+        def _fake_vision_post(url, headers=None, json=None, data=None, timeout=None):
+            vision_payloads.append(dict(json or {}))
+            return _FakeResp(200, {
+                "choices": [{"message": {"content": "[[EMOTION]] explaining\n[[REPLY]] ខ្ញុំឃើញកែវកាហ្វេមួយនៅលើតុ។"}}]
+            })
+
+        las.reset_live_rotation_state()
+        with patch.dict(os.environ, env_cfg), \
+             patch("http_client.http_get", side_effect=_fake_get_models), \
+             patch("http_client.http_post", side_effect=_fake_vision_post):
+            # Oversized > 300KB -> 413
+            st_big, _ = las.handle_live_avatar_turn(
+                headers={"X-Telegram-Init-Data": valid_init},
+                raw_body=json.dumps({"gender": "female", "text": "នេះជាអ្វី?", "image_base64": oversized_jpg_b64, "image_mime": "image/jpeg"}).encode("utf-8"),
+            )
+            self.assertEqual(st_big, 413)
+            # Bad MIME -> 400
+            st_badm, _ = las.handle_live_avatar_turn(
+                headers={"X-Telegram-Init-Data": valid_init},
+                raw_body=json.dumps({"gender": "female", "text": "នេះជាអ្វី?", "image_base64": tiny_jpg_b64, "image_mime": "image/svg+xml"}).encode("utf-8"),
+            )
+            self.assertEqual(st_badm, 400)
+            # Valid JPEG -> sends multimodal image_url to Vision model (`llama-4-scout`)!
+            st_vis, res_vis = las.handle_live_avatar_turn(
+                headers={"X-Telegram-Init-Data": valid_init},
+                raw_body=json.dumps({"gender": "female", "text": "នេះជាអ្វី?", "image_base64": tiny_jpg_b64, "image_mime": "image/jpeg"}).encode("utf-8"),
+                edge_tts_fn=lambda t, v: mp3_b64,
+            )
+        self.assertEqual(st_vis, 200)
+        self.assertEqual(res_vis["model_used"], "groq:meta-llama/llama-4-scout-17b-16e-instruct")
+        self.assertEqual(len(vision_payloads), 1)
+        user_msg_content = vision_payloads[0]["messages"][-1]["content"]
+        self.assertIsInstance(user_msg_content, list)
+        self.assertTrue(any(p.get("type") == "image_url" and "data:image/jpeg;base64," in p.get("image_url", {}).get("url", "") for p in user_msg_content))
 
 
 if __name__ == "__main__":

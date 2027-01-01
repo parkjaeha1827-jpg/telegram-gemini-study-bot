@@ -74,11 +74,14 @@ _AVATAR_ASSET_DIR = os.path.join(_ROOT_DIR, "assets", "avatars")
 _AVATAR_BYTES_CACHE: Dict[str, bytes] = {}
 
 MAX_AUDIO_BYTES = int(2.5 * 1024 * 1024)  # 2.5 MB
+MAX_CAMERA_IMAGE_BYTES = 300 * 1024       # 300 KB max camera snapshot
 MAX_HISTORY_TURNS = 4
-LIVE_TURN_MAX_OUTPUT_TOKENS = 512
+LIVE_TURN_MAX_OUTPUT_TOKENS = 140
 LIVE_MAX_OUTPUT_TOKENS = 1024  # Backward-compatible default for /api/live/reply
-GROQ_CHAT_MAX_TOKENS = 512
-GROQ_CHAT_TEMPERATURE = 0.45
+GROQ_CHAT_MAX_TOKENS = 140
+GROQ_CHAT_TEMPERATURE = 0.35
+GROQ_CHAT_FREQUENCY_PENALTY = 0.7
+GROQ_CHAT_PRESENCE_PENALTY = 0.5
 GROQ_USER_AGENT = "ai-agent-live/1.0"
 LIVE_CD_PREFIX = "live:v2:cd"
 LIVE_LEGACY_CD_PREFIX = "live:cd"
@@ -90,7 +93,7 @@ TTS_TIMEOUT_SEC = 7.5
 LIVE_REDIS_COOLDOWN_SEC = 65
 LIVE_KEY_403_COOLDOWN_SEC = 1800     # 30 min for invalid/forbidden key
 LIVE_GROQ_STICKY_SEC = 600           # 10 min sticky Groq failover after Gemini 429
-EDGE_TTS_RATE = "+4%"
+EDGE_TTS_RATE = "+8%"
 EDGE_TTS_PITCH = "+0Hz"
 
 ALLOWED_AUDIO_MIMES = frozenset({
@@ -99,6 +102,32 @@ ALLOWED_AUDIO_MIMES = frozenset({
     "audio/ogg",
     "audio/wav",
     "audio/mpeg",
+})
+
+ALLOWED_IMAGE_MIMES = frozenset({
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+})
+
+_GREETING_TTS_CACHE: Dict[str, str] = {}
+_FAST_GREETING_SET = frozenset({
+    "សួស្ដី",
+    "សួស្តី",
+    "ជម្រាបសួរ",
+    "ហាឡូ",
+    "អាឡូ",
+    "hello",
+    "hi",
+    "hey",
+    "សួស្ដីបង",
+    "សួស្តីបង",
+    "សួស្ដីអូន",
+    "សួស្តីអូន",
+    "សួស្ដីចាស",
+    "សួស្តីចាស",
+    "សួស្ដីបាទ",
+    "សួស្តីបាទ",
 })
 
 GEMINI_NATIVE_VOICES: Dict[str, Tuple[str, ...]] = {
@@ -139,17 +168,27 @@ GROQ_WHISPER_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models"
 GROQ_MODELS_CACHE_TTL_SEC = 900  # 15 minutes
 GROQ_WHISPER_MODELS: Tuple[str, ...] = (
-    "whisper-large-v3",
     "whisper-large-v3-turbo",
+    "whisper-large-v3",
 )
 GROQ_WHISPER_KHMER_PROMPT = "សួស្ដី ភាសាខ្មែរ ប្រទេសកម្ពុជា សូមជួយប្រាប់"
-# Strict non-thinking priority first (llama-3.3-70b -> llama-3.1-8b -> llama-4-scout); Qwen3 thinking models LAST!
-GROQ_PREFERRED_MODELS: Tuple[str, ...] = (
-    "llama-3.3-70b-versatile",
-    "llama-3.1-8b-instant",
+# Khmer-safe & Vision-first Groq priority: NEVER use `llama-3.1-8b-instant` for Khmer!
+GROQ_VISION_MODELS: Tuple[str, ...] = (
     "meta-llama/llama-4-scout-17b-16e-instruct",
+    "meta-llama/llama-4-maverick-17b-128e-instruct",
+)
+GROQ_PREFERRED_MODELS: Tuple[str, ...] = (
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "meta-llama/llama-4-maverick-17b-128e-instruct",
+    "llama-3.3-70b-versatile",
+    "qwen/qwen3-32b",
 )
 GROQ_CHAT_MODELS: Tuple[str, ...] = GROQ_PREFERRED_MODELS
+
+_GROQ_KHMER_BLOCKED_MODELS = frozenset({
+    "llama-3.1-8b-instant",
+    "llama3-8b-8192",
+})
 
 _GROQ_THINKING_TOKENS: Tuple[str, ...] = (
     "qwen3",
@@ -643,7 +682,14 @@ def _is_groq_text_chat_model(model_id: str) -> bool:
     mid = str(model_id or "").strip().lower()
     if not mid:
         return False
+    if mid in _GROQ_KHMER_BLOCKED_MODELS:
+        return False
     return not any(tok in mid for tok in _GROQ_SKIP_MODEL_TOKENS)
+
+
+def _is_groq_vision_model(model_id: str) -> bool:
+    mid = str(model_id or "").strip().lower()
+    return ("llama-4-scout" in mid) or ("llama-4-maverick" in mid) or ("vision" in mid)
 
 
 def _is_groq_thinking_model(model_id: str) -> bool:
@@ -660,76 +706,85 @@ def discover_groq_chat_models(
     groq_key: str,
     timeout_sec: float = 3.5,
     force_refresh: bool = False,
+    require_vision: bool = False,
 ) -> List[str]:
     """
-    Discovers active Groq chat models from `GET https://api.groq.com/openai/v1/models`
-    (cached 15 minutes per key hash), strictly prioritizing NON-THINKING models first:
-    1) `llama-3.3-70b-versatile`
-    2) `llama-3.1-8b-instant`
-    3) `meta-llama/llama-4-scout-17b-16e-instruct`
-    4) Any other active non-thinking text chat models
-    5) `qwen/qwen3*` / thinking models ONLY as last resort!
+    Discovers active Khmer-safe Groq chat models from `GET https://api.groq.com/openai/v1/models`
+    (cached 15 minutes per key hash), strictly EXCLUDING `llama-3.1-8b-instant` and prioritizing:
+    1) `meta-llama/llama-4-scout-17b-16e-instruct` (fast + strong Khmer + Vision!)
+    2) `meta-llama/llama-4-maverick-17b-128e-instruct` (Vision)
+    3) `llama-3.3-70b-versatile` (text fallback)
+    4) Other active non-thinking Khmer-safe models
+    5) `qwen/qwen3-32b` (with `reasoning_effort: "none"`)
     """
+    default_list = list(GROQ_VISION_MODELS) if require_vision else list(GROQ_PREFERRED_MODELS)
     if not groq_key:
-        return list(GROQ_PREFERRED_MODELS)
+        return default_list
 
     kh = hashlib.sha256(groq_key.encode("utf-8")).hexdigest()[:16]
     now = time.time()
+    ordered_all: Optional[List[str]] = None
     if not force_refresh:
         with _LIVE_ROT_LOCK:
             cached = _GROQ_MODELS_CACHE.get(kh)
             if cached and cached[0] > now and cached[1]:
-                return list(cached[1])
+                ordered_all = list(cached[1])
 
-    import http_client as _hc
+    if ordered_all is None:
+        import http_client as _hc
 
-    # Skip outbound network GET during offline unit tests that mock only `http_post`
-    if hasattr(_hc.http_post, "assert_called") and not hasattr(_hc.http_get, "assert_called"):
-        return list(GROQ_PREFERRED_MODELS)
+        # Skip outbound network GET during offline unit tests that mock only `http_post`
+        if hasattr(_hc.http_post, "assert_called") and not hasattr(_hc.http_get, "assert_called"):
+            ordered_all = list(GROQ_PREFERRED_MODELS)
+        else:
+            discovered_ids: List[str] = []
+            try:
+                resp = _hc.http_get(
+                    GROQ_MODELS_URL,
+                    headers={
+                        "Authorization": f"Bearer {groq_key}",
+                        "User-Agent": GROQ_USER_AGENT,
+                        "Accept": "application/json",
+                    },
+                    timeout=(2.0, float(timeout_sec)),
+                )
+                if resp.status_code == 200:
+                    payload = resp.json() or {}
+                    items = payload.get("data") or []
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        if item.get("active") is False:
+                            continue
+                        mid = str(item.get("id") or "").strip()
+                        if mid and _is_groq_text_chat_model(mid) and mid not in discovered_ids:
+                            discovered_ids.append(mid)
+            except Exception:
+                discovered_ids = []
 
-    discovered_ids: List[str] = []
-    try:
-        resp = _hc.http_get(
-            GROQ_MODELS_URL,
-            headers={
-                "Authorization": f"Bearer {groq_key}",
-                "User-Agent": GROQ_USER_AGENT,
-                "Accept": "application/json",
-            },
-            timeout=(2.0, float(timeout_sec)),
-        )
-        if resp.status_code == 200:
-            payload = resp.json() or {}
-            items = payload.get("data") or []
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                if item.get("active") is False:
-                    continue
-                mid = str(item.get("id") or "").strip()
-                if mid and _is_groq_text_chat_model(mid) and mid not in discovered_ids:
-                    discovered_ids.append(mid)
-    except Exception:
-        discovered_ids = []
+            if discovered_ids:
+                ordered: List[str] = []
+                avail_set = set(discovered_ids)
+                for pref in GROQ_PREFERRED_MODELS:
+                    if pref in avail_set and pref not in ordered:
+                        ordered.append(pref)
+                # Non-thinking active models BEFORE other thinking models!
+                for mid in discovered_ids:
+                    if mid not in ordered and not _is_groq_thinking_model(mid):
+                        ordered.append(mid)
+                for mid in discovered_ids:
+                    if mid not in ordered:
+                        ordered.append(mid)
+                with _LIVE_ROT_LOCK:
+                    _GROQ_MODELS_CACHE[kh] = (now + float(GROQ_MODELS_CACHE_TTL_SEC), list(ordered))
+                ordered_all = ordered
+            else:
+                ordered_all = list(GROQ_PREFERRED_MODELS)
 
-    if discovered_ids:
-        ordered: List[str] = []
-        avail_set = set(discovered_ids)
-        for pref in GROQ_PREFERRED_MODELS:
-            if pref in avail_set and pref not in ordered:
-                ordered.append(pref)
-        # Non-thinking active models BEFORE any Qwen3 / thinking models!
-        for mid in discovered_ids:
-            if mid not in ordered and not _is_groq_thinking_model(mid):
-                ordered.append(mid)
-        for mid in discovered_ids:
-            if mid not in ordered:
-                ordered.append(mid)
-        with _LIVE_ROT_LOCK:
-            _GROQ_MODELS_CACHE[kh] = (now + float(GROQ_MODELS_CACHE_TTL_SEC), list(ordered))
-        return ordered
-
-    return list(GROQ_PREFERRED_MODELS)
+    if require_vision:
+        vis = [m for m in ordered_all if _is_groq_vision_model(m)]
+        return vis if vis else list(GROQ_VISION_MODELS)
+    return ordered_all
 
 
 def _post_gemini_generate_content(
@@ -1071,6 +1126,105 @@ def validate_audio_payload(audio_b64: str, audio_mime: str) -> Tuple[bool, int, 
     return True, 200, "", norm_mime
 
 
+def validate_image_payload(image_b64: str, image_mime: str = "image/jpeg") -> Tuple[bool, int, str, str, str]:
+    """
+    Validates optional Camera Vision `image_base64` + `image_mime` strictly:
+    - MIME must be `image/jpeg`, `image/png`, or `image/webp` (`400` otherwise).
+    - Decoded byte size must be `<= 300KB` (`413` if oversized, `400` if empty/invalid base64).
+    Returns `(ok, http_status, error_msg, clean_b64, norm_mime)`.
+    """
+    raw_in = str(image_b64 or "").strip()
+    norm_mime = (image_mime or "").strip().lower().split(";", 1)[0].strip()
+    if norm_mime == "image/jpg":
+        norm_mime = "image/jpeg"
+    if "," in raw_in and raw_in.lower().startswith("data:"):
+        hdr, raw_in = raw_in.split(",", 1)
+        raw_in = raw_in.strip()
+        if not norm_mime:
+            m_hdr = re.match(r"data:([^;]+)", hdr.strip().lower())
+            if m_hdr:
+                norm_mime = m_hdr.group(1).strip()
+                if norm_mime == "image/jpg":
+                    norm_mime = "image/jpeg"
+    if not norm_mime:
+        norm_mime = "image/jpeg"
+    if norm_mime not in ALLOWED_IMAGE_MIMES:
+        return False, 400, f"Unsupported image MIME type: {norm_mime}", "", ""
+    if not raw_in:
+        return False, 400, "Empty image payload", "", ""
+    est_bytes = (len(raw_in) * 3) // 4
+    if est_bytes > MAX_CAMERA_IMAGE_BYTES + 2048:
+        return False, 413, "Camera image exceeds 300 KB limit", "", ""
+    try:
+        decoded = base64.b64decode(raw_in, validate=True)
+    except Exception:
+        return False, 400, "Invalid base64 image payload", "", ""
+    if not decoded:
+        return False, 400, "Empty image payload", "", ""
+    if len(decoded) > MAX_CAMERA_IMAGE_BYTES:
+        return False, 413, "Camera image exceeds 300 KB limit", "", ""
+    return True, 200, "", raw_in, norm_mime
+
+
+def is_degenerate_khmer_reply(text: str) -> bool:
+    """
+    Detects LLM Khmer repetition loops / gibberish (e.g. `នាងសួជីនាងសួជីនាងសួជី...`) BEFORE TTS:
+    1) Any substring of length 3..14 repeating consecutively `>= 3` times (`(.{3,14}?)\\1{2,}`).
+    2) Any 4..10-char substring repeating `>= 5` times inside a >=30-char compact reply.
+    3) Abnormally low unique-character ratio (`< 0.24` for >=32 chars, or `< 0.28` for >=55 chars).
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    compact = re.sub(r"[\s។៕,.!?…\-:;\"'()\[\]]+", "", raw)
+    if len(compact) < 10:
+        return False
+    # 1) Direct consecutive loop of any 3..14-char phrase >= 3 times
+    if re.search(r"(.{3,14}?)\1{2,}", compact):
+        return True
+    # 2) Whitespace-separated word/chunk loop >= 3 consecutive times
+    if re.search(r"(\S{2,16})(?:\s+\1){2,}", raw):
+        return True
+    # 3) High-frequency repeated 4..10-char n-gram spam
+    if len(compact) >= 30:
+        for n in (5, 6, 4):
+            counts: Dict[str, int] = {}
+            for i in range(0, len(compact) - n + 1):
+                sub = compact[i : i + n]
+                c = counts.get(sub, 0) + 1
+                if c >= 5:
+                    return True
+                counts[sub] = c
+    # 4) Abnormally low unique character diversity
+    uniq_ratio = len(set(compact)) / float(len(compact))
+    if len(compact) >= 32 and uniq_ratio < 0.24:
+        return True
+    if len(compact) >= 55 and uniq_ratio < 0.28:
+        return True
+    return False
+
+
+def get_safe_khmer_retry_reply(gender: str = "female") -> str:
+    if str(gender or "").strip().lower() == "male":
+        return "បាទ សូមអធ្យាស្រ័យ ខ្ញុំសុំឱ្យអ្នកសួរម្ដងទៀតបានទេ?"
+    return "ចាស សូមអធ្យាស្រ័យ សូមសួរម្ដងទៀតបានទេ?"
+
+
+def match_fast_greeting(text: str) -> bool:
+    """Matches short standalone greetings (`សួស្ដី`, `ជម្រាបសួរ`, `hello`, `hi`) for `< 0.6s` fast path."""
+    s = str(text or "").strip().lower()
+    if not s or len(s) > 32:
+        return False
+    cleaned = re.sub(r"[\s.។៕,!?\-…~]+", "", s)
+    return cleaned in _FAST_GREETING_SET
+
+
+def get_fast_greeting_reply(gender: str = "female") -> str:
+    if str(gender or "").strip().lower() == "male":
+        return "បាទ សួស្ដី! ថ្ងៃនេះមានអ្វីឱ្យខ្ញុំជួយទេ?"
+    return "ចាស សួស្ដី! ថ្ងៃនេះមានអ្វីឱ្យខ្ញុំជួយទេ?"
+
+
 def is_silent_or_empty_audio_bytes(raw_bytes: bytes) -> bool:
     """Detects obviously empty/all-zero/tiny audio clips before spending LLM quota."""
     if not raw_bytes or len(raw_bytes) < 256:
@@ -1301,26 +1455,33 @@ def enforce_gender_pronouns(text: str, gender: str) -> str:
 # Fast Gemini Spoken Reply + Fail-Open Probe + Smart Groq Failover
 # ---------------------------------------------------------------------------
 
-def _build_live_avatar_system_prompt(gender: str, has_audio: bool, concise_turn: bool = True) -> str:
+def _build_live_avatar_system_prompt(gender: str, has_audio: bool, concise_turn: bool = True, has_image: bool = False) -> str:
     if gender == "male":
         persona = (
             "អ្នកជាជំនួយការ AI ភេទប្រុសដែលនិយាយភាសាខ្មែរធម្មជាតិ ខ្លី ច្បាស់ និងរលូន។ "
-            "ឆ្លើយត្រឹម ១–៣ ប្រយោគពេញន័យ។ "
+            "ឆ្លើយត្រឹម ១–២ ប្រយោគពេញន័យខ្លីៗ។ "
             "អាចប្រើពាក្យ «បាទ» តែម្ដងគត់នៅដើម ឬចុងចម្លើយបើសមរម្យ — ហាមដាក់ «បាទ ខ្ញុំ» នៅគ្រប់ដើមប្រយោគ! "
             "ពេលឆ្លើយព័ត៌មានទូទៅ (ឧ. ប្រទេសកម្ពុជា) សូមនិយាយត្រង់ៗថា "
             "«ប្រទេសកម្ពុជាមានព្រំប្រទល់ជាប់នឹងប្រទេសថៃ ឡាវ និងវៀតណាម។» កុំប្រើពាក្យ «ខ្ញុំប្រទេសកម្ពុជា»។ "
-            "ដាច់ខាតហាមប្រើពាក្យ «ចាស» ឬ «នាងខ្ញុំ» ហាមប្រើសញ្ញាក្បៀសអង់គ្លេស (,) និងហាមប្រើ Markdown!"
+            "ដាច់ខាតហាមប្រើពាក្យ «ចាស» ឬ «នាងខ្ញុំ» ហាមនិយាយពាក្យដដែលៗជាន់គ្នា ហាមប្រើសញ្ញាក្បៀសអង់គ្លេស (,) និងហាមប្រើ Markdown!"
         )
     else:
         persona = (
             "អ្នកជាជំនួយការ AI ភេទស្រីដែលនិយាយភាសាខ្មែរធម្មជាតិ ខ្លី ច្បាស់ និងរលូន។ "
-            "ឆ្លើយត្រឹម ១–៣ ប្រយោគពេញន័យ។ "
+            "ឆ្លើយត្រឹម ១–២ ប្រយោគពេញន័យខ្លីៗ។ "
             "អាចប្រើពាក្យ «ចាស» តែម្ដងគត់នៅដើម ឬចុងចម្លើយបើសមរម្យ — ដាច់ខាតហាមដាក់ «ចាស នាងខ្ញុំ» នៅគ្រប់ដើមប្រយោគ! "
             "ពេលឆ្លើយព័ត៌មានទូទៅ សូមនិយាយត្រង់ៗដោយធម្មជាតិ ដូចមនុស្សខ្មែរសន្ទនាគ្នា កុំប្រើពាក្យ «នាងខ្ញុំប្រទេសកម្ពុជា»។ "
-            "ដាច់ខាតហាមប្រើពាក្យ «បាទ» ឬ «ខ្ញុំបាទ» ហាមប្រើសញ្ញាក្បៀសអង់គ្លេស (,) និងហាមប្រើ Markdown!"
+            "ដាច់ខាតហាមប្រើពាក្យ «បាទ» ឬ «ខ្ញុំបាទ» ហាមនិយាយពាក្យដដែលៗជាន់គ្នា ហាមប្រើសញ្ញាក្បៀសអង់គ្លេស (,) និងហាមប្រើ Markdown!"
         )
 
-    sentence_rule = "១ ទៅ ៣ ប្រយោគពេញន័យ (ធម្មជាតិ រលូន ច្បាស់លាស់)" if concise_turn else "២ ទៅ ៣ ប្រយោគពេញន័យ"
+    vision_rule = ""
+    if has_image:
+        vision_rule = (
+            "5. អ្នកកំពុងមើលឃើញរូបភាពផ្ទាល់ពីកាំមេរ៉ារបស់អ្នកប្រើ — "
+            "សូមពិពណ៌នា ឬឆ្លើយត្រង់ៗអំពីអ្វីដែលឃើញក្នុងរូបភាពជាភាសាខ្មែរធម្មជាតិ ១–២ ប្រយោគ!\n"
+        )
+
+    sentence_rule = "១ ទៅ ២ ប្រយោគខ្លីពេញន័យ (ធម្មជាតិ រលូន ច្បាស់លាស់)" if concise_turn else "២ ទៅ ៣ ប្រយោគពេញន័យ"
     fmt_block = (
         "ឆ្លើយតាមទម្រង់នេះគត់ (គ្មាន Markdown គ្មានសញ្ញាក្បៀស , គ្មាន <think>)៖\n"
         "[[EMOTION]] happy|thinking|calm|explaining\n"
@@ -1341,8 +1502,9 @@ def _build_live_avatar_system_prompt(gender: str, has_audio: bool, concise_turn:
         "ច្បាប់សន្ទនាសំឡេងផ្ទាល់ (Live Call Spoken Rules)៖\n"
         f"1. ឆ្លើយជាភាសាខ្មែរធម្មជាតិ ច្បាស់ ពេញន័យ ត្រឹម {sentence_rule} ហើយបញ្ចប់ប្រយោគពេញលេញដោយសញ្ញា «។» (ហាមដាច់ពាក្យកណ្ដាលទី!)។\n"
         "2. ហាមដាច់ខាតប្រើសញ្ញាក្បៀស (,) ឬ Markdown ដូច **, *, #, `, ```, bullet points, <think> ឬ code blocks។\n"
-        "3. ប្រើតែអក្សរខ្មែរ Unicode សុទ្ធ (ហាមលាយអក្សរថៃ ឡាវ ឬភូមា)។\n"
-        "4. រើសអារម្មណ៍ [[EMOTION]] មួយក្នុងចំណោម happy, thinking, calm, explaining។\n\n"
+        "3. ប្រើតែអក្សរខ្មែរ Unicode សុទ្ធ (ហាមលាយអក្សរថៃ ឡាវ ឬភូមា និងហាមនិយាយពាក្យដដែលៗជាន់គ្នា)។\n"
+        "4. រើសអារម្មណ៍ [[EMOTION]] មួយក្នុងចំណោម happy, thinking, calm, explaining។\n"
+        f"{vision_rule}\n"
         f"{fmt_block}"
     )
 
@@ -1416,14 +1578,18 @@ def _call_groq_live_backup_detailed(
     text: str = "",
     audio_b64: str = "",
     audio_mime: str = "",
+    image_b64: str = "",
+    image_mime: str = "image/jpeg",
     history: Optional[List[Dict[str, Any]]] = None,
     timeout_sec: float = 9.0,
 ) -> Dict[str, Any]:
     """
-    Groq Ultra-Fast Live Engine (`GROQ_API_KEY`) with explicit `User-Agent: ai-agent-live/1.0`
-    and exact sanitized error reporting (NEVER swallows into `groq:failed`!):
-    1) Audio -> `whisper-large-v3-turbo` (`language="km"`) — returns `{ok: True, no_speech: True}` if `< 2` chars!
-    2) Chat -> `llama-3.3-70b-versatile` (fallback `llama-3.1-8b-instant`, `max_tokens: 300`) enforcing Khmer gender pronouns!
+    Groq Ultra-Fast Live Engine (`GROQ_API_KEY`) over persistent Keep-Alive `http_client` pool:
+    1) Audio -> `whisper-large-v3-turbo` (`~0.3s`, `language="km"`, fallback `whisper-large-v3`)
+    2) Chat & Vision -> `meta-llama/llama-4-scout-17b-16e-instruct` -> `llama-4-maverick` -> `llama-3.3-70b-versatile`
+       -> `qwen/qwen3-32b` (`llama-3.1-8b-instant` strictly blocked for Khmer!)
+       with `frequency_penalty: 0.7`, `presence_penalty: 0.5`, `temperature: 0.35`, `max_tokens: 140`
+       and `is_degenerate_khmer_reply()` auto-retry guard!
     """
     groq_key = get_clean_groq_api_key()
     if not groq_key:
@@ -1581,18 +1747,47 @@ def _call_groq_live_backup_detailed(
             "llm_ms": 0,
         }
 
-    sys_prompt = _build_live_avatar_system_prompt(gender, has_audio=False, concise_turn=True)
-    msgs: List[Dict[str, str]] = [{"role": "system", "content": sys_prompt}]
+    has_image = bool(image_b64)
+    # Fast-path greeting after audio STT (when NO camera image attached -> skip LLM completely!)
+    if audio_b64 and not has_image and match_fast_greeting(user_text):
+        return {
+            "ok": True,
+            "no_speech": False,
+            "user_transcript": user_text,
+            "reply_text": get_fast_greeting_reply(gender),
+            "emotion": "happy",
+            "was_max_tokens": False,
+            "model_used": "fast-greeting",
+            "trace_tag": "fast:greeting",
+            "error_kind": "",
+            "error_code": "",
+            "error_reason": "",
+            "stt_ms": stt_ms,
+            "llm_ms": 0,
+        }
+
+    sys_prompt = _build_live_avatar_system_prompt(gender, has_audio=False, concise_turn=True, has_image=has_image)
+    msgs: List[Dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
     for turn in (history or [])[-MAX_HISTORY_TURNS:]:
         if not isinstance(turn, dict):
             continue
         r = "assistant" if str(turn.get("role") or "").lower() in ("model", "assistant", "ai") else "user"
-        c = str(turn.get("text") or turn.get("content") or "").strip()[:360]
+        c = str(turn.get("text") or turn.get("content") or "").strip()[:320]
         if c:
             msgs.append({"role": r, "content": c})
-    msgs.append({"role": "user", "content": user_text[:900]})
+    if has_image:
+        img_m = image_mime or "image/jpeg"
+        msgs.append({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": user_text[:900] or "សូមមើលរូបភាពពីកាំមេរ៉ានេះ រួចប្រាប់ខ្ញុំជាភាសាខ្មែរ។"},
+                {"type": "image_url", "image_url": {"url": f"data:{img_m};base64,{image_b64}"}},
+            ],
+        })
+    else:
+        msgs.append({"role": "user", "content": user_text[:900]})
 
-    candidate_models = discover_groq_chat_models(groq_key)
+    candidate_models = discover_groq_chat_models(groq_key, require_vision=has_image)
     last_tag = "groq:HTTP503"
     last_reason = ""
     t_llm = time.monotonic()
@@ -1602,6 +1797,8 @@ def _call_groq_live_backup_detailed(
                 "model": g_model,
                 "messages": msgs,
                 "temperature": GROQ_CHAT_TEMPERATURE,
+                "frequency_penalty": GROQ_CHAT_FREQUENCY_PENALTY,
+                "presence_penalty": GROQ_CHAT_PRESENCE_PENALTY,
                 "max_tokens": GROQ_CHAT_MAX_TOKENS,
             }
             if _is_groq_thinking_model(g_model):
@@ -1641,6 +1838,10 @@ def _call_groq_live_backup_detailed(
                     if raw_txt:
                         _u, rep, emo, is_ns = _parse_structured_live_reply(raw_txt, default_user=user_text)
                         rep = sanitize_khmer_spoken_reply(rep, gender=gender)
+                        if not is_ns and is_degenerate_khmer_reply(rep):
+                            last_tag = f"groq:degenerate({g_model})"
+                            last_reason = "degenerate_khmer_loop"
+                            continue
                         return {
                             "ok": True,
                             "no_speech": is_ns,
@@ -1722,6 +1923,8 @@ def _call_gemini_live_reply_detailed(
     text: str = "",
     audio_b64: str = "",
     audio_mime: str = "",
+    image_b64: str = "",
+    image_mime: str = "image/jpeg",
     history: Optional[List[Dict[str, Any]]] = None,
     max_output_tokens: int = LIVE_MAX_OUTPUT_TOKENS,
     concise_turn: bool = True,
@@ -1755,6 +1958,8 @@ def _call_gemini_live_reply_detailed(
             text=text,
             audio_b64=audio_b64,
             audio_mime=audio_mime,
+            image_b64=image_b64,
+            image_mime=image_mime,
             history=history,
         )
         trace_steps.append(str(g_res.get("trace_tag") or "groq:OK"))
@@ -1794,6 +1999,8 @@ def _call_gemini_live_reply_detailed(
             text=text,
             audio_b64=audio_b64,
             audio_mime=audio_mime,
+            image_b64=image_b64,
+            image_mime=image_mime,
             history=history,
         )
         trace_steps.append(str(g_res.get("trace_tag") or "groq:OK"))
@@ -1826,7 +2033,7 @@ def _call_gemini_live_reply_detailed(
         if has_groq and not groq_tried:
             groq_tried = True
             g_fb = _call_groq_live_backup_detailed(
-                gender=gender, text=text, audio_b64=audio_b64, audio_mime=audio_mime, history=history
+                gender=gender, text=text, audio_b64=audio_b64, audio_mime=audio_mime, image_b64=image_b64, image_mime=image_mime, history=history
             )
             trace_steps.append(str(g_fb.get("trace_tag") or "groq:OK"))
             if g_fb.get("ok"):
@@ -1894,24 +2101,27 @@ def _call_gemini_live_reply_detailed(
     rotated_indices = [(start_idx + offset) % num_keys for offset in range(num_keys)]
 
     has_audio = bool(audio_b64)
-    sys_prompt = _build_live_avatar_system_prompt(gender, has_audio=has_audio, concise_turn=concise_turn)
+    has_image = bool(image_b64)
+    sys_prompt = _build_live_avatar_system_prompt(gender, has_audio=has_audio, concise_turn=concise_turn, has_image=has_image)
 
     contents: List[Dict[str, Any]] = []
     for turn in (history or [])[-MAX_HISTORY_TURNS:]:
         if not isinstance(turn, dict):
             continue
         role = "model" if str(turn.get("role") or "").lower() in ("model", "assistant", "ai") else "user"
-        t_txt = str(turn.get("text") or turn.get("content") or "").strip()[:400]
+        t_txt = str(turn.get("text") or turn.get("content") or "").strip()[:320]
         if t_txt:
             contents.append({"role": role, "parts": [{"text": t_txt}]})
 
     cur_parts: List[Dict[str, Any]] = []
+    if has_image:
+        cur_parts.append({"inlineData": {"mimeType": image_mime or "image/jpeg", "data": image_b64}})
     if has_audio:
         cur_parts.append({"inlineData": {"mimeType": audio_mime, "data": audio_b64}})
         prompt_hint = text.strip() if text else "សូមស្ដាប់សំឡេងនេះ រួចឆ្លើយខ្លីៗ ១-២ ប្រយោគតាមទម្រង់ [[EMOTION]] / [[USER]] / [[REPLY]] ជាភាសាខ្មែរពេញលេញ (ឬ [[NO_SPEECH]] បើស្ងាត់គ្មានសំឡេងមនុស្ស)។"
         cur_parts.append({"text": prompt_hint})
     else:
-        cur_parts.append({"text": text.strip()[:1000]})
+        cur_parts.append({"text": text.strip()[:1000] or "សូមមើលរូបភាពពីកាំមេរ៉ានេះ រួចប្រាប់ខ្ញុំជាភាសាខ្មែរ។"})
     contents.append({"role": "user", "parts": cur_parts})
 
     deadline = time.monotonic() + max(4.0, float(budget_sec))
@@ -1999,6 +2209,10 @@ def _call_gemini_live_reply_detailed(
         raw_out = "\n".join(parts).strip()
         if raw_out:
             user_tr, reply_txt, emo, is_ns = _parse_structured_live_reply(raw_out, default_user=text.strip())
+            if not is_ns and is_degenerate_khmer_reply(reply_txt):
+                trace_steps.append(f"gemini:{clean_m}:degenerate")
+                last_http_code = "degenerate"
+                return None, False
             trace_steps.append(f"gemini:{clean_m}:200_ok")
             _record_diag(
                 error_source="none",
@@ -2055,7 +2269,7 @@ def _call_gemini_live_reply_detailed(
                 groq_tried = True
                 trace_steps.append("gemini:429_daily" if saw_daily_quota else "gemini:429_rpm")
                 g_now = _call_groq_live_backup_detailed(
-                    gender=gender, text=text, audio_b64=audio_b64, audio_mime=audio_mime, history=history
+                    gender=gender, text=text, audio_b64=audio_b64, audio_mime=audio_mime, image_b64=image_b64, image_mime=image_mime, history=history
                 )
                 trace_steps.append(str(g_now.get("trace_tag") or "groq:OK"))
                 if g_now.get("ok"):
@@ -2108,7 +2322,7 @@ def _call_gemini_live_reply_detailed(
     # Final Groq fallback if not tried yet
     if has_groq and not groq_tried:
         g_res = _call_groq_live_backup_detailed(
-            gender=gender, text=text, audio_b64=audio_b64, audio_mime=audio_mime, history=history
+            gender=gender, text=text, audio_b64=audio_b64, audio_mime=audio_mime, image_b64=image_b64, image_mime=image_mime, history=history
         )
         trace_steps.append(str(g_res.get("trace_tag") or "groq:OK"))
         if g_res.get("ok"):
@@ -2139,6 +2353,31 @@ def _call_gemini_live_reply_detailed(
         trace_steps.append("groq:not_set")
 
     # HONEST ERROR CLASSIFICATION — NEVER FAKE 429 FOR NON-429 ERRORS!
+    if (last_groq_err and last_groq_err.get("error_reason") == "degenerate_khmer_loop") or last_http_code == "degenerate":
+        safe_rep = get_safe_khmer_retry_reply(gender)
+        _record_diag(
+            error_source="none",
+            error_kind="degenerate_fallback",
+            model_used="safe-fallback",
+            status_label="200 OK (safe-fallback)",
+            turn_trace=" -> ".join(trace_steps),
+        )
+        return {
+            "ok": True,
+            "no_speech": False,
+            "user_transcript": text.strip(),
+            "reply_text": safe_rep,
+            "emotion": "calm",
+            "was_max_tokens": False,
+            "model_used": "safe-fallback",
+            "error_source": "none",
+            "error_kind": "",
+            "error_code": "",
+            "retry_after_sec": 0,
+            "stt_ms": int((last_groq_err or {}).get("stt_ms") or 0),
+            "llm_ms": int((last_groq_err or {}).get("llm_ms") or 0),
+        }
+
     if saw_429:
         err_kind = "daily_quota" if saw_daily_quota else "rpm"
         retry_after = 60 if saw_daily_quota else 15
@@ -2850,14 +3089,25 @@ def handle_live_avatar_turn(
     text_in = str(req.get("text") or "").strip()
     audio_b64_in = str(req.get("audio_base64") or "").strip()
     audio_mime_in = str(req.get("audio_mime") or "").strip()
+    image_b64_raw = str(req.get("image_base64") or "").strip()
+    image_mime_raw = str(req.get("image_mime") or "").strip()
+    image_b64_in = ""
+    image_mime_in = "image/jpeg"
     history_in = req.get("history") if isinstance(req.get("history"), list) else []
     custom_photo_b64 = str(req.get("custom_photo_base64") or "").strip()
     custom_photo_mime = str(req.get("custom_photo_mime") or "image/jpeg").strip()
     use_default_portrait_did = bool(req.get("use_default_portrait_did", False))
     enable_did_req = req.get("enable_did")
-    # Default `/api/live/turn` pipeline: 0 D-ID calls & 0 Gemini TTS calls (~1.5-2.2s ultra-fast)!
+    # Default `/api/live/turn` pipeline: 0 D-ID calls & 0 Gemini TTS calls (~1-2s ultra-fast)!
     # D-ID runs ONLY if explicitly requested via `enable_did=True` (or unit-test `talking_head_fn` injection).
     did_requested = bool(enable_did_req is True or talking_head_fn is not None)
+
+    if image_b64_raw:
+        ok_img, img_status, img_err, clean_img_b64, norm_img_mime = validate_image_payload(image_b64_raw, image_mime_raw)
+        if not ok_img:
+            return img_status, {"ok": False, "error": img_err}
+        image_b64_in = clean_img_b64
+        image_mime_in = norm_img_mime
 
     if audio_b64_in:
         ok_aud, aud_status, aud_err, norm_mime = validate_audio_payload(audio_b64_in, audio_mime_in)
@@ -2882,7 +3132,7 @@ def handle_live_avatar_turn(
                     }
             except Exception:
                 pass
-    elif not text_in:
+    elif not text_in and not image_b64_in:
         return 200, {
             "ok": True,
             "no_speech": True,
@@ -2891,6 +3141,59 @@ def handle_live_avatar_turn(
             "audio_base64": None,
             "audio_mime": None,
             "latency_ms": int((time.monotonic() - t0) * 1000),
+        }
+
+    # 0) Instant Fast-Path Greeting (`< 0.6s`, 0 LLM calls + cached MP3!) when NO image attached
+    if llm_fn is None and not audio_b64_in and not image_b64_in and text_in and match_fast_greeting(text_in):
+        greet_reply = get_fast_greeting_reply(gender)
+        t_tts_g = time.monotonic()
+        cached_mp3 = _GREETING_TTS_CACHE.get(gender) if edge_tts_fn is None else None
+        if cached_mp3:
+            audio_b64_g = cached_mp3
+            voice_used_g = EDGE_FALLBACK_VOICES[gender]
+            tts_prov_g = "edge-tts-cache"
+        else:
+            audio_b64_g, _am_g, voice_used_g, tts_prov_g = synthesize_human_tts(
+                greet_reply,
+                gender=gender,
+                voice_name=voice_name,
+                voice_mode="fast",
+                edge_tts_fn=edge_tts_fn,
+            )
+            if audio_b64_g and edge_tts_fn is None:
+                _GREETING_TTS_CACHE[gender] = audio_b64_g
+        tts_ms_g = int((time.monotonic() - t_tts_g) * 1000)
+        lat_g = int((time.monotonic() - t0) * 1000)
+        t_sum_g = f"{lat_g / 1000:.1f}s = stt 0.0s + llm 0.0s + tts {tts_ms_g / 1000:.1f}s"
+        _record_diag(model_used="fast-greeting", status_label="200 OK (fast)", turn_trace="fast:greeting", turn_timing=t_sum_g)
+        return 200, {
+            "ok": True,
+            "no_speech": False,
+            "user_transcript": text_in,
+            "reply_text": greet_reply,
+            "emotion": "happy",
+            "gender": gender,
+            "voice_mode": voice_mode,
+            "model_used": "fast-greeting",
+            "audio_base64": audio_b64_g,
+            "audio_mime": "audio/mpeg" if audio_b64_g else None,
+            "voice_used": voice_used_g,
+            "tts_provider_used": tts_prov_g,
+            "tts_fallback_reason": "",
+            "video_url": None,
+            "d_id_fallback": False,
+            "d_id_error": "",
+            "talking_head_enabled": False,
+            "truncated_trimmed": False,
+            "latency_ms": lat_g,
+            "timings": {
+                "stt_ms": 0,
+                "llm_ms": 0,
+                "tts_ms": tts_ms_g,
+                "did_ms": 0,
+                "total_ms": lat_g,
+                "summary": t_sum_g,
+            },
         }
 
     # 1) Single LLM call
@@ -2943,6 +3246,8 @@ def handle_live_avatar_turn(
             text=text_in,
             audio_b64=audio_b64_in,
             audio_mime=audio_mime_in,
+            image_b64=image_b64_in,
+            image_mime=image_mime_in,
             history=history_in[-MAX_HISTORY_TURNS:],
             max_output_tokens=LIVE_TURN_MAX_OUTPUT_TOKENS,
             concise_turn=True,
@@ -2995,6 +3300,9 @@ def handle_live_avatar_turn(
 
     clean_reply = sanitize_khmer_spoken_reply(llm_res["reply_text"], gender=gender)
     clean_reply, was_trimmed = trim_incomplete_sentence(clean_reply, was_max_tokens=bool(llm_res.get("was_max_tokens")))
+    # Final anti-gibberish guard: NEVER send degenerate repeating Khmer text to user or TTS!
+    if is_degenerate_khmer_reply(clean_reply):
+        clean_reply = get_safe_khmer_retry_reply(gender)
     norm_emo = llm_res.get("emotion") if llm_res.get("emotion") in VALID_EMOTIONS else "calm"
 
     # 2) Direct Edge-TTS call in default /api/live/turn (0 Gemini 403 TTS delay -> ~0.4s!)
@@ -3082,9 +3390,9 @@ def handle_live_avatar_turn(
     stt_ms = int(llm_res.get("stt_ms") or 0)
     llm_ms = int(llm_res.get("llm_ms") or max(0, latency_ms - stt_ms - tts_ms - did_ms))
     if did_requested:
-        timing_summary = f"{latency_ms / 1000:.1f}s (stt={stt_ms / 1000:.1f}s llm={llm_ms / 1000:.1f}s tts={tts_ms / 1000:.1f}s did={did_ms / 1000:.1f}s)"
+        timing_summary = f"{latency_ms / 1000:.1f}s = stt {stt_ms / 1000:.1f}s + llm {llm_ms / 1000:.1f}s + tts {tts_ms / 1000:.1f}s + did {did_ms / 1000:.1f}s"
     else:
-        timing_summary = f"{latency_ms / 1000:.1f}s (stt={stt_ms / 1000:.1f}s llm={llm_ms / 1000:.1f}s tts={tts_ms / 1000:.1f}s)"
+        timing_summary = f"{latency_ms / 1000:.1f}s = stt {stt_ms / 1000:.1f}s + llm {llm_ms / 1000:.1f}s + tts {tts_ms / 1000:.1f}s"
     _record_diag(turn_timing=timing_summary)
 
     return 200, {
