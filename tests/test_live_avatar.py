@@ -427,6 +427,7 @@ class TestLiveAIAvatar(unittest.TestCase):
                 "btnProbeApi",
                 "🧪 តេស្ត API",
                 "/api/live/probe",
+                "Gemini AI Studio: ",
                 "realWords.length >= 2",
                 "🎙️ ស្វ័យប្រវត្តិ",
                 "✋ ចុចនិយាយ",
@@ -1241,6 +1242,86 @@ class TestLiveAIAvatar(unittest.TestCase):
         self.assertEqual(st_fb, 200)
         self.assertEqual(res_fb["tts_provider_used"], "edge-tts")
         self.assertEqual(res_fb["tts_badge"], "edge")
+
+    def test_19_groq_probe_short_khmer_not_empty_and_gemini_live_probe_clears_403(self):
+        """Verifies Groq probe preserves short Khmer (`សួស្ដី`), reports real empty reason, and Gemini live probe bypasses & clears cached 403!"""
+        valid_init = _build_signed_init_data(self.BOT_TOKEN, user_id=777001)
+        mp3_b64 = base64.b64encode(b"ID3_PROBE_OK_" + b"\x00" * 160).decode("ascii")
+
+        # 1) Pre-set Gemini 403 fast-fail cache (simulating old leaked key before user replaced it)
+        las.mark_gemini_all_403("old leaked key")
+        self.assertTrue(las.is_gemini_403_fast_fail_active()[0])
+
+        # 2) Sanitizer MUST NEVER wipe short valid Khmer or English replies into empty string!
+        self.assertEqual(las.strip_thinking_and_meta_leaks("សួស្ដី"), "សួស្ដី")
+        self.assertEqual(las.sanitize_khmer_spoken_reply("សួស្ដី", gender="female"), "សួស្ដី")
+        self.assertEqual(las.strip_thinking_and_meta_leaks("happy"), "happy")
+
+        # 3) Live probe MUST hit exact Google AI Studio URL (ignoring cached 403!) AND Groq `llama-3.3-70b-versatile`
+        probe_urls = []
+        groq_probe_bodies = []
+
+        def _fake_probe_post(url, headers=None, json=None, data=None, timeout=None):
+            probe_urls.append(url)
+            if "api.groq.com" in url:
+                groq_probe_bodies.append(dict(json or {}))
+                return _FakeResp(200, {
+                    "choices": [{"finish_reason": "stop", "message": {"content": "សួស្ដី"}}]
+                })
+            # Verify exact Google AI Studio URL (NEVER aiplatform / Agent Platform API!)
+            self.assertEqual(
+                url,
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+            )
+            return _FakeResp(200, {
+                "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "សួស្ដី"}]}}]
+            })
+
+        env_cfg = {
+            "TELEGRAM_BOT_TOKEN": self.BOT_TOKEN,
+            "LIVE_DEV_BYPASS": "false",
+            "BOT_ACCESS_LOCK_ENABLED": "false",
+            "GROQ_API_KEY": "gsk_probe_short_khmer_key",
+            "D_ID_API_KEY": "",
+            "UPSTASH_REDIS_REST_URL": "",
+            "UPSTASH_REDIS_REST_TOKEN": "",
+        }
+        with patch.dict(os.environ, env_cfg), \
+             patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaBrandNewWorkingKey_11111111"]), \
+             patch("http_client.http_post", side_effect=_fake_probe_post), \
+             patch.object(las, "synthesize_khmer_edge_tts", return_value=mp3_b64):
+            st_p, _, body_p = _http_call(
+                "POST", "/api/live/probe", body=b"{}",
+                headers={"Content-Type": "application/json", "X-Telegram-Init-Data": valid_init},
+            )
+        self.assertEqual(st_p, 200)
+        pj = json.loads(body_p.decode("utf-8"))
+        self.assertTrue(pj["gemini"]["ok"], pj)
+        self.assertTrue(pj["groq"]["ok"], pj)
+        self.assertTrue(pj["edge_tts"]["ok"], pj)
+        self.assertEqual(groq_probe_bodies[0]["model"], "llama-3.3-70b-versatile")
+        self.assertEqual(groq_probe_bodies[0]["max_tokens"], 40)
+        self.assertEqual(groq_probe_bodies[0]["messages"][0]["content"], "ឆ្លើយថា សួស្ដី")
+        # Live probe success MUST auto-clear cached Gemini 403 fast-fail!
+        self.assertFalse(las.is_gemini_403_fast_fail_active()[0])
+        self.assertIn(
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+            probe_urls,
+        )
+        self.assertFalse(any("aiplatform.googleapis.com" in u for u in probe_urls))
+
+        # 4) If Groq genuinely returns empty content on HTTP 200 -> reports `model=...` & `finish_reason=...` (never bare `empty`!)
+        def _fake_groq_empty(url, headers=None, json=None, data=None, timeout=None):
+            return _FakeResp(200, {
+                "choices": [{"finish_reason": "length", "message": {"content": "", "reasoning": "thinking..."}}]
+            })
+
+        with patch.dict(os.environ, env_cfg), \
+             patch("http_client.http_post", side_effect=_fake_groq_empty):
+            res_empty = las._probe_groq_provider()
+        self.assertFalse(res_empty["ok"])
+        self.assertIn("finish_reason=length", res_empty["label"])
+        self.assertIn("model=", res_empty["label"])
 
 
 if __name__ == "__main__":

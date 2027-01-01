@@ -9403,6 +9403,7 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertIn("🧹 សម្អាត Cooldown", html_av)
         self.assertIn("🧪 តេស្ត API", html_av)
         self.assertIn("/api/live/probe", html_av)
+        self.assertIn("Gemini AI Studio: ", html_av)
         self.assertEqual(las.LIVE_AVATAR_MODELS, ("gemini-2.5-flash", "gemini-2.5-flash-lite"))
         self.assertEqual(las.GROQ_CHAT_URL, "https://api.groq.com/openai/v1/chat/completions")
         self.assertEqual(las.GROQ_WHISPER_MODELS[0], "whisper-large-v3-turbo")

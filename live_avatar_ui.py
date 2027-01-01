@@ -1153,7 +1153,7 @@ def render_live_avatar_html() -> str:
   async function handleProbeApiClick() {
     btnProbeApi.disabled = true;
     btnProbeApi.textContent = "⏳ កំពុងតេស្ត...";
-    diagText.textContent = "⏳ កំពុងតេស្ត Groq LLM + Edge-TTS...";
+    diagText.textContent = "⏳ កំពុងតេស្ត Gemini AI Studio + Groq LLM + Edge-TTS...";
     try {
       const resp = await fetch("/api/live/probe", {
         method: "POST",
@@ -1166,6 +1166,7 @@ def render_live_avatar_html() -> str:
       const d = await resp.json().catch(function () { return {}; });
       if (resp.ok && d.ok) {
         const probeLines = [
+          "Gemini AI Studio: " + String((d.gemini && d.gemini.label) || "N/A"),
           "Groq LLM: " + String((d.groq && d.groq.label) || "N/A"),
           "Edge-TTS: " + String((d.edge_tts && d.edge_tts.label) || "N/A"),
         ];
