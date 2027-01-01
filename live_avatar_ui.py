@@ -1167,6 +1167,7 @@ def render_live_avatar_html() -> str:
       if (resp.ok && d.ok) {
         const probeLines = [
           "Gemini AI Studio: " + String((d.gemini && d.gemini.label) || "N/A"),
+          "Gemini TTS: " + String((d.gemini_tts && d.gemini_tts.label) || "N/A"),
           "Groq LLM: " + String((d.groq && d.groq.label) || "N/A"),
           "Edge-TTS: " + String((d.edge_tts && d.edge_tts.label) || "N/A"),
         ];

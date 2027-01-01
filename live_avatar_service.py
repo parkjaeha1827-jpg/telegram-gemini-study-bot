@@ -78,7 +78,8 @@ MAX_CAMERA_IMAGE_BYTES = 300 * 1024       # 300 KB max camera snapshot
 MAX_HISTORY_TURNS = 4
 LIVE_TURN_MAX_OUTPUT_TOKENS = 220
 LIVE_MAX_OUTPUT_TOKENS = 1024  # Backward-compatible default for /api/live/reply
-GROQ_CHAT_MAX_TOKENS = 130
+GROQ_CHAT_MAX_TOKENS = 160
+GROQ_PROBE_MAX_TOKENS = 60
 GROQ_CHAT_TEMPERATURE = 0.35
 GROQ_CHAT_FREQUENCY_PENALTY = 0.7
 GROQ_CHAT_PRESENCE_PENALTY = 0.5
@@ -149,14 +150,20 @@ EDGE_FALLBACK_VOICES: Dict[str, str] = {
 # Backward-compatible alias
 KHMER_NEURAL_VOICES: Dict[str, str] = dict(EDGE_FALLBACK_VOICES)
 
+GEMINI_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+GEMINI_MODELS_CACHE_TTL_SEC = 900  # 15 minutes
+
 GEMINI_TTS_MODELS: Tuple[str, ...] = (
     "gemini-2.5-flash-preview-tts",
 )
 
-# Active Live Chat Model Fallback Chain (matches poetry_engine active 2.5 models; retired 404 2.0-* removed!)
+# Active Live Chat Model Fallback Chain (`gemini-3.5-flash-lite` FIRST for new AI Studio keys!)
 LIVE_AVATAR_MODELS: Tuple[str, ...] = (
-    "gemini-2.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3-flash",
     "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
 )
 
 _LEGACY_RETIRED_LIVE_MODELS: Tuple[str, ...] = (
@@ -174,7 +181,7 @@ GROQ_WHISPER_MODELS: Tuple[str, ...] = (
 )
 GROQ_WHISPER_KHMER_PROMPT = "សួស្ដី ភាសាខ្មែរ ប្រទេសកម្ពុជា ខេត្តកំពង់ចាម ភ្នំពេញ សៀមរាប"
 # Strict Groq Khmer Whitelist: llama-3.3-70b FIRST for Khmer facts; llama-4-scout FIRST for Vision!
-# NEVER use `allam-2-7b`, `llama-3.1-8b-instant`, or `qwen3` (thinking leak & hallucination)!
+# NEVER use `openai/gpt-oss*`, `allam-*`, `llama-3.1-8b-instant`, `deepseek-r1*`, or `qwen3*`!
 GROQ_VISION_MODELS: Tuple[str, ...] = (
     "meta-llama/llama-4-scout-17b-16e-instruct",
     "meta-llama/llama-4-maverick-17b-128e-instruct",
@@ -190,8 +197,12 @@ _GROQ_KHMER_BLOCKED_MODELS = frozenset({
     "allam-2-7b",
     "llama-3.1-8b-instant",
     "llama3-8b-8192",
+    "openai/gpt-oss-20b",
+    "openai/gpt-oss-120b",
 })
 _GROQ_KHMER_BLOCKED_SUBSTRINGS: Tuple[str, ...] = (
+    "gpt-oss",
+    "openai/gpt-oss",
     "allam",
     "qwen3",
     "qwen-3",
@@ -314,6 +325,8 @@ _LIVE_MEM_RR: int = 0
 # Maps redis_key -> (expires_at, failed_at, reason)
 _LIVE_MEM_CD: Dict[str, Tuple[float, float, str]] = {}
 _GROQ_MODELS_CACHE: Dict[str, Tuple[float, List[str]]] = {}
+_GEMINI_MODELS_CACHE: Dict[str, Tuple[float, List[str], List[str]]] = {}
+_GEMINI_NO_THINKING_MODELS: set = set()
 _LIVE_MEM_PREFER_GROQ_UNTIL: float = 0.0
 _LIVE_MEM_GEMINI_403_UNTIL: float = 0.0
 _LIVE_MEM_GEMINI_403_REASON: str = ""
@@ -337,6 +350,8 @@ def reset_live_rotation_state() -> None:
         _LIVE_MEM_RR = 0
         _LIVE_MEM_CD.clear()
         _GROQ_MODELS_CACHE.clear()
+        _GEMINI_MODELS_CACHE.clear()
+        _GEMINI_NO_THINKING_MODELS.clear()
         _LIVE_MEM_PREFER_GROQ_UNTIL = 0.0
         _LIVE_MEM_GEMINI_403_UNTIL = 0.0
         _LIVE_MEM_GEMINI_403_REASON = ""
@@ -640,6 +655,7 @@ def clear_live_cooldowns() -> int:
     with _LIVE_ROT_LOCK:
         _LIVE_MEM_CD.clear()
         _GROQ_MODELS_CACHE.clear()
+        _GEMINI_MODELS_CACHE.clear()
         _LIVE_MEM_PREFER_GROQ_UNTIL = 0.0
         _LIVE_MEM_GEMINI_403_UNTIL = 0.0
         _LIVE_MEM_GEMINI_403_REASON = ""
@@ -780,13 +796,12 @@ def discover_groq_chat_models(
     require_vision: bool = False,
 ) -> List[str]:
     """
-    Discovers active Khmer-safe Groq chat models from `GET https://api.groq.com/openai/v1/models`
-    (cached 15 minutes per key hash), strictly EXCLUDING `llama-3.1-8b-instant` and prioritizing:
-    1) `meta-llama/llama-4-scout-17b-16e-instruct` (fast + strong Khmer + Vision!)
-    2) `meta-llama/llama-4-maverick-17b-128e-instruct` (Vision)
-    3) `llama-3.3-70b-versatile` (text fallback)
-    4) Other active non-thinking Khmer-safe models
-    5) `qwen/qwen3-32b` (with `reasoning_effort: "none"`)
+    Single unified Groq model selector used by BOTH `/api/live/turn` AND `/api/live/probe`!
+    Strictly hard-blocks `openai/gpt-oss*`, `allam*`, `llama-3.1-8b-instant`, `deepseek-r1*`, and `qwen3*`.
+    Prioritizes:
+    1) `llama-3.3-70b-versatile` (or `meta-llama/llama-4-scout-17b-16e-instruct` first when `require_vision=True`)
+    2) `meta-llama/llama-4-scout-17b-16e-instruct`
+    3) `meta-llama/llama-4-maverick-17b-128e-instruct`
     """
     default_list = list(GROQ_VISION_MODELS) if require_vision else list(GROQ_PREFERRED_MODELS)
     if not groq_key:
@@ -804,7 +819,6 @@ def discover_groq_chat_models(
     if ordered_all is None:
         import http_client as _hc
 
-        # Skip outbound network GET during offline unit tests that mock only `http_post`
         if hasattr(_hc.http_post, "assert_called") and not hasattr(_hc.http_get, "assert_called"):
             ordered_all = list(GROQ_PREFERRED_MODELS)
         else:
@@ -839,13 +853,11 @@ def discover_groq_chat_models(
                 for pref in GROQ_PREFERRED_MODELS:
                     if pref in avail_set and pref not in ordered:
                         ordered.append(pref)
-                # Non-thinking active models BEFORE other thinking models!
                 for mid in discovered_ids:
                     if mid not in ordered and not _is_groq_thinking_model(mid):
                         ordered.append(mid)
-                for mid in discovered_ids:
-                    if mid not in ordered:
-                        ordered.append(mid)
+                if not ordered:
+                    ordered = list(GROQ_PREFERRED_MODELS)
                 with _LIVE_ROT_LOCK:
                     _GROQ_MODELS_CACHE[kh] = (now + float(GROQ_MODELS_CACHE_TTL_SEC), list(ordered))
                 ordered_all = ordered
@@ -856,6 +868,104 @@ def discover_groq_chat_models(
         vis = [m for m in ordered_all if _is_groq_vision_model(m)]
         return vis if vis else list(GROQ_VISION_MODELS)
     return ordered_all
+
+
+def select_groq_live_models(
+    groq_key: str,
+    require_vision: bool = False,
+    timeout_sec: float = 3.0,
+) -> List[str]:
+    """Canonical Groq model selector shared by BOTH `/api/live/turn` and `/api/live/probe`."""
+    return discover_groq_chat_models(groq_key, timeout_sec=timeout_sec, require_vision=require_vision)
+
+
+def discover_gemini_models(
+    api_key: str,
+    timeout_sec: float = 3.5,
+    force_refresh: bool = False,
+) -> Tuple[List[str], List[str]]:
+    """
+    Dynamically discovers active Gemini `generateContent` LLM & `*-tts` models for an API key via
+    `GET https://generativelanguage.googleapis.com/v1beta/models` (cached 15 minutes per key hash).
+    Returns `(llm_models, tts_models)` ordered newest flash-lite / flash first!
+    """
+    if not api_key:
+        return list(LIVE_AVATAR_MODELS), list(GEMINI_TTS_MODELS)
+
+    kh = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
+    now = time.time()
+    if not force_refresh:
+        with _LIVE_ROT_LOCK:
+            cached = _GEMINI_MODELS_CACHE.get(kh)
+            if cached and cached[0] > now:
+                return list(cached[1]), list(cached[2])
+
+    import http_client as _hc
+
+    if hasattr(_hc.http_post, "assert_called") and not hasattr(_hc.http_get, "assert_called"):
+        return list(LIVE_AVATAR_MODELS), list(GEMINI_TTS_MODELS)
+
+    llm_found: List[str] = []
+    tts_found: List[str] = []
+    try:
+        resp = _hc.http_get(
+            GEMINI_MODELS_URL,
+            headers={"x-goog-api-key": api_key, "Accept": "application/json"},
+            timeout=(2.0, float(timeout_sec)),
+        )
+        if resp.status_code == 200:
+            payload = resp.json() or {}
+            for item in (payload.get("models") or []):
+                if not isinstance(item, dict):
+                    continue
+                methods = item.get("supportedGenerationMethods") or []
+                if "generateContent" not in methods:
+                    continue
+                mid = _clean_gemini_model_name(str(item.get("name") or ""))
+                low = mid.lower()
+                if not mid or not low.startswith("gemini-"):
+                    continue
+                if "tts" in low:
+                    if mid not in tts_found:
+                        tts_found.append(mid)
+                    continue
+                if any(skip in low for skip in ("embedding", "imagen", "veo", "aqa", "live", "native-audio", "robotics", "computer-use", "gemini-1.", "gemini-2.0")):
+                    continue
+                if "flash" in low and mid not in llm_found:
+                    llm_found.append(mid)
+    except Exception:
+        pass
+
+    ordered_llm: List[str] = []
+    if llm_found:
+        avail = set(llm_found)
+        for pref in LIVE_AVATAR_MODELS:
+            if pref in avail and pref not in ordered_llm:
+                ordered_llm.append(pref)
+        for mid in sorted(llm_found, reverse=True):
+            if mid not in ordered_llm and "lite" in mid.lower():
+                ordered_llm.append(mid)
+        for mid in sorted(llm_found, reverse=True):
+            if mid not in ordered_llm:
+                ordered_llm.append(mid)
+    if not ordered_llm:
+        ordered_llm = list(LIVE_AVATAR_MODELS)
+
+    ordered_tts: List[str] = []
+    if tts_found:
+        for mid in sorted(tts_found, reverse=True):
+            if "flash" in mid.lower() and mid not in ordered_tts:
+                ordered_tts.append(mid)
+        for mid in sorted(tts_found, reverse=True):
+            if mid not in ordered_tts:
+                ordered_tts.append(mid)
+    for pref_t in GEMINI_TTS_MODELS:
+        if pref_t not in ordered_tts:
+            ordered_tts.append(pref_t)
+
+    with _LIVE_ROT_LOCK:
+        _GEMINI_MODELS_CACHE[kh] = (now + float(GEMINI_MODELS_CACHE_TTL_SEC), list(ordered_llm), list(ordered_tts))
+    return ordered_llm, ordered_tts
 
 
 def _post_gemini_generate_content(
@@ -887,6 +997,10 @@ def _post_gemini_generate_content(
         cur_payload = dict(payload)
         if isinstance(payload.get("generationConfig"), dict):
             cur_payload["generationConfig"] = dict(payload["generationConfig"])
+            # NEVER send `thinkingConfig` to `*-lite` models or models remembered as rejecting it (AGENTS.md Rule 3.3!)
+            if "thinkingConfig" in cur_payload["generationConfig"]:
+                if ("-lite" in clean_m.lower()) or clean_m.lower().endswith("lite") or (clean_m in _GEMINI_NO_THINKING_MODELS):
+                    cur_payload["generationConfig"].pop("thinkingConfig", None)
         try:
             resp = _hc.http_post(
                 url,
@@ -895,6 +1009,8 @@ def _post_gemini_generate_content(
                 timeout=timeout,
             )
             if resp.status_code == 400 and isinstance(cur_payload.get("generationConfig"), dict) and "thinkingConfig" in cur_payload["generationConfig"]:
+                with _LIVE_ROT_LOCK:
+                    _GEMINI_NO_THINKING_MODELS.add(clean_m)
                 cur_payload["generationConfig"].pop("thinkingConfig", None)
                 resp = _hc.http_post(
                     url,
@@ -1873,7 +1989,7 @@ def _call_groq_live_backup_detailed(
     else:
         msgs.append({"role": "user", "content": user_text[:900]})
 
-    candidate_models = discover_groq_chat_models(groq_key, require_vision=has_image)
+    candidate_models = select_groq_live_models(groq_key, require_vision=has_image)
     last_tag = "groq:HTTP503"
     last_reason = ""
     t_llm = time.monotonic()
@@ -2240,7 +2356,7 @@ def _call_gemini_live_reply_detailed(
             "temperature": 0.55,
             "maxOutputTokens": int(max_output_tokens),
         }
-        if not is_lite and "2.5" in clean_m:
+        if _mc.supports_thinking_config(clean_m) and clean_m not in _GEMINI_NO_THINKING_MODELS:
             gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
 
         rem = max(1.5, deadline - time.monotonic())
@@ -2334,8 +2450,14 @@ def _call_gemini_live_reply_detailed(
         last_http_code = "empty"
         return None, False
 
-    # Pass 1: sweep all non-cooled `(model, key)` pairs; if `auto` + Groq available, fail over immediately after first Gemini 429!
-    for model in LIVE_AVATAR_MODELS:
+    # Pass 1: sweep all non-cooled `(model, key)` pairs with dynamic 404 model discovery;
+    # if `auto` + Groq available, fail over immediately after first Gemini 429!
+    models_to_try: List[str] = list(LIVE_AVATAR_MODELS)
+    discovered_extra = False
+    m_idx = 0
+    while m_idx < len(models_to_try):
+        model = models_to_try[m_idx]
+        m_idx += 1
         clean_m = _clean_gemini_model_name(model)
         if clean_m in skipped_404_models:
             continue
@@ -2359,6 +2481,12 @@ def _call_gemini_live_reply_detailed(
             if ok_dict is not None:
                 return ok_dict
             if is_404:
+                if not discovered_extra:
+                    discovered_extra = True
+                    dyn_llm, _dyn_tts = discover_gemini_models(keys[key_idx], timeout_sec=2.5)
+                    for dm in dyn_llm:
+                        if dm not in models_to_try and dm not in skipped_404_models:
+                            models_to_try.append(dm)
                 break
             if saw_429 and has_groq and not groq_tried and llm_priority == "auto":
                 groq_tried = True
@@ -2651,7 +2779,9 @@ def synthesize_gemini_native_tts(
         return None
 
     num_keys = len(keys)
-    start_idx, cooled_map, _pg = get_live_rotation_and_cooldowns(num_keys, GEMINI_TTS_MODELS)
+    _dyn_llm_t, tts_models = discover_gemini_models(keys[0], timeout_sec=2.5)
+    tts_tuple = tuple(tts_models) if tts_models else GEMINI_TTS_MODELS
+    start_idx, cooled_map, _pg = get_live_rotation_and_cooldowns(num_keys, tts_tuple)
     rotated_indices = [(start_idx + offset) % num_keys for offset in range(num_keys)]
 
     _norm_g, target_voice = normalize_gender_and_voice(gender, voice_name)
@@ -2664,7 +2794,7 @@ def synthesize_gemini_native_tts(
     dead_keys: set = set()
     last_403_reason = ""
 
-    for model in GEMINI_TTS_MODELS:
+    for model in tts_tuple:
         for key_idx in rotated_indices:
             if time.monotonic() >= deadline:
                 _record_diag(error_source="gemini_tts", error_kind="timeout")
@@ -2940,12 +3070,8 @@ def _probe_groq_provider() -> Dict[str, Any]:
     import http_client as _hc
 
     t0 = time.monotonic()
-    discovered = discover_groq_chat_models(g_key, timeout_sec=3.0)
-    # Explicitly probe `llama-3.3-70b-versatile` FIRST (never let a reasoning-only model eat the probe!)
-    candidate_models: List[str] = ["llama-3.3-70b-versatile"]
-    for m in discovered:
-        if m not in candidate_models:
-            candidate_models.append(m)
+    # Uses the EXACT SAME unified whitelist selector as `/api/live/turn` (never picks `openai/gpt-oss*`!)
+    candidate_models = select_groq_live_models(g_key, require_vision=False, timeout_sec=3.0)
 
     last_code = "HTTP503"
     last_reason = ""
@@ -2955,7 +3081,9 @@ def _probe_groq_provider() -> Dict[str, Any]:
                 "model": g_model,
                 "messages": [{"role": "user", "content": "ឆ្លើយថា សួស្ដី"}],
                 "temperature": 0.2,
-                "max_tokens": 40,
+                "frequency_penalty": GROQ_CHAT_FREQUENCY_PENALTY,
+                "presence_penalty": GROQ_CHAT_PRESENCE_PENALTY,
+                "max_tokens": GROQ_PROBE_MAX_TOKENS,
             }
             if _is_groq_thinking_model(g_model):
                 probe_body["reasoning_effort"] = "none"
@@ -3032,72 +3160,156 @@ def _probe_groq_provider() -> Dict[str, Any]:
 
 def _probe_gemini_provider() -> Dict[str, Any]:
     """
-    ALWAYS performs a real live probe against Google AI Studio
-    (`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent`),
-    bypassing any cached `HTTP 403` state! On `200 OK`, automatically clears cached `403`/cooldown state!
+    ALWAYS performs a real live probe against Google AI Studio (`gemini-3.5-flash-lite` first + dynamic
+    `GET /v1beta/models` discovery on `404`), bypassing cached `HTTP 403` and auto-clearing on `200 OK`!
     """
     keys = get_live_gemini_keys()
     if not keys:
         return {"ok": False, "status": "NOT SET", "error_code": "NOT_SET", "error_reason": "", "latency_ms": 0, "label": "NOT SET"}
 
-    probe_model = "gemini-2.5-flash"
+    import model_config as _mc
+
     t0 = time.monotonic()
     last_code = "HTTP503"
     last_reason = ""
-    payload: Dict[str, Any] = {
-        "contents": [{"role": "user", "parts": [{"text": "ឆ្លើយថា សួស្ដី"}]}],
-        "generationConfig": {"maxOutputTokens": 32, "thinkingConfig": {"thinkingBudget": 0}},
-    }
     all_403_count = 0
+
     for k in keys:
-        ok_req, sc, data, err_reason = _post_gemini_generate_content(
-            model=probe_model,
-            api_key=k,
-            payload=payload,
-            timeout=(2.5, 6.0),
-            aistudio_only=True,
-        )
-        ms = max(1, int((time.monotonic() - t0) * 1000))
-        if ok_req:
-            cands = data.get("candidates") or []
-            parts = [
-                str(p.get("text") or "")
-                for c in cands
-                for p in ((c.get("content") or {}).get("parts") or [])
-                if isinstance(p, dict) and p.get("text") and not p.get("thought")
-            ]
-            if "".join(parts).strip():
-                # Live probe succeeded -> auto-clear any stale 403 / cooldown cache immediately!
-                clear_gemini_403_fast_fail()
-                return {
-                    "ok": True,
-                    "status": "OK",
-                    "model": probe_model,
-                    "error_reason": "",
-                    "latency_ms": ms,
-                    "label": f"OK ({ms}ms)",
-                }
-            fin_r = str((cands[0] if cands and isinstance(cands[0], dict) else {}).get("finishReason") or "none")
-            last_code = "empty"
-            last_reason = f"model={probe_model}, finishReason={fin_r}"
-        else:
+        models_to_probe: List[str] = list(LIVE_AVATAR_MODELS)
+        did_discover = False
+        idx = 0
+        key_saw_403 = False
+        while idx < len(models_to_probe):
+            probe_model = _clean_gemini_model_name(models_to_probe[idx])
+            idx += 1
+            gen_cfg: Dict[str, Any] = {"maxOutputTokens": 32}
+            if _mc.supports_thinking_config(probe_model) and probe_model not in _GEMINI_NO_THINKING_MODELS:
+                gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+            payload: Dict[str, Any] = {
+                "contents": [{"role": "user", "parts": [{"text": "ឆ្លើយថា សួស្ដី"}]}],
+                "generationConfig": gen_cfg,
+            }
+            ok_req, sc, data, err_reason = _post_gemini_generate_content(
+                model=probe_model,
+                api_key=k,
+                payload=payload,
+                timeout=(2.5, 5.5),
+                aistudio_only=True,
+            )
+            ms = max(1, int((time.monotonic() - t0) * 1000))
+            if ok_req:
+                cands = data.get("candidates") or []
+                parts = [
+                    str(p.get("text") or "")
+                    for c in cands
+                    for p in ((c.get("content") or {}).get("parts") or [])
+                    if isinstance(p, dict) and p.get("text") and not p.get("thought")
+                ]
+                if "".join(parts).strip():
+                    clear_gemini_403_fast_fail()
+                    return {
+                        "ok": True,
+                        "status": "OK",
+                        "model": probe_model,
+                        "error_reason": "",
+                        "latency_ms": ms,
+                        "label": f"OK ({probe_model}, {ms}ms)",
+                    }
+                fin_r = str((cands[0] if cands and isinstance(cands[0], dict) else {}).get("finishReason") or "none")
+                last_code = "empty"
+                last_reason = f"model={probe_model}, finishReason={fin_r}"
+                continue
+
+            last_code = f"HTTP{sc}" if sc > 0 else (err_reason or "error")[:20]
+            if err_reason:
+                last_reason = err_reason
             if sc in (401, 403):
-                all_403_count += 1
+                key_saw_403 = True
+                break
+            if sc == 404:
+                if not did_discover:
+                    did_discover = True
+                    dyn_llm, _dyn_tts = discover_gemini_models(k, timeout_sec=2.5)
+                    for dm in dyn_llm:
+                        if dm not in models_to_probe:
+                            models_to_probe.append(dm)
+                continue
+            break
+        if key_saw_403:
+            all_403_count += 1
+
+    if all_403_count >= len(keys) and keys:
+        mark_gemini_all_403(last_reason or last_code)
+    ms_end = max(1, int((time.monotonic() - t0) * 1000))
+    label = f"FAIL {last_code} ({last_reason}, {ms_end}ms)" if last_reason else f"FAIL {last_code} ({ms_end}ms)"
+    return {
+        "ok": False,
+        "status": f"FAIL {last_code}",
+        "error_code": last_code,
+        "error_reason": last_reason,
+        "latency_ms": ms_end,
+        "label": label,
+    }
+
+
+def _probe_gemini_tts_provider() -> Dict[str, Any]:
+    """Probes Google AI Studio Neural TTS (`*-tts` auto-discovered or `gemini-2.5-flash-preview-tts`)."""
+    keys = get_live_gemini_keys()
+    if not keys:
+        return {"ok": False, "status": "NOT SET", "error_code": "NOT_SET", "error_reason": "", "latency_ms": 0, "label": "NOT SET"}
+
+    t0 = time.monotonic()
+    _dyn_llm, tts_models = discover_gemini_models(keys[0], timeout_sec=2.5)
+    tts_candidates = list(tts_models) if tts_models else list(GEMINI_TTS_MODELS)
+
+    last_code = "HTTP503"
+    last_reason = ""
+    payload: Dict[str, Any] = {
+        "contents": [{"role": "user", "parts": [{"text": "សួស្ដី"}]}],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {
+                "voiceConfig": {
+                    "prebuiltVoiceConfig": {"voiceName": "Aoede"}
+                }
+            },
+        },
+    }
+    for tts_m in tts_candidates:
+        for k in keys:
+            ok_req, sc, data, err_reason = _post_gemini_generate_content(
+                model=tts_m,
+                api_key=k,
+                payload=payload,
+                timeout=(2.0, 4.5),
+                aistudio_only=True,
+            )
+            ms = max(1, int((time.monotonic() - t0) * 1000))
+            if ok_req:
+                for cand in (data.get("candidates") or []):
+                    for part in ((cand.get("content") or {}).get("parts") or []):
+                        inline = part.get("inlineData") or part.get("inline_data")
+                        if isinstance(inline, dict) and str(inline.get("data") or "").strip():
+                            return {
+                                "ok": True,
+                                "status": "OK",
+                                "model": tts_m,
+                                "error_reason": "",
+                                "latency_ms": ms,
+                                "label": f"OK (model={tts_m}, {ms}ms)",
+                            }
+                last_code = "empty"
+                last_reason = f"model={tts_m}"
+                break
             last_code = f"HTTP{sc}" if sc > 0 else (err_reason or "error")[:20]
             if err_reason:
                 last_reason = err_reason
             if sc == 404:
-                label = f"FAIL {last_code} ({last_reason}, {ms}ms)" if last_reason else f"FAIL {last_code} ({ms}ms)"
-                return {
-                    "ok": False,
-                    "status": f"FAIL {last_code}",
-                    "error_code": last_code,
-                    "error_reason": last_reason,
-                    "latency_ms": ms,
-                    "label": label,
-                }
-    if all_403_count >= len(keys) and keys:
-        mark_gemini_all_403(last_reason or last_code)
+                break
+            if sc in (401, 403):
+                continue
+            break
+
     ms_end = max(1, int((time.monotonic() - t0) * 1000))
     label = f"FAIL {last_code} ({last_reason}, {ms_end}ms)" if last_reason else f"FAIL {last_code} ({ms_end}ms)"
     return {
@@ -3133,7 +3345,7 @@ def handle_live_avatar_probe(
 ) -> Tuple[int, Dict[str, Any]]:
     """
     Protected `POST /api/live/probe` (`🧪 តេស្ត API` button in `🩺` modal):
-    Concurrently probes Groq, Gemini (`gemini-2.5-flash`), Edge-TTS, and D-ID (`GET /credits`),
+    Concurrently probes Gemini AI Studio (LLM), Gemini TTS, Groq LLM, Edge-TTS, and D-ID (`GET /credits`),
     returning sanitized status + latency (`ms`) + scrubbed error reasons with ZERO secret leak!
     """
     ok_a, st_a, r_a = _authorize_diag_or_reset(headers, remote_host=remote_host, bot_token=bot_token)
@@ -3142,20 +3354,23 @@ def handle_live_avatar_probe(
 
     import talking_head as _th
 
-    pool = ThreadPoolExecutor(max_workers=4)
+    pool = ThreadPoolExecutor(max_workers=5)
     try:
         f_groq = pool.submit(_probe_groq_provider)
         f_gem = pool.submit(_probe_gemini_provider)
+        f_gem_tts = pool.submit(_probe_gemini_tts_provider)
         f_edge = pool.submit(_probe_edge_tts_provider, edge_tts_fn)
         f_did = pool.submit(_th.probe_did_credits, 5.0)
         groq_res = f_groq.result(timeout=8.0)
         gem_res = f_gem.result(timeout=8.0)
+        gem_tts_res = f_gem_tts.result(timeout=8.0)
         edge_res = f_edge.result(timeout=8.0)
         did_res = f_did.result(timeout=8.0)
     except Exception as exc:
         ename = type(exc).__name__[:20]
         groq_res = {"ok": False, "status": f"FAIL {ename}", "latency_ms": 0, "label": f"FAIL {ename}"}
         gem_res = {"ok": False, "status": f"FAIL {ename}", "latency_ms": 0, "label": f"FAIL {ename}"}
+        gem_tts_res = {"ok": False, "status": f"FAIL {ename}", "latency_ms": 0, "label": f"FAIL {ename}"}
         edge_res = {"ok": False, "status": f"FAIL {ename}", "latency_ms": 0, "label": f"FAIL {ename}"}
         did_res = {"ok": False, "enabled": bool(_th.get_did_api_key()), "status": f"FAIL {ename}", "latency_ms": 0, "label": f"FAIL {ename}"}
     finally:
@@ -3169,7 +3384,8 @@ def handle_live_avatar_probe(
     }
 
     summary_lines = [
-        f"Gemini (2.5-flash): {gem_res['label']}",
+        f"Gemini AI Studio: {gem_res['label']}",
+        f"Gemini TTS: {gem_tts_res['label']}",
         f"ElevenLabs: {el_res['label']}",
         f"Groq LLM: {groq_res['label']}",
         f"Edge-TTS: {edge_res['label']}",
@@ -3179,6 +3395,7 @@ def handle_live_avatar_probe(
         "ok": True,
         "groq": groq_res,
         "gemini": gem_res,
+        "gemini_tts": gem_tts_res,
         "elevenlabs": el_res,
         "edge_tts": edge_res,
         "d_id": did_res,

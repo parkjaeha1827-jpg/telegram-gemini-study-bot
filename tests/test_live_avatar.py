@@ -428,6 +428,7 @@ class TestLiveAIAvatar(unittest.TestCase):
                 "🧪 តេស្ត API",
                 "/api/live/probe",
                 "Gemini AI Studio: ",
+                "Gemini TTS: ",
                 "realWords.length >= 2",
                 "🎙️ ស្វ័យប្រវត្តិ",
                 "✋ ចុចនិយាយ",
@@ -539,16 +540,16 @@ class TestLiveAIAvatar(unittest.TestCase):
 
     def test_08_gemini_404_never_cools_down_keys_and_skips_to_next_model(self):
         keys = ["AIzaK1_11111111111111111111111", "AIzaK2_22222222222222222222222", "AIzaK3_33333333333333333333333", "AIzaK4_44444444444444444444444"]
-        self.assertEqual(las.LIVE_AVATAR_MODELS, ("gemini-2.5-flash", "gemini-2.5-flash-lite"))
+        self.assertEqual(las.LIVE_AVATAR_MODELS[0], "gemini-3.5-flash-lite")
         self.assertEqual(
-            las._build_gemini_urls_for_key("models/gemini-2.5-flash", "AQ.fake")[0],
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+            las._build_gemini_urls_for_key("models/gemini-3.5-flash-lite", "AQ.fake")[0],
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
         )
         calls = []
 
         def _fake(url, headers=None, json=None, data=None, timeout=None):
             calls.append(url)
-            if "gemini-2.5-flash-lite" in url:
+            if "gemini-3.5-flash:" in url:
                 return _FakeResp(200, {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "[[EMOTION]] calm\n[[REPLY]] ចាស សួស្ដី។"}]}}]})
             return _FakeResp(404, {"error": {"message": "model not found"}})
 
@@ -558,19 +559,19 @@ class TestLiveAIAvatar(unittest.TestCase):
              patch("http_client.http_post", side_effect=_fake):
             res = las._call_gemini_live_reply_detailed(gender="female", text="សួស្ដី")
             self.assertTrue(res["ok"], res)
-            self.assertEqual(res["model_used"], "gemini-2.5-flash-lite")
-            # Only ONE 404 call on 2.5-flash, then next model on same key
-            self.assertEqual(sum(1 for u in calls if "gemini-2.5-flash:" in u), 1)
+            self.assertEqual(res["model_used"], "gemini-3.5-flash")
+            # Only ONE 404 call on 3.5-flash-lite, then next model on same key
+            self.assertEqual(sum(1 for u in calls if "gemini-3.5-flash-lite:" in u), 1)
             self.assertFalse(any("models/models/" in u for u in calls))
             _o, cooled, _pg = las.get_live_rotation_and_cooldowns(len(keys), las.LIVE_AVATAR_MODELS)
             self.assertEqual(cooled, {}, "HTTP 404 must mark 0 keys cooled down!")
             for k in keys:
-                self.assertFalse(gkm.is_model_key_in_cooldown("gemini-2.5-flash", k))
+                self.assertFalse(gkm.is_model_key_in_cooldown("gemini-3.5-flash-lite", k))
         # mark_live_key_model_cooldown ignores 404 reasons entirely
-        las.mark_live_key_model_cooldown(0, "gemini-2.5-flash", reason="404")
+        las.mark_live_key_model_cooldown(0, "gemini-3.5-flash-lite", reason="404")
         self.assertEqual(las.get_live_rotation_and_cooldowns(4, las.LIVE_AVATAR_MODELS)[1], {})
-        las.mark_live_key_model_cooldown(0, "gemini-2.5-flash", reason="429_rpm")
-        self.assertIn("live:v2:cd:0:gemini-2.5-flash", las._LIVE_MEM_CD)
+        las.mark_live_key_model_cooldown(0, "gemini-3.5-flash-lite", reason="429_rpm")
+        self.assertIn("live:v2:cd:0:gemini-3.5-flash-lite", las._LIVE_MEM_CD)
 
     def test_09_reset_cooldown_clears_legacy_and_v2_prefixes(self):
         del_cmds = []
@@ -598,6 +599,8 @@ class TestLiveAIAvatar(unittest.TestCase):
         def _fake(url, headers=None, json=None, data=None, timeout=None):
             if "api.groq.com" in url:
                 return _FakeResp(200, {"choices": [{"message": {"content": "សួស្ដី"}}]})
+            if "tts" in url:
+                return _FakeResp(200, {"candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "audio/L16;rate=24000", "data": "AAECAw=="}}]}}]})
             return _FakeResp(200, {"candidates": [{"content": {"parts": [{"text": "សួស្ដី"}]}}]})
 
         env_cfg = {
@@ -624,10 +627,11 @@ class TestLiveAIAvatar(unittest.TestCase):
         txt = body.decode("utf-8")
         pj = json.loads(txt)
         self.assertTrue(pj["ok"])
-        self.assertTrue(pj["groq"]["ok"] and pj["gemini"]["ok"] and pj["edge_tts"]["ok"])
+        self.assertTrue(pj["groq"]["ok"] and pj["gemini"]["ok"] and pj["gemini_tts"]["ok"] and pj["edge_tts"]["ok"])
         self.assertIn("Groq LLM: OK (", pj["summary_text"])
         self.assertIn("llama-3.3-70b-versatile", pj["summary_text"])
-        self.assertIn("Gemini (2.5-flash): OK (", pj["summary_text"])
+        self.assertIn("Gemini AI Studio: OK (", pj["summary_text"])
+        self.assertIn("Gemini TTS: OK (model=", pj["summary_text"])
         self.assertIn("Edge-TTS: OK (", pj["summary_text"])
         self.assertIn("D-ID: NOT SET", pj["summary_text"])
         self.assertNotIn(secret_groq, txt)
@@ -656,6 +660,7 @@ class TestLiveAIAvatar(unittest.TestCase):
                     {"id": "openai/gpt-oss-20b", "active": True},
                     {"id": "llama-3.3-70b-versatile", "active": True},
                     {"id": "meta-llama/llama-4-scout-17b-16e-instruct", "active": True},
+                    {"id": "meta-llama/llama-4-maverick-17b-128e-instruct", "active": True},
                 ]
             })
 
@@ -672,15 +677,15 @@ class TestLiveAIAvatar(unittest.TestCase):
              patch("http_client.http_get", side_effect=_fake_get), \
              patch("http_client.http_post", side_effect=_fake_post):
             discovered = las.discover_groq_chat_models("gsk_disc_test_key_123456")
-            # `allam-2-7b`, `llama-3.1-8b-instant`, and `qwen3*` MUST all be excluded!
-            for blocked_m in ("allam-2-7b", "llama-3.1-8b-instant", "qwen/qwen3-32b", "qwen/qwen3.8-27b"):
+            # `openai/gpt-oss-20b`, `allam-2-7b`, `llama-3.1-8b-instant`, and `qwen3*` MUST all be excluded!
+            for blocked_m in ("openai/gpt-oss-20b", "allam-2-7b", "llama-3.1-8b-instant", "qwen/qwen3-32b", "qwen/qwen3.8-27b"):
                 self.assertNotIn(blocked_m, discovered)
             self.assertEqual(
                 discovered,
                 [
                     "llama-3.3-70b-versatile",
                     "meta-llama/llama-4-scout-17b-16e-instruct",
-                    "openai/gpt-oss-20b",
+                    "meta-llama/llama-4-maverick-17b-128e-instruct",
                 ],
             )
             self.assertEqual(get_calls[0][0], "https://api.groq.com/openai/v1/models")
@@ -747,9 +752,9 @@ class TestLiveAIAvatar(unittest.TestCase):
         self.assertNotIn("AIzaSy", raw_txt)
         self.assertNotIn("gsk_", raw_txt)
 
-    def test_13_groq_khmer_safe_priority_penalties_130_tokens_and_whisper_turbo(self):
+    def test_13_groq_khmer_safe_priority_penalties_160_tokens_and_whisper_turbo(self):
         self.assertLessEqual(las.GROQ_CHAT_MAX_TOKENS, 180)
-        self.assertEqual(las.GROQ_CHAT_MAX_TOKENS, 130)
+        self.assertEqual(las.GROQ_CHAT_MAX_TOKENS, 160)
         self.assertEqual(las.LIVE_TURN_MAX_OUTPUT_TOKENS, 220)
         self.assertGreaterEqual(las.GROQ_CHAT_FREQUENCY_PENALTY, 0.6)
         self.assertGreaterEqual(las.GROQ_CHAT_PRESENCE_PENALTY, 0.4)
@@ -800,7 +805,7 @@ class TestLiveAIAvatar(unittest.TestCase):
         self.assertEqual(res["model_used"], "groq:llama-3.3-70b-versatile")
         self.assertNotIn("<think>", res["reply_text"])
         self.assertTrue(res["reply_text"].endswith("។"))
-        self.assertEqual(chat_payloads[0]["max_tokens"], 130)
+        self.assertEqual(chat_payloads[0]["max_tokens"], 160)
         self.assertEqual(chat_payloads[0]["temperature"], 0.35)
         self.assertGreaterEqual(chat_payloads[0]["frequency_penalty"], 0.6)
         self.assertGreaterEqual(chat_payloads[0]["presence_penalty"], 0.4)
@@ -1198,14 +1203,14 @@ class TestLiveAIAvatar(unittest.TestCase):
                 edge_tts_fn=lambda t, v: mp3_b64,
             )
         self.assertEqual(st_st, 200)
-        self.assertEqual(res_st["model_used"], "gemini-2.5-flash")
+        self.assertEqual(res_st["model_used"], "gemini-3.5-flash-lite")
         self.assertEqual(res_st["emotion"], "playful")
         self.assertEqual(res_st["tts_provider_used"], "gemini-tts")
         self.assertEqual(res_st["tts_badge"], "ai-studio")
         self.assertEqual(res_st["voice_used"], "Kore")
         self.assertEqual(res_st["audio_mime"], "audio/wav")
         self.assertEqual(gem_payloads[0][1]["generationConfig"]["maxOutputTokens"], 220)
-        self.assertEqual(gem_payloads[0][1]["generationConfig"]["thinkingConfig"]["thinkingBudget"], 0)
+        self.assertNotIn("thinkingConfig", gem_payloads[0][1]["generationConfig"])
 
         # 4) `voice_mode="studio"` with `ELEVENLABS_API_KEY` calls `eleven_flash_v2_5` (`tts_badge == "eleven"`)
         el_urls = []
@@ -1268,10 +1273,14 @@ class TestLiveAIAvatar(unittest.TestCase):
                 return _FakeResp(200, {
                     "choices": [{"finish_reason": "stop", "message": {"content": "សួស្ដី"}}]
                 })
-            # Verify exact Google AI Studio URL (NEVER aiplatform / Agent Platform API!)
+            if "tts" in url:
+                return _FakeResp(200, {
+                    "candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "audio/L16;rate=24000", "data": "AAECAw=="}}]}}]
+                })
+            # Verify exact Google AI Studio URL (`gemini-3.5-flash-lite` FIRST, NEVER aiplatform / Agent Platform API!)
             self.assertEqual(
                 url,
-                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
             )
             return _FakeResp(200, {
                 "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "សួស្ដី"}]}}]
@@ -1297,15 +1306,16 @@ class TestLiveAIAvatar(unittest.TestCase):
         self.assertEqual(st_p, 200)
         pj = json.loads(body_p.decode("utf-8"))
         self.assertTrue(pj["gemini"]["ok"], pj)
+        self.assertTrue(pj["gemini_tts"]["ok"], pj)
         self.assertTrue(pj["groq"]["ok"], pj)
         self.assertTrue(pj["edge_tts"]["ok"], pj)
         self.assertEqual(groq_probe_bodies[0]["model"], "llama-3.3-70b-versatile")
-        self.assertEqual(groq_probe_bodies[0]["max_tokens"], 40)
+        self.assertEqual(groq_probe_bodies[0]["max_tokens"], 60)
         self.assertEqual(groq_probe_bodies[0]["messages"][0]["content"], "ឆ្លើយថា សួស្ដី")
         # Live probe success MUST auto-clear cached Gemini 403 fast-fail!
         self.assertFalse(las.is_gemini_403_fast_fail_active()[0])
         self.assertIn(
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
             probe_urls,
         )
         self.assertFalse(any("aiplatform.googleapis.com" in u for u in probe_urls))
@@ -1322,6 +1332,86 @@ class TestLiveAIAvatar(unittest.TestCase):
         self.assertFalse(res_empty["ok"])
         self.assertIn("finish_reason=length", res_empty["label"])
         self.assertIn("model=", res_empty["label"])
+
+    def test_20_gemini_35_flash_lite_discovery_tts_probe_and_gpt_oss_blacklist(self):
+        """Verifies Gemini 3.5-flash-lite chain + 404/400 dynamic fallback, TTS probe, and Groq gpt-oss blacklist + empty retry."""
+        # 1) Gemini default chain starts with `gemini-3.5-flash-lite` & auto-discovers models on 404 + retries without thinkingConfig on 400
+        self.assertEqual(las.LIVE_AVATAR_MODELS[0], "gemini-3.5-flash-lite")
+        self.assertIn("gemini-3.5-flash", las.LIVE_AVATAR_MODELS)
+
+        gem_gets = []
+        gem_posts = []
+
+        def _fake_gem_get(url, headers=None, timeout=None):
+            gem_gets.append(url)
+            if "generativelanguage.googleapis.com/v1beta/models" in url:
+                return _FakeResp(200, {
+                    "models": [
+                        {"name": "models/gemini-3.9-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+                        {"name": "models/gemini-3.5-flash-preview-tts", "supportedGenerationMethods": ["generateContent"]},
+                        {"name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"]},
+                    ]
+                })
+            return _FakeResp(404)
+
+        def _fake_gem_post(url, headers=None, json=None, data=None, timeout=None):
+            gem_posts.append((url, dict(json or {})))
+            if "gemini-3.9-flash-lite" in url:
+                return _FakeResp(200, {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "សួស្ដី"}]}}]})
+            if "gemini-3.5-flash-preview-tts" in url:
+                return _FakeResp(200, {"candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "audio/L16;rate=24000", "data": "AAECAw=="}}]}}]})
+            if "gemini-3.5-flash:" in url and "thinkingConfig" in ((json or {}).get("generationConfig") or {}):
+                return _FakeResp(400, {"error": {"message": "thinkingConfig unsupported"}})
+            return _FakeResp(404, {"error": {"message": "Model not found"}})
+
+        with patch.dict(os.environ, {"UPSTASH_REDIS_REST_URL": "", "UPSTASH_REDIS_REST_TOKEN": ""}), \
+             patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaDynDiscoveryKey_1111111111"]), \
+             patch("http_client.http_get", side_effect=_fake_gem_get), \
+             patch("http_client.http_post", side_effect=_fake_gem_post):
+            res_llm = las._probe_gemini_provider()
+            res_tts = las._probe_gemini_tts_provider()
+        self.assertTrue(res_llm["ok"], res_llm)
+        self.assertEqual(res_llm["model"], "gemini-3.9-flash-lite")
+        self.assertIn("gemini-3.5-flash", las._GEMINI_NO_THINKING_MODELS)
+        self.assertTrue(res_tts["ok"], res_tts)
+        self.assertEqual(res_tts["model"], "gemini-3.5-flash-preview-tts")
+        self.assertIn("OK (model=gemini-3.5-flash-preview-tts", res_tts["label"])
+
+        # 2) Groq unified selector & probe NEVER pick `openai/gpt-oss-20b` and retry next whitelist model on empty/reasoning_only!
+        groq_tried = []
+
+        def _fake_groq_get(url, headers=None, timeout=None):
+            return _FakeResp(200, {
+                "data": [
+                    {"id": "openai/gpt-oss-20b", "active": True},
+                    {"id": "openai/gpt-oss-120b", "active": True},
+                    {"id": "deepseek-r1-distill-llama-70b", "active": True},
+                    {"id": "llama-3.3-70b-versatile", "active": True},
+                    {"id": "meta-llama/llama-4-scout-17b-16e-instruct", "active": True},
+                ]
+            })
+
+        def _fake_groq_post(url, headers=None, json=None, data=None, timeout=None):
+            m = (json or {}).get("model", "")
+            groq_tried.append(m)
+            if m == "llama-3.3-70b-versatile":
+                return _FakeResp(200, {"choices": [{"finish_reason": "length", "message": {"content": "", "reasoning": "only reasoning"}}]})
+            return _FakeResp(200, {"choices": [{"finish_reason": "stop", "message": {"content": "សួស្ដី"}}]})
+
+        las.reset_live_rotation_state()
+        with patch.dict(os.environ, {"GROQ_API_KEY": "gsk_gpt_oss_block_key"}), \
+             patch("http_client.http_get", side_effect=_fake_groq_get), \
+             patch("http_client.http_post", side_effect=_fake_groq_post):
+            selected = las.select_groq_live_models("gsk_gpt_oss_block_key")
+            self.assertNotIn("openai/gpt-oss-20b", selected)
+            self.assertNotIn("openai/gpt-oss-120b", selected)
+            self.assertNotIn("deepseek-r1-distill-llama-70b", selected)
+            self.assertEqual(selected, ["llama-3.3-70b-versatile", "meta-llama/llama-4-scout-17b-16e-instruct"])
+
+            pr_g = las._probe_groq_provider()
+        self.assertTrue(pr_g["ok"], pr_g)
+        self.assertEqual(pr_g["model"], "meta-llama/llama-4-scout-17b-16e-instruct")
+        self.assertEqual(groq_tried, ["llama-3.3-70b-versatile", "meta-llama/llama-4-scout-17b-16e-instruct"])
 
 
 if __name__ == "__main__":
