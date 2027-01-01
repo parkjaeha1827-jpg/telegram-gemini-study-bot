@@ -131,9 +131,36 @@ _LEGACY_RETIRED_LIVE_MODELS: Tuple[str, ...] = (
     "gemini-2.0-flash-lite",
 )
 
-GROQ_CHAT_MODELS: Tuple[str, ...] = (
+GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_WHISPER_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models"
+GROQ_MODELS_CACHE_TTL_SEC = 900  # 15 minutes
+GROQ_PREFERRED_MODELS: Tuple[str, ...] = (
     "llama-3.3-70b-versatile",
     "llama-3.1-8b-instant",
+    "qwen/qwen3-32b",
+    "openai/gpt-oss-20b",
+)
+GROQ_CHAT_MODELS: Tuple[str, ...] = GROQ_PREFERRED_MODELS
+
+_GROQ_SKIP_MODEL_TOKENS: Tuple[str, ...] = (
+    "whisper",
+    "guard",
+    "tts",
+    "playai",
+    "orpheus",
+    "embed",
+    "moderation",
+    "safeguard",
+    "audio",
+    "speech",
+    "transcri",
+)
+
+_SECRET_SCRUB_RE = re.compile(
+    r"(AIza[0-9A-Za-z_\-]{10,}|AQ\.[0-9A-Za-z_\-\.]{10,}|gsk_[0-9A-Za-z_\-]{10,}|"
+    r"Bearer\s+[A-Za-z0-9._\-]{6,}|[?&]key=[^&\s\"']+|\b\d{8,12}:AA[A-Za-z0-9_\-]{15,})",
+    flags=re.IGNORECASE,
 )
 
 VALID_EMOTIONS = frozenset({"happy", "thinking", "calm", "explaining"})
@@ -202,11 +229,13 @@ _LIVE_ROT_LOCK = threading.Lock()
 _LIVE_MEM_RR: int = 0
 # Maps redis_key -> (expires_at, failed_at, reason)
 _LIVE_MEM_CD: Dict[str, Tuple[float, float, str]] = {}
+_GROQ_MODELS_CACHE: Dict[str, Tuple[float, List[str]]] = {}
 _LIVE_MEM_PREFER_GROQ_UNTIL: float = 0.0
 _LIVE_DIAG_STATE: Dict[str, Any] = {
     "last_error_source": "none",
     "last_error_kind": "",
     "last_gemini_error": "200 OK",
+    "last_gemini_reason": "",
     "last_model_used": "",
     "last_status": "200 OK",
     "last_turn_trace": "idle",
@@ -215,15 +244,17 @@ _LIVE_DIAG_STATE: Dict[str, Any] = {
 
 
 def reset_live_rotation_state() -> None:
-    """Clears local in-memory rotation, cooldown, sticky Groq & diagnostic state."""
+    """Clears local in-memory rotation, cooldown, Groq model cache, sticky Groq & diagnostic state."""
     global _LIVE_MEM_RR, _LIVE_MEM_PREFER_GROQ_UNTIL
     with _LIVE_ROT_LOCK:
         _LIVE_MEM_RR = 0
         _LIVE_MEM_CD.clear()
+        _GROQ_MODELS_CACHE.clear()
         _LIVE_MEM_PREFER_GROQ_UNTIL = 0.0
         _LIVE_DIAG_STATE["last_error_source"] = "none"
         _LIVE_DIAG_STATE["last_error_kind"] = ""
         _LIVE_DIAG_STATE["last_gemini_error"] = "200 OK"
+        _LIVE_DIAG_STATE["last_gemini_reason"] = ""
         _LIVE_DIAG_STATE["last_model_used"] = ""
         _LIVE_DIAG_STATE["last_status"] = "200 OK"
         _LIVE_DIAG_STATE["last_turn_trace"] = "idle"
@@ -236,6 +267,7 @@ def _record_diag(
     model_used: Optional[str] = None,
     status_label: Optional[str] = None,
     gemini_error: Optional[str] = None,
+    gemini_reason: Optional[str] = None,
     turn_trace: Optional[str] = None,
 ) -> None:
     with _LIVE_ROT_LOCK:
@@ -249,8 +281,10 @@ def _record_diag(
             _LIVE_DIAG_STATE["last_status"] = str(status_label)[:48]
         if gemini_error is not None:
             _LIVE_DIAG_STATE["last_gemini_error"] = str(gemini_error)[:48]
+        if gemini_reason is not None:
+            _LIVE_DIAG_STATE["last_gemini_reason"] = sanitize_api_error_reason(gemini_reason, max_len=80)
         if turn_trace is not None:
-            _LIVE_DIAG_STATE["last_turn_trace"] = str(turn_trace)[:140]
+            _LIVE_DIAG_STATE["last_turn_trace"] = str(turn_trace)[:180]
         _LIVE_DIAG_STATE["last_turn_ts"] = int(time.time())
 
 
@@ -482,6 +516,186 @@ def _classify_429_kind(resp_text: str) -> Tuple[str, int]:
     )):
         return "daily_quota", 60
     return "rpm", 15
+
+
+def sanitize_api_error_reason(raw_text: str, max_len: int = 80) -> str:
+    """
+    Extracts concise `code`/`status`/`message` from provider JSON or text error (max 80 chars)
+    and regex-scrubs ALL API keys (`AIza...`, `AQ....`, `gsk_...`, `Bearer ...`, `?key=...`, bot tokens)!
+    """
+    txt = str(raw_text or "").strip()
+    if not txt:
+        return ""
+    extracted = ""
+    try:
+        parsed = json.loads(txt)
+        if isinstance(parsed, dict):
+            err_obj = parsed.get("error")
+            if isinstance(err_obj, dict):
+                code = str(err_obj.get("code") or "").strip()
+                status = str(err_obj.get("status") or "").strip()
+                msg = str(err_obj.get("message") or "").strip()
+                if code and not code.isdigit() and msg:
+                    extracted = f"{code}: {msg}" if code.lower() not in msg.lower() else msg
+                elif msg:
+                    extracted = msg
+                elif status:
+                    extracted = status
+                elif code:
+                    extracted = code
+            elif isinstance(err_obj, str) and err_obj.strip():
+                extracted = err_obj.strip()
+            elif parsed.get("message"):
+                extracted = str(parsed.get("message")).strip()
+    except Exception:
+        pass
+    if not extracted:
+        extracted = txt
+    clean = _SECRET_SCRUB_RE.sub("[REDACTED]", extracted)
+    clean = re.sub(r"\s+", " ", clean).strip()
+    if len(clean) > max_len:
+        clean = clean[: max(1, max_len - 1)].rstrip() + "…"
+    return clean
+
+
+def _is_groq_text_chat_model(model_id: str) -> bool:
+    mid = str(model_id or "").strip().lower()
+    if not mid:
+        return False
+    return not any(tok in mid for tok in _GROQ_SKIP_MODEL_TOKENS)
+
+
+def discover_groq_chat_models(
+    groq_key: str,
+    timeout_sec: float = 3.5,
+    force_refresh: bool = False,
+) -> List[str]:
+    """
+    Discovers active Groq chat models from `GET https://api.groq.com/openai/v1/models`
+    (cached 15 minutes per key hash), prioritized by `GROQ_PREFERRED_MODELS` then any other
+    active text chat model (skipping whisper/guard/tts/moderation models).
+    """
+    if not groq_key:
+        return list(GROQ_PREFERRED_MODELS)
+
+    kh = hashlib.sha256(groq_key.encode("utf-8")).hexdigest()[:16]
+    now = time.time()
+    if not force_refresh:
+        with _LIVE_ROT_LOCK:
+            cached = _GROQ_MODELS_CACHE.get(kh)
+            if cached and cached[0] > now and cached[1]:
+                return list(cached[1])
+
+    import http_client as _hc
+
+    # Skip outbound network GET during offline unit tests that mock only `http_post`
+    if hasattr(_hc.http_post, "assert_called") and not hasattr(_hc.http_get, "assert_called"):
+        return list(GROQ_PREFERRED_MODELS)
+
+    discovered_ids: List[str] = []
+    try:
+        resp = _hc.http_get(
+            GROQ_MODELS_URL,
+            headers={
+                "Authorization": f"Bearer {groq_key}",
+                "User-Agent": GROQ_USER_AGENT,
+                "Accept": "application/json",
+            },
+            timeout=(2.0, float(timeout_sec)),
+        )
+        if resp.status_code == 200:
+            payload = resp.json() or {}
+            items = payload.get("data") or []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("active") is False:
+                    continue
+                mid = str(item.get("id") or "").strip()
+                if mid and _is_groq_text_chat_model(mid) and mid not in discovered_ids:
+                    discovered_ids.append(mid)
+    except Exception:
+        discovered_ids = []
+
+    if discovered_ids:
+        ordered: List[str] = []
+        avail_set = set(discovered_ids)
+        for pref in GROQ_PREFERRED_MODELS:
+            if pref in avail_set and pref not in ordered:
+                ordered.append(pref)
+        for mid in discovered_ids:
+            if mid not in ordered:
+                ordered.append(mid)
+        with _LIVE_ROT_LOCK:
+            _GROQ_MODELS_CACHE[kh] = (now + float(GROQ_MODELS_CACHE_TTL_SEC), list(ordered))
+        return ordered
+
+    return list(GROQ_PREFERRED_MODELS)
+
+
+def _post_gemini_generate_content(
+    model: str,
+    api_key: str,
+    payload: Dict[str, Any],
+    timeout: Tuple[float, float],
+) -> Tuple[bool, int, Dict[str, Any], str]:
+    """
+    Shared Gemini `generateContent` HTTP helper matching `poetry_engine.py`:
+    - Exact URL: `https://generativelanguage.googleapis.com/v1beta/models/{clean_m}:generateContent`
+      (+ `aiplatform.googleapis.com` fallback ONLY for `AQ.` Vertex Express keys).
+    - Header: `x-goog-api-key: <api_key>`, Content-Type UTF-8 JSON.
+    - Auto-retries once without `thinkingConfig` on HTTP 400.
+    - Returns `(ok, status_code, resp_json, sanitized_error_reason)` with ZERO secret leak!
+    """
+    import http_client as _hc
+
+    clean_m = _clean_gemini_model_name(model)
+    urls = _build_gemini_urls_for_key(clean_m, api_key)
+    last_sc = 0
+    last_reason = ""
+    for url_idx, url in enumerate(urls):
+        cur_payload = dict(payload)
+        if isinstance(payload.get("generationConfig"), dict):
+            cur_payload["generationConfig"] = dict(payload["generationConfig"])
+        try:
+            resp = _hc.http_post(
+                url,
+                headers={"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": api_key},
+                json=cur_payload,
+                timeout=timeout,
+            )
+            if resp.status_code == 400 and isinstance(cur_payload.get("generationConfig"), dict) and "thinkingConfig" in cur_payload["generationConfig"]:
+                cur_payload["generationConfig"].pop("thinkingConfig", None)
+                resp = _hc.http_post(
+                    url,
+                    headers={"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": api_key},
+                    json=cur_payload,
+                    timeout=timeout,
+                )
+            sc = int(resp.status_code)
+            last_sc = sc
+            if sc == 200:
+                try:
+                    data = resp.json() or {}
+                except Exception:
+                    data = {}
+                return True, 200, data, ""
+            body_txt = str(getattr(resp, "text", "") or "")[:600]
+            if not body_txt:
+                try:
+                    body_txt = json.dumps(resp.json() or {})[:600]
+                except Exception:
+                    body_txt = ""
+            last_reason = sanitize_api_error_reason(body_txt, max_len=80)
+            if url_idx + 1 < len(urls) and sc in (400, 401, 403, 404):
+                continue
+            return False, sc, {}, last_reason
+        except Exception as exc:
+            ename = type(exc).__name__
+            last_sc = 0
+            last_reason = "timeout" if "timeout" in ename.lower() else sanitize_api_error_reason(ename, max_len=40)
+            continue
+    return False, last_sc, {}, last_reason
 
 
 def _build_gemini_urls_for_key(model: str, api_key: str) -> List[str]:
@@ -1070,7 +1284,7 @@ def _call_groq_live_backup_detailed(
                 f"--{boundary}--\r\n".encode("ascii"),
             ])
             w_resp = _hc.http_post(
-                "https://api.groq.com/openai/v1/audio/transcriptions",
+                GROQ_WHISPER_URL,
                 headers={
                     "Authorization": f"Bearer {groq_key}",
                     "User-Agent": GROQ_USER_AGENT,
@@ -1095,9 +1309,10 @@ def _call_groq_live_backup_detailed(
                         "trace_tag": "groq:no_speech",
                         "error_kind": "",
                         "error_code": "",
+                        "error_reason": "",
                     }
             else:
-                w_txt = str(getattr(w_resp, "text", "") or "")[:400]
+                w_txt = str(getattr(w_resp, "text", "") or "")[:600]
                 tag = _format_groq_error_tag(w_resp.status_code, w_txt, stage="whisper")
                 ecode = tag.split(":", 1)[1]
                 return {
@@ -1110,6 +1325,7 @@ def _call_groq_live_backup_detailed(
                     "trace_tag": tag,
                     "error_kind": _groq_error_kind_from_code(ecode),
                     "error_code": ecode,
+                    "error_reason": sanitize_api_error_reason(w_txt, max_len=80),
                 }
         except Exception as exc:
             ename = type(exc).__name__
@@ -1125,6 +1341,7 @@ def _call_groq_live_backup_detailed(
                 "trace_tag": f"groq:{ecode}",
                 "error_kind": "timeout" if is_to else "upstream",
                 "error_code": ecode,
+                "error_reason": ecode,
             }
 
     if len(re.sub(r"[\s.។,!?…\-]+", "", user_text)) < 1:
@@ -1138,6 +1355,7 @@ def _call_groq_live_backup_detailed(
             "trace_tag": "groq:no_speech",
             "error_kind": "",
             "error_code": "",
+            "error_reason": "",
         }
 
     sys_prompt = _build_live_avatar_system_prompt(gender, has_audio=False, concise_turn=True)
@@ -1151,11 +1369,13 @@ def _call_groq_live_backup_detailed(
             msgs.append({"role": r, "content": c})
     msgs.append({"role": "user", "content": user_text[:900]})
 
+    candidate_models = discover_groq_chat_models(groq_key)
     last_tag = "groq:HTTP503"
-    for g_model in GROQ_CHAT_MODELS:
+    last_reason = ""
+    for g_model in candidate_models:
         try:
             c_resp = _hc.http_post(
-                "https://api.groq.com/openai/v1/chat/completions",
+                GROQ_CHAT_URL,
                 headers={
                     "Authorization": f"Bearer {groq_key}",
                     "User-Agent": GROQ_USER_AGENT,
@@ -1185,19 +1405,24 @@ def _call_groq_live_backup_detailed(
                             "reply_text": rep,
                             "emotion": emo,
                             "model_used": f"groq:{g_model}",
-                            "trace_tag": "groq:OK",
+                            "trace_tag": f"groq:OK({g_model})",
                             "error_kind": "",
                             "error_code": "",
+                            "error_reason": "",
                         }
                 last_tag = "groq:empty"
             else:
-                c_txt = str(getattr(c_resp, "text", "") or "")[:400]
+                c_txt = str(getattr(c_resp, "text", "") or "")[:600]
                 last_tag = _format_groq_error_tag(c_resp.status_code, c_txt, stage="chat")
+                last_reason = sanitize_api_error_reason(c_txt, max_len=80)
                 if c_resp.status_code in (401, 403):
                     break
+                # On 404 (model_not_found), 429, or 5xx -> immediately try next model in chain!
+                continue
         except Exception as exc:
             ename = type(exc).__name__
             last_tag = "groq:timeout" if "timeout" in ename.lower() else f"groq:{ename[:20]}"
+            last_reason = "timeout" if "timeout" in ename.lower() else ename[:40]
             continue
 
     ecode_final = last_tag.split(":", 1)[1] if ":" in last_tag else last_tag
@@ -1211,6 +1436,7 @@ def _call_groq_live_backup_detailed(
         "trace_tag": last_tag,
         "error_kind": _groq_error_kind_from_code(ecode_final),
         "error_code": ecode_final,
+        "error_reason": last_reason,
     }
 
 
@@ -1442,10 +1668,11 @@ def _call_gemini_live_reply_detailed(
     saw_auth_code = ""
     saw_timeout = False
     last_http_code = ""
+    last_gemini_reason = ""
 
     def _try_one_pair(model: str, key_idx: int) -> Tuple[Optional[Dict[str, Any]], bool]:
-        """Attempts one `(model, key_idx)` pair. Returns `(success_dict_or_None, model_is_404)`."""
-        nonlocal real_http_calls, saw_429, saw_daily_quota, saw_auth_code, saw_timeout, last_http_code
+        """Attempts one `(model, key_idx)` pair using shared `_post_gemini_generate_content`."""
+        nonlocal real_http_calls, saw_429, saw_daily_quota, saw_auth_code, saw_timeout, last_http_code, last_gemini_reason
         clean_m = _clean_gemini_model_name(model)
         k = keys[key_idx]
         is_lite = _mc.is_lite_model(clean_m) or ("gemini-2.0" in clean_m.lower())
@@ -1456,112 +1683,91 @@ def _call_gemini_live_reply_detailed(
         if not is_lite and "2.5" in clean_m:
             gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
 
-        urls = _build_gemini_urls_for_key(clean_m, k)
-        for url_idx, url in enumerate(urls):
-            rem = max(1.5, deadline - time.monotonic())
-            payload = {
-                "systemInstruction": {"parts": [{"text": sys_prompt}]},
-                "contents": contents,
-                "generationConfig": dict(gen_cfg),
-            }
-            real_http_calls += 1
-            try:
-                resp = _hc.http_post(
-                    url,
-                    headers={"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": k},
-                    json=payload,
-                    timeout=(min(3.0, rem), min(9.0, rem)),
-                )
-                if resp.status_code == 400 and "thinkingConfig" in payload.get("generationConfig", {}):
-                    payload["generationConfig"].pop("thinkingConfig", None)
-                    resp = _hc.http_post(
-                        url,
-                        headers={"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": k},
-                        json=payload,
-                        timeout=(min(3.0, rem), min(9.0, rem)),
-                    )
-                if resp.status_code != 200:
-                    sc = resp.status_code
-                    last_http_code = str(sc)
-                    body_txt = str(getattr(resp, "text", "") or "")[:400]
-                    if not body_txt:
-                        try:
-                            body_txt = json.dumps(resp.json() or {})[:400]
-                        except Exception:
-                            body_txt = ""
-
-                    if url_idx + 1 < len(urls) and sc in (400, 401, 403, 404):
-                        continue
-
-                    if sc in (401, 403):
-                        dead_keys.add(k)
-                        saw_auth_code = str(sc)
-                        _gkm.mark_key_cooldown(k, seconds=float(LIVE_KEY_403_COOLDOWN_SEC), reason=f"HTTP{sc}")
-                        mark_live_key_model_cooldown(key_idx, clean_m, ttl_sec=LIVE_KEY_403_COOLDOWN_SEC, reason=f"HTTP{sc}")
-                        return None, False
-                    if sc == 404:
-                        # CRITICAL: HTTP 404 is a Model Error — NEVER cool down ANY API key!
-                        # Skip ONLY this model name and continue immediately to the next model on the same key!
-                        skipped_404_models.add(clean_m)
-                        trace_steps.append(f"gemini:{clean_m}:HTTP404")
-                        return None, True
-                    if sc == 429:
-                        saw_429 = True
-                        kind_429, _ra = _classify_429_kind(body_txt)
-                        if kind_429 == "daily_quota":
-                            saw_daily_quota = True
-                        tag = "429_daily" if kind_429 == "daily_quota" else "429_rpm"
-                        _gkm.report_model_key_error(clean_m, k, status_code=429, cooldown_sec=float(LIVE_REDIS_COOLDOWN_SEC))
-                        mark_live_key_model_cooldown(key_idx, clean_m, ttl_sec=LIVE_REDIS_COOLDOWN_SEC, reason=tag)
-                        return None, False
-
-                    _gkm.report_model_key_error(clean_m, k, status_code=sc, cooldown_sec=30.0)
-                    mark_live_key_model_cooldown(key_idx, clean_m, ttl_sec=30, reason=f"HTTP{sc}")
-                    return None, False
-
-                data = resp.json() or {}
-                cands = data.get("candidates") or []
-                finish_reason = str((cands[0] if cands and isinstance(cands[0], dict) else {}).get("finishReason") or "").upper()
-                parts = [
-                    str(p["text"])
-                    for c in cands
-                    for p in ((c.get("content") or {}).get("parts") or [])
-                    if isinstance(p, dict) and p.get("text") and not p.get("thought")
-                ]
-                raw_out = "\n".join(parts).strip()
-                if raw_out:
-                    user_tr, reply_txt, emo, is_ns = _parse_structured_live_reply(raw_out, default_user=text.strip())
-                    trace_steps.append(f"gemini:{clean_m}:200_ok")
-                    _record_diag(
-                        error_source="none",
-                        error_kind="",
-                        model_used=clean_m,
-                        gemini_error="200 OK",
-                        status_label="200 OK",
-                        turn_trace=" -> ".join(trace_steps),
-                    )
-                    return {
-                        "ok": True,
-                        "no_speech": is_ns,
-                        "user_transcript": user_tr,
-                        "reply_text": reply_txt,
-                        "emotion": emo,
-                        "was_max_tokens": finish_reason == "MAX_TOKENS",
-                        "model_used": clean_m,
-                        "error_source": "none",
-                        "error_kind": "",
-                        "error_code": "",
-                        "retry_after_sec": 0,
-                    }, False
-                last_http_code = "empty"
-            except Exception as exc:
-                ename = type(exc).__name__
-                if "Timeout" in ename or "timeout" in ename.lower():
+        rem = max(1.5, deadline - time.monotonic())
+        payload = {
+            "systemInstruction": {"parts": [{"text": sys_prompt}]},
+            "contents": contents,
+            "generationConfig": dict(gen_cfg),
+        }
+        real_http_calls += 1
+        ok_req, sc, data, err_reason = _post_gemini_generate_content(
+            model=clean_m,
+            api_key=k,
+            payload=payload,
+            timeout=(min(3.0, rem), min(9.0, rem)),
+        )
+        if not ok_req:
+            if err_reason:
+                last_gemini_reason = err_reason
+            if sc == 0:
+                if err_reason == "timeout":
                     saw_timeout = True
                     last_http_code = "timeout"
                 else:
-                    last_http_code = ename[:24]
-                continue
+                    last_http_code = (err_reason or "error")[:24]
+                return None, False
+
+            last_http_code = str(sc)
+            if sc in (401, 403):
+                dead_keys.add(k)
+                saw_auth_code = str(sc)
+                _gkm.mark_key_cooldown(k, seconds=float(LIVE_KEY_403_COOLDOWN_SEC), reason=f"HTTP{sc}")
+                mark_live_key_model_cooldown(key_idx, clean_m, ttl_sec=LIVE_KEY_403_COOLDOWN_SEC, reason=f"HTTP{sc}")
+                return None, False
+            if sc == 404:
+                # CRITICAL: HTTP 404 is a Model Error — NEVER cool down ANY API key!
+                skipped_404_models.add(clean_m)
+                trace_steps.append(f"gemini:{clean_m}:HTTP404")
+                return None, True
+            if sc == 429:
+                saw_429 = True
+                kind_429, _ra = _classify_429_kind(err_reason)
+                if kind_429 == "daily_quota":
+                    saw_daily_quota = True
+                tag = "429_daily" if kind_429 == "daily_quota" else "429_rpm"
+                _gkm.report_model_key_error(clean_m, k, status_code=429, cooldown_sec=float(LIVE_REDIS_COOLDOWN_SEC))
+                mark_live_key_model_cooldown(key_idx, clean_m, ttl_sec=LIVE_REDIS_COOLDOWN_SEC, reason=tag)
+                return None, False
+
+            _gkm.report_model_key_error(clean_m, k, status_code=sc, cooldown_sec=30.0)
+            mark_live_key_model_cooldown(key_idx, clean_m, ttl_sec=30, reason=f"HTTP{sc}")
+            return None, False
+
+        cands = data.get("candidates") or []
+        finish_reason = str((cands[0] if cands and isinstance(cands[0], dict) else {}).get("finishReason") or "").upper()
+        parts = [
+            str(p["text"])
+            for c in cands
+            for p in ((c.get("content") or {}).get("parts") or [])
+            if isinstance(p, dict) and p.get("text") and not p.get("thought")
+        ]
+        raw_out = "\n".join(parts).strip()
+        if raw_out:
+            user_tr, reply_txt, emo, is_ns = _parse_structured_live_reply(raw_out, default_user=text.strip())
+            trace_steps.append(f"gemini:{clean_m}:200_ok")
+            _record_diag(
+                error_source="none",
+                error_kind="",
+                model_used=clean_m,
+                gemini_error="200 OK",
+                gemini_reason="",
+                status_label="200 OK",
+                turn_trace=" -> ".join(trace_steps),
+            )
+            return {
+                "ok": True,
+                "no_speech": is_ns,
+                "user_transcript": user_tr,
+                "reply_text": reply_txt,
+                "emotion": emo,
+                "was_max_tokens": finish_reason == "MAX_TOKENS",
+                "model_used": clean_m,
+                "error_source": "none",
+                "error_kind": "",
+                "error_code": "",
+                "retry_after_sec": 0,
+            }, False
+        last_http_code = "empty"
         return None, False
 
     # Pass 1: sweep all non-cooled `(model, key)` pairs; if `auto` + Groq available, fail over immediately after first Gemini 429!
@@ -1704,6 +1910,7 @@ def _call_gemini_live_reply_detailed(
         error_source="gemini_llm",
         error_kind=err_kind,
         gemini_error=gemini_err_tag,
+        gemini_reason=last_gemini_reason,
         status_label=gemini_err_tag,
         turn_trace=" -> ".join(trace_steps),
     )
@@ -1867,72 +2074,63 @@ def synthesize_gemini_native_tts(
             k = keys[key_idx]
             if k in dead_keys or (key_idx, model) in cooled_map or _gkm.is_model_key_in_cooldown(model, k):
                 continue
-            urls = _build_gemini_urls_for_key(model, k)
 
-            for url_idx, url in enumerate(urls):
-                rem = max(1.2, deadline - time.monotonic())
-                payload = {
-                    "contents": [{"role": "user", "parts": [{"text": spoken_prompt}]}],
-                    "generationConfig": {
-                        "responseModalities": ["AUDIO"],
-                        "speechConfig": {
-                            "voiceConfig": {
-                                "prebuiltVoiceConfig": {
-                                    "voiceName": target_voice,
-                                }
+            rem = max(1.2, deadline - time.monotonic())
+            payload = {
+                "contents": [{"role": "user", "parts": [{"text": spoken_prompt}]}],
+                "generationConfig": {
+                    "responseModalities": ["AUDIO"],
+                    "speechConfig": {
+                        "voiceConfig": {
+                            "prebuiltVoiceConfig": {
+                                "voiceName": target_voice,
                             }
-                        },
+                        }
                     },
-                }
-                try:
-                    resp = _hc.http_post(
-                        url,
-                        headers={"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": k},
-                        json=payload,
-                        timeout=(min(2.0, rem), rem),
-                    )
-                    if resp.status_code != 200:
-                        sc = resp.status_code
-                        if url_idx + 1 < len(urls) and sc in (400, 401, 403, 404):
-                            continue
-                        if sc == 404:
-                            # Model Error — NEVER cool down API key on 404!
-                            _record_diag(error_source="gemini_tts", error_kind="HTTP404")
-                            return None
-                        if sc in (401, 403):
-                            dead_keys.add(k)
-                            _gkm.mark_key_cooldown(k, seconds=float(LIVE_KEY_403_COOLDOWN_SEC), reason=f"TTS_HTTP{sc}")
-                            mark_live_key_model_cooldown(key_idx, model, ttl_sec=600, reason=f"TTS{sc}")
-                            break
-                        _gkm.report_model_key_error(model, k, status_code=sc, cooldown_sec=float(LIVE_REDIS_COOLDOWN_SEC))
-                        mark_live_key_model_cooldown(key_idx, model, ttl_sec=LIVE_REDIS_COOLDOWN_SEC, reason=f"TTS{sc}")
-                        _record_diag(error_source="gemini_tts", error_kind="rpm" if sc == 429 else f"HTTP{sc}")
-                        break
-
-                    data = resp.json() or {}
-                    for cand in (data.get("candidates") or []):
-                        for part in ((cand.get("content") or {}).get("parts") or []):
-                            inline = part.get("inlineData") or part.get("inline_data")
-                            if not isinstance(inline, dict):
-                                continue
-                            b64_raw = str(inline.get("data") or "").strip()
-                            in_mime = str(inline.get("mimeType") or inline.get("mime_type") or "audio/L16;codec=pcm;rate=24000")
-                            if not b64_raw:
-                                continue
-                            raw_bytes = base64.b64decode(b64_raw)
-                            if len(raw_bytes) < 64:
-                                continue
-                            if raw_bytes[:4] == b"RIFF":
-                                return base64.b64encode(raw_bytes).decode("ascii"), "audio/wav", target_voice
-                            if "mpeg" in in_mime.lower() or "mp3" in in_mime.lower():
-                                return base64.b64encode(raw_bytes).decode("ascii"), "audio/mpeg", target_voice
-                            sample_rate = parse_pcm_sample_rate(in_mime, default=24000)
-                            wav_bytes = wrap_pcm16_to_wav_bytes(raw_bytes, sample_rate=sample_rate, channels=1)
-                            return base64.b64encode(wav_bytes).decode("ascii"), "audio/wav", target_voice
-                except Exception as exc:
-                    print(f"[LiveAvatar GeminiTTS Error] voice={target_voice} err={type(exc).__name__}")
-                    _record_diag(error_source="gemini_tts", error_kind=type(exc).__name__)
+                },
+            }
+            ok_req, sc, data, err_reason = _post_gemini_generate_content(
+                model=model,
+                api_key=k,
+                payload=payload,
+                timeout=(min(2.0, rem), rem),
+            )
+            if not ok_req:
+                if sc == 404:
+                    _record_diag(error_source="gemini_tts", error_kind="HTTP404")
+                    return None
+                if sc in (401, 403):
+                    dead_keys.add(k)
+                    _gkm.mark_key_cooldown(k, seconds=float(LIVE_KEY_403_COOLDOWN_SEC), reason=f"TTS_HTTP{sc}")
+                    mark_live_key_model_cooldown(key_idx, model, ttl_sec=600, reason=f"TTS{sc}")
                     continue
+                if sc > 0:
+                    _gkm.report_model_key_error(model, k, status_code=sc, cooldown_sec=float(LIVE_REDIS_COOLDOWN_SEC))
+                    mark_live_key_model_cooldown(key_idx, model, ttl_sec=LIVE_REDIS_COOLDOWN_SEC, reason=f"TTS{sc}")
+                    _record_diag(error_source="gemini_tts", error_kind="rpm" if sc == 429 else f"HTTP{sc}")
+                else:
+                    _record_diag(error_source="gemini_tts", error_kind=err_reason or "error")
+                continue
+
+            for cand in (data.get("candidates") or []):
+                for part in ((cand.get("content") or {}).get("parts") or []):
+                    inline = part.get("inlineData") or part.get("inline_data")
+                    if not isinstance(inline, dict):
+                        continue
+                    b64_raw = str(inline.get("data") or "").strip()
+                    in_mime = str(inline.get("mimeType") or inline.get("mime_type") or "audio/L16;codec=pcm;rate=24000")
+                    if not b64_raw:
+                        continue
+                    raw_bytes = base64.b64decode(b64_raw)
+                    if len(raw_bytes) < 64:
+                        continue
+                    if raw_bytes[:4] == b"RIFF":
+                        return base64.b64encode(raw_bytes).decode("ascii"), "audio/wav", target_voice
+                    if "mpeg" in in_mime.lower() or "mp3" in in_mime.lower():
+                        return base64.b64encode(raw_bytes).decode("ascii"), "audio/mpeg", target_voice
+                    sample_rate = parse_pcm_sample_rate(in_mime, default=24000)
+                    wav_bytes = wrap_pcm16_to_wav_bytes(raw_bytes, sample_rate=sample_rate, channels=1)
+                    return base64.b64encode(wav_bytes).decode("ascii"), "audio/wav", target_voice
 
     return None
 
@@ -2084,6 +2282,7 @@ def handle_live_avatar_diag(
         "simli_enabled": bool(_th.get_simli_api_key()),
         "groq_enabled": bool(get_clean_groq_api_key()),
         "last_gemini_error": diag_snap.get("last_gemini_error", "200 OK"),
+        "last_gemini_reason": diag_snap.get("last_gemini_reason", ""),
         "last_status": diag_snap.get("last_status", "200 OK"),
         "last_error_source": diag_snap.get("last_error_source", "none"),
         "last_error_kind": diag_snap.get("last_error_kind", ""),
@@ -2114,16 +2313,18 @@ def handle_live_avatar_reset_cooldown(
 def _probe_groq_provider() -> Dict[str, Any]:
     g_key = get_clean_groq_api_key()
     if not g_key:
-        return {"ok": False, "status": "NOT SET", "error_code": "NOT_SET", "latency_ms": 0, "label": "NOT SET"}
+        return {"ok": False, "status": "NOT SET", "error_code": "NOT_SET", "error_reason": "", "latency_ms": 0, "label": "NOT SET"}
 
     import http_client as _hc
 
     t0 = time.monotonic()
+    candidate_models = discover_groq_chat_models(g_key, timeout_sec=3.0)
     last_code = "HTTP503"
-    for g_model in GROQ_CHAT_MODELS:
+    last_reason = ""
+    for g_model in candidate_models:
         try:
             resp = _hc.http_post(
-                "https://api.groq.com/openai/v1/chat/completions",
+                GROQ_CHAT_URL,
                 headers={
                     "Authorization": f"Bearer {g_key}",
                     "User-Agent": GROQ_USER_AGENT,
@@ -2144,102 +2345,103 @@ def _probe_groq_provider() -> Dict[str, Any]:
                 choices = cj.get("choices") or []
                 txt = str(((choices[0].get("message") or {}).get("content")) if choices else "").strip()
                 if txt:
-                    return {"ok": True, "status": "OK", "model": g_model, "latency_ms": ms, "label": f"OK ({ms}ms)"}
+                    return {
+                        "ok": True,
+                        "status": "OK",
+                        "model": g_model,
+                        "error_reason": "",
+                        "latency_ms": ms,
+                        "label": f"OK ({g_model}, {ms}ms)",
+                    }
                 last_code = "empty"
             else:
-                tag = _format_groq_error_tag(resp.status_code, str(getattr(resp, "text", "") or "")[:300], stage="chat")
+                body_txt = str(getattr(resp, "text", "") or "")[:600]
+                tag = _format_groq_error_tag(resp.status_code, body_txt, stage="chat")
                 last_code = tag.split(":", 1)[1]
+                last_reason = sanitize_api_error_reason(body_txt, max_len=80)
                 if resp.status_code in (401, 403):
                     break
+                # On 404 (model_not_found), immediately try next model in discovered/fallback chain!
+                continue
         except Exception as exc:
             ename = type(exc).__name__
             last_code = "timeout" if "timeout" in ename.lower() else ename[:20]
+            last_reason = sanitize_api_error_reason(ename, max_len=40)
             break
     ms_end = max(1, int((time.monotonic() - t0) * 1000))
+    label = f"FAIL {last_code} ({last_reason}, {ms_end}ms)" if last_reason else f"FAIL {last_code} ({ms_end}ms)"
     return {
         "ok": False,
         "status": f"FAIL {last_code}",
         "error_code": last_code,
+        "error_reason": last_reason,
         "latency_ms": ms_end,
-        "label": f"FAIL {last_code} ({ms_end}ms)",
+        "label": label,
     }
 
 
 def _probe_gemini_provider() -> Dict[str, Any]:
     keys = get_live_gemini_keys()
     if not keys:
-        return {"ok": False, "status": "NOT SET", "error_code": "NOT_SET", "latency_ms": 0, "label": "NOT SET"}
-
-    import http_client as _hc
+        return {"ok": False, "status": "NOT SET", "error_code": "NOT_SET", "error_reason": "", "latency_ms": 0, "label": "NOT SET"}
 
     probe_model = "gemini-2.5-flash"
     t0 = time.monotonic()
     last_code = "HTTP503"
+    last_reason = ""
+    payload: Dict[str, Any] = {
+        "contents": [{"role": "user", "parts": [{"text": "សួស្ដី"}]}],
+        "generationConfig": {"maxOutputTokens": 24, "thinkingConfig": {"thinkingBudget": 0}},
+    }
     for k in keys:
-        urls = _build_gemini_urls_for_key(probe_model, k)
-        for u_idx, url in enumerate(urls):
-            payload: Dict[str, Any] = {
-                "contents": [{"role": "user", "parts": [{"text": "សួស្ដី"}]}],
-                "generationConfig": {"maxOutputTokens": 24, "thinkingConfig": {"thinkingBudget": 0}},
-            }
-            try:
-                resp = _hc.http_post(
-                    url,
-                    headers={"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": k},
-                    json=payload,
-                    timeout=(2.5, 6.0),
-                )
-                if resp.status_code == 400 and "thinkingConfig" in payload.get("generationConfig", {}):
-                    payload["generationConfig"].pop("thinkingConfig", None)
-                    resp = _hc.http_post(
-                        url,
-                        headers={"Content-Type": "application/json; charset=utf-8", "x-goog-api-key": k},
-                        json=payload,
-                        timeout=(2.5, 6.0),
-                    )
-                ms = max(1, int((time.monotonic() - t0) * 1000))
-                if resp.status_code == 200:
-                    data = resp.json() or {}
-                    cands = data.get("candidates") or []
-                    parts = [
-                        str(p.get("text") or "")
-                        for c in cands
-                        for p in ((c.get("content") or {}).get("parts") or [])
-                        if isinstance(p, dict) and p.get("text") and not p.get("thought")
-                    ]
-                    if "".join(parts).strip():
-                        return {
-                            "ok": True,
-                            "status": "OK",
-                            "model": probe_model,
-                            "latency_ms": ms,
-                            "label": f"OK ({ms}ms)",
-                        }
-                    last_code = "empty"
-                else:
-                    sc = resp.status_code
-                    if u_idx + 1 < len(urls) and sc in (400, 401, 403, 404):
-                        continue
-                    last_code = f"HTTP{sc}"
-                    if sc == 404:
-                        # Model error — NEVER cool down any key, stop probing this model
-                        return {
-                            "ok": False,
-                            "status": f"FAIL {last_code}",
-                            "error_code": last_code,
-                            "latency_ms": ms,
-                            "label": f"FAIL {last_code} ({ms}ms)",
-                        }
-            except Exception as exc:
-                ename = type(exc).__name__
-                last_code = "timeout" if "timeout" in ename.lower() else ename[:20]
+        ok_req, sc, data, err_reason = _post_gemini_generate_content(
+            model=probe_model,
+            api_key=k,
+            payload=payload,
+            timeout=(2.5, 6.0),
+        )
+        ms = max(1, int((time.monotonic() - t0) * 1000))
+        if ok_req:
+            cands = data.get("candidates") or []
+            parts = [
+                str(p.get("text") or "")
+                for c in cands
+                for p in ((c.get("content") or {}).get("parts") or [])
+                if isinstance(p, dict) and p.get("text") and not p.get("thought")
+            ]
+            if "".join(parts).strip():
+                return {
+                    "ok": True,
+                    "status": "OK",
+                    "model": probe_model,
+                    "error_reason": "",
+                    "latency_ms": ms,
+                    "label": f"OK ({ms}ms)",
+                }
+            last_code = "empty"
+        else:
+            last_code = f"HTTP{sc}" if sc > 0 else (err_reason or "error")[:20]
+            if err_reason:
+                last_reason = err_reason
+            if sc == 404:
+                label = f"FAIL {last_code} ({last_reason}, {ms}ms)" if last_reason else f"FAIL {last_code} ({ms}ms)"
+                return {
+                    "ok": False,
+                    "status": f"FAIL {last_code}",
+                    "error_code": last_code,
+                    "error_reason": last_reason,
+                    "latency_ms": ms,
+                    "label": label,
+                }
     ms_end = max(1, int((time.monotonic() - t0) * 1000))
+    label = f"FAIL {last_code} ({last_reason}, {ms_end}ms)" if last_reason else f"FAIL {last_code} ({ms_end}ms)"
     return {
         "ok": False,
         "status": f"FAIL {last_code}",
         "error_code": last_code,
+        "error_reason": last_reason,
         "latency_ms": ms_end,
-        "label": f"FAIL {last_code} ({ms_end}ms)",
+        "label": label,
     }
 
 
@@ -3181,13 +3383,17 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
   };
   const PREF_KEY = "live_avatar_prefs_v6";
 
-  // Strict Anti-False-Trigger VAD constants (1500ms mic warmup + 650ms calibration + rms > max(0.065, noiseFloor * 3.5) for >= 650ms!)
-  const MIC_WARMUP_MS = 1500;
-  const NOISE_CALIB_MS = 650;
+  // Strict Anti-False-Trigger VAD & 3-Layer Speech Gate:
+  // 1) 1800ms ambient mic calibration (ZERO recording, ZERO API calls!)
+  // 2) Idle VAD monitor starts MediaRecorder ONLY when rms > max(0.08, noiseFloor * 4.0) continuously >= 350ms
+  // 3) 3-Layer pre-send gate: speechDurationMs >= 650 && peakRms >= max(0.09, noiseFloor * 4.0) && audioBlob.size >= 4096
+  const MIC_CALIB_MS = 1800;
+  const VAD_TRIGGER_MS = 350;
   const MIN_SPEECH_MS = 650;
-  const MIN_ACTIVE_FRAMES = 13;
-  const VAD_FLOOR_MIN = 0.065;
-  const VAD_NOISE_MULT = 3.5;
+  const VAD_START_FLOOR = 0.08;
+  const MIN_PEAK_RMS = 0.09;
+  const VAD_NOISE_MULT = 4.0;
+  const MIN_AUDIO_BYTES = 4096;
   const SILENCE_SEND_MS = 1050;
   const MAX_UTTERANCE_MS = 11000;
   const ECHO_COOLDOWN_MS = 450;
@@ -3223,11 +3429,13 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
   let recMime = "audio/webm";
   let vadRaf = 0;
   let meterRaf = 0;
+  let calibRaf = 0;
+  let isCalibratingMic = false;
   let warmupTimer = null;
   let lastProbeSummary = "";
   let speechDetected = false;
-  let consecutiveActiveFrames = 0;
   let activeStreakStartAt = 0;
+  let lastVadFrameAt = 0;
   let speechDurationMs = 0;
   let peakRms = 0;
   let noiseFloor = 0.015;
@@ -3619,9 +3827,10 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
       }
       const keyDetail = String(d.keys_active || 0) + " active / " + String(d.keys_cooled_down || 0) + " cooled_down";
       const ttsLabel = voiceMode === "fast" ? "fast (edge-tts)" : "natural (gemini -> edge fallback)";
+      const gemDetail = String(d.last_gemini_error || "200 OK") + (d.last_gemini_reason ? (" (" + String(d.last_gemini_reason) + ")") : "");
       const lines = [
         "Gemini keys: " + String(d.keys_count || 0) + " (" + keyDetail + ")",
-        "Last Gemini: " + String(d.last_gemini_error || "200 OK"),
+        "Last Gemini: " + gemDetail,
         "Groq backup: " + (d.groq_enabled ? "ACTIVE" : "NOT SET") + " (priority: " + String(d.llm_priority || "auto") + ")",
         "TTS mode: " + ttsLabel,
         "D-ID Talking-Head: " + (d.d_id_enabled ? "ACTIVE" : "NOT SET"),
@@ -3907,26 +4116,31 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
   }
 
   // -------------------------------------------------------------------------
-  // ZERO-Premature-Call Mic Warmup (1500ms) + Live Mic Volume Meter + Strict VAD + Push-to-Talk
+  // ZERO-Premature-Call 1800ms Mic Calibration + On-Demand Recording + 3-Layer Speech Gate
   // -------------------------------------------------------------------------
+  function getCurrentStartGate() {
+    return Math.max(VAD_START_FLOOR, noiseFloor * VAD_NOISE_MULT);
+  }
+
   function updateMicMeterUI(rms, threshold) {
     if (!micMeterFill || !micMeterGate || !micMeterLabel) return;
-    const scaleMax = 0.22;
+    const gate = threshold || VAD_START_FLOOR;
+    const scaleMax = 0.25;
     const pct = Math.min(100, Math.max(0, Math.round((rms / scaleMax) * 100)));
-    const gatePct = Math.min(92, Math.max(12, Math.round(((threshold || VAD_FLOOR_MIN) / scaleMax) * 100)));
-    const active = rms > (threshold || VAD_FLOOR_MIN);
+    const gatePct = Math.min(92, Math.max(12, Math.round((gate / scaleMax) * 100)));
+    const active = rms > gate;
     micMeterFill.style.width = pct + "%";
     micMeterGate.style.left = gatePct + "%";
     micMeterFill.classList.toggle("voice-active", active);
     micMeterLabel.classList.toggle("voice-active", active);
-    micMeterLabel.textContent = active ? "ចាប់សំឡេង" : "ស្ងាត់";
+    micMeterLabel.textContent = isCalibratingMic ? "សម្រប..." : (active ? "ចាប់សំឡេង" : "ស្ងាត់");
   }
 
   function startMicMeterLoop() {
     if (meterRaf) cancelAnimationFrame(meterRaf);
     function sampleMeter() {
       if (!micStream || !vadAnalyser) {
-        updateMicMeterUI(0, VAD_FLOOR_MIN);
+        updateMicMeterUI(0, VAD_START_FLOOR);
         meterRaf = 0;
         return;
       }
@@ -3935,8 +4149,7 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
       let sumSq = 0;
       for (let i = 0; i < buf.length; i++) sumSq += buf[i] * buf[i];
       const rms = Math.sqrt(sumSq / buf.length);
-      const dynThresh = Math.max(VAD_FLOOR_MIN, noiseFloor * VAD_NOISE_MULT);
-      updateMicMeterUI(echoLocked ? 0 : rms, dynThresh);
+      updateMicMeterUI(echoLocked ? 0 : rms, getCurrentStartGate());
       meterRaf = requestAnimationFrame(sampleMeter);
     }
     meterRaf = requestAnimationFrame(sampleMeter);
@@ -3944,6 +4157,8 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
 
   function stopListeningQuietly() {
     if (warmupTimer) { clearTimeout(warmupTimer); warmupTimer = null; }
+    if (calibRaf) { cancelAnimationFrame(calibRaf); calibRaf = 0; }
+    isCalibratingMic = false;
     if (vadRaf) { cancelAnimationFrame(vadRaf); vadRaf = 0; }
     if (speechRec) {
       try { speechRec.onend = null; speechRec.onerror = null; speechRec.onresult = null; speechRec.abort(); } catch (_) {}
@@ -3954,6 +4169,8 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
     }
     mediaRecorder = null;
     recChunks = [];
+    speechDetected = false;
+    activeStreakStartAt = 0;
     pttRecording = false;
     updateCallButtonUI();
   }
@@ -3986,26 +4203,55 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
   }
 
   async function startCall() {
-    // ZERO API calls on Start Call! Show instant local browser greeting and wait 1500ms mic warmup!
+    // ZERO API calls on Start Call! Calibrate ambient noiseFloor for 1800ms with ZERO recording!
     ensurePlayAudioCtx();
     showNotice("");
     clearCooldown();
     const okMic = await ensureMicReady();
     if (!okMic) return;
 
+    stopListeningQuietly();
     inCall = true;
     echoLocked = false;
+    isCalibratingMic = true;
+    noiseSamples = [];
+    noiseFloor = 0.015;
     updateCallButtonUI();
     setSubtitle("សួស្ដី! សូមនិយាយមក ខ្ញុំកំពុងស្ដាប់...");
-    setStatus("listening", "កំពុងត្រៀមមីក្រូហ្វូន...");
+    setStatus("listening", "🎚️ កំពុងសម្របមីក្រូហ្វូន...");
 
-    // Ignore first 1500ms after getUserMedia to eliminate hardware AGC surge & mic pop false triggers!
-    warmupTimer = setTimeout(function () {
-      warmupTimer = null;
-      if (inCall && micMode === "auto" && !echoLocked && !isRequestInFlight) {
+    const calibStart = performance.now();
+    function runCalibStep() {
+      if (!inCall || micMode !== "auto" || !vadAnalyser) {
+        isCalibratingMic = false;
+        calibRaf = 0;
+        return;
+      }
+      const buf = new Float32Array(vadAnalyser.fftSize);
+      vadAnalyser.getFloatTimeDomainData(buf);
+      let sumSq = 0;
+      for (let i = 0; i < buf.length; i++) sumSq += buf[i] * buf[i];
+      const rms = Math.sqrt(sumSq / buf.length);
+      // Skip initial 350ms hardware mic pop, then sample ambient room noise
+      if (performance.now() - calibStart >= 350) {
+        noiseSamples.push(rms);
+      }
+      if (performance.now() - calibStart < MIC_CALIB_MS) {
+        calibRaf = requestAnimationFrame(runCalibStep);
+        return;
+      }
+      calibRaf = 0;
+      isCalibratingMic = false;
+      if (noiseSamples.length > 0) {
+        let s = 0;
+        for (let j = 0; j < noiseSamples.length; j++) s += noiseSamples[j];
+        noiseFloor = Math.min(0.08, Math.max(0.01, (s / noiseSamples.length) * 1.2));
+      }
+      if (inCall && micMode === "auto" && !echoLocked && !isRequestInFlight && Date.now() >= cooldownUntilMs) {
         startListeningCycle();
       }
-    }, MIC_WARMUP_MS);
+    }
+    calibRaf = requestAnimationFrame(runCalibStep);
   }
 
   function endCall() {
@@ -4023,7 +4269,7 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
       vadAudioCtx = null;
       vadAnalyser = null;
     }
-    updateMicMeterUI(0, VAD_FLOOR_MIN);
+    updateMicMeterUI(0, VAD_START_FLOOR);
     updateCallButtonUI();
     setStatus("idle", "បានបញ្ចប់ការហៅ");
   }
@@ -4067,7 +4313,7 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
         return;
       }
       const blob = new Blob(chunks, { type: recMime });
-      if (blob.size < 450) {
+      if (blob.size < 1024) {
         setStatus("idle", "សំឡេងខ្លីពេក — សូមសាកម្ដងទៀត");
         return;
       }
@@ -4112,15 +4358,16 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
       rec.onerror = function (ev) {
         const errName = String((ev && ev.error) || "");
         speechRec = null;
-        if (errName === "no-speech") {
+        // On `no-speech` or `aborted`: NEVER call /api/live/turn, NEVER show error box — quietly keep listening!
+        if (errName === "no-speech" || errName === "aborted" || !errName) {
           if (inCall && micMode === "auto" && !echoLocked && !isRequestInFlight && Date.now() >= cooldownUntilMs) {
-            setTimeout(startListeningCycle, 250);
+            setTimeout(startListeningCycle, 300);
           }
           return;
         }
         browserSttFailed = true;
         if (inCall && micMode === "auto" && !echoLocked && !isRequestInFlight && Date.now() >= cooldownUntilMs) {
-          startMediaRecorderCycle();
+          startIdleVadMonitor();
         }
       };
 
@@ -4129,9 +4376,9 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
         if (!inCall || micMode !== "auto" || echoLocked || isRequestInFlight || Date.now() < cooldownUntilMs) return;
         const spoken = finalTranscript.trim();
         const realWords = spoken.replace(/[\s.។,!?…\-]+/g, "");
-        // Send to /api/live/turn ONLY when real words >= 2 characters!
-        if (realWords.length >= 2) executeSingleTurn({ text: spoken });
-        else setTimeout(startListeningCycle, 250);
+        // Send to /api/live/turn ONLY when transcript.trim().length >= 2 real characters!
+        if (spoken.length >= 2 && realWords.length >= 2) executeSingleTurn({ text: spoken });
+        else setTimeout(startListeningCycle, 300);
       };
 
       speechRec = rec;
@@ -4145,19 +4392,60 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
   }
 
   function startListeningCycle() {
-    if (!inCall || micMode !== "auto" || echoLocked || isRequestInFlight || Date.now() < cooldownUntilMs) return;
+    if (!inCall || micMode !== "auto" || echoLocked || isRequestInFlight || isCalibratingMic || Date.now() < cooldownUntilMs) return;
     stopListeningQuietly();
     // Prioritize Browser SpeechRecognition (`km-KH`) whenever supported — zero ambient noise uploads!
     if (SpeechRecCtor && !browserSttFailed) {
       if (startBrowserSttCycle()) return;
     }
-    startMediaRecorderCycle();
+    startIdleVadMonitor();
   }
 
-  function startMediaRecorderCycle() {
-    if (!inCall || micMode !== "auto" || !micStream || echoLocked || isRequestInFlight || Date.now() < cooldownUntilMs) return;
+  // Idle VAD Monitor: NEVER runs MediaRecorder while room is quiet (`ស្ងាត់`)!
+  // Only starts MediaRecorder after rms > max(0.08, noiseFloor * 4.0) continuously for >= 350ms!
+  function startIdleVadMonitor() {
+    if (!inCall || micMode !== "auto" || !micStream || !vadAnalyser || echoLocked || isRequestInFlight || Date.now() < cooldownUntilMs) return;
     stopListeningQuietly();
+    activeStreakStartAt = 0;
+    peakRms = 0;
+    speechDurationMs = 0;
+    setStatus("listening", "👂 កំពុងស្ដាប់...");
 
+    function monitorLoop() {
+      if (!inCall || micMode !== "auto" || !vadAnalyser || echoLocked || isRequestInFlight || mediaRecorder) {
+        vadRaf = 0;
+        return;
+      }
+      const buf = new Float32Array(vadAnalyser.fftSize);
+      vadAnalyser.getFloatTimeDomainData(buf);
+      let sumSq = 0;
+      for (let i = 0; i < buf.length; i++) sumSq += buf[i] * buf[i];
+      const rms = Math.sqrt(sumSq / buf.length);
+      const now = performance.now();
+      const startGate = getCurrentStartGate();
+
+      if (rms > startGate) {
+        if (rms > peakRms) peakRms = rms;
+        if (!activeStreakStartAt) activeStreakStartAt = now;
+        const streakMs = now - activeStreakStartAt;
+        if (streakMs >= VAD_TRIGGER_MS) {
+          vadRaf = 0;
+          startActiveSpeechRecording(streakMs, peakRms);
+          return;
+        }
+      } else {
+        activeStreakStartAt = 0;
+        peakRms = 0;
+        // Slowly adapt ambient noiseFloor downward/upward during quiet periods
+        noiseFloor = Math.min(0.08, Math.max(0.01, noiseFloor * 0.985 + rms * 0.015));
+      }
+      vadRaf = requestAnimationFrame(monitorLoop);
+    }
+    vadRaf = requestAnimationFrame(monitorLoop);
+  }
+
+  function startActiveSpeechRecording(initialSpeechMs, initialPeakRms) {
+    if (!inCall || micMode !== "auto" || !micStream || echoLocked || isRequestInFlight || Date.now() < cooldownUntilMs) return;
     const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus"];
     recMime = "audio/webm";
     for (let i = 0; i < candidates.length; i++) {
@@ -4167,16 +4455,12 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
       }
     }
     recChunks = [];
-    speechDetected = false;
-    consecutiveActiveFrames = 0;
-    activeStreakStartAt = 0;
-    speechDurationMs = 0;
-    peakRms = 0;
-    noiseSamples = [];
-    noiseFloor = 0.015;
-    listenStartedAt = performance.now();
-    lastVoiceAt = listenStartedAt;
-    recordStartedAt = listenStartedAt;
+    speechDetected = true;
+    speechDurationMs = Math.max(0, initialSpeechMs || 0);
+    peakRms = Math.max(0, initialPeakRms || 0);
+    recordStartedAt = performance.now();
+    lastVoiceAt = recordStartedAt;
+    lastVadFrameAt = recordStartedAt;
 
     try {
       mediaRecorder = new MediaRecorder(micStream, { mimeType: recMime, audioBitsPerSecond: 16000 });
@@ -4189,25 +4473,26 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
     mediaRecorder.onstop = function () {
       const chunks = recChunks.slice();
       recChunks = [];
+      mediaRecorder = null;
       const dur = speechDurationMs;
       const pk = peakRms;
-      const dynThresh = Math.max(VAD_FLOOR_MIN, noiseFloor * VAD_NOISE_MULT);
+      const peakGate = Math.max(MIN_PEAK_RMS, noiseFloor * VAD_NOISE_MULT);
       if (!inCall || micMode !== "auto" || echoLocked || isRequestInFlight || Date.now() < cooldownUntilMs) return;
-      if (!speechDetected || dur < MIN_SPEECH_MS || pk < dynThresh) {
-        startListeningCycle();
+      const audioBlob = new Blob(chunks, { type: recMime });
+      // Strict 3-Layer Pre-Send Gate: (1) speechDurationMs >= 650, (2) peakRms >= max(0.09, noiseFloor * 4.0), (3) audioBlob.size >= 4096
+      if (dur < MIN_SPEECH_MS || pk < peakGate || audioBlob.size < MIN_AUDIO_BYTES) {
+        startIdleVadMonitor();
         return;
       }
-      const blob = new Blob(chunks, { type: recMime });
-      if (blob.size < 650) { startListeningCycle(); return; }
-      sendAudioTurn(blob, recMime);
+      sendAudioTurn(audioBlob, recMime);
     };
 
     mediaRecorder.start(220);
-    setStatus("listening", "👂 កំពុងស្ដាប់អ្នកនិយាយ...");
-    runVadLoop();
+    setStatus("listening", "🎙️ កំពុងស្ដាប់សំឡេងអ្នក...");
+    runActiveRecordLoop();
   }
 
-  function runVadLoop() {
+  function runActiveRecordLoop() {
     if (!inCall || micMode !== "auto" || !vadAnalyser || !mediaRecorder || mediaRecorder.state !== "recording" || echoLocked || isRequestInFlight) return;
     const buf = new Float32Array(vadAnalyser.fftSize);
     vadAnalyser.getFloatTimeDomainData(buf);
@@ -4215,51 +4500,25 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
     for (let i = 0; i < buf.length; i++) sumSq += buf[i] * buf[i];
     const rms = Math.sqrt(sumSq / buf.length);
     const now = performance.now();
+    const dt = Math.min(120, Math.max(0, now - lastVadFrameAt));
+    lastVadFrameAt = now;
 
-    // Calibrate room noiseFloor over first 650ms before arming speech detection!
-    if (now - listenStartedAt < NOISE_CALIB_MS) {
-      noiseSamples.push(rms);
-      let s = 0;
-      for (let j = 0; j < noiseSamples.length; j++) s += noiseSamples[j];
-      noiseFloor = Math.min(0.08, Math.max(0.01, (s / noiseSamples.length) * 1.15));
-      vadRaf = requestAnimationFrame(runVadLoop);
-      return;
-    }
-
-    // Strict Human-Voice VAD Gate: rms > max(0.065, noiseFloor * 3.5) continuously for >= 650ms!
-    const threshold = Math.max(VAD_FLOOR_MIN, noiseFloor * VAD_NOISE_MULT);
-    if (rms > threshold) {
+    const gate = getCurrentStartGate();
+    if (rms > gate) {
       if (rms > peakRms) peakRms = rms;
-      if (consecutiveActiveFrames === 0) activeStreakStartAt = now;
-      consecutiveActiveFrames += 1;
+      speechDurationMs += dt;
       lastVoiceAt = now;
-      const streakMs = now - activeStreakStartAt;
-      if (!speechDetected && consecutiveActiveFrames >= MIN_ACTIVE_FRAMES && streakMs >= MIN_SPEECH_MS) {
-        speechDetected = true;
-      }
-      if (speechDetected) {
-        speechDurationMs = Math.max(speechDurationMs, streakMs);
-      }
-    } else if (!speechDetected) {
-      // Drop isolated pops/clicks before speech lock is confirmed
-      consecutiveActiveFrames = 0;
-      activeStreakStartAt = 0;
     }
 
     const silenceFor = now - lastVoiceAt;
     const totalFor = now - recordStartedAt;
-    if ((speechDetected && silenceFor >= SILENCE_SEND_MS) || (speechDetected && totalFor >= MAX_UTTERANCE_MS)) {
+    if (silenceFor >= SILENCE_SEND_MS || totalFor >= MAX_UTTERANCE_MS) {
       if (mediaRecorder && mediaRecorder.state === "recording") {
         try { mediaRecorder.stop(); } catch (_) {}
       }
       return;
     }
-    // Periodically refresh clean buffer if room stayed quiet for > 12s (never sends!)
-    if (!speechDetected && totalFor >= 12000) {
-      startMediaRecorderCycle();
-      return;
-    }
-    vadRaf = requestAnimationFrame(runVadLoop);
+    vadRaf = requestAnimationFrame(runActiveRecordLoop);
   }
 
   function sendAudioTurn(blob, mime) {

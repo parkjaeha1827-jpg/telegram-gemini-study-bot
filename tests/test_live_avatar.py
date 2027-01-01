@@ -369,11 +369,17 @@ class TestLiveAIAvatar(unittest.TestCase):
             html_str = body_html.decode("utf-8")
 
             for required in (
-                "MIC_WARMUP_MS = 1500",
-                "NOISE_CALIB_MS = 650",
+                "MIC_CALIB_MS = 1800",
+                "VAD_TRIGGER_MS = 350",
                 "MIN_SPEECH_MS = 650",
-                "VAD_FLOOR_MIN = 0.065",
-                "VAD_NOISE_MULT = 3.5",
+                "VAD_START_FLOOR = 0.08",
+                "MIN_PEAK_RMS = 0.09",
+                "VAD_NOISE_MULT = 4.0",
+                "MIN_AUDIO_BYTES = 4096",
+                "🎚️ កំពុងសម្របមីក្រូហ្វូន...",
+                "startIdleVadMonitor",
+                "startActiveSpeechRecording",
+                'errName === "aborted"',
                 "micMeterFill",
                 "btnProbeApi",
                 "🧪 តេស្ត API",
@@ -417,11 +423,16 @@ class TestLiveAIAvatar(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace")[:300])
 
 
-            # Start Call must make ZERO network calls: `startCall()` body contains no fetch()
+            # Start Call must make ZERO network calls & NEVER start MediaRecorder during calibration!
             m_start = re.search(r"async function startCall\(\) \{([\s\S]*?)\n  \}\n", html_str)
             self.assertIsNotNone(m_start)
             self.assertNotIn("fetch(", m_start.group(1))
             self.assertNotIn("executeSingleTurn", m_start.group(1))
+            self.assertNotIn("new MediaRecorder", m_start.group(1))
+            # Idle VAD monitor must NOT run MediaRecorder while quiet
+            m_idle = re.search(r"function startIdleVadMonitor\(\) \{([\s\S]*?)\n  \}\n", html_str)
+            self.assertIsNotNone(m_idle)
+            self.assertNotIn("new MediaRecorder", m_idle.group(1))
             # no_speech handled silently (no countdown / retry bar)
             m_ns = re.search(r"if \(resp\.ok && data\.ok && data\.no_speech\) \{([\s\S]*?)\n      \}", html_str)
             self.assertIsNotNone(m_ns)
@@ -569,12 +580,112 @@ class TestLiveAIAvatar(unittest.TestCase):
         self.assertTrue(pj["ok"])
         self.assertTrue(pj["groq"]["ok"] and pj["gemini"]["ok"] and pj["edge_tts"]["ok"])
         self.assertIn("Groq LLM: OK (", pj["summary_text"])
+        self.assertIn("llama-3.3-70b-versatile", pj["summary_text"])
         self.assertIn("Gemini (2.5-flash): OK (", pj["summary_text"])
         self.assertIn("Edge-TTS: OK (", pj["summary_text"])
         self.assertIn("D-ID: NOT SET", pj["summary_text"])
         self.assertNotIn(secret_groq, txt)
         self.assertNotIn(secret_gem, txt)
         self.assertNotIn(self.BOT_TOKEN, txt)
+
+    def test_11_groq_exact_urls_dynamic_model_discovery_and_404_fallback(self):
+        self.assertEqual(las.GROQ_CHAT_URL, "https://api.groq.com/openai/v1/chat/completions")
+        self.assertEqual(las.GROQ_WHISPER_URL, "https://api.groq.com/openai/v1/audio/transcriptions")
+        self.assertEqual(las.GROQ_MODELS_URL, "https://api.groq.com/openai/v1/models")
+
+        get_calls = []
+        post_models = []
+
+        def _fake_get(url, headers=None, timeout=None):
+            get_calls.append((url, dict(headers or {})))
+            return _FakeResp(200, {
+                "data": [
+                    {"id": "whisper-large-v3-turbo", "active": True},
+                    {"id": "llama-guard-3-8b", "active": True},
+                    {"id": "playai-tts", "active": True},
+                    {"id": "openai/gpt-oss-20b", "active": True},
+                    {"id": "qwen/qwen3-32b", "active": True},
+                    {"id": "llama-3.3-70b-versatile", "active": True},
+                ]
+            })
+
+        def _fake_post(url, headers=None, json=None, data=None, timeout=None):
+            self.assertEqual(url, "https://api.groq.com/openai/v1/chat/completions")
+            self.assertEqual((headers or {}).get("User-Agent"), "ai-agent-live/1.0")
+            m = (json or {}).get("model", "")
+            post_models.append(m)
+            if m == "llama-3.3-70b-versatile":
+                return _FakeResp(404, {"error": {"code": "model_not_found", "message": "The model does not exist"}})
+            return _FakeResp(200, {"choices": [{"message": {"content": "[[EMOTION]] happy\n[[REPLY]] បាទ សួស្ដីបង!"}}]})
+
+        with patch.dict(os.environ, {"GROQ_API_KEY": "gsk_disc_test_key_123456"}), \
+             patch("http_client.http_get", side_effect=_fake_get), \
+             patch("http_client.http_post", side_effect=_fake_post):
+            discovered = las.discover_groq_chat_models("gsk_disc_test_key_123456")
+            self.assertEqual(discovered, ["llama-3.3-70b-versatile", "qwen/qwen3-32b", "openai/gpt-oss-20b"])
+            self.assertEqual(get_calls[0][0], "https://api.groq.com/openai/v1/models")
+            self.assertEqual(get_calls[0][1].get("User-Agent"), "ai-agent-live/1.0")
+
+            # Second call uses 15-min cache (no second HTTP GET)
+            _ = las.discover_groq_chat_models("gsk_disc_test_key_123456")
+            self.assertEqual(len(get_calls), 1)
+
+            # Model #1 returns 404 -> seamlessly falls back to model #2 (`qwen/qwen3-32b`) and succeeds!
+            res = las._call_groq_live_backup_detailed(gender="male", text="សួស្ដី")
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["model_used"], "groq:qwen/qwen3-32b")
+            self.assertEqual(post_models, ["llama-3.3-70b-versatile", "qwen/qwen3-32b"])
+
+    def test_12_probe_exposes_sanitized_error_reasons_and_scrubs_all_secrets(self):
+        valid_init = _build_signed_init_data(self.BOT_TOKEN, user_id=777001)
+        leaked_gem = "AIzaSyFAKE_LEAKED_KEY_999888777666"
+        leaked_groq = "gsk_FAKE_LEAKED_GROQ_KEY_111222333"
+
+        def _fake_fail_post(url, headers=None, json=None, data=None, timeout=None):
+            if "api.groq.com" in url:
+                return _FakeResp(404, {
+                    "error": {
+                        "code": "model_not_found",
+                        "message": f"Model not found for Bearer {leaked_groq}",
+                    }
+                })
+            return _FakeResp(403, {
+                "error": {
+                    "code": 403,
+                    "status": "PERMISSION_DENIED",
+                    "message": f"Your API key {leaked_gem} was reported as leaked. Please use another API key.",
+                }
+            })
+
+        env_cfg = {
+            "TELEGRAM_BOT_TOKEN": self.BOT_TOKEN,
+            "LIVE_DEV_BYPASS": "false",
+            "BOT_ACCESS_LOCK_ENABLED": "false",
+            "GROQ_API_KEY": leaked_groq,
+            "D_ID_API_KEY": "",
+            "UPSTASH_REDIS_REST_URL": "",
+            "UPSTASH_REDIS_REST_TOKEN": "",
+        }
+        with patch.dict(os.environ, env_cfg), \
+             patch("gemini_key_manager.get_ordered_keys", return_value=[leaked_gem]), \
+             patch("http_client.http_post", side_effect=_fake_fail_post), \
+             patch.object(las, "synthesize_khmer_edge_tts", return_value="SUQzX01QMw=="):
+            st, _, body = _http_call(
+                "POST", "/api/live/probe", body=b"{}",
+                headers={"Content-Type": "application/json", "X-Telegram-Init-Data": valid_init},
+            )
+        self.assertEqual(st, 200)
+        raw_txt = body.decode("utf-8")
+        pj = json.loads(raw_txt)
+        self.assertIn("FAIL HTTP404", pj["groq"]["label"])
+        self.assertIn("model_not_found", pj["groq"]["label"])
+        self.assertIn("FAIL HTTP403", pj["gemini"]["label"])
+        self.assertIn("reported as leaked", pj["gemini"]["label"])
+        # 100% Secret Hygiene: ZERO leaked keys in entire JSON response!
+        self.assertNotIn(leaked_gem, raw_txt)
+        self.assertNotIn(leaked_groq, raw_txt)
+        self.assertNotIn("AIzaSy", raw_txt)
+        self.assertNotIn("gsk_", raw_txt)
 
 
 if __name__ == "__main__":
