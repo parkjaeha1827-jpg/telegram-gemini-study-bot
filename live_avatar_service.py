@@ -180,16 +180,14 @@ GROQ_WHISPER_MODELS: Tuple[str, ...] = (
     "whisper-large-v3",
 )
 GROQ_WHISPER_KHMER_PROMPT = "សួស្ដី ភាសាខ្មែរ ប្រទេសកម្ពុជា ខេត្តកំពង់ចាម ភ្នំពេញ សៀមរាប"
-# Strict Groq Khmer Whitelist: llama-3.3-70b FIRST for Khmer facts; llama-4-scout FIRST for Vision!
+# Strict Groq Khmer Whitelist: ONLY verified live Groq models (retired `llama-4-maverick` removed!)
 # NEVER use `openai/gpt-oss*`, `allam-*`, `llama-3.1-8b-instant`, `deepseek-r1*`, or `qwen3*`!
 GROQ_VISION_MODELS: Tuple[str, ...] = (
     "meta-llama/llama-4-scout-17b-16e-instruct",
-    "meta-llama/llama-4-maverick-17b-128e-instruct",
 )
 GROQ_PREFERRED_MODELS: Tuple[str, ...] = (
     "llama-3.3-70b-versatile",
     "meta-llama/llama-4-scout-17b-16e-instruct",
-    "meta-llama/llama-4-maverick-17b-128e-instruct",
 )
 GROQ_CHAT_MODELS: Tuple[str, ...] = GROQ_PREFERRED_MODELS
 
@@ -250,6 +248,7 @@ _GROQ_SKIP_MODEL_TOKENS: Tuple[str, ...] = (
     "audio",
     "speech",
     "transcri",
+    "compound",
 )
 
 _SECRET_SCRUB_RE = re.compile(
@@ -2016,8 +2015,10 @@ def _call_groq_live_backup_detailed(
                 json=req_body,
                 timeout=(3.0, float(timeout_sec)),
             )
-            if c_resp.status_code == 400 and "reasoning_effort" in req_body:
+            if c_resp.status_code == 400 and ("reasoning_effort" in req_body or "frequency_penalty" in req_body):
                 req_body.pop("reasoning_effort", None)
+                req_body.pop("frequency_penalty", None)
+                req_body.pop("presence_penalty", None)
                 c_resp = _hc.http_post(
                     GROQ_CHAT_URL,
                     headers={
@@ -2153,57 +2154,36 @@ def _call_gemini_live_reply_detailed(
     trace_steps: List[str] = []
     groq_key = get_clean_groq_api_key()
     has_groq = bool(groq_key)
-    # Priority 1 = Gemini `gemini-2.5-flash` when active (best 1-call Khmer STT + factual knowledge!),
-    # unless `LIVE_LLM_PRIORITY=groq` OR Gemini is cached in 403 fast-fail / sticky Groq failover!
+    # Priority 1 = Gemini AI Studio (`gemini-3.5-flash-lite`) ALWAYS FIRST whenever Gemini keys are active
+    # (saves ~500ms & gives best Khmer STT + Vision in 1 call!), unless `LIVE_LLM_PRIORITY=groq` is forced!
     raw_prio = (os.environ.get("LIVE_LLM_PRIORITY") or "").strip().lower()
     is_gem_403_ff, _r403_ff = is_gemini_403_fast_fail_active()
     llm_priority = raw_prio if raw_prio in ("groq", "auto", "gemini") else "auto"
     groq_tried = False
     last_groq_err: Optional[Dict[str, Any]] = None
 
-    # 1) STRICT GROQ-FIRST when `LIVE_LLM_PRIORITY=groq` OR Gemini keys are cached in 403 fast-fail!
-    if has_groq and (llm_priority == "groq" or (llm_priority == "auto" and is_gem_403_ff)):
-        groq_tried = True
-        g_res = _call_groq_live_backup_detailed(
-            gender=gender,
-            text=text,
-            audio_b64=audio_b64,
-            audio_mime=audio_mime,
-            image_b64=image_b64,
-            image_mime=image_mime,
-            history=history,
-        )
-        trace_steps.append(str(g_res.get("trace_tag") or "groq:OK"))
-        if g_res.get("ok"):
-            _record_diag(
-                error_source="none",
-                error_kind="",
-                model_used=str(g_res.get("model_used") or "groq"),
-                status_label="200 OK (groq)",
-                turn_trace=" -> ".join(trace_steps),
-            )
-            return {
-                "ok": True,
-                "no_speech": bool(g_res.get("no_speech")),
-                "user_transcript": str(g_res.get("user_transcript") or ""),
-                "reply_text": str(g_res.get("reply_text") or ""),
-                "emotion": str(g_res.get("emotion") or "calm"),
-                "was_max_tokens": bool(g_res.get("was_max_tokens")),
-                "model_used": str(g_res.get("model_used") or "groq"),
-                "error_source": "none",
-                "error_kind": "",
-                "error_code": "",
-                "retry_after_sec": 0,
-                "stt_ms": int(g_res.get("stt_ms") or 0),
-                "llm_ms": int(g_res.get("llm_ms") or 0),
-            }
-        last_groq_err = g_res
-
     keys = get_live_gemini_keys()
     num_keys = len(keys)
     start_idx, cooled_map, prefer_groq_sticky = get_live_rotation_and_cooldowns(num_keys, LIVE_AVATAR_MODELS)
 
-    if has_groq and not groq_tried and llm_priority == "auto" and prefer_groq_sticky:
+    primary_gem_m = _clean_gemini_model_name(LIVE_AVATAR_MODELS[0])
+    gemini_has_active_key = (
+        num_keys > 0
+        and not is_gem_403_ff
+        and any(
+            (idx, LIVE_AVATAR_MODELS[0]) not in cooled_map
+            and not _gkm.is_model_key_in_cooldown(primary_gem_m, keys[idx])
+            for idx in range(num_keys)
+        )
+    )
+
+    # Only call Groq BEFORE Gemini when:
+    # (a) `LIVE_LLM_PRIORITY=groq` is explicitly forced, OR
+    # (b) Gemini has NO active keys (cached 403 / all cooled down / sticky 429 failover)!
+    if has_groq and (
+        llm_priority == "groq"
+        or (llm_priority == "auto" and (is_gem_403_ff or prefer_groq_sticky or not gemini_has_active_key))
+    ):
         groq_tried = True
         g_res = _call_groq_live_backup_detailed(
             gender=gender,
@@ -3024,7 +3004,7 @@ def handle_live_avatar_diag(
         "keys_active": max(0, num_keys - len(cooled_key_indices)),
         "keys_cooled_down": len(cooled_key_indices),
         "live_model_chain": list(LIVE_AVATAR_MODELS),
-        "llm_priority": ((os.environ.get("LIVE_LLM_PRIORITY") or "").strip().lower() or ("groq" if get_clean_groq_api_key() else "auto")),
+        "llm_priority": ((os.environ.get("LIVE_LLM_PRIORITY") or "").strip().lower() or "auto"),
         "prefer_groq_sticky": prefer_groq_sticky,
         "redis_enabled": bool(r_url and r_tok),
         "d_id_enabled": bool(_th.get_did_api_key()),
@@ -3098,8 +3078,10 @@ def _probe_groq_provider() -> Dict[str, Any]:
                 json=probe_body,
                 timeout=(2.5, 6.0),
             )
-            if resp.status_code == 400 and "reasoning_effort" in probe_body:
+            if resp.status_code == 400 and ("reasoning_effort" in probe_body or "frequency_penalty" in probe_body):
                 probe_body.pop("reasoning_effort", None)
+                probe_body.pop("frequency_penalty", None)
+                probe_body.pop("presence_penalty", None)
                 resp = _hc.http_post(
                     GROQ_CHAT_URL,
                     headers={

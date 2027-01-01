@@ -9410,6 +9410,7 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertEqual(las.GROQ_WHISPER_MODELS[0], "whisper-large-v3-turbo")
         self.assertEqual(las.GROQ_CHAT_MAX_TOKENS, 160)
         self.assertFalse(las._is_groq_text_chat_model("openai/gpt-oss-20b"))
+        self.assertNotIn("meta-llama/llama-4-maverick-17b-128e-instruct", las.GROQ_PREFERRED_MODELS)
         self.assertNotIn("llama-3.1-8b-instant", las.GROQ_PREFERRED_MODELS)
         self.assertNotIn("allam-2-7b", las.GROQ_PREFERRED_MODELS)
         self.assertEqual(las.strip_thinking_and_meta_leaks("thinking បាទ សួស្ដី"), "បាទ សួស្ដី")

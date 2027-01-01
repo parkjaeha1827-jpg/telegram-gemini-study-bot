@@ -658,9 +658,9 @@ class TestLiveAIAvatar(unittest.TestCase):
                     {"id": "qwen/qwen3-32b", "active": True},
                     {"id": "qwen/qwen3.8-27b", "active": True},
                     {"id": "openai/gpt-oss-20b", "active": True},
+                    {"id": "groq/compound-mini", "active": True},
                     {"id": "llama-3.3-70b-versatile", "active": True},
                     {"id": "meta-llama/llama-4-scout-17b-16e-instruct", "active": True},
-                    {"id": "meta-llama/llama-4-maverick-17b-128e-instruct", "active": True},
                 ]
             })
 
@@ -677,15 +677,14 @@ class TestLiveAIAvatar(unittest.TestCase):
              patch("http_client.http_get", side_effect=_fake_get), \
              patch("http_client.http_post", side_effect=_fake_post):
             discovered = las.discover_groq_chat_models("gsk_disc_test_key_123456")
-            # `openai/gpt-oss-20b`, `allam-2-7b`, `llama-3.1-8b-instant`, and `qwen3*` MUST all be excluded!
-            for blocked_m in ("openai/gpt-oss-20b", "allam-2-7b", "llama-3.1-8b-instant", "qwen/qwen3-32b", "qwen/qwen3.8-27b"):
+            # `openai/gpt-oss-20b`, `allam-2-7b`, `llama-3.1-8b-instant`, `compound*`, and `qwen3*` MUST all be excluded!
+            for blocked_m in ("openai/gpt-oss-20b", "allam-2-7b", "llama-3.1-8b-instant", "qwen/qwen3-32b", "qwen/qwen3.8-27b", "groq/compound-mini"):
                 self.assertNotIn(blocked_m, discovered)
             self.assertEqual(
                 discovered,
                 [
                     "llama-3.3-70b-versatile",
                     "meta-llama/llama-4-scout-17b-16e-instruct",
-                    "meta-llama/llama-4-maverick-17b-128e-instruct",
                 ],
             )
             self.assertEqual(get_calls[0][0], "https://api.groq.com/openai/v1/models")
@@ -1412,6 +1411,36 @@ class TestLiveAIAvatar(unittest.TestCase):
         self.assertTrue(pr_g["ok"], pr_g)
         self.assertEqual(pr_g["model"], "meta-llama/llama-4-scout-17b-16e-instruct")
         self.assertEqual(groq_tried, ["llama-3.3-70b-versatile", "meta-llama/llama-4-scout-17b-16e-instruct"])
+
+        # 3) Retired `meta-llama/llama-4-maverick-17b-128e-instruct` MUST be removed from hardcoded lists,
+        # AND Gemini-first routing calls `gemini-3.5-flash-lite` BEFORE Groq (0 Groq calls!) when Gemini keys are active!
+        self.assertNotIn("meta-llama/llama-4-maverick-17b-128e-instruct", las.GROQ_PREFERRED_MODELS)
+        self.assertNotIn("meta-llama/llama-4-maverick-17b-128e-instruct", las.GROQ_VISION_MODELS)
+
+        gem_first_urls = []
+
+        def _fake_gem_first_post(url, headers=None, json=None, data=None, timeout=None):
+            gem_first_urls.append(url)
+            if "api.groq.com" in url:
+                raise AssertionError("Groq must NOT be called first when Gemini keys are active!")
+            return _FakeResp(200, {
+                "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "[[EMOTION]] happy\n[[REPLY]] បាទ ភ្នំពេញស្អាតណាស់!"}]}}]
+            })
+
+        las.reset_live_rotation_state()
+        with patch.dict(os.environ, {
+            "GROQ_API_KEY": "gsk_backup_only_when_gem_active",
+            "LIVE_LLM_PRIORITY": "",
+            "UPSTASH_REDIS_REST_URL": "",
+            "UPSTASH_REDIS_REST_TOKEN": "",
+        }), \
+             patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaActiveGemFirstKey_11111111"]), \
+             patch("http_client.http_post", side_effect=_fake_gem_first_post):
+            gf_res = las._call_gemini_live_reply_detailed(gender="male", text="ភ្នំពេញយ៉ាងម៉េចដែរ?")
+        self.assertTrue(gf_res["ok"], gf_res)
+        self.assertEqual(gf_res["model_used"], "gemini-3.5-flash-lite")
+        self.assertEqual(len(gem_first_urls), 1)
+        self.assertIn("gemini-3.5-flash-lite:generateContent", gem_first_urls[0])
 
 
 if __name__ == "__main__":
