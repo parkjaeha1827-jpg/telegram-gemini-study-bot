@@ -180,14 +180,12 @@ GROQ_WHISPER_MODELS: Tuple[str, ...] = (
     "whisper-large-v3",
 )
 GROQ_WHISPER_KHMER_PROMPT = "សួស្ដី ភាសាខ្មែរ ប្រទេសកម្ពុជា ខេត្តកំពង់ចាម ភ្នំពេញ សៀមរាប"
-# Strict Groq Khmer Whitelist: ONLY verified live Groq models (retired `llama-4-maverick` removed!)
+# Strict Groq Khmer Whitelist: ONLY verified live Groq default (`llama-3.3-70b-versatile`)!
+# Retired `llama-4-maverick` & `llama-4-scout` are NEVER hardcoded — extra models come ONLY from `GET /openai/v1/models`!
 # NEVER use `openai/gpt-oss*`, `allam-*`, `llama-3.1-8b-instant`, `deepseek-r1*`, or `qwen3*`!
-GROQ_VISION_MODELS: Tuple[str, ...] = (
-    "meta-llama/llama-4-scout-17b-16e-instruct",
-)
+GROQ_VISION_MODELS: Tuple[str, ...] = ()
 GROQ_PREFERRED_MODELS: Tuple[str, ...] = (
     "llama-3.3-70b-versatile",
-    "meta-llama/llama-4-scout-17b-16e-instruct",
 )
 GROQ_CHAT_MODELS: Tuple[str, ...] = GROQ_PREFERRED_MODELS
 
@@ -788,6 +786,18 @@ def strip_thinking_and_meta_leaks(text: str) -> str:
     return s if s else no_think
 
 
+def _rank_groq_discovered_model(model_id: str) -> Tuple[int, str]:
+    """Ranks models actually returned by `GET /openai/v1/models`: llama-3.3-70b -> other llama-3.* -> gemma/mixtral -> rest."""
+    low = str(model_id or "").strip().lower()
+    if low == "llama-3.3-70b-versatile":
+        return (0, low)
+    if low.startswith("llama-3.") or low.startswith("llama3-"):
+        return (1, low)
+    if low.startswith("gemma") or low.startswith("mixtral"):
+        return (2, low)
+    return (3, low)
+
+
 def discover_groq_chat_models(
     groq_key: str,
     timeout_sec: float = 3.5,
@@ -796,11 +806,15 @@ def discover_groq_chat_models(
 ) -> List[str]:
     """
     Single unified Groq model selector used by BOTH `/api/live/turn` AND `/api/live/probe`!
-    Strictly hard-blocks `openai/gpt-oss*`, `allam*`, `llama-3.1-8b-instant`, `deepseek-r1*`, and `qwen3*`.
-    Prioritizes:
-    1) `llama-3.3-70b-versatile` (or `meta-llama/llama-4-scout-17b-16e-instruct` first when `require_vision=True`)
-    2) `meta-llama/llama-4-scout-17b-16e-instruct`
-    3) `meta-llama/llama-4-maverick-17b-128e-instruct`
+    Strictly hard-blocks `openai/gpt-oss*`, `allam*`, `llama-3.1-8b-instant`, `deepseek-r1*`, `qwen3*`,
+    `whisper*`, `tts*`, `guard*`, `compound*`.
+    Dynamically queries `GET https://api.groq.com/openai/v1/models` (cached 15 min) and selects ONLY
+    models actually present in `data[]`, ordered:
+    1) `llama-3.3-70b-versatile`
+    2) Other standard non-8b `llama-3.*` chat models present in `data[]`
+    3) `gemma*` / `mixtral*` chat models present in `data[]`
+    4) Other non-thinking chat models present in `data[]`
+    Never hardcodes retired `llama-4-scout` or `llama-4-maverick`!
     """
     default_list = list(GROQ_VISION_MODELS) if require_vision else list(GROQ_PREFERRED_MODELS)
     if not groq_key:
@@ -841,22 +855,13 @@ def discover_groq_chat_models(
                         if item.get("active") is False:
                             continue
                         mid = str(item.get("id") or "").strip()
-                        if mid and _is_groq_text_chat_model(mid) and mid not in discovered_ids:
+                        if mid and _is_groq_text_chat_model(mid) and not _is_groq_thinking_model(mid) and mid not in discovered_ids:
                             discovered_ids.append(mid)
             except Exception:
                 discovered_ids = []
 
             if discovered_ids:
-                ordered: List[str] = []
-                avail_set = set(discovered_ids)
-                for pref in GROQ_PREFERRED_MODELS:
-                    if pref in avail_set and pref not in ordered:
-                        ordered.append(pref)
-                for mid in discovered_ids:
-                    if mid not in ordered and not _is_groq_thinking_model(mid):
-                        ordered.append(mid)
-                if not ordered:
-                    ordered = list(GROQ_PREFERRED_MODELS)
+                ordered = sorted(discovered_ids, key=_rank_groq_discovered_model)
                 with _LIVE_ROT_LOCK:
                     _GROQ_MODELS_CACHE[kh] = (now + float(GROQ_MODELS_CACHE_TTL_SEC), list(ordered))
                 ordered_all = ordered
@@ -864,8 +869,7 @@ def discover_groq_chat_models(
                 ordered_all = list(GROQ_PREFERRED_MODELS)
 
     if require_vision:
-        vis = [m for m in ordered_all if _is_groq_vision_model(m)]
-        return vis if vis else list(GROQ_VISION_MODELS)
+        return [m for m in ordered_all if _is_groq_vision_model(m)]
     return ordered_all
 
 
@@ -3050,8 +3054,8 @@ def _probe_groq_provider() -> Dict[str, Any]:
     import http_client as _hc
 
     t0 = time.monotonic()
-    # Uses the EXACT SAME unified whitelist selector as `/api/live/turn` (never picks `openai/gpt-oss*`!)
-    candidate_models = select_groq_live_models(g_key, require_vision=False, timeout_sec=3.0)
+    # Uses fresh dynamic `GET /openai/v1/models` discovery (never hardcodes retired `llama-4-scout` or `gpt-oss*`!)
+    candidate_models = discover_groq_chat_models(g_key, timeout_sec=3.0, force_refresh=True, require_vision=False)
 
     last_code = "HTTP503"
     last_reason = ""

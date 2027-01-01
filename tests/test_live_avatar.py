@@ -379,16 +379,28 @@ class TestLiveAIAvatar(unittest.TestCase):
                 "browL",
                 "playAnalyser",
                 "MIC_CALIB_MS = 1500",
-                "VAD_TRIGGER_MS = 350",
-                "MIN_SPEECH_MS = 650",
-                "VAD_START_FLOOR = 0.08",
-                "MIN_PEAK_RMS = 0.09",
-                "VAD_NOISE_MULT = 4.0",
-                "MIN_AUDIO_BYTES = 4096",
+                "VAD_TRIGGER_MS = 180",
+                "MIN_SPEECH_MS = 300",
+                "VAD_THRESH_MIN = 0.014",
+                "VAD_THRESH_MAX = 0.045",
+                "VAD_NOISE_MULT = 2.2",
+                "VAD_NOISE_OFFSET = 0.008",
+                "MIN_AUDIO_BYTES = 1024",
+                "PTT_MIN_MS = 250",
+                "PTT_MIN_BYTES = 512",
                 "SILENCE_SEND_MS = 850",
                 "PRE_ROLL_MS = 350",
                 "TURN_TIMEOUT_MS = 14000",
                 "USE_BROWSER_STT = false",
+                "🎙️ ចុចដើម្បីនិយាយ",
+                "⏹️ ឈប់ហើយផ្ញើ",
+                "🎙️ កំពុងចាប់សំឡេង...",
+                "📤 កំពុងផ្ញើទៅ AI...",
+                "💭 AI កំពុងគិត...",
+                "🔇 សំឡេងតិចពេក",
+                "Last mic debug: ",
+                "playViaAudioContext",
+                "decodeAudioData",
                 "playfulEyesGroup",
                 "viseme_smirk",
                 "showPlayfulEyes",
@@ -1441,6 +1453,75 @@ class TestLiveAIAvatar(unittest.TestCase):
         self.assertEqual(gf_res["model_used"], "gemini-3.5-flash-lite")
         self.assertEqual(len(gem_first_urls), 1)
         self.assertIn("gemini-3.5-flash-lite:generateContent", gem_first_urls[0])
+
+    def test_21_groq_no_hardcoded_llama4_scout_and_realistic_vad_audio_fallback(self):
+        """Verifies retired llama-4-scout is NEVER hardcoded, /openai/v1/models ordering + 404 fallthrough works, and fallback uses only llama-3.3-70b."""
+        # 1) Neither retired llama-4 model is hardcoded anymore
+        self.assertNotIn("meta-llama/llama-4-scout-17b-16e-instruct", las.GROQ_PREFERRED_MODELS)
+        self.assertNotIn("meta-llama/llama-4-maverick-17b-128e-instruct", las.GROQ_PREFERRED_MODELS)
+        self.assertNotIn("meta-llama/llama-4-scout-17b-16e-instruct", las.GROQ_VISION_MODELS)
+        self.assertEqual(las.GROQ_PREFERRED_MODELS, ("llama-3.3-70b-versatile",))
+
+        # 2) Dynamic discovery orders ONLY models truly present in `GET /openai/v1/models` and probe recovers past 404!
+        probed_models = []
+
+        def _fake_get_real_catalog(url, headers=None, timeout=None):
+            return _FakeResp(200, {
+                "data": [
+                    {"id": "whisper-large-v3-turbo", "active": True},
+                    {"id": "playai-tts", "active": True},
+                    {"id": "llama-guard-3-8b", "active": True},
+                    {"id": "openai/gpt-oss-20b", "active": True},
+                    {"id": "qwen/qwen3-32b", "active": True},
+                    {"id": "deepseek-r1-distill-llama-70b", "active": True},
+                    {"id": "allam-2-7b", "active": True},
+                    {"id": "llama-3.1-8b-instant", "active": True},
+                    {"id": "groq/compound-mini", "active": True},
+                    {"id": "mixtral-8x7b-32768", "active": True},
+                    {"id": "gemma2-9b-it", "active": True},
+                    {"id": "llama-3.3-70b-versatile", "active": True},
+                ]
+            })
+
+        def _fake_post_404_then_ok(url, headers=None, json=None, data=None, timeout=None):
+            m = (json or {}).get("model", "")
+            probed_models.append(m)
+            if m == "llama-3.3-70b-versatile":
+                return _FakeResp(404, {"error": {"code": "model_not_found", "message": "temporary 404"}})
+            return _FakeResp(200, {"choices": [{"finish_reason": "stop", "message": {"content": "សួស្ដី"}}]})
+
+        las.reset_live_rotation_state()
+        with patch.dict(os.environ, {"GROQ_API_KEY": "gsk_real_catalog_test_key"}), \
+             patch("http_client.http_get", side_effect=_fake_get_real_catalog), \
+             patch("http_client.http_post", side_effect=_fake_post_404_then_ok):
+            ordered = las.discover_groq_chat_models("gsk_real_catalog_test_key", force_refresh=True)
+            self.assertEqual(ordered, ["llama-3.3-70b-versatile", "gemma2-9b-it", "mixtral-8x7b-32768"])
+            self.assertNotIn("meta-llama/llama-4-scout-17b-16e-instruct", ordered)
+
+            probe_res = las._probe_groq_provider()
+        self.assertTrue(probe_res["ok"], probe_res)
+        self.assertEqual(probe_res["model"], "gemma2-9b-it")
+        self.assertEqual(probed_models, ["llama-3.3-70b-versatile", "gemma2-9b-it"])
+        self.assertNotIn("meta-llama/llama-4-scout-17b-16e-instruct", probed_models)
+
+        # 3) If `/openai/v1/models` fails completely -> fallback ONLY uses `llama-3.3-70b-versatile` (never llama-4-scout!)
+        fallback_models = []
+
+        def _fake_get_err(url, headers=None, timeout=None):
+            return _FakeResp(503, {"error": {"message": "models list unavailable"}})
+
+        def _fake_post_ok(url, headers=None, json=None, data=None, timeout=None):
+            m = (json or {}).get("model", "")
+            fallback_models.append(m)
+            return _FakeResp(200, {"choices": [{"finish_reason": "stop", "message": {"content": "សួស្ដី"}}]})
+
+        las.reset_live_rotation_state()
+        with patch.dict(os.environ, {"GROQ_API_KEY": "gsk_fallback_only_70b_key"}), \
+             patch("http_client.http_get", side_effect=_fake_get_err), \
+             patch("http_client.http_post", side_effect=_fake_post_ok):
+            pr_fb = las._probe_groq_provider()
+        self.assertTrue(pr_fb["ok"], pr_fb)
+        self.assertEqual(fallback_models, ["llama-3.3-70b-versatile"])
 
 
 if __name__ == "__main__":

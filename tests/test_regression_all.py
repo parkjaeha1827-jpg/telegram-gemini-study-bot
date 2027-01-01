@@ -3211,8 +3211,9 @@ class TestZeroRegressionAll(unittest.TestCase):
         )
         with patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaFakeGroundKey123456"}, clear=False):
             with patch("requests.post", side_effect=_cap_ground_post):
-                with patch.object(pa, "run_single_task", side_effect=AssertionError("Low-conf audio MUST NOT execute task!")):
-                    st_v, _msg_v = orch.process_wav_command(wav_bytes, from_hands_free=False)
+                with patch.object(pa._ob.OfficeWindowTracker, "poll", return_value={"kind": "", "focused": False}):
+                    with patch.object(pa, "run_single_task", side_effect=AssertionError("Low-conf audio MUST NOT execute task!")):
+                        st_v, _msg_v = orch.process_wav_command(wav_bytes, from_hands_free=False)
         self.assertEqual(st_v, "clarify")
 
         # 4) Cloud Heartbeat Installed Apps sync + /pc_apps + /pc_apps_refresh + requirements.txt purity
@@ -9382,10 +9383,15 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertIn("viseme_round_oo", html_av)
         self.assertIn("✋ ចុចនិយាយ", html_av)
         self.assertIn("MIC_CALIB_MS = 1500", html_av)
-        self.assertIn("VAD_START_FLOOR = 0.08", html_av)
-        self.assertIn("MIN_AUDIO_BYTES = 4096", html_av)
+        self.assertIn("VAD_THRESH_MIN = 0.014", html_av)
+        self.assertIn("VAD_THRESH_MAX = 0.045", html_av)
+        self.assertIn("MIN_AUDIO_BYTES = 1024", html_av)
+        self.assertIn("PTT_MIN_BYTES = 512", html_av)
         self.assertIn("SILENCE_SEND_MS = 850", html_av)
         self.assertIn("USE_BROWSER_STT = false", html_av)
+        self.assertIn("📤 កំពុងផ្ញើទៅ AI...", html_av)
+        self.assertIn("Last mic debug: ", html_av)
+        self.assertIn("decodeAudioData", html_av)
         self.assertIn("playfulEyesGroup", html_av)
         self.assertIn("viseme_smirk", html_av)
         self.assertIn("⚡ រហ័ស", html_av)
@@ -9411,6 +9417,8 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertEqual(las.GROQ_CHAT_MAX_TOKENS, 160)
         self.assertFalse(las._is_groq_text_chat_model("openai/gpt-oss-20b"))
         self.assertNotIn("meta-llama/llama-4-maverick-17b-128e-instruct", las.GROQ_PREFERRED_MODELS)
+        self.assertNotIn("meta-llama/llama-4-scout-17b-16e-instruct", las.GROQ_PREFERRED_MODELS)
+        self.assertNotIn("meta-llama/llama-4-scout-17b-16e-instruct", las.GROQ_VISION_MODELS)
         self.assertNotIn("llama-3.1-8b-instant", las.GROQ_PREFERRED_MODELS)
         self.assertNotIn("allam-2-7b", las.GROQ_PREFERRED_MODELS)
         self.assertEqual(las.strip_thinking_and_meta_leaks("thinking បាទ សួស្ដី"), "បាទ សួស្ដី")

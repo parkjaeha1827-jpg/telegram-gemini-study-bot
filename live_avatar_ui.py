@@ -687,15 +687,18 @@ def render_live_avatar_html() -> str:
   };
   const PREF_KEY = "live_avatar_prefs_v8";
 
-  // Anti-False-Trigger VAD & Anti-Freeze Timing Constants
+  // Realistic Adaptive Auto-VAD, PTT Bypass & Anti-Freeze Timing Constants
   const MIC_CALIB_MS = 1500;
   const PRE_ROLL_MS = 350;
-  const VAD_TRIGGER_MS = 350;
-  const MIN_SPEECH_MS = 650;
-  const VAD_START_FLOOR = 0.08;
-  const MIN_PEAK_RMS = 0.09;
-  const VAD_NOISE_MULT = 4.0;
-  const MIN_AUDIO_BYTES = 4096;
+  const VAD_TRIGGER_MS = 180;
+  const MIN_SPEECH_MS = 300;
+  const VAD_THRESH_MIN = 0.014;
+  const VAD_THRESH_MAX = 0.045;
+  const VAD_NOISE_MULT = 2.2;
+  const VAD_NOISE_OFFSET = 0.008;
+  const MIN_AUDIO_BYTES = 1024;
+  const PTT_MIN_MS = 250;
+  const PTT_MIN_BYTES = 512;
   const SILENCE_SEND_MS = 850;
   const MAX_UTTERANCE_MS = 12000;
   const ECHO_COOLDOWN_MS = 450;
@@ -750,12 +753,14 @@ def render_live_avatar_html() -> str:
   let calibRaf = 0;
   let isCalibratingMic = false;
   let lastProbeSummary = "";
+  let lastMicDebug = "idle";
+  let noticeTimer = null;
   let speechDetected = false;
   let activeStreakStartAt = 0;
   let lastVadFrameAt = 0;
   let speechDurationMs = 0;
   let peakRms = 0;
-  let noiseFloor = 0.015;
+  let noiseFloor = 0.006;
   let noiseSamples = [];
   let lastVoiceAt = 0;
   let recordStartedAt = 0;
@@ -765,6 +770,7 @@ def render_live_avatar_html() -> str:
   let playAnalyser = null;
   let playFreqData = null;
   let currentAudioEl = null;
+  let currentBufSource = null;
   let currentObjUrl = null;
   let playLevel = 0;
   let blinkVal = 0;
@@ -919,6 +925,10 @@ def render_live_avatar_html() -> str:
   }
 
   function showNotice(msg) {
+    if (noticeTimer) {
+      clearTimeout(noticeTimer);
+      noticeTimer = null;
+    }
     if (!msg) {
       noticeBanner.classList.remove("visible");
       noticeBanner.textContent = "";
@@ -926,6 +936,18 @@ def render_live_avatar_html() -> str:
     }
     noticeBanner.textContent = msg;
     noticeBanner.classList.add("visible");
+  }
+
+  function showTransientNotice(msg, ms) {
+    showNotice(msg);
+    if (!msg) return;
+    noticeTimer = setTimeout(function () {
+      noticeTimer = null;
+      if (noticeBanner.textContent === msg) {
+        noticeBanner.classList.remove("visible");
+        noticeBanner.textContent = "";
+      }
+    }, Math.max(1200, ms || 2200));
   }
 
   function setStatus(newState, label) {
@@ -1018,10 +1040,10 @@ def render_live_avatar_html() -> str:
     if (micMode === "ptt") {
       if (pttRecording) {
         btnCall.classList.add("active-call");
-        btnCall.textContent = "⏹️ កំពុងថត... ចុចម្ដងទៀតដើម្បីផ្ញើ";
+        btnCall.textContent = "⏹️ ឈប់ហើយផ្ញើ";
       } else {
         btnCall.classList.add("ptt-idle");
-        btnCall.textContent = "🎤 ចុចម្ដងដើម្បីនិយាយ";
+        btnCall.textContent = "🎙️ ចុចដើម្បីនិយាយ";
       }
       return;
     }
@@ -1133,6 +1155,7 @@ def render_live_avatar_html() -> str:
         "Camera Vision: " + (cameraEnabled ? ("ON (" + cameraFacing + ")") : "OFF"),
         "Last turn: " + String(d.last_turn_timing || "idle"),
         "Last trace: " + String(d.last_turn_trace || "idle"),
+        "Last mic debug: " + String(lastMicDebug || "idle"),
       ];
       if (lastProbeSummary) {
         lines.push("----------------");
@@ -1245,6 +1268,13 @@ def render_live_avatar_html() -> str:
     }
   }
 
+  function stopCurrentBufSource() {
+    if (currentBufSource) {
+      try { currentBufSource.onended = null; currentBufSource.stop(); currentBufSource.disconnect(); } catch (_) {}
+      currentBufSource = null;
+    }
+  }
+
   function startPlaybackWatchdog(maxMs, turnId) {
     clearPlaybackWatchdog();
     const safeMs = Math.min(25000, Math.max(6000, Math.round(maxMs || 25000)));
@@ -1255,6 +1285,7 @@ def render_live_avatar_html() -> str:
         try { currentAudioEl.pause(); currentAudioEl.src = ""; } catch (_) {}
         currentAudioEl = null;
       }
+      stopCurrentBufSource();
       finishSpeakingCycle(turnId);
     }, safeMs);
   }
@@ -1271,6 +1302,7 @@ def render_live_avatar_html() -> str:
       try { currentAudioEl.pause(); currentAudioEl.src = ""; } catch (_) {}
       currentAudioEl = null;
     }
+    stopCurrentBufSource();
     if (currentObjUrl) {
       try { URL.revokeObjectURL(currentObjUrl); } catch (_) {}
       currentObjUrl = null;
@@ -1292,7 +1324,7 @@ def render_live_avatar_html() -> str:
         const okLive = await ensureMicReady();
         if (okLive && turnId === activeTurnId) startListeningCycle();
       } else {
-        setStatus("idle", micMode === "ptt" ? "រួចរាល់ — ចុចម្ដងដើម្បីនិយាយ" : "រួចរាល់ — ចុចចាប់ផ្ដើមនិយាយផ្ទាល់");
+        setStatus("idle", micMode === "ptt" ? "🎙️ ចុចដើម្បីនិយាយ" : "រួចរាល់ — ចុចចាប់ផ្ដើមនិយាយផ្ទាល់");
       }
     }, ECHO_COOLDOWN_MS);
   }
@@ -1313,6 +1345,44 @@ def render_live_avatar_html() -> str:
       if (currentObjUrl) { try { URL.revokeObjectURL(currentObjUrl); } catch (_) {} }
       currentObjUrl = URL.createObjectURL(blob);
 
+      let audioStarted = false;
+      let fallbackTried = false;
+
+      function playViaAudioContext() {
+        if (turnId !== activeTurnId) return;
+        if (!playAudioCtx || !playAnalyser || !playAudioCtx.decodeAudioData) {
+          finishSpeakingCycle(turnId);
+          return;
+        }
+        try {
+          if (playAudioCtx.state === "suspended") {
+            try { playAudioCtx.resume(); } catch (_) {}
+          }
+          const ab = bytes.buffer.slice(0);
+          playAudioCtx.decodeAudioData(ab).then(function (decoded) {
+            if (turnId !== activeTurnId) return;
+            stopCurrentBufSource();
+            const bufSrc = playAudioCtx.createBufferSource();
+            bufSrc.buffer = decoded;
+            bufSrc.connect(playAnalyser);
+            playAnalyser.connect(playAudioCtx.destination);
+            currentBufSource = bufSrc;
+            const d = Number(decoded && decoded.duration);
+            if (isFinite(d) && d > 0) startPlaybackWatchdog((d + 3) * 1000, turnId);
+            bufSrc.onended = function () {
+              if (turnId !== activeTurnId) return;
+              currentBufSource = null;
+              finishSpeakingCycle(turnId);
+            };
+            bufSrc.start(0);
+          }).catch(function () {
+            if (turnId === activeTurnId) finishSpeakingCycle(turnId);
+          });
+        } catch (_) {
+          if (turnId === activeTurnId) finishSpeakingCycle(turnId);
+        }
+      }
+
       const audio = new Audio(currentObjUrl);
       audio.crossOrigin = "anonymous";
       currentAudioEl = audio;
@@ -1325,6 +1395,9 @@ def render_live_avatar_html() -> str:
       }
       setStatus("speaking", "🗣️ កំពុងនិយាយ...");
       startPlaybackWatchdog(25000, turnId);
+      audio.onplaying = function () {
+        audioStarted = true;
+      };
       audio.onloadedmetadata = function () {
         if (turnId !== activeTurnId) return;
         const d = Number(audio.duration);
@@ -1335,11 +1408,22 @@ def render_live_avatar_html() -> str:
         currentAudioEl = null;
         finishSpeakingCycle(turnId);
       };
+      const fallbackOrDone = function () {
+        if (turnId !== activeTurnId) return;
+        if (!audioStarted && !fallbackTried) {
+          fallbackTried = true;
+          try { audio.pause(); audio.src = ""; } catch (_) {}
+          currentAudioEl = null;
+          playViaAudioContext();
+          return;
+        }
+        doneAudio();
+      };
       audio.onended = doneAudio;
-      audio.onerror = doneAudio;
+      audio.onerror = fallbackOrDone;
       audio.onstalled = doneAudio;
       audio.onabort = doneAudio;
-      audio.play().catch(doneAudio);
+      audio.play().catch(fallbackOrDone);
     } catch (_) {
       finishSpeakingCycle(turnId);
     }
@@ -1376,7 +1460,7 @@ def render_live_avatar_html() -> str:
     const bandHeights = [4, 4, 4, 4, 4, 4, 4];
     let nextViseme = "closed_smile";
 
-    if (state === "speaking" && playAnalyser && playFreqData && currentAudioEl && !currentAudioEl.paused) {
+    if (state === "speaking" && playAnalyser && playFreqData && ((currentAudioEl && !currentAudioEl.paused) || Boolean(currentBufSource))) {
       playAnalyser.getByteFrequencyData(playFreqData);
       let lowSum = 0, midSum = 0, highSum = 0;
       for (let i = 1; i < 8; i++) lowSum += playFreqData[i];
@@ -1492,18 +1576,18 @@ def render_live_avatar_html() -> str:
   }
 
   // -------------------------------------------------------------------------
-  // ZERO-Premature-Call 1500ms Mic Calibration + Pre-Roll + 3-Layer Speech Gate
+  // Realistic Adaptive Auto-VAD (0.014..0.045) + Pre-Roll + PTT 100% Bypass
   // -------------------------------------------------------------------------
   function getCurrentStartGate() {
-    return Math.max(VAD_START_FLOOR, noiseFloor * VAD_NOISE_MULT);
+    return Math.min(VAD_THRESH_MAX, Math.max(VAD_THRESH_MIN, noiseFloor * VAD_NOISE_MULT + VAD_NOISE_OFFSET));
   }
 
   function updateMicMeterUI(rms, threshold) {
     if (!micMeterFill || !micMeterGate || !micMeterLabel) return;
-    const gate = threshold || VAD_START_FLOOR;
-    const scaleMax = 0.25;
+    const gate = threshold || VAD_THRESH_MIN;
+    const scaleMax = 0.10;
     const pct = Math.min(100, Math.max(0, Math.round((rms / scaleMax) * 100)));
-    const gatePct = Math.min(92, Math.max(12, Math.round((gate / scaleMax) * 100)));
+    const gatePct = Math.min(92, Math.max(10, Math.round((gate / scaleMax) * 100)));
     const active = rms > gate;
     micMeterFill.style.width = pct + "%";
     micMeterGate.style.left = gatePct + "%";
@@ -1516,7 +1600,7 @@ def render_live_avatar_html() -> str:
     if (meterRaf) cancelAnimationFrame(meterRaf);
     function sampleMeter() {
       if (!micStream || !vadAnalyser) {
-        updateMicMeterUI(0, VAD_START_FLOOR);
+        updateMicMeterUI(0, VAD_THRESH_MIN);
         meterRaf = 0;
         return;
       }
@@ -1604,7 +1688,7 @@ def render_live_avatar_html() -> str:
     echoLocked = false;
     isCalibratingMic = true;
     noiseSamples = [];
-    noiseFloor = 0.015;
+    noiseFloor = 0.006;
     updateCallButtonUI();
     setSubtitle("សួស្ដី! សូមនិយាយមក ខ្ញុំកំពុងស្ដាប់...");
     setStatus("listening", "🎚️ កំពុងសម្របមីក្រូហ្វូន...");
@@ -1633,7 +1717,7 @@ def render_live_avatar_html() -> str:
       if (noiseSamples.length > 0) {
         let s = 0;
         for (let j = 0; j < noiseSamples.length; j++) s += noiseSamples[j];
-        noiseFloor = Math.min(0.08, Math.max(0.01, (s / noiseSamples.length) * 1.2));
+        noiseFloor = Math.min(0.025, Math.max(0.003, (s / noiseSamples.length) * 1.1));
       }
       if (inCall && micMode === "auto" && !echoLocked && !isRequestInFlight && Date.now() >= cooldownUntilMs) {
         startListeningCycle();
@@ -1657,12 +1741,13 @@ def render_live_avatar_html() -> str:
       vadAudioCtx = null;
       vadAnalyser = null;
     }
-    updateMicMeterUI(0, VAD_START_FLOOR);
+    updateMicMeterUI(0, VAD_THRESH_MIN);
     updateCallButtonUI();
     setStatus("idle", "បានបញ្ចប់ការហៅ");
   }
 
   async function startPttPress() {
+    // Push-to-Talk (`✋ ចុចនិយាយ`) 100% bypasses Auto-VAD & RMS gates!
     if (isRequestInFlight || Date.now() < cooldownUntilMs) return;
     ensurePlayAudioCtx();
     interruptPlayback();
@@ -1695,20 +1780,20 @@ def render_live_avatar_html() -> str:
       const heldMs = performance.now() - recordStartedAt;
       pttRecording = false;
       updateCallButtonUI();
-      if (heldMs < 350) {
-        setStatus("idle", "សំឡេងខ្លីពេក — ចុចម្ដងដើម្បីនិយាយ រួចចុចម្ដងទៀតដើម្បីផ្ញើ");
-        return;
-      }
       const blob = new Blob(chunks, { type: recMime });
-      if (blob.size < 1024) {
-        setStatus("idle", "សំឡេងខ្លីពេក — សូមសាកម្ដងទៀត");
+      const willSend = (heldMs >= PTT_MIN_MS && blob.size >= PTT_MIN_BYTES);
+      lastMicDebug = "ptt dur=" + Math.round(heldMs) + "ms / thresh=bypass / blob=" + blob.size + "B / sent=" + (willSend ? "yes" : "no");
+      if (!willSend) {
+        showTransientNotice("🔇 សំឡេងតិចពេក — សាកនិយាយឱ្យជិតមីក្រូហ្វូន ឬប្រើ «✋ ចុចនិយាយ»", 2200);
+        setStatus("idle", "🎙️ ចុចដើម្បីនិយាយ");
         return;
       }
+      setStatus("thinking", "📤 កំពុងផ្ញើទៅ AI...");
       sendAudioTurn(blob, recMime);
     };
     pttRecording = true;
     updateCallButtonUI();
-    setStatus("listening", "🎤 កំពុងថតសំឡេង... ចុចម្ដងទៀតដើម្បីផ្ញើ!");
+    setStatus("listening", "🎙️ កំពុងចាប់សំឡេង...");
     mediaRecorder.start(200);
   }
 
@@ -1833,7 +1918,7 @@ def render_live_avatar_html() -> str:
       } else {
         activeStreakStartAt = 0;
         peakRms = 0;
-        noiseFloor = Math.min(0.08, Math.max(0.01, noiseFloor * 0.985 + rms * 0.015));
+        noiseFloor = Math.min(0.025, Math.max(0.003, noiseFloor * 0.985 + rms * 0.015));
       }
       vadRaf = requestAnimationFrame(monitorLoop);
     }
@@ -1872,18 +1957,22 @@ def render_live_avatar_html() -> str:
       mediaRecorder = null;
       const dur = speechDurationMs;
       const pk = peakRms;
-      const peakGate = Math.max(MIN_PEAK_RMS, noiseFloor * VAD_NOISE_MULT);
+      const gate = getCurrentStartGate();
       if (!inCall || micMode !== "auto" || echoLocked || isRequestInFlight || Date.now() < cooldownUntilMs) return;
       const audioBlob = new Blob(chunks, { type: recMime });
-      if (dur < MIN_SPEECH_MS || pk < peakGate || audioBlob.size < MIN_AUDIO_BYTES) {
+      const okSpeech = (dur >= MIN_SPEECH_MS && pk >= gate * 0.85 && audioBlob.size >= MIN_AUDIO_BYTES);
+      lastMicDebug = "rms=" + pk.toFixed(3) + " / thresh=" + gate.toFixed(3) + " / blob=" + audioBlob.size + "B / sent=" + (okSpeech ? "yes" : "no");
+      if (!okSpeech) {
+        showTransientNotice("🔇 សំឡេងតិចពេក — សាកនិយាយឱ្យជិតមីក្រូហ្វូន ឬប្រើ «✋ ចុចនិយាយ»", 2200);
         startIdleVadMonitor();
         return;
       }
+      setStatus("thinking", "📤 កំពុងផ្ញើទៅ AI...");
       sendAudioTurn(audioBlob, recMime);
     };
 
     mediaRecorder.start(220);
-    setStatus("listening", "🎙️ កំពុងស្ដាប់សំឡេងអ្នក...");
+    setStatus("listening", "🎙️ កំពុងចាប់សំឡេង...");
     runActiveRecordLoop();
   }
 
@@ -1917,11 +2006,17 @@ def render_live_avatar_html() -> str:
   }
 
   function sendAudioTurn(blob, mime) {
+    setStatus("thinking", "📤 កំពុងផ្ញើទៅ AI...");
     const reader = new FileReader();
     reader.onloadend = function () {
       const dataUrl = String(reader.result || "");
       const b64 = dataUrl.includes(",") ? dataUrl.split(",")[1] : dataUrl;
-      if (!b64) { if (inCall && micMode === "auto") startListeningCycle(); return; }
+      if (!b64) {
+        showTransientNotice("🔇 សំឡេងតិចពេក — សាកនិយាយឱ្យជិតមីក្រូហ្វូន ឬប្រើ «✋ ចុចនិយាយ»", 2200);
+        if (inCall && micMode === "auto") startListeningCycle();
+        else setStatus("idle", "🎙️ ចុចដើម្បីនិយាយ");
+        return;
+      }
       executeSingleTurn({ audio_base64: b64, audio_mime: mime });
     };
     reader.readAsDataURL(blob);
@@ -2022,7 +2117,7 @@ def render_live_avatar_html() -> str:
     echoLocked = true;
     clearCooldown();
     stopListeningQuietly();
-    setStatus("thinking", cameraEnabled ? "👁️ កំពុងមើល & គិត..." : "💭 កំពុងគិត...");
+    setStatus("thinking", cameraEnabled ? "👁️ កំពុងមើល & គិត..." : "💭 AI កំពុងគិត...");
 
     const camSnap = captureCameraFrame();
     const bodyObj = Object.assign({
@@ -2057,9 +2152,9 @@ def render_live_avatar_html() -> str:
       if (resp.ok && data.ok && data.no_speech) {
         echoLocked = false;
         clearCooldown();
-        showNotice("");
-        setStatus("listening", "👂 កំពុងស្ដាប់...");
+        showTransientNotice("🔇 សំឡេងតិចពេក — សាកនិយាយឱ្យជិតមីក្រូហ្វូន ឬប្រើ «✋ ចុចនិយាយ»", 2200);
         if (micMode === "auto" && inCall) startListeningCycle();
+        else setStatus("idle", micMode === "ptt" ? "🎙️ ចុចដើម្បីនិយាយ" : "👂 កំពុងស្ដាប់...");
         return;
       }
 
