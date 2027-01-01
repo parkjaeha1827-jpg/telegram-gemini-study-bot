@@ -699,10 +699,10 @@ def render_live_avatar_html() -> str:
   const MIN_AUDIO_BYTES = 1024;
   const PTT_MIN_MS = 250;
   const PTT_MIN_BYTES = 512;
-  const SILENCE_SEND_MS = 850;
-  const MAX_UTTERANCE_MS = 12000;
+  const SILENCE_SEND_MS = 1350;
+  const MAX_UTTERANCE_MS = 15000;
   const ECHO_COOLDOWN_MS = 450;
-  const TURN_TIMEOUT_MS = 14000;
+  const TURN_TIMEOUT_MS = 18000;
   const CAMERA_MAX_WIDTH = 512;
   const CAMERA_MAX_JPEG_BYTES = 120 * 1024;
   // Disable Browser SpeechRecognition by default so Server AI (`gemini-2.5-flash` / `whisper-large-v3-turbo`)
@@ -956,8 +956,16 @@ def render_live_avatar_html() -> str:
     statusText.textContent = label;
   }
 
+  function stripDisplayTimestamps(text) {
+    return String(text || "")
+      .replace(/(?:\[\s*)?\b\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?\s*[-–—~]\s*\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?\b(?:\s*\])?(?:\s*[:\-–—]\s*)?/gi, " ")
+      .replace(/^(?:\[\s*)?\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:\s*\])?\s*[:\-–—]?\s*/i, "")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
   function setHeardText(text) {
-    const clean = String(text || "").trim();
+    const clean = stripDisplayTimestamps(text);
     if (!clean) {
       heardBox.classList.remove("visible");
       heardBox.textContent = "";
@@ -968,7 +976,7 @@ def render_live_avatar_html() -> str:
   }
 
   function setSubtitle(text) {
-    subtitleBox.textContent = text || "";
+    subtitleBox.textContent = stripDisplayTimestamps(text);
   }
 
   function setLatencyBadge(latencyMs, timingSummary, providerTag) {
@@ -1530,9 +1538,10 @@ def render_live_avatar_html() -> str:
       }
       avHead.setAttribute("transform", "translate(0," + headY.toFixed(2) + ") rotate(" + headRot.toFixed(2) + " 140 175)");
 
-      // Expressive eyes: Playful wink (`emotion === "playful"`), Happy curved (`^ ^`), or normal open w/ saccades & blink
-      const showPlayfulEyes = (emotion === "playful" && state !== "thinking");
-      const showHappyEyes = (!showPlayfulEyes && emotion === "happy" && state !== "thinking" && playLevel < 0.28);
+      // Expressive eyes: Spooky/Serious stays focused (NEVER winks!), Playful wink (`emotion === "playful"`), Happy curved (`^ ^`)
+      const isSeriousOrSpooky = (emotion === "spooky" || emotion === "serious");
+      const showPlayfulEyes = (!isSeriousOrSpooky && emotion === "playful" && state !== "thinking");
+      const showHappyEyes = (!isSeriousOrSpooky && !showPlayfulEyes && emotion === "happy" && state !== "thinking" && playLevel < 0.28);
       if (playfulEyesGroup) playfulEyesGroup.style.display = showPlayfulEyes ? "block" : "none";
       openEyesGroup.style.display = (showPlayfulEyes || showHappyEyes) ? "none" : "block";
       happyEyesGroup.style.display = showHappyEyes ? "block" : "none";
@@ -1544,9 +1553,12 @@ def render_live_avatar_html() -> str:
         lidR.setAttribute("transform", "translate(0," + (114 * (1 - blinkVal)).toFixed(2) + ") scale(1," + blinkVal.toFixed(3) + ")");
       }
 
-      // Eyebrow dynamics (cheeky asymmetric raise for playful, raise while speaking, tilt while thinking)
+      // Eyebrow dynamics (furrowed serious/spooky, cheeky asymmetric raise for playful, raise while speaking, tilt while thinking)
       let browLY = 0, browRY = 0;
-      if (emotion === "playful" && state !== "thinking") {
+      if (isSeriousOrSpooky) {
+        browLY = 2.4 - (playLevel * 1.4);
+        browRY = 2.4 - (playLevel * 1.4);
+      } else if (emotion === "playful" && state !== "thinking") {
         browLY = -4.2 - (playLevel * 3.0);
         browRY = 2.2 - (playLevel * 1.8);
       } else if (state === "speaking") {
@@ -1563,12 +1575,12 @@ def render_live_avatar_html() -> str:
       browR.setAttribute("transform", "translate(0," + browRY.toFixed(2) + ")");
 
       // Cheek blush warmth
-      const blushOp = (emotion === "happy" || emotion === "playful") ? "0.92" : "0.62";
+      const blushOp = isSeriousOrSpooky ? "0.32" : ((emotion === "happy" || emotion === "playful") ? "0.92" : "0.62");
       blushL.setAttribute("opacity", blushOp);
       blushR.setAttribute("opacity", blushOp);
 
-      // 5-Viseme lip-sync + cheeky smirk when playful at rest
-      const finalViseme = (emotion === "playful" && nextViseme === "closed_smile") ? "smirk" : nextViseme;
+      // 5-Viseme lip-sync + cheeky smirk when playful at rest (NEVER smirk during spooky/serious!)
+      const finalViseme = (!isSeriousOrSpooky && emotion === "playful" && nextViseme === "closed_smile") ? "smirk" : nextViseme;
       setMouthViseme(finalViseme);
     }
 
@@ -2117,6 +2129,9 @@ def render_live_avatar_html() -> str:
     echoLocked = true;
     clearCooldown();
     stopListeningQuietly();
+    if (payloadPart && payloadPart.text) {
+      setHeardText(payloadPart.text);
+    }
     setStatus("thinking", cameraEnabled ? "👁️ កំពុងមើល & គិត..." : "💭 AI កំពុងគិត...");
 
     const camSnap = captureCameraFrame();
@@ -2169,15 +2184,17 @@ def render_live_avatar_html() -> str:
 
       lastFailedPayload = null;
       emotion = String(data.emotion || "calm");
-      if (data.user_transcript) {
-        setHeardText(data.user_transcript);
-        history.push({ role: "user", text: data.user_transcript });
-        appendDrawerMessage("user", data.user_transcript);
+      const cleanHeard = stripDisplayTimestamps(data.user_transcript || (payloadPart && payloadPart.text) || "");
+      if (cleanHeard) {
+        setHeardText(cleanHeard);
+        history.push({ role: "user", text: cleanHeard });
+        appendDrawerMessage("user", cleanHeard);
       }
-      if (data.reply_text) {
-        history.push({ role: "model", text: data.reply_text });
-        appendDrawerMessage("ai", data.reply_text);
-        setSubtitle("🤖 AI៖ " + data.reply_text);
+      const cleanAiReply = stripDisplayTimestamps(data.reply_text || "");
+      if (cleanAiReply) {
+        history.push({ role: "model", text: cleanAiReply });
+        appendDrawerMessage("ai", cleanAiReply);
+        setSubtitle("🤖 AI៖ " + cleanAiReply);
       }
       if (history.length > 8) history = history.slice(-8);
 

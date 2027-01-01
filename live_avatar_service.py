@@ -76,9 +76,11 @@ _AVATAR_BYTES_CACHE: Dict[str, bytes] = {}
 MAX_AUDIO_BYTES = int(2.5 * 1024 * 1024)  # 2.5 MB
 MAX_CAMERA_IMAGE_BYTES = 300 * 1024       # 300 KB max camera snapshot
 MAX_HISTORY_TURNS = 4
-LIVE_TURN_MAX_OUTPUT_TOKENS = 220
+LIVE_TURN_MAX_OUTPUT_TOKENS = 200
+LIVE_STORY_MAX_OUTPUT_TOKENS = 520
 LIVE_MAX_OUTPUT_TOKENS = 1024  # Backward-compatible default for /api/live/reply
 GROQ_CHAT_MAX_TOKENS = 160
+GROQ_STORY_MAX_TOKENS = 480
 GROQ_PROBE_MAX_TOKENS = 60
 GROQ_CHAT_TEMPERATURE = 0.35
 GROQ_CHAT_FREQUENCY_PENALTY = 0.7
@@ -154,6 +156,7 @@ GEMINI_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 GEMINI_MODELS_CACHE_TTL_SEC = 900  # 15 minutes
 
 GEMINI_TTS_MODELS: Tuple[str, ...] = (
+    "gemini-3.8-flash-tts",
     "gemini-2.5-flash-preview-tts",
 )
 
@@ -179,7 +182,7 @@ GROQ_WHISPER_MODELS: Tuple[str, ...] = (
     "whisper-large-v3-turbo",
     "whisper-large-v3",
 )
-GROQ_WHISPER_KHMER_PROMPT = "សួស្ដី ភាសាខ្មែរ ប្រទេសកម្ពុជា ខេត្តកំពង់ចាម ភ្នំពេញ សៀមរាប"
+GROQ_WHISPER_KHMER_PROMPT = "សួស្ដី ភាសាខ្មែរ ជួយបង្កើតរឿងខ្មោច និទានរឿង ប្រទេសកម្ពុជា ភ្នំពេញ សៀមរាប"
 # Strict Groq Khmer Whitelist: ONLY verified live Groq default (`llama-3.3-70b-versatile`)!
 # Retired `llama-4-maverick` & `llama-4-scout` are NEVER hardcoded — extra models come ONLY from `GET /openai/v1/models`!
 # NEVER use `openai/gpt-oss*`, `allam-*`, `llama-3.1-8b-instant`, `deepseek-r1*`, or `qwen3*`!
@@ -255,7 +258,35 @@ _SECRET_SCRUB_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
-VALID_EMOTIONS = frozenset({"happy", "playful", "thinking", "calm", "explaining"})
+VALID_EMOTIONS = frozenset({"happy", "playful", "thinking", "calm", "explaining", "spooky", "serious"})
+
+_STORY_INTENT_KEYWORDS: Tuple[str, ...] = (
+    "រឿង",
+    "និទាន",
+    "បង្កើត",
+    "ពន្យល់",
+    "កំណាព្យ",
+    "story",
+    "ghost",
+    "ខ្មោច",
+    "កំប្លែង",
+)
+_SPOOKY_INTENT_KEYWORDS: Tuple[str, ...] = (
+    "ខ្មោច",
+    "រន្ធត់",
+    "ព្រឺ",
+    "ghost",
+    "horror",
+    "scary",
+)
+_AUDIO_TIMESTAMP_RANGE_RE = re.compile(
+    r"(?:\[\s*)?\b\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?\s*[-–—~]\s*\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?\b(?:\s*\])?(?:\s*[:\-–—]\s*)?",
+    flags=re.IGNORECASE,
+)
+_LEADING_AUDIO_TIMESTAMP_RE = re.compile(
+    r"^(?:\[\s*)?\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:\s*\])?\s*[:\-–—]?\s*",
+    flags=re.IGNORECASE,
+)
 
 _LOCALHOST_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "[::1]"})
 
@@ -775,14 +806,39 @@ def _strip_thinking_tags(text: str) -> str:
     return cleaned if cleaned else no_think
 
 
+def strip_audio_timestamps(text: str) -> str:
+    """Strips hallucinated audio timestamps like `00:00 - 00:01` or `[00:00–00:03]` 100% from transcripts & replies."""
+    s = str(text or "")
+    if not s:
+        return ""
+    s = _AUDIO_TIMESTAMP_RANGE_RE.sub(" ", s)
+    s = _LEADING_AUDIO_TIMESTAMP_RE.sub("", s.lstrip())
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def detect_live_turn_intent(text: str) -> Dict[str, Any]:
+    """Detects story/long-explanation & spooky intent to adapt token budget & mood automatically."""
+    low = str(text or "").strip().lower()
+    is_story = any(kw in low for kw in _STORY_INTENT_KEYWORDS)
+    is_spooky = any(kw in low for kw in _SPOOKY_INTENT_KEYWORDS)
+    return {
+        "is_story": is_story,
+        "is_spooky": is_spooky,
+        "max_output_tokens": LIVE_STORY_MAX_OUTPUT_TOKENS if is_story else LIVE_TURN_MAX_OUTPUT_TOKENS,
+        "groq_max_tokens": GROQ_STORY_MAX_TOKENS if is_story else GROQ_CHAT_MAX_TOKENS,
+    }
+
+
 def strip_thinking_and_meta_leaks(text: str) -> str:
-    """Public anti-thinking-leak sanitizer guaranteeing `thinking`/`thought:` never reaches subtitle or TTS."""
+    """Public anti-thinking-leak & anti-timestamp sanitizer guaranteeing `thinking`/`00:00 - 00:01` never reaches UI or TTS."""
     no_think = _THINK_TAG_RE.sub("", str(text or "")).strip()
+    no_think = strip_audio_timestamps(no_think)
     if not no_think:
         return ""
     s = _LEADING_META_LEAK_RE.sub("", no_think).strip()
     s = re.sub(r"(?i)\b(?:thinking|thought|reasoning)\s*[:\-]\s*", "", s).strip()
     s = _LEADING_META_LEAK_RE.sub("", s).strip()
+    s = strip_audio_timestamps(s)
     return s if s else no_think
 
 
@@ -1380,22 +1436,30 @@ def is_degenerate_khmer_reply(text: str) -> bool:
     # 2) Whitespace-separated word/chunk loop >= 3 consecutive times
     if re.search(r"(\S{2,16})(?:\s+\1){2,}", raw):
         return True
-    # 3) High-frequency repeated 4..10-char n-gram spam
+    # 3) High-frequency repeated n-gram spam (scaled safely for 4-6 sentence stories!)
     if len(compact) >= 30:
-        for n in (5, 6, 4):
+        ngram_limit = 5 if len(compact) < 120 else max(6, len(compact) // 35)
+        ngram_sizes = (5, 6, 4) if len(compact) < 120 else (6, 5)
+        for n in ngram_sizes:
             counts: Dict[str, int] = {}
             for i in range(0, len(compact) - n + 1):
                 sub = compact[i : i + n]
                 c = counts.get(sub, 0) + 1
-                if c >= 5:
+                if c >= ngram_limit:
                     return True
                 counts[sub] = c
-    # 4) Abnormally low unique character diversity
-    uniq_ratio = len(set(compact)) / float(len(compact))
-    if len(compact) >= 32 and uniq_ratio < 0.24:
-        return True
-    if len(compact) >= 55 and uniq_ratio < 0.28:
-        return True
+    # 4) Abnormally low unique character diversity (windowed so long 4-6 sentence Khmer stories NEVER false-positive!)
+    if 32 <= len(compact) <= 130:
+        uniq_ratio = len(set(compact)) / float(len(compact))
+        if len(compact) >= 55 and uniq_ratio < 0.24:
+            return True
+        if uniq_ratio < 0.22:
+            return True
+    elif len(compact) > 130:
+        # Check sliding 80-char windows: real Khmer prose has ~25-40 unique chars/window; gibberish loops have < 14
+        for i in range(0, len(compact) - 79, 20):
+            if len(set(compact[i : i + 80])) < 14:
+                return True
     return False
 
 
@@ -1650,31 +1714,55 @@ def enforce_gender_pronouns(text: str, gender: str) -> str:
 # Fast Gemini Spoken Reply + Fail-Open Probe + Smart Groq Failover
 # ---------------------------------------------------------------------------
 
-def _build_live_avatar_system_prompt(gender: str, has_audio: bool, concise_turn: bool = True, has_image: bool = False) -> str:
+def _build_live_avatar_system_prompt(
+    gender: str,
+    has_audio: bool,
+    concise_turn: bool = True,
+    has_image: bool = False,
+    story_mode: bool = False,
+    spooky_mode: bool = False,
+) -> str:
     if gender == "male":
-        persona = (
-            "អ្នកជាជំនួយការ AI ភេទប្រុសដែលមានចរិតរួសរាយ ក្រមិចក្រមើម ចេះលេងសើច ឌឺដងស្រាលៗគួរឱ្យស្រឡាញ់ដូចមិត្តភក្ដិខ្មែរជិតស្និទ្ធ (មិនឆ្គង មិនហួសហេតុ)។ "
-            "ឆ្លើយត្រឹម ១–២ ប្រយោគខ្លីពេញន័យជាភាសាខ្មែរធម្មជាតិ។ "
-            "ពេលជជែកលេង ឬសួរធម្មតា ចេះបង្អាប់លេងសើច ឌឺដងតិចៗ មានសើចញញឹមឱ្យសប្បាយ! "
-            "ពេលសួរសំណួរចំណេះដឹង ឬសំខាន់ ត្រូវឆ្លើយការពិតឱ្យត្រឹមត្រូវ ១០០% ជាមុន រួចអាចបន្ថែមពាក្យឌឺដងស្រាលៗនៅចុងប្រយោគ។ "
+        pronoun_rule = (
+            "អ្នកជាជំនួយការ AI ភេទប្រុសដែលឆ្លាត រួសរាយ និងចេះនិយាយភាសាខ្មែរធម្មជាតិដូចមនុស្សពិត។ "
             "អាចប្រើពាក្យ «បាទ» តែម្ដងគត់នៅដើម ឬចុងចម្លើយបើសមរម្យ — ហាមដាក់ «បាទ ខ្ញុំ» គ្រប់ប្រយោគ! "
             "ដាច់ខាតហាមប្រើពាក្យ «ចាស» ឬ «នាងខ្ញុំ» ហាមបញ្ចេញពាក្យអង់គ្លេស thinking ហាមសញ្ញាក្បៀស (,) និងហាម Markdown!"
         )
     else:
-        persona = (
-            "អ្នកជាជំនួយការ AI ភេទស្រីដែលមានចរិតរួសរាយ ក្រមិចក្រមើម ចេះលេងសើច ឌឺដងស្រាលៗគួរឱ្យស្រឡាញ់ដូចមិត្តភក្ដិខ្មែរជិតស្និទ្ធ (មិនឆ្គង មិនហួសហេតុ)។ "
-            "ឆ្លើយត្រឹម ១–២ ប្រយោគខ្លីពេញន័យជាភាសាខ្មែរធម្មជាតិ។ "
-            "ពេលជជែកលេង ឬសួរធម្មតា ចេះបង្អាប់លេងសើច ឌឺដងតិចៗ មានសើចញញឹមឱ្យសប្បាយ! "
-            "ពេលសួរសំណួរចំណេះដឹង ឬសំខាន់ ត្រូវឆ្លើយការពិតឱ្យត្រឹមត្រូវ ១០០% ជាមុន រួចអាចបន្ថែមពាក្យឌឺដងស្រាលៗនៅចុងប្រយោគ។ "
+        pronoun_rule = (
+            "អ្នកជាជំនួយការ AI ភេទស្រីដែលឆ្លាត រួសរាយ និងចេះនិយាយភាសាខ្មែរធម្មជាតិដូចមនុស្សពិត។ "
             "អាចប្រើពាក្យ «ចាស» តែម្ដងគត់នៅដើម ឬចុងចម្លើយបើសមរម្យ — ហាមដាក់ «ចាស នាងខ្ញុំ» គ្រប់ប្រយោគ! "
             "ដាច់ខាតហាមប្រើពាក្យ «បាទ» ឬ «ខ្ញុំបាទ» ហាមបញ្ចេញពាក្យអង់គ្លេស thinking ហាមសញ្ញាក្បៀស (,) និងហាម Markdown!"
         )
 
-    fact_rule = (
-        "ត្រូវផ្ដល់ចម្លើយត្រឹមត្រូវតាមការពិត និងចំណេះដឹងពិតប្រាកដ (ពិសេសភូមិសាស្ត្រ ប្រវត្តិសាស្ត្រ វប្បធម៌កម្ពុជា)។ "
-        "ដាច់ខាតហាមប្រឌិតឈ្មោះទីកន្លែង ឈ្មោះវត្ត ឬតួលេខផ្ដេសផ្ដាស! "
-        "បើមិនច្បាស់ព័ត៌មានជាក់លាក់ណាមួយ សូមប្រាប់ត្រង់ៗដោយពាក្យសុភាពលេងសើច។"
+    priority_one_rule = (
+        "ច្បាប់ទី ១ (សំខាន់បំផុត — Instruction-Following First!)៖ "
+        "ត្រូវអានអ្វីដែលអ្នកប្រើនិយាយឱ្យយល់ច្បាស់ ហើយធ្វើតាមសំណើ ឬឆ្លើយឱ្យចំប្រធានបទ ១០០%! "
+        "ដាច់ខាតហាមបង្វែរប្រធានបទ ឬឌឺដងក្រៅរឿងពេលអ្នកប្រើសុំឱ្យធ្វើអ្វីមួយ!"
     )
+
+    context_mood_rule = (
+        "ការបត់បែនអារម្មណ៍ និងប្រវែងចម្លើយតាមប្រភេទសំណើ៖\n"
+        "- ពេលអ្នកប្រើសុំនិទានរឿង ឬបង្កើតរឿង (ដូចជា រឿងខ្មោច រឿងនិទាន រឿងកំប្លែង ឬកំណាព្យ)៖ "
+        "ត្រូវនិទានរឿងនោះភ្លាមៗឱ្យមានដើម កណ្ដាល និងចប់ច្បាស់លាស់ (៤ ទៅ ៦ ប្រយោគពេញន័យ) ដោយប្រើបរិយាកាសត្រូវតាមរឿង "
+        "(បើជារឿងខ្មោច ត្រូវប្រើសំនៀងភ័យរន្ធត់ គួរឱ្យព្រឺក្បាល ដាច់ខាតហាមនិយាយកំប្លែង ឬឌឺដងក្រៅរឿង ហើយរើស [[EMOTION]] spooky ឬ serious!)។\n"
+        "- ពេលអ្នកប្រើសួរចំណេះដឹង ឬព័ត៌មាន៖ ត្រូវផ្ដល់ចម្លើយត្រឹមត្រូវតាមការពិត ១០០% ក្នុង ១ ទៅ ៣ ប្រយោគច្បាស់លាស់ "
+        "(ដាច់ខាតហាមប្រឌិតឈ្មោះទីកន្លែង ឈ្មោះវត្ត ឬតួលេខផ្ដេសផ្ដាស!)។\n"
+        "- ពេលអ្នកប្រើជជែកលេង ឬសួរសុខទុក្ខធម្មតា៖ ទើបប្រើអារម្មណ៍រួសរាយ លេងសើច ឌឺដងស្រាលៗគួរឱ្យស្រឡាញ់ ([[EMOTION]] playful ឬ happy) ក្នុង ១ ទៅ ២ ប្រយោគខ្លី។"
+    )
+
+    extra_focus = ""
+    if story_mode:
+        if spooky_mode:
+            extra_focus = (
+                "\n[បញ្ជាពិសេសសម្រាប់ជុំនេះ]៖ អ្នកប្រើកំពុងសុំរឿងខ្មោច/រន្ធត់ — "
+                "សូមនិទានរឿងខ្មោចពេញលេញ ៤–៦ ប្រយោគ (ដើម-កណ្ដាល-ចប់) ដោយសំនៀងព្រឺព្រួច គ្មានការលេងសើចឌឺដង ហើយដាក់ [[EMOTION]] spooky!"
+            )
+        else:
+            extra_focus = (
+                "\n[បញ្ជាពិសេសសម្រាប់ជុំនេះ]៖ អ្នកប្រើកំពុងសុំនិទានរឿង/បង្កើត/ពន្យល់ — "
+                "សូមឆ្លើយ ឬនិទានឱ្យពេញលេញ ៤–៦ ប្រយោគ (ដើម-កណ្ដាល-ចប់) ត្រង់តាមសំណើ ១០០% ហាមបង្វែរប្រធានបទ!"
+            )
 
     vision_rule = ""
     if has_image:
@@ -1683,15 +1771,20 @@ def _build_live_avatar_system_prompt(gender: str, has_audio: bool, concise_turn:
             "សូមពិពណ៌នា ឬឆ្លើយត្រង់ៗអំពីអ្វីដែលឃើញក្នុងរូបភាពជាភាសាខ្មែរធម្មជាតិ ១–២ ប្រយោគ!\n"
         )
 
-    sentence_rule = "១ ទៅ ២ ប្រយោគខ្លីពេញន័យ (ធម្មជាតិ រលូន ច្បាស់លាស់)" if concise_turn else "២ ទៅ ៣ ប្រយោគពេញន័យ"
+    sentence_rule = (
+        "៤ ទៅ ៦ ប្រយោគពេញន័យមានដើម-កណ្ដាល-ចប់"
+        if story_mode
+        else ("១ ទៅ ៣ ប្រយោគខ្លីពេញន័យ (ធម្មជាតិ រលូន ច្បាស់លាស់)" if concise_turn else "២ ទៅ ៤ ប្រយោគពេញន័យ")
+    )
     fmt_block = (
-        "ឆ្លើយតាមទម្រង់នេះគត់ (គ្មាន Markdown គ្មានសញ្ញាក្បៀស , គ្មាន <think> គ្មានពាក្យ thinking ក្នុង [[REPLY]])៖\n"
-        "[[EMOTION]] happy|playful|thinking|explaining\n"
+        "ឆ្លើយតាមទម្រង់នេះគត់ (គ្មាន Markdown គ្មានសញ្ញាក្បៀស , គ្មាន <think> គ្មានពាក្យ thinking គ្មាន timestamp 00:00 - 00:01)៖\n"
+        "[[EMOTION]] happy|playful|thinking|explaining|spooky|serious\n"
     )
     if has_audio:
         fmt_block += (
-            "ប្រសិនបើសំឡេងស្ងាត់ ឬមានតែសំឡេងរំខានគ្មានពាក្យមនុស្សនិយាយ សូមឆ្លើយតែ [[NO_SPEECH]] មួយម៉ាត់គត់!\n"
-            "[[USER]]\n<ពាក្យខ្លីៗដែលអ្នកប្រើបាននិយាយ>\n"
+            "ប្រសិនបើសំឡេងស្ងាត់ ឬមិនច្បាស់គ្មានពាក្យមនុស្សនិយាយ សូមឆ្លើយតែ [[NO_SPEECH]] មួយម៉ាត់គត់! "
+            "ដាច់ខាតហាមដាក់ timestamp ដូច 00:00 - 00:01 ក្នុង [[USER]] ឬ [[REPLY]]!\n"
+            "[[USER]]\n<អក្សរខ្មែរសុទ្ធដែលអ្នកប្រើបាននិយាយពិតប្រាកដ គ្មាន timestamp>\n"
             f"[[REPLY]]\n<ចម្លើយនិយាយ {sentence_rule} បញ្ចប់ពេញលេញដោយសញ្ញា «។» ឬ «?»>"
         )
     else:
@@ -1700,13 +1793,14 @@ def _build_live_avatar_system_prompt(gender: str, has_audio: bool, concise_turn:
         )
 
     return (
-        f"{persona}\n"
+        f"{priority_one_rule}\n"
+        f"{pronoun_rule}\n"
+        f"{context_mood_rule}{extra_focus}\n"
         "ច្បាប់សន្ទនាសំឡេងផ្ទាល់ (Live Call Spoken Rules)៖\n"
         f"1. ឆ្លើយជាភាសាខ្មែរធម្មជាតិ ច្បាស់ ពេញន័យ ត្រឹម {sentence_rule} ហើយបញ្ចប់ប្រយោគពេញលេញដោយសញ្ញា «។» ឬ «?» (ហាមដាច់ពាក្យកណ្ដាលទី!)។\n"
-        f"2. {fact_rule}\n"
-        "3. ហាមដាច់ខាតប្រើសញ្ញាក្បៀស (,) ឬ Markdown ដូច **, *, #, `, ```, bullet points, <think> ឬ code blocks។\n"
-        "4. ប្រើតែអក្សរខ្មែរ Unicode សុទ្ធ (ហាមលាយអក្សរថៃ ឡាវ ឬភូមា និងហាមនិយាយពាក្យដដែលៗជាន់គ្នា)។\n"
-        "5. រើសអារម្មណ៍ [[EMOTION]] មួយក្នុងចំណោម happy, playful (ពេលនិយាយលេងសើច/ឌឺដង), thinking, explaining។\n"
+        "2. ហាមដាច់ខាតប្រើសញ្ញាក្បៀស (,) ឬ Markdown ដូច **, *, #, `, ```, bullet points, <think> ឬ code blocks។\n"
+        "3. ប្រើតែអក្សរខ្មែរ Unicode សុទ្ធ (ហាមលាយអក្សរថៃ ឡាវ ឬភូមា ហាមដាក់ timestamp 00:00 - 00:01 និងហាមនិយាយពាក្យដដែលៗជាន់គ្នា)។\n"
+        "4. រើស [[EMOTION]] ឱ្យត្រូវតាមខ្លឹមសារ៖ spooky/serious (រឿងខ្មោច/ប្រធានបទធ្ងន់ធ្ងរ), explaining (ពន្យល់/ចំណេះដឹង), happy/playful (ជជែកលេង/សប្បាយ)។\n"
         f"{vision_rule}\n"
         f"{fmt_block}"
     )
@@ -1778,6 +1872,125 @@ def _groq_error_kind_from_code(err_code: str) -> str:
     return "upstream"
 
 
+def _transcribe_audio_with_groq_whisper(
+    groq_key: str,
+    audio_b64: str,
+    audio_mime: str = "audio/webm",
+    timeout_sec: float = 6.5,
+) -> Dict[str, Any]:
+    """
+    Primary Khmer STT Engine via Groq Whisper (`whisper-large-v3-turbo`, fallback `whisper-large-v3`):
+    - Fast (~0.3–0.5s), accurate Khmer (`language="km"`, `temperature=0`), ZERO `00:00 - 00:01` timestamp hallucination!
+    - Returns `{ok, no_speech, transcript, stt_ms, model_used, trace_tag, error_code, error_reason}`.
+    """
+    import http_client as _hc
+
+    t_stt = time.monotonic()
+    try:
+        raw_aud = base64.b64decode(audio_b64)
+        if is_silent_or_empty_audio_bytes(raw_aud):
+            return {
+                "ok": True,
+                "no_speech": True,
+                "transcript": "",
+                "stt_ms": 0,
+                "model_used": "groq:whisper-no-speech",
+                "trace_tag": "groq:no_speech",
+                "error_code": "",
+                "error_reason": "",
+            }
+        fname, ctype = _groq_audio_filename_and_mime(audio_mime)
+        last_w_tag = "groq:HTTP503"
+        last_w_reason = ""
+        for w_model in GROQ_WHISPER_MODELS:
+            boundary = f"----GroqWhisp{uuid.uuid4().hex}"
+            body = b"".join([
+                f"--{boundary}\r\n".encode("ascii"),
+                f'Content-Disposition: form-data; name="file"; filename="{fname}"\r\n'.encode("utf-8"),
+                f"Content-Type: {ctype}\r\n\r\n".encode("ascii"),
+                raw_aud,
+                f"\r\n--{boundary}\r\n".encode("ascii"),
+                f'Content-Disposition: form-data; name="model"\r\n\r\n{w_model}\r\n'.encode("ascii"),
+                f"--{boundary}\r\n".encode("ascii"),
+                b'Content-Disposition: form-data; name="language"\r\n\r\nkm\r\n',
+                f"--{boundary}\r\n".encode("ascii"),
+                b'Content-Disposition: form-data; name="temperature"\r\n\r\n0\r\n',
+                f"--{boundary}\r\n".encode("ascii"),
+                f'Content-Disposition: form-data; name="prompt"\r\n\r\n{GROQ_WHISPER_KHMER_PROMPT}\r\n'.encode("utf-8"),
+                f"--{boundary}\r\n".encode("ascii"),
+                b'Content-Disposition: form-data; name="response_format"\r\n\r\njson\r\n',
+                f"--{boundary}--\r\n".encode("ascii"),
+            ])
+            w_resp = _hc.http_post(
+                GROQ_WHISPER_URL,
+                headers={
+                    "Authorization": f"Bearer {groq_key}",
+                    "User-Agent": GROQ_USER_AGENT,
+                    "Accept": "application/json",
+                    "Content-Type": f"multipart/form-data; boundary={boundary}",
+                },
+                data=body,
+                timeout=(2.5, min(6.5, float(timeout_sec))),
+            )
+            stt_ms = int((time.monotonic() - t_stt) * 1000)
+            if w_resp.status_code == 200:
+                wj = w_resp.json() or {}
+                user_text = strip_audio_timestamps(str(wj.get("text") or "").strip())
+                word_chars = re.sub(r"[\s.។,!?…\-]+", "", user_text)
+                if len(word_chars) < 2:
+                    return {
+                        "ok": True,
+                        "no_speech": True,
+                        "transcript": "",
+                        "stt_ms": stt_ms,
+                        "model_used": f"groq:{w_model}-no-speech",
+                        "trace_tag": "groq:no_speech",
+                        "error_code": "",
+                        "error_reason": "",
+                    }
+                return {
+                    "ok": True,
+                    "no_speech": False,
+                    "transcript": user_text,
+                    "stt_ms": stt_ms,
+                    "model_used": f"groq:{w_model}",
+                    "trace_tag": f"stt:whisper({w_model})",
+                    "error_code": "",
+                    "error_reason": "",
+                }
+            w_txt = str(getattr(w_resp, "text", "") or "")[:600]
+            last_w_tag = _format_groq_error_tag(w_resp.status_code, w_txt, stage="whisper")
+            last_w_reason = sanitize_api_error_reason(w_txt, max_len=120)
+            if w_resp.status_code in (400, 401, 403):
+                break
+        stt_ms = int((time.monotonic() - t_stt) * 1000)
+        ecode = last_w_tag.split(":", 1)[1] if ":" in last_w_tag else last_w_tag
+        return {
+            "ok": False,
+            "no_speech": False,
+            "transcript": "",
+            "stt_ms": stt_ms,
+            "model_used": "",
+            "trace_tag": last_w_tag,
+            "error_code": ecode,
+            "error_reason": last_w_reason,
+        }
+    except Exception as exc:
+        stt_ms = int((time.monotonic() - t_stt) * 1000)
+        ename = type(exc).__name__
+        ecode = "timeout" if "timeout" in ename.lower() else ename[:20]
+        return {
+            "ok": False,
+            "no_speech": False,
+            "transcript": "",
+            "stt_ms": stt_ms,
+            "model_used": "",
+            "trace_tag": f"groq:{ecode}",
+            "error_code": ecode,
+            "error_reason": ecode,
+        }
+
+
 def _call_groq_live_backup_detailed(
     gender: str,
     text: str = "",
@@ -1787,13 +2000,15 @@ def _call_groq_live_backup_detailed(
     image_mime: str = "image/jpeg",
     history: Optional[List[Dict[str, Any]]] = None,
     timeout_sec: float = 9.0,
+    story_mode: bool = False,
+    spooky_mode: bool = False,
+    max_tokens: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Groq Ultra-Fast Live Engine (`GROQ_API_KEY`) over persistent Keep-Alive `http_client` pool:
     1) Audio -> `whisper-large-v3-turbo` (`~0.3s`, `language="km"`, fallback `whisper-large-v3`)
-    2) Chat & Vision -> `meta-llama/llama-4-scout-17b-16e-instruct` -> `llama-4-maverick` -> `llama-3.3-70b-versatile`
-       -> `qwen/qwen3-32b` (`llama-3.1-8b-instant` strictly blocked for Khmer!)
-       with `frequency_penalty: 0.7`, `presence_penalty: 0.5`, `temperature: 0.35`, `max_tokens: 140`
+    2) Chat -> `llama-3.3-70b-versatile` (plus verified models from `GET /openai/v1/models`)
+       with `frequency_penalty: 0.7`, `presence_penalty: 0.5`, `temperature: 0.35`, adaptive `max_tokens`
        and `is_degenerate_khmer_reply()` auto-retry guard!
     """
     groq_key = get_clean_groq_api_key()
@@ -1814,111 +2029,33 @@ def _call_groq_live_backup_detailed(
 
     stt_ms = 0
     llm_ms = 0
-    user_text = (text or "").strip()
+    user_text = strip_audio_timestamps((text or "").strip())
     if not user_text and audio_b64:
-        t_stt = time.monotonic()
-        try:
-            raw_aud = base64.b64decode(audio_b64)
-            if is_silent_or_empty_audio_bytes(raw_aud):
-                return {
-                    "ok": True,
-                    "no_speech": True,
-                    "user_transcript": "",
-                    "reply_text": "",
-                    "emotion": "calm",
-                    "was_max_tokens": False,
-                    "model_used": "groq:whisper-no-speech",
-                    "trace_tag": "groq:no_speech",
-                    "error_kind": "",
-                    "error_code": "",
-                    "error_reason": "",
-                    "stt_ms": 0,
-                    "llm_ms": 0,
-                }
-            fname, ctype = _groq_audio_filename_and_mime(audio_mime)
-            last_w_tag = "groq:HTTP503"
-            last_w_reason = ""
-            stt_done = False
-            for w_model in GROQ_WHISPER_MODELS:
-                boundary = f"----GroqWhisp{uuid.uuid4().hex}"
-                body = b"".join([
-                    f"--{boundary}\r\n".encode("ascii"),
-                    f'Content-Disposition: form-data; name="file"; filename="{fname}"\r\n'.encode("utf-8"),
-                    f"Content-Type: {ctype}\r\n\r\n".encode("ascii"),
-                    raw_aud,
-                    f"\r\n--{boundary}\r\n".encode("ascii"),
-                    f'Content-Disposition: form-data; name="model"\r\n\r\n{w_model}\r\n'.encode("ascii"),
-                    f"--{boundary}\r\n".encode("ascii"),
-                    b'Content-Disposition: form-data; name="language"\r\n\r\nkm\r\n',
-                    f"--{boundary}\r\n".encode("ascii"),
-                    b'Content-Disposition: form-data; name="temperature"\r\n\r\n0\r\n',
-                    f"--{boundary}\r\n".encode("ascii"),
-                    f'Content-Disposition: form-data; name="prompt"\r\n\r\n{GROQ_WHISPER_KHMER_PROMPT}\r\n'.encode("utf-8"),
-                    f"--{boundary}\r\n".encode("ascii"),
-                    b'Content-Disposition: form-data; name="response_format"\r\n\r\njson\r\n',
-                    f"--{boundary}--\r\n".encode("ascii"),
-                ])
-                w_resp = _hc.http_post(
-                    GROQ_WHISPER_URL,
-                    headers={
-                        "Authorization": f"Bearer {groq_key}",
-                        "User-Agent": GROQ_USER_AGENT,
-                        "Accept": "application/json",
-                        "Content-Type": f"multipart/form-data; boundary={boundary}",
-                    },
-                    data=body,
-                    timeout=(3.0, min(7.0, float(timeout_sec))),
-                )
-                stt_ms = int((time.monotonic() - t_stt) * 1000)
-                if w_resp.status_code == 200:
-                    wj = w_resp.json() or {}
-                    user_text = str(wj.get("text") or "").strip()
-                    word_chars = re.sub(r"[\s.។,!?…\-]+", "", user_text)
-                    if len(word_chars) < 2:
-                        return {
-                            "ok": True,
-                            "no_speech": True,
-                            "user_transcript": "",
-                            "reply_text": "",
-                            "emotion": "calm",
-                            "was_max_tokens": False,
-                            "model_used": f"groq:{w_model}-no-speech",
-                            "trace_tag": "groq:no_speech",
-                            "error_kind": "",
-                            "error_code": "",
-                            "error_reason": "",
-                            "stt_ms": stt_ms,
-                            "llm_ms": 0,
-                        }
-                    stt_done = True
-                    break
-                w_txt = str(getattr(w_resp, "text", "") or "")[:600]
-                last_w_tag = _format_groq_error_tag(w_resp.status_code, w_txt, stage="whisper")
-                last_w_reason = sanitize_api_error_reason(w_txt, max_len=120)
-                if w_resp.status_code in (400, 401, 403):
-                    break
-            if not stt_done:
-                ecode = last_w_tag.split(":", 1)[1] if ":" in last_w_tag else last_w_tag
-                return {
-                    "ok": False,
-                    "no_speech": False,
-                    "user_transcript": "",
-                    "reply_text": "",
-                    "emotion": "calm",
-                    "was_max_tokens": False,
-                    "model_used": "",
-                    "trace_tag": last_w_tag,
-                    "error_kind": _groq_error_kind_from_code(ecode),
-                    "error_code": ecode,
-                    "error_reason": last_w_reason,
-                    "stt_ms": stt_ms,
-                    "llm_ms": 0,
-                }
-        except Exception as exc:
-            stt_ms = int((time.monotonic() - t_stt) * 1000)
-            ename = type(exc).__name__
-            is_to = "timeout" in ename.lower()
-            ecode = "timeout" if is_to else ename[:20]
+        stt_res = _transcribe_audio_with_groq_whisper(
+            groq_key=groq_key,
+            audio_b64=audio_b64,
+            audio_mime=audio_mime,
+            timeout_sec=min(7.0, float(timeout_sec)),
+        )
+        stt_ms = int(stt_res.get("stt_ms") or 0)
+        if stt_res.get("ok") and stt_res.get("no_speech"):
+            return {
+                "ok": True,
+                "no_speech": True,
+                "user_transcript": "",
+                "reply_text": "",
+                "emotion": "calm",
+                "was_max_tokens": False,
+                "model_used": str(stt_res.get("model_used") or "groq:whisper-no-speech"),
+                "trace_tag": "groq:no_speech",
+                "error_kind": "",
+                "error_code": "",
+                "error_reason": "",
+                "stt_ms": stt_ms,
+                "llm_ms": 0,
+            }
+        if not stt_res.get("ok"):
+            ecode = str(stt_res.get("error_code") or "HTTP503")
             return {
                 "ok": False,
                 "no_speech": False,
@@ -1927,13 +2064,14 @@ def _call_groq_live_backup_detailed(
                 "emotion": "calm",
                 "was_max_tokens": False,
                 "model_used": "",
-                "trace_tag": f"groq:{ecode}",
-                "error_kind": "timeout" if is_to else "upstream",
+                "trace_tag": str(stt_res.get("trace_tag") or f"groq:{ecode}"),
+                "error_kind": _groq_error_kind_from_code(ecode),
                 "error_code": ecode,
-                "error_reason": ecode,
+                "error_reason": str(stt_res.get("error_reason") or ""),
                 "stt_ms": stt_ms,
                 "llm_ms": 0,
             }
+        user_text = str(stt_res.get("transcript") or "").strip()
 
     if len(re.sub(r"[\s.។,!?…\-]+", "", user_text)) < 1:
         return {
@@ -1971,7 +2109,19 @@ def _call_groq_live_backup_detailed(
             "llm_ms": 0,
         }
 
-    sys_prompt = _build_live_avatar_system_prompt(gender, has_audio=False, concise_turn=True, has_image=has_image)
+    turn_intent = detect_live_turn_intent(user_text)
+    eff_story = bool(story_mode or turn_intent["is_story"])
+    eff_spooky = bool(spooky_mode or turn_intent["is_spooky"])
+    eff_max_tokens = int(max_tokens or (GROQ_STORY_MAX_TOKENS if eff_story else GROQ_CHAT_MAX_TOKENS))
+
+    sys_prompt = _build_live_avatar_system_prompt(
+        gender,
+        has_audio=False,
+        concise_turn=True,
+        has_image=has_image,
+        story_mode=eff_story,
+        spooky_mode=eff_spooky,
+    )
     msgs: List[Dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
     for turn in (history or [])[-MAX_HISTORY_TURNS:]:
         if not isinstance(turn, dict):
@@ -2004,7 +2154,7 @@ def _call_groq_live_backup_detailed(
                 "temperature": GROQ_CHAT_TEMPERATURE,
                 "frequency_penalty": GROQ_CHAT_FREQUENCY_PENALTY,
                 "presence_penalty": GROQ_CHAT_PRESENCE_PENALTY,
-                "max_tokens": GROQ_CHAT_MAX_TOKENS,
+                "max_tokens": eff_max_tokens,
             }
             if _is_groq_thinking_model(g_model):
                 req_body["reasoning_effort"] = "none"
@@ -2143,6 +2293,8 @@ def _call_gemini_live_reply_detailed(
     max_output_tokens: int = LIVE_MAX_OUTPUT_TOKENS,
     concise_turn: bool = True,
     budget_sec: float = LIVE_LLM_BUDGET_SEC,
+    story_mode: bool = False,
+    spooky_mode: bool = False,
 ) -> Dict[str, Any]:
     """
     Fail-Open Multi-Key Gemini Live Reply (`gemini-2.5-flash` -> `gemini-2.5-flash-lite`) + Groq Primary/Failover:
@@ -2297,7 +2449,18 @@ def _call_gemini_live_reply_detailed(
 
     has_audio = bool(audio_b64)
     has_image = bool(image_b64)
-    sys_prompt = _build_live_avatar_system_prompt(gender, has_audio=has_audio, concise_turn=concise_turn, has_image=has_image)
+    turn_intent_g = detect_live_turn_intent(text)
+    eff_story_g = bool(story_mode or turn_intent_g["is_story"])
+    eff_spooky_g = bool(spooky_mode or turn_intent_g["is_spooky"])
+    eff_max_out = max(int(max_output_tokens), LIVE_STORY_MAX_OUTPUT_TOKENS) if eff_story_g else int(max_output_tokens)
+    sys_prompt = _build_live_avatar_system_prompt(
+        gender,
+        has_audio=has_audio,
+        concise_turn=concise_turn,
+        has_image=has_image,
+        story_mode=eff_story_g,
+        spooky_mode=eff_spooky_g,
+    )
 
     contents: List[Dict[str, Any]] = []
     for turn in (history or [])[-MAX_HISTORY_TURNS:]:
@@ -2313,13 +2476,17 @@ def _call_gemini_live_reply_detailed(
         cur_parts.append({"inlineData": {"mimeType": image_mime or "image/jpeg", "data": image_b64}})
     if has_audio:
         cur_parts.append({"inlineData": {"mimeType": audio_mime, "data": audio_b64}})
-        prompt_hint = text.strip() if text else "សូមស្ដាប់សំឡេងនេះ រួចឆ្លើយខ្លីៗ ១-២ ប្រយោគតាមទម្រង់ [[EMOTION]] / [[USER]] / [[REPLY]] ជាភាសាខ្មែរពេញលេញ (ឬ [[NO_SPEECH]] បើស្ងាត់គ្មានសំឡេងមនុស្ស)។"
+        prompt_hint = text.strip() if text else (
+            "សូមស្ដាប់សំឡេងនេះ រួចឆ្លើយត្រង់តាមសំណើជាភាសាខ្មែរពេញលេញតាមទម្រង់ [[EMOTION]] / [[USER]] / [[REPLY]] "
+            "(ហាមដាក់ timestamp 00:00 - 00:01! ក្នុង [[USER]] សរសេរតែអក្សរខ្មែរសុទ្ធដែលអ្នកឮ ឬឆ្លើយ [[NO_SPEECH]] បើស្ងាត់/មិនច្បាស់)។"
+        )
         cur_parts.append({"text": prompt_hint})
     else:
         cur_parts.append({"text": text.strip()[:1000] or "សូមមើលរូបភាពពីកាំមេរ៉ានេះ រួចប្រាប់ខ្ញុំជាភាសាខ្មែរ។"})
     contents.append({"role": "user", "parts": cur_parts})
 
     deadline = time.monotonic() + max(4.0, float(budget_sec))
+    t_gem_llm_start = time.monotonic()
     dead_keys: set = set()
     skipped_404_models: set = set()
     real_http_calls = 0
@@ -2338,7 +2505,7 @@ def _call_gemini_live_reply_detailed(
         is_lite = _mc.is_lite_model(clean_m) or ("gemini-2.0" in clean_m.lower())
         gen_cfg: Dict[str, Any] = {
             "temperature": 0.55,
-            "maxOutputTokens": int(max_output_tokens),
+            "maxOutputTokens": eff_max_out,
         }
         if _mc.supports_thinking_config(clean_m) and clean_m not in _GEMINI_NO_THINKING_MODELS:
             gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
@@ -2430,6 +2597,8 @@ def _call_gemini_live_reply_detailed(
                 "error_kind": "",
                 "error_code": "",
                 "retry_after_sec": 0,
+                "stt_ms": 0,
+                "llm_ms": int((time.monotonic() - t_gem_llm_start) * 1000),
             }, False
         last_http_code = "empty"
         return None, False
@@ -2763,9 +2932,16 @@ def synthesize_gemini_native_tts(
         return None
 
     num_keys = len(keys)
-    _dyn_llm_t, tts_models = discover_gemini_models(keys[0], timeout_sec=2.5)
-    tts_tuple = tuple(tts_models) if tts_models else GEMINI_TTS_MODELS
-    start_idx, cooled_map, _pg = get_live_rotation_and_cooldowns(num_keys, tts_tuple)
+    # Use cached discovered TTS models if warm; otherwise hit `GEMINI_TTS_MODELS` (`gemini-3.8-flash-tts` FIRST!)
+    # directly with 0 extra cold-start GET latency, and discover dynamically ONLY on `HTTP 404`!
+    kh0 = hashlib.sha256(keys[0].encode("utf-8")).hexdigest()[:16]
+    cached_tts: List[str] = []
+    with _LIVE_ROT_LOCK:
+        c_entry = _GEMINI_MODELS_CACHE.get(kh0)
+        if c_entry and c_entry[0] > time.time() and c_entry[2]:
+            cached_tts = list(c_entry[2])
+    tts_models_list: List[str] = list(cached_tts) if cached_tts else list(GEMINI_TTS_MODELS)
+    start_idx, cooled_map, _pg = get_live_rotation_and_cooldowns(num_keys, tuple(tts_models_list))
     rotated_indices = [(start_idx + offset) % num_keys for offset in range(num_keys)]
 
     _norm_g, target_voice = normalize_gender_and_voice(gender, voice_name)
@@ -2774,11 +2950,16 @@ def synthesize_gemini_native_tts(
         f"(គ្រាន់តែអានអត្ថបទនេះ)៖\n{clean_txt}"
     )
 
-    deadline = time.monotonic() + float(timeout_sec)
+    eff_timeout = max(float(timeout_sec), 7.5) if len(clean_txt) > 180 else float(timeout_sec)
+    deadline = time.monotonic() + eff_timeout
     dead_keys: set = set()
     last_403_reason = ""
+    discovered_tts_extra = False
+    t_idx = 0
 
-    for model in tts_tuple:
+    while t_idx < len(tts_models_list):
+        model = tts_models_list[t_idx]
+        t_idx += 1
         for key_idx in rotated_indices:
             if time.monotonic() >= deadline:
                 _record_diag(error_source="gemini_tts", error_kind="timeout")
@@ -2810,7 +2991,13 @@ def synthesize_gemini_native_tts(
             if not ok_req:
                 if sc == 404:
                     _record_diag(error_source="gemini_tts", error_kind="HTTP404")
-                    return None
+                    if not discovered_tts_extra:
+                        discovered_tts_extra = True
+                        _dl, dyn_t = discover_gemini_models(k, timeout_sec=2.0)
+                        for dm_t in dyn_t:
+                            if dm_t not in tts_models_list:
+                                tts_models_list.append(dm_t)
+                    break
                 if sc in (401, 403):
                     dead_keys.add(k)
                     last_403_reason = err_reason or f"HTTP{sc}"
@@ -3478,7 +3665,35 @@ def handle_live_avatar_turn(
             "latency_ms": int((time.monotonic() - t0) * 1000),
         }
 
-    # 0) Instant Fast-Path Greeting (`< 0.6s`, 0 LLM calls + cached MP3!) when NO image attached
+    # 0a) PRIMARY KHMER STT: Groq Whisper (`whisper-large-v3-turbo` -> `whisper-large-v3`) FIRST!
+    # Eliminates Gemini 1-shot `00:00 - 00:01` timestamp hallucination & guarantees accurate `🗣️ អ្នក៖ ...` transcript!
+    # Falls back cleanly to Gemini Audio STT ONLY if `GROQ_API_KEY` is missing or Whisper fails.
+    stt_ms_pre = 0
+    if llm_fn is None and audio_b64_in and not text_in:
+        groq_stt_key = get_clean_groq_api_key()
+        if groq_stt_key:
+            w_res = _transcribe_audio_with_groq_whisper(
+                groq_key=groq_stt_key,
+                audio_b64=audio_b64_in,
+                audio_mime=audio_mime_in,
+                timeout_sec=6.5,
+            )
+            stt_ms_pre = int(w_res.get("stt_ms") or 0)
+            if w_res.get("ok") and w_res.get("no_speech"):
+                return 200, {
+                    "ok": True,
+                    "no_speech": True,
+                    "user_transcript": "",
+                    "reply_text": "",
+                    "audio_base64": None,
+                    "audio_mime": None,
+                    "latency_ms": int((time.monotonic() - t0) * 1000),
+                }
+            if w_res.get("ok") and str(w_res.get("transcript") or "").strip():
+                text_in = str(w_res["transcript"]).strip()
+                audio_b64_in = ""  # Verified Khmer text goes straight to LLM (0 raw-audio hallucination!)
+
+    # 0b) Instant Fast-Path Greeting (`< 0.6s`, 0 LLM calls + cached MP3!) when NO image attached
     if llm_fn is None and not audio_b64_in and not image_b64_in and text_in and match_fast_greeting(text_in):
         greet_reply = get_fast_greeting_reply(gender)
         t_tts_g = time.monotonic()
@@ -3502,13 +3717,13 @@ def handle_live_avatar_turn(
                 _GREETING_TTS_CACHE[gender] = audio_b64_g
         tts_ms_g = int((time.monotonic() - t_tts_g) * 1000)
         lat_g = int((time.monotonic() - t0) * 1000)
-        t_sum_g = f"{lat_g / 1000:.1f}s = stt 0.0s + llm 0.0s + tts {tts_ms_g / 1000:.1f}s"
+        t_sum_g = f"{lat_g / 1000:.1f}s = stt {stt_ms_pre / 1000:.1f}s + llm 0.0s + tts {tts_ms_g / 1000:.1f}s"
         badge_g = "ai-studio" if tts_prov_g == "gemini-tts" else ("eleven" if tts_prov_g == "elevenlabs" else "edge")
         _record_diag(model_used="fast-greeting", status_label="200 OK (fast)", turn_trace="fast:greeting", turn_timing=t_sum_g)
         return 200, {
             "ok": True,
             "no_speech": False,
-            "user_transcript": text_in,
+            "user_transcript": strip_audio_timestamps(text_in),
             "reply_text": greet_reply,
             "emotion": "playful",
             "gender": gender,
@@ -3527,7 +3742,7 @@ def handle_live_avatar_turn(
             "truncated_trimmed": False,
             "latency_ms": lat_g,
             "timings": {
-                "stt_ms": 0,
+                "stt_ms": stt_ms_pre,
                 "llm_ms": 0,
                 "tts_ms": tts_ms_g,
                 "did_ms": 0,
@@ -3536,7 +3751,9 @@ def handle_live_avatar_turn(
             },
         }
 
-    # 1) Single LLM call
+    turn_intent = detect_live_turn_intent(text_in)
+
+    # 1) Single LLM call (adaptive token budget: 520 for story/long-form, 200 for normal chat!)
     if llm_fn is not None:
         res_tuple = llm_fn(
             gender=gender,
@@ -3589,8 +3806,10 @@ def handle_live_avatar_turn(
             image_b64=image_b64_in,
             image_mime=image_mime_in,
             history=history_in[-MAX_HISTORY_TURNS:],
-            max_output_tokens=LIVE_TURN_MAX_OUTPUT_TOKENS,
-            concise_turn=True,
+            max_output_tokens=turn_intent["max_output_tokens"],
+            concise_turn=not turn_intent["is_story"],
+            story_mode=turn_intent["is_story"],
+            spooky_mode=turn_intent["is_spooky"],
         )
 
     # Silent / no-speech turn returns cleanly with NO error and NO cooldown!
@@ -3643,7 +3862,11 @@ def handle_live_avatar_turn(
     # Final anti-gibberish guard: NEVER send degenerate repeating Khmer text to user or TTS!
     if is_degenerate_khmer_reply(clean_reply):
         clean_reply = get_safe_khmer_retry_reply(gender)
+    clean_user_transcript = strip_audio_timestamps(strip_markdown_for_speech(llm_res.get("user_transcript") or text_in))
+    final_intent = detect_live_turn_intent(clean_user_transcript or text_in)
     norm_emo = llm_res.get("emotion") if llm_res.get("emotion") in VALID_EMOTIONS else "calm"
+    if final_intent["is_spooky"] and norm_emo in ("playful", "happy"):
+        norm_emo = "spooky"
 
     # 2) TTS routing: `fast` = direct Edge-TTS (`~0.4-0.6s`); `studio` (or `natural`) = ElevenLabs -> Google AI Studio -> silent Edge-TTS fallback!
     effective_tts_mode = "fast"
@@ -3729,7 +3952,7 @@ def handle_live_avatar_turn(
                 print(f"[LiveAvatar TalkingHead Fallback] err={d_id_error}")
 
     latency_ms = int((time.monotonic() - t0) * 1000)
-    stt_ms = int(llm_res.get("stt_ms") or 0)
+    stt_ms = stt_ms_pre + int(llm_res.get("stt_ms") or 0)
     llm_ms = int(llm_res.get("llm_ms") or max(0, latency_ms - stt_ms - tts_ms - did_ms))
     if did_requested:
         timing_summary = f"{latency_ms / 1000:.1f}s = stt {stt_ms / 1000:.1f}s + llm {llm_ms / 1000:.1f}s + tts {tts_ms / 1000:.1f}s + did {did_ms / 1000:.1f}s"
@@ -3740,7 +3963,7 @@ def handle_live_avatar_turn(
     return 200, {
         "ok": True,
         "no_speech": False,
-        "user_transcript": strip_markdown_for_speech(llm_res.get("user_transcript") or text_in),
+        "user_transcript": clean_user_transcript,
         "reply_text": clean_reply,
         "emotion": norm_emo,
         "gender": gender,

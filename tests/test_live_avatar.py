@@ -388,9 +388,11 @@ class TestLiveAIAvatar(unittest.TestCase):
                 "MIN_AUDIO_BYTES = 1024",
                 "PTT_MIN_MS = 250",
                 "PTT_MIN_BYTES = 512",
-                "SILENCE_SEND_MS = 850",
+                "SILENCE_SEND_MS = 1350",
                 "PRE_ROLL_MS = 350",
-                "TURN_TIMEOUT_MS = 14000",
+                "TURN_TIMEOUT_MS = 18000",
+                "stripDisplayTimestamps",
+                "isSeriousOrSpooky",
                 "USE_BROWSER_STT = false",
                 "🎙️ ចុចដើម្បីនិយាយ",
                 "⏹️ ឈប់ហើយផ្ញើ",
@@ -766,7 +768,8 @@ class TestLiveAIAvatar(unittest.TestCase):
     def test_13_groq_khmer_safe_priority_penalties_160_tokens_and_whisper_turbo(self):
         self.assertLessEqual(las.GROQ_CHAT_MAX_TOKENS, 180)
         self.assertEqual(las.GROQ_CHAT_MAX_TOKENS, 160)
-        self.assertEqual(las.LIVE_TURN_MAX_OUTPUT_TOKENS, 220)
+        self.assertEqual(las.LIVE_TURN_MAX_OUTPUT_TOKENS, 200)
+        self.assertEqual(las.LIVE_STORY_MAX_OUTPUT_TOKENS, 520)
         self.assertGreaterEqual(las.GROQ_CHAT_FREQUENCY_PENALTY, 0.6)
         self.assertGreaterEqual(las.GROQ_CHAT_PRESENCE_PENALTY, 0.4)
         self.assertEqual(las.GROQ_CHAT_TEMPERATURE, 0.35)
@@ -1160,12 +1163,16 @@ class TestLiveAIAvatar(unittest.TestCase):
         self.assertIn("playful", sp)
         self.assertIn("playful", las.VALID_EMOTIONS)
 
-        # 3) Gemini Priority 1 sends audio inlineData directly in 1 call (`thinkingBudget=0`, `maxOutputTokens=220`)
+        # 3) Whisper-first Primary STT -> Gemini LLM (`maxOutputTokens=200`, text-only) -> Gemini Studio TTS!
         gem_payloads = []
+        whisper_calls = []
 
         def _fake_gem_audio(url, headers=None, json=None, data=None, timeout=None):
+            if "audio/transcriptions" in url:
+                whisper_calls.append(url)
+                return _FakeResp(200, {"text": "តើថ្ងៃនេះមេឃស្អាតទេ?"})
             gem_payloads.append((url, dict(json or {})))
-            if "preview-tts" in url:
+            if "tts" in url:
                 return _FakeResp(200, {
                     "candidates": [{
                         "content": {
@@ -1182,7 +1189,7 @@ class TestLiveAIAvatar(unittest.TestCase):
                 "candidates": [{
                     "finishReason": "STOP",
                     "content": {
-                        "parts": [{"text": "[[EMOTION]] playful\n[[USER]] តើថ្ងៃនេះមេឃស្អាតទេ?\n[[REPLY]] ចាស មេឃស្អាតដូចអ្នកសួរអ៊ីចឹងដែរតើ!"}]
+                        "parts": [{"text": "[[EMOTION]] playful\n[[REPLY]] ចាស មេឃស្អាតដូចអ្នកសួរអ៊ីចឹងដែរតើ!"}]
                     },
                 }]
             })
@@ -1193,7 +1200,7 @@ class TestLiveAIAvatar(unittest.TestCase):
             "LIVE_DEV_BYPASS": "false",
             "BOT_ACCESS_LOCK_ENABLED": "false",
             "LIVE_LLM_PRIORITY": "",
-            "GROQ_API_KEY": "gsk_backup_not_needed_when_gemini_ok",
+            "GROQ_API_KEY": "gsk_whisper_primary_stt_key",
             "ELEVENLABS_API_KEY": "",
             "D_ID_API_KEY": "",
             "UPSTASH_REDIS_REST_URL": "",
@@ -1214,13 +1221,15 @@ class TestLiveAIAvatar(unittest.TestCase):
                 edge_tts_fn=lambda t, v: mp3_b64,
             )
         self.assertEqual(st_st, 200)
+        self.assertEqual(len(whisper_calls), 1, "Audio turn must run Groq Whisper STT FIRST!")
+        self.assertEqual(res_st["user_transcript"], "តើថ្ងៃនេះមេឃស្អាតទេ?")
         self.assertEqual(res_st["model_used"], "gemini-3.5-flash-lite")
         self.assertEqual(res_st["emotion"], "playful")
         self.assertEqual(res_st["tts_provider_used"], "gemini-tts")
         self.assertEqual(res_st["tts_badge"], "ai-studio")
         self.assertEqual(res_st["voice_used"], "Kore")
         self.assertEqual(res_st["audio_mime"], "audio/wav")
-        self.assertEqual(gem_payloads[0][1]["generationConfig"]["maxOutputTokens"], 220)
+        self.assertEqual(gem_payloads[0][1]["generationConfig"]["maxOutputTokens"], 200)
         self.assertNotIn("thinkingConfig", gem_payloads[0][1]["generationConfig"])
 
         # 4) `voice_mode="studio"` with `ELEVENLABS_API_KEY` calls `eleven_flash_v2_5` (`tts_badge == "eleven"`)
@@ -1522,6 +1531,129 @@ class TestLiveAIAvatar(unittest.TestCase):
             pr_fb = las._probe_groq_provider()
         self.assertTrue(pr_fb["ok"], pr_fb)
         self.assertEqual(fallback_models, ["llama-3.3-70b-versatile"])
+
+    def test_22_whisper_primary_stt_timestamp_sanitizer_story_budget_and_spooky_mood(self):
+        """Verifies timestamp stripping, Whisper-first STT -> Gemini text LLM, adaptive 520-token story budget & spooky emotion."""
+        valid_init = _build_signed_init_data(self.BOT_TOKEN, user_id=777001)
+        mp3_b64 = base64.b64encode(b"ID3_STORY_OK_" + b"\x00" * 160).decode("ascii")
+
+        # 1) Timestamp sanitizer removes `00:00 - 00:01` 100% while preserving real clock times!
+        self.assertEqual(las.strip_audio_timestamps("00:00 - 00:01 អីគេ ជួយបង្កើតរឿងខ្មោច"), "អីគេ ជួយបង្កើតរឿងខ្មោច")
+        self.assertEqual(las.strip_audio_timestamps("[00:00–00:05] ជួយនិទានរឿង"), "ជួយនិទានរឿង")
+        self.assertEqual(las.strip_audio_timestamps("00:00 - 00:01"), "")
+        self.assertEqual(las.strip_audio_timestamps("ម៉ោង 7:30 ព្រឹក"), "ម៉ោង 7:30 ព្រឹក")
+
+        # 2) Story intent detection boosts maxOutputTokens >= 450 & spooky prompt forbids off-topic joking
+        intent_story = las.detect_live_turn_intent("ជួយបង្កើតរឿងខ្មោចនិយាយឱ្យស្ដាប់")
+        self.assertTrue(intent_story["is_story"])
+        self.assertTrue(intent_story["is_spooky"])
+        self.assertGreaterEqual(intent_story["max_output_tokens"], 450)
+        self.assertEqual(intent_story["max_output_tokens"], 520)
+
+        intent_chat = las.detect_live_turn_intent("តើថ្ងៃនេះសុខសប្បាយទេ?")
+        self.assertFalse(intent_chat["is_story"])
+        self.assertEqual(intent_chat["max_output_tokens"], 200)
+
+        sp_story = las._build_live_avatar_system_prompt("male", has_audio=False, story_mode=True, spooky_mode=True)
+        self.assertIn("ធ្វើតាមសំណើ", sp_story)
+        self.assertIn("ហាមបង្វែរប្រធានបទ", sp_story)
+        self.assertIn("៤–៦ ប្រយោគ", sp_story)
+        self.assertIn("spooky", sp_story)
+
+        # 3) Audio turn runs Groq Whisper STT FIRST, sends pure Khmer text to Gemini (`maxOutputTokens=520`, NO raw audio!),
+        # strips any leaked timestamp, returns non-empty `user_transcript`, and forces `spooky` mood over accidental `playful`!
+        audio_b64 = base64.b64encode(bytes(range(256)) * 12).decode("ascii")
+        call_seq = []
+        gem_bodies = []
+
+        def _fake_story_post(url, headers=None, json=None, data=None, timeout=None):
+            if "audio/transcriptions" in url:
+                call_seq.append("whisper")
+                return _FakeResp(200, {"text": "00:00 - 00:01 ជួយបង្កើតរឿងខ្មោចនិយាយឱ្យស្ដាប់"})
+            if "generativelanguage.googleapis.com" in url:
+                call_seq.append("gemini_llm")
+                gem_bodies.append(dict(json or {}))
+                return _FakeResp(200, {
+                    "candidates": [{
+                        "finishReason": "STOP",
+                        "content": {
+                            "parts": [{
+                                "text": (
+                                    "[[EMOTION]] playful\n"
+                                    "[[REPLY]] 00:00 - 00:01 កាលពីយប់ស្ងាត់មួយនៅជនបទ មានផ្ទះឈើចាស់មួយដែលគ្មានអ្នកហ៊ានដើរកាត់។ "
+                                    "យប់នោះសំឡេងទ្វារបើកយឺតៗទាំងគ្មានខ្យល់បក់។ "
+                                    "បុរសម្នាក់បានបំភ្លឺពិលមើល តែឃើញតែស្រមោលសៗឈរក្បែរជណ្ដើរ។ "
+                                    "លុះព្រឹកឡើង អ្នកភូមិទើបដឹងថាផ្ទះនោះទុកចោលជាងម្ភៃឆ្នាំមកហើយ។"
+                                )
+                            }]
+                        },
+                    }]
+                })
+            raise AssertionError(f"Unexpected URL in Whisper-first story turn: {url}")
+
+        env_cfg = {
+            "TELEGRAM_BOT_TOKEN": self.BOT_TOKEN,
+            "LIVE_DEV_BYPASS": "false",
+            "BOT_ACCESS_LOCK_ENABLED": "false",
+            "LIVE_LLM_PRIORITY": "",
+            "GROQ_API_KEY": "gsk_story_whisper_first_key",
+            "UPSTASH_REDIS_REST_URL": "",
+            "UPSTASH_REDIS_REST_TOKEN": "",
+        }
+        las.reset_live_rotation_state()
+        with patch.dict(os.environ, env_cfg), \
+             patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaStoryGemKey_11111111111111"]), \
+             patch("http_client.http_post", side_effect=_fake_story_post):
+            st_s, res_s = las.handle_live_avatar_turn(
+                headers={"X-Telegram-Init-Data": valid_init},
+                raw_body=json.dumps({
+                    "gender": "male",
+                    "voice_mode": "fast",
+                    "audio_base64": audio_b64,
+                    "audio_mime": "audio/webm",
+                }).encode("utf-8"),
+                edge_tts_fn=lambda t, v: mp3_b64,
+            )
+
+        self.assertEqual(st_s, 200)
+        self.assertTrue(res_s["ok"])
+        self.assertEqual(call_seq, ["whisper", "gemini_llm"])
+        self.assertEqual(res_s["user_transcript"], "ជួយបង្កើតរឿងខ្មោចនិយាយឱ្យស្ដាប់")
+        self.assertNotIn("00:00", res_s["user_transcript"])
+        self.assertNotIn("00:00", res_s["reply_text"])
+        self.assertIn("ផ្ទះឈើចាស់", res_s["reply_text"])
+        # Accidental `playful` MUST be overridden to `spooky` on ghost stories!
+        self.assertEqual(res_s["emotion"], "spooky")
+        self.assertEqual(gem_bodies[0]["generationConfig"]["maxOutputTokens"], 520)
+        # Gemini LLM received PURE TEXT (no raw audio inlineData!)
+        user_parts = gem_bodies[0]["contents"][-1]["parts"]
+        self.assertFalse(any("inlineData" in p for p in user_parts), "Gemini LLM should receive Whisper text, NOT raw audio!")
+        self.assertIn("stt ", res_s["timings"]["summary"])
+        self.assertIn("llm ", res_s["timings"]["summary"])
+        self.assertIn("tts ", res_s["timings"]["summary"])
+
+        # 4) If Whisper returns ONLY timestamp/noise (`"00:00 - 00:01"`) -> returns `no_speech: True` (0 LLM calls!)
+        def _fake_whisper_only_ts(url, headers=None, json=None, data=None, timeout=None):
+            if "audio/transcriptions" in url:
+                return _FakeResp(200, {"text": "00:00 - 00:01"})
+            raise AssertionError("LLM must NOT be called when Whisper hears only timestamp/silence!")
+
+        with patch.dict(os.environ, env_cfg), \
+             patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaStoryGemKey_11111111111111"]), \
+             patch("http_client.http_post", side_effect=_fake_whisper_only_ts):
+            st_ns, res_ns = las.handle_live_avatar_turn(
+                headers={"X-Telegram-Init-Data": valid_init},
+                raw_body=json.dumps({
+                    "gender": "male",
+                    "voice_mode": "fast",
+                    "audio_base64": audio_b64,
+                    "audio_mime": "audio/webm",
+                }).encode("utf-8"),
+                edge_tts_fn=lambda t, v: mp3_b64,
+            )
+        self.assertEqual(st_ns, 200)
+        self.assertTrue(res_ns["ok"])
+        self.assertTrue(res_ns["no_speech"])
 
 
 if __name__ == "__main__":
