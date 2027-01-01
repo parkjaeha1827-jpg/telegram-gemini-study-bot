@@ -88,12 +88,15 @@ GROQ_CHAT_PRESENCE_PENALTY = 0.5
 GROQ_USER_AGENT = "ai-agent-live/1.0"
 LIVE_CD_PREFIX = "live:v2:cd"
 LIVE_LEGACY_CD_PREFIX = "live:cd"
-LIVE_LLM_BUDGET_SEC = 18.0
-GEMINI_TTS_TIMEOUT_SEC = 4.5         # Strict 4.5s hard cap (1 attempt only!) -> instant Edge-TTS fallback!
-ELEVENLABS_TTS_TIMEOUT_SEC = 4.0
+LIVE_LLM_BUDGET_SEC = 10.0
+LIVE_LLM_TEMPERATURE = 0.15          # Low-hallucination factual & numeric precision (`181,035` km², `1953`)
+LIVE_LLM_TOP_P = 0.85
+GEMINI_TTS_TIMEOUT_SEC = 2.8         # Strict 2.8s hard cap (1 Key, 1 Attempt ONLY!) -> instant Edge-TTS fallback!
+GEMINI_TTS_COOLDOWN_SEC = 180        # 180s cooldown after slow/failed Gemini TTS so turns stay ~2s!
+ELEVENLABS_TTS_TIMEOUT_SEC = 3.5
 GEMINI_ALL_403_TTL_SEC = 300         # 5-min fast-fail cache when Gemini keys return 403
 DID_TURN_TIMEOUT_SEC = 16.0          # Legacy D-ID timeout (disabled in default /api/live/turn)
-TTS_TIMEOUT_SEC = 3.5                # Fast Edge-TTS cap (never stalls 10-16s!)
+TTS_TIMEOUT_SEC = 3.0                # Fast Edge-TTS cap (`~0.5s` MP3, never stalls 15s!)
 LIVE_REDIS_COOLDOWN_SEC = 65
 LIVE_KEY_403_COOLDOWN_SEC = 1800     # 30 min for invalid/forbidden key
 LIVE_GROQ_STICKY_SEC = 600           # 10 min sticky Groq failover after Gemini 429
@@ -357,6 +360,8 @@ _GEMINI_NO_THINKING_MODELS: set = set()
 _LIVE_MEM_PREFER_GROQ_UNTIL: float = 0.0
 _LIVE_MEM_GEMINI_403_UNTIL: float = 0.0
 _LIVE_MEM_GEMINI_403_REASON: str = ""
+_LIVE_MEM_GEMINI_TTS_CD_UNTIL: float = 0.0
+_LIVE_MEM_GEMINI_TTS_CD_REASON: str = ""
 _LIVE_DIAG_STATE: Dict[str, Any] = {
     "last_error_source": "none",
     "last_error_kind": "",
@@ -373,6 +378,7 @@ _LIVE_DIAG_STATE: Dict[str, Any] = {
 def reset_live_rotation_state() -> None:
     """Clears local in-memory rotation, cooldown, Groq model cache, Gemini 403 fast-fail, sticky Groq & diagnostic state."""
     global _LIVE_MEM_RR, _LIVE_MEM_PREFER_GROQ_UNTIL, _LIVE_MEM_GEMINI_403_UNTIL, _LIVE_MEM_GEMINI_403_REASON
+    global _LIVE_MEM_GEMINI_TTS_CD_UNTIL, _LIVE_MEM_GEMINI_TTS_CD_REASON
     with _LIVE_ROT_LOCK:
         _LIVE_MEM_RR = 0
         _LIVE_MEM_CD.clear()
@@ -382,6 +388,8 @@ def reset_live_rotation_state() -> None:
         _LIVE_MEM_PREFER_GROQ_UNTIL = 0.0
         _LIVE_MEM_GEMINI_403_UNTIL = 0.0
         _LIVE_MEM_GEMINI_403_REASON = ""
+        _LIVE_MEM_GEMINI_TTS_CD_UNTIL = 0.0
+        _LIVE_MEM_GEMINI_TTS_CD_REASON = ""
         _LIVE_DIAG_STATE["last_error_source"] = "none"
         _LIVE_DIAG_STATE["last_error_kind"] = ""
         _LIVE_DIAG_STATE["last_gemini_error"] = "200 OK"
@@ -436,14 +444,51 @@ def mark_gemini_all_403(reason: str = "", ttl_sec: int = GEMINI_ALL_403_TTL_SEC)
         _upstash_pipeline([["SET", "live:v2:gem403", clean_r or "HTTP403", "EX", ttl]], timeout_sec=1.0)
 
 
+def mark_gemini_tts_cooldown(reason: str = "timeout", ttl_sec: int = GEMINI_TTS_COOLDOWN_SEC) -> None:
+    """Marks 180s cooldown on Gemini TTS after slow/timeout/error so subsequent turns use fast Edge-TTS (~0.5s)."""
+    global _LIVE_MEM_GEMINI_TTS_CD_UNTIL, _LIVE_MEM_GEMINI_TTS_CD_REASON
+    clean_r = sanitize_api_error_reason(reason or "timeout", max_len=120)
+    ttl = max(30, int(ttl_sec or GEMINI_TTS_COOLDOWN_SEC))
+    with _LIVE_ROT_LOCK:
+        _LIVE_MEM_GEMINI_TTS_CD_UNTIL = time.time() + float(ttl)
+        _LIVE_MEM_GEMINI_TTS_CD_REASON = clean_r
+    redis_url, redis_tok = _get_upstash_redis_config()
+    if redis_url and redis_tok:
+        _upstash_pipeline([["SET", "live:v2:tts_cd", clean_r or "timeout", "EX", ttl]], timeout_sec=1.0)
+
+
+def is_gemini_tts_cooldown_active() -> Tuple[bool, str]:
+    """Returns `(True, reason)` when Gemini TTS 180s slow/error cooldown is active (0ms skip to Edge-TTS)."""
+    global _LIVE_MEM_GEMINI_TTS_CD_UNTIL, _LIVE_MEM_GEMINI_TTS_CD_REASON
+    now = time.time()
+    with _LIVE_ROT_LOCK:
+        if _LIVE_MEM_GEMINI_TTS_CD_UNTIL > now:
+            return True, _LIVE_MEM_GEMINI_TTS_CD_REASON or "timeout"
+    redis_url, redis_tok = _get_upstash_redis_config()
+    if redis_url and redis_tok:
+        res = _upstash_pipeline([["GET", "live:v2:tts_cd"]], timeout_sec=1.0)
+        if res and res[0] is not None:
+            raw_v = str(res[0]).strip()
+            if raw_v and raw_v.upper() not in ("OK", "0", "FALSE", "NONE"):
+                clean_r = sanitize_api_error_reason(raw_v, max_len=120)
+                with _LIVE_ROT_LOCK:
+                    _LIVE_MEM_GEMINI_TTS_CD_UNTIL = now + 60.0
+                    _LIVE_MEM_GEMINI_TTS_CD_REASON = clean_r
+                return True, clean_r
+    return False, ""
+
+
 def clear_gemini_403_fast_fail() -> None:
-    """Clears cached Gemini 403 fast-fail & key cooldowns immediately when a live probe succeeds (200 OK)!"""
+    """Clears cached Gemini 403 fast-fail, TTS cooldown & key cooldowns immediately when a live probe succeeds (200 OK)!"""
     global _LIVE_MEM_GEMINI_403_UNTIL, _LIVE_MEM_GEMINI_403_REASON, _LIVE_MEM_PREFER_GROQ_UNTIL
+    global _LIVE_MEM_GEMINI_TTS_CD_UNTIL, _LIVE_MEM_GEMINI_TTS_CD_REASON
     import gemini_key_manager as _gkm
 
     with _LIVE_ROT_LOCK:
         _LIVE_MEM_GEMINI_403_UNTIL = 0.0
         _LIVE_MEM_GEMINI_403_REASON = ""
+        _LIVE_MEM_GEMINI_TTS_CD_UNTIL = 0.0
+        _LIVE_MEM_GEMINI_TTS_CD_REASON = ""
         _LIVE_MEM_PREFER_GROQ_UNTIL = 0.0
         for rk in list(_LIVE_MEM_CD.keys()):
             if "403" in str(_LIVE_MEM_CD[rk][2]) or "401" in str(_LIVE_MEM_CD[rk][2]):
@@ -674,6 +719,7 @@ def mark_live_prefer_groq(ttl_sec: int = LIVE_GROQ_STICKY_SEC) -> None:
 def clear_live_cooldowns() -> int:
     """Clears BOTH legacy `live:cd:*` AND new `live:v2:cd:*` Redis & memory cooldowns + Gemini 403 fast-fail + sticky Groq."""
     global _LIVE_MEM_PREFER_GROQ_UNTIL, _LIVE_MEM_GEMINI_403_UNTIL, _LIVE_MEM_GEMINI_403_REASON
+    global _LIVE_MEM_GEMINI_TTS_CD_UNTIL, _LIVE_MEM_GEMINI_TTS_CD_REASON
     import gemini_key_manager as _gkm
 
     keys = get_live_gemini_keys()
@@ -686,6 +732,8 @@ def clear_live_cooldowns() -> int:
         _LIVE_MEM_PREFER_GROQ_UNTIL = 0.0
         _LIVE_MEM_GEMINI_403_UNTIL = 0.0
         _LIVE_MEM_GEMINI_403_REASON = ""
+        _LIVE_MEM_GEMINI_TTS_CD_UNTIL = 0.0
+        _LIVE_MEM_GEMINI_TTS_CD_REASON = ""
         _LIVE_DIAG_STATE["last_gemini_error"] = "200 OK (cleared)"
         _LIVE_DIAG_STATE["last_gemini_reason"] = ""
         _LIVE_DIAG_STATE["last_status"] = "OK (cleared)"
@@ -696,7 +744,7 @@ def clear_live_cooldowns() -> int:
     _gkm.clear_key_cooldowns(remove_disk_file=False)
 
     all_models = LIVE_AVATAR_MODELS + _LEGACY_RETIRED_LIVE_MODELS + GEMINI_TTS_MODELS
-    redis_keys_to_del: List[str] = ["live:prefer_groq", "live:v2:gem403"]
+    redis_keys_to_del: List[str] = ["live:prefer_groq", "live:v2:gem403", "live:v2:tts_cd"]
     for m in all_models:
         clean_m = _clean_gemini_model_name(m)
         for idx in range(max_idx):
@@ -1786,13 +1834,18 @@ def _build_live_avatar_system_prompt(
     )
 
     context_mood_rule = (
-        "ការបត់បែនអារម្មណ៍ និងប្រវែងចម្លើយតាមប្រភេទសំណើ៖\n"
-        "- ពេលអ្នកប្រើសុំនិទានរឿង ឬបង្កើតរឿង (ដូចជា រឿងខ្មោច រឿងនិទាន រឿងកំប្លែង ឬកំណាព្យ)៖ "
-        "ត្រូវនិទានរឿងនោះភ្លាមៗឱ្យមានដើម កណ្ដាល និងចប់ច្បាស់លាស់ (៣ ទៅ ៥ ប្រយោគពេញន័យ) ដោយប្រើបរិយាកាសត្រូវតាមរឿង "
+        "ការបត់បែនអារម្មណ៍ ភាពត្រឹមត្រូវ និងប្រវែងចម្លើយតាមប្រភេទសំណើ៖\n"
+        "- ភាពត្រឹមត្រូវនៃការពិត និងតួលេខ (Strict Factual & Numeric Precision)៖ "
+        "ត្រូវផ្ដល់ចម្លើយត្រឹមត្រូវ មានមូលដ្ឋានច្បាស់លាស់ និងប្រាកដតាមការពិតវិទ្យាសាស្ត្រ ប្រវត្តិសាស្ត្រ និងភូមិសាស្ត្រ "
+        "(ឧ. ផ្ទៃដីប្រទេសកម្ពុជាគឺ 181,035 គីឡូម៉ែត្រការ៉េ)។ "
+        "សម្រាប់តួលេខ ឆ្នាំ ចំនួន ឬខ្នាត សូមសរសេរជាលេខស្តង់ដារច្បាស់លាស់ (ដូច 181,035 ឬ 1953) កុំព្យាយាមបំប្លែងជាអក្សរលេខខ្មែរវែងៗដែលងាយច្រឡំខ្ទង់! "
+        "បើមិនប្រាកដ ១០០% លើតួលេខ ឬការពិតជាក់លាក់ណាមួយ សូមប្រាប់ត្រង់ៗថាខ្ញុំមិនប្រាកដតួលេខពិតប្រាកដទេ ដាច់ខាតហាមស្មាន ឬប្រឌិត "
+        "(ហាមប្រឌិតឈ្មោះទីកន្លែង ឈ្មោះវត្ត ឬតួលេខផ្ដេសផ្ដាស!)។\n"
+        "- ពេលអ្នកប្រើសុំនិទានរឿង ឬបង្កើតរឿង (ដូចជា រឿងខ្មោច រឿងនិទាន រឿងកំប្លែង ឬកំណាព្យ) ឬពន្យល់លម្អិត៖ "
+        "ត្រូវនិទាន ឬពន្យល់ភ្លាមៗឱ្យមានដើម កណ្ដាល និងចប់ច្បាស់លាស់ (៤ ទៅ ៦ ប្រយោគពេញន័យ) ដោយប្រើបរិយាកាសត្រូវតាមរឿង "
         "(បើជារឿងខ្មោច ត្រូវប្រើសំនៀងភ័យរន្ធត់ គួរឱ្យព្រឺក្បាល ដាច់ខាតហាមនិយាយកំប្លែង ឬឌឺដងក្រៅរឿង ហើយរើស emotion spooky ឬ serious!)។\n"
-        "- ពេលអ្នកប្រើសួរចំណេះដឹង ឬព័ត៌មាន៖ ត្រូវផ្ដល់ចម្លើយត្រឹមត្រូវតាមការពិត ១០០% ក្នុង ១ ទៅ ៣ ប្រយោគច្បាស់លាស់ "
-        "(ដាច់ខាតហាមប្រឌិតឈ្មោះទីកន្លែង ឈ្មោះវត្ត ឬតួលេខផ្ដេសផ្ដាស!)។\n"
-        "- ពេលអ្នកប្រើជជែកលេង ឬសួរសុខទុក្ខធម្មតា៖ ទើបប្រើអារម្មណ៍រួសរាយ លេងសើច ឌឺដងស្រាលៗគួរឱ្យស្រឡាញ់ (emotion playful ឬ happy) ក្នុង ១ ទៅ ២ ប្រយោគខ្លី។"
+        "- ពេលអ្នកប្រើសួរសំណួរធម្មតា ឬចំណេះដឹង៖ ឆ្លើយខ្លីចំសំណួរ ១ ទៅ ៣ ប្រយោគពេញន័យ។\n"
+        "- ពេលអ្នកប្រើជជែកលេង ឬសួរសុខទុក្ខធម្មតា៖ ទើបប្រើអារម្មណ៍រួសរាយ សុភាព លេងសើច ឌឺដងស្រាលៗគួរឱ្យស្រឡាញ់ (emotion playful ឬ happy) ក្នុង ១ ទៅ ២ ប្រយោគខ្លី។"
     )
 
     extra_focus = ""
@@ -2625,12 +2678,13 @@ def _call_gemini_live_reply_detailed(
     }
 
     def _try_one_pair(model: str, key_idx: int) -> Tuple[Optional[Dict[str, Any]], bool]:
-        """Attempts one `(model, key_idx)` pair using shared `_post_gemini_generate_content` with strict JSON schema."""
+        """Attempts one `(model, key_idx)` pair using shared `_post_gemini_generate_content` with low-hallucination JSON schema."""
         nonlocal real_http_calls, saw_429, saw_daily_quota, saw_auth_code, saw_timeout, last_http_code, last_gemini_reason
         clean_m = _clean_gemini_model_name(model)
         k = keys[key_idx]
         gen_cfg: Dict[str, Any] = {
-            "temperature": 0.55,
+            "temperature": LIVE_LLM_TEMPERATURE,
+            "topP": LIVE_LLM_TOP_P,
             "maxOutputTokens": eff_max_out,
             "responseMimeType": "application/json",
             "responseSchema": _live_json_schema,
@@ -2649,7 +2703,7 @@ def _call_gemini_live_reply_detailed(
             model=clean_m,
             api_key=k,
             payload=payload,
-            timeout=(min(3.0, rem), min(9.0, rem)),
+            timeout=(min(2.0, rem), min(6.5, rem)),
         )
         if not ok_req:
             if err_reason:
@@ -3047,10 +3101,15 @@ def synthesize_gemini_native_tts(
     if not clean_txt:
         return None
 
-    # 0ms Fast-Fail when Gemini keys are cached as HTTP 403 (saves 2-5s per turn!)
+    # 0ms Fast-Fail when Gemini keys are cached as HTTP 403 OR Gemini TTS 180s slow-cooldown is active!
     is_403_cached, cached_403_reason = is_gemini_403_fast_fail_active()
     if is_403_cached:
         _record_diag(error_source="gemini_tts", error_kind="HTTP403_fastfail", gemini_reason=cached_403_reason)
+        return None
+
+    is_tts_cd, tts_cd_reason = is_gemini_tts_cooldown_active()
+    if is_tts_cd:
+        _record_diag(error_source="gemini_tts", error_kind=f"cooldown:{tts_cd_reason[:18]}")
         return None
 
     import gemini_key_manager as _gkm
@@ -3060,7 +3119,7 @@ def synthesize_gemini_native_tts(
         return None
 
     num_keys = len(keys)
-    # STRICT 4.5s HARD CAP & 1 ATTEMPT ONLY so Gemini TTS can NEVER stall a turn to 16s!
+    # STRICT 2.8s HARD CAP, 1 KEY, 1 MODEL, 1 ATTEMPT ONLY! (NEVER loops 5 keys / 15.5s!)
     kh0 = hashlib.sha256(keys[0].encode("utf-8")).hexdigest()[:16]
     cached_tts: List[str] = []
     with _LIVE_ROT_LOCK:
@@ -3077,96 +3136,81 @@ def synthesize_gemini_native_tts(
         f"(គ្រាន់តែអានអត្ថបទនេះ)៖\n{clean_txt}"
     )
 
-    hard_timeout = min(float(GEMINI_TTS_TIMEOUT_SEC), max(1.0, float(timeout_sec)))
-    deadline = time.monotonic() + hard_timeout
-    attempts_made = 0
-    tried_models: set = set()
-    t_idx = 0
+    hard_timeout = min(float(GEMINI_TTS_TIMEOUT_SEC), max(0.8, float(timeout_sec)))
 
-    while t_idx < len(tts_models_list):
-        model = tts_models_list[t_idx]
-        t_idx += 1
-        if model in tried_models:
-            continue
-        tried_models.add(model)
-
-        picked_idx: Optional[int] = None
+    picked_model: Optional[str] = None
+    picked_idx: Optional[int] = None
+    for m_cand in tts_models_list:
         for key_idx in rotated_indices:
             k_cand = keys[key_idx]
-            if (key_idx, model) not in cooled_map and not _gkm.is_model_key_in_cooldown(model, k_cand):
+            if (key_idx, m_cand) not in cooled_map and not _gkm.is_model_key_in_cooldown(m_cand, k_cand):
+                picked_model = m_cand
                 picked_idx = key_idx
                 break
-        if picked_idx is None:
-            continue
+        if picked_model is not None:
+            break
 
-        rem = deadline - time.monotonic()
-        if rem < 1.0:
-            _record_diag(error_source="gemini_tts", error_kind="timeout")
-            return None
-
-        k = keys[picked_idx]
-        attempts_made += 1
-        payload = {
-            "contents": [{"role": "user", "parts": [{"text": spoken_prompt}]}],
-            "generationConfig": {
-                "responseModalities": ["AUDIO"],
-                "speechConfig": {
-                    "voiceConfig": {
-                        "prebuiltVoiceConfig": {
-                            "voiceName": target_voice,
-                        }
-                    }
-                },
-            },
-        }
-        ok_req, sc, data, err_reason = _post_gemini_generate_content(
-            model=model,
-            api_key=k,
-            payload=payload,
-            timeout=(min(1.8, rem), rem),
-        )
-        if not ok_req:
-            if sc == 404:
-                _record_diag(error_source="gemini_tts", error_kind="HTTP404")
-                # Only retry 1 fallback model if instant 404 left >= 2.2s on the strict 4.5s budget!
-                if attempts_made < 2 and (deadline - time.monotonic()) >= 2.2:
-                    continue
-                return None
-            if sc in (401, 403):
-                _gkm.mark_key_cooldown(k, seconds=float(LIVE_KEY_403_COOLDOWN_SEC), reason=f"TTS_HTTP{sc}")
-                mark_live_key_model_cooldown(picked_idx, model, ttl_sec=600, reason=f"TTS{sc}")
-                mark_gemini_all_403(err_reason or f"HTTP{sc}")
-                _record_diag(error_source="gemini_tts", error_kind=f"HTTP{sc}", gemini_reason=err_reason or f"HTTP{sc}")
-            elif sc > 0:
-                _gkm.report_model_key_error(model, k, status_code=sc, cooldown_sec=float(LIVE_REDIS_COOLDOWN_SEC))
-                mark_live_key_model_cooldown(picked_idx, model, ttl_sec=LIVE_REDIS_COOLDOWN_SEC, reason=f"TTS{sc}")
-                _record_diag(error_source="gemini_tts", error_kind="rpm" if sc == 429 else f"HTTP{sc}")
-            else:
-                _record_diag(error_source="gemini_tts", error_kind=err_reason or "timeout")
-            # STRICT 1 ATTEMPT ONLY -> immediate Edge-TTS fallback (~0.5s)!
-            return None
-
-        for cand in (data.get("candidates") or []):
-            for part in ((cand.get("content") or {}).get("parts") or []):
-                inline = part.get("inlineData") or part.get("inline_data")
-                if not isinstance(inline, dict):
-                    continue
-                b64_raw = str(inline.get("data") or "").strip()
-                in_mime = str(inline.get("mimeType") or inline.get("mime_type") or "audio/L16;codec=pcm;rate=24000")
-                if not b64_raw:
-                    continue
-                raw_bytes = base64.b64decode(b64_raw)
-                if len(raw_bytes) < 64:
-                    continue
-                if raw_bytes[:4] == b"RIFF":
-                    return base64.b64encode(raw_bytes).decode("ascii"), "audio/wav", target_voice
-                if "mpeg" in in_mime.lower() or "mp3" in in_mime.lower():
-                    return base64.b64encode(raw_bytes).decode("ascii"), "audio/mpeg", target_voice
-                sample_rate = parse_pcm_sample_rate(in_mime, default=24000)
-                wav_bytes = wrap_pcm16_to_wav_bytes(raw_bytes, sample_rate=sample_rate, channels=1)
-                return base64.b64encode(wav_bytes).decode("ascii"), "audio/wav", target_voice
+    if picked_model is None or picked_idx is None:
         return None
 
+    k = keys[picked_idx]
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": spoken_prompt}]}],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {
+                "voiceConfig": {
+                    "prebuiltVoiceConfig": {
+                        "voiceName": target_voice,
+                    }
+                }
+            },
+        },
+    }
+    ok_req, sc, data, err_reason = _post_gemini_generate_content(
+        model=picked_model,
+        api_key=k,
+        payload=payload,
+        timeout=(min(1.2, hard_timeout), hard_timeout),
+    )
+    if not ok_req:
+        if sc in (401, 403):
+            _gkm.mark_key_cooldown(k, seconds=float(LIVE_KEY_403_COOLDOWN_SEC), reason=f"TTS_HTTP{sc}")
+            mark_live_key_model_cooldown(picked_idx, picked_model, ttl_sec=600, reason=f"TTS{sc}")
+            mark_gemini_all_403(err_reason or f"HTTP{sc}")
+            mark_gemini_tts_cooldown(f"HTTP{sc}", ttl_sec=GEMINI_TTS_COOLDOWN_SEC)
+            _record_diag(error_source="gemini_tts", error_kind=f"HTTP{sc}", gemini_reason=err_reason or f"HTTP{sc}")
+        elif sc > 0:
+            if sc != 404:
+                _gkm.report_model_key_error(picked_model, k, status_code=sc, cooldown_sec=float(LIVE_REDIS_COOLDOWN_SEC))
+                mark_live_key_model_cooldown(picked_idx, picked_model, ttl_sec=LIVE_REDIS_COOLDOWN_SEC, reason=f"TTS{sc}")
+            mark_gemini_tts_cooldown(f"HTTP{sc}", ttl_sec=GEMINI_TTS_COOLDOWN_SEC)
+            _record_diag(error_source="gemini_tts", error_kind="rpm" if sc == 429 else f"HTTP{sc}")
+        else:
+            mark_gemini_tts_cooldown(err_reason or "timeout", ttl_sec=GEMINI_TTS_COOLDOWN_SEC)
+            _record_diag(error_source="gemini_tts", error_kind=err_reason or "timeout")
+        # STRICT 1 KEY, 1 MODEL, 1 ATTEMPT -> immediate Edge-TTS fallback (`~0.5s`) + 180s TTS cooldown!
+        return None
+
+    for cand in (data.get("candidates") or []):
+        for part in ((cand.get("content") or {}).get("parts") or []):
+            inline = part.get("inlineData") or part.get("inline_data")
+            if not isinstance(inline, dict):
+                continue
+            b64_raw = str(inline.get("data") or "").strip()
+            in_mime = str(inline.get("mimeType") or inline.get("mime_type") or "audio/L16;codec=pcm;rate=24000")
+            if not b64_raw:
+                continue
+            raw_bytes = base64.b64decode(b64_raw)
+            if len(raw_bytes) < 64:
+                continue
+            if raw_bytes[:4] == b"RIFF":
+                return base64.b64encode(raw_bytes).decode("ascii"), "audio/wav", target_voice
+            if "mpeg" in in_mime.lower() or "mp3" in in_mime.lower():
+                return base64.b64encode(raw_bytes).decode("ascii"), "audio/mpeg", target_voice
+            sample_rate = parse_pcm_sample_rate(in_mime, default=24000)
+            wav_bytes = wrap_pcm16_to_wav_bytes(raw_bytes, sample_rate=sample_rate, channels=1)
+            return base64.b64encode(wav_bytes).decode("ascii"), "audio/wav", target_voice
     return None
 
 
@@ -3199,7 +3243,7 @@ def synthesize_khmer_edge_tts(
                     buf.extend(chunk["data"])
             return bytes(buf)
 
-        return asyncio.run(asyncio.wait_for(_stream(), timeout=min(3.5, float(timeout_sec))))
+        return asyncio.run(asyncio.wait_for(_stream(), timeout=min(3.0, float(timeout_sec))))
 
     # Run directly without spawning a fresh ThreadPoolExecutor when no event loop is running (cuts latency!)
     has_running_loop = False
@@ -3215,7 +3259,7 @@ def synthesize_khmer_edge_tts(
                 raw_mp3 = _run_edge_once()
             else:
                 import http_client as _hc
-                raw_mp3 = _hc.SHARED_IO_POOL.submit(_run_edge_once).result(timeout=min(3.5, float(timeout_sec)) + 0.5)
+                raw_mp3 = _hc.SHARED_IO_POOL.submit(_run_edge_once).result(timeout=min(3.0, float(timeout_sec)) + 0.4)
             if raw_mp3 and len(raw_mp3) > 128:
                 return base64.b64encode(raw_mp3).decode("ascii")
         except Exception as exc:
@@ -4090,8 +4134,10 @@ def handle_live_avatar_turn(
     llm_ms = int(llm_res.get("llm_ms") or max(0, latency_ms - stt_ms - tts_ms - did_ms))
     if did_requested:
         timing_summary = f"{latency_ms / 1000:.1f}s = stt {stt_ms / 1000:.1f}s + llm {llm_ms / 1000:.1f}s + tts {tts_ms / 1000:.1f}s + did {did_ms / 1000:.1f}s"
-    else:
+    elif stt_ms > 0:
         timing_summary = f"{latency_ms / 1000:.1f}s = stt {stt_ms / 1000:.1f}s + llm {llm_ms / 1000:.1f}s + tts {tts_ms / 1000:.1f}s"
+    else:
+        timing_summary = f"{latency_ms / 1000:.1f}s = llm {llm_ms / 1000:.1f}s + tts {tts_ms / 1000:.1f}s"
     _record_diag(turn_timing=timing_summary)
 
     return 200, {

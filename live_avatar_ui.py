@@ -258,23 +258,44 @@ def render_live_avatar_html() -> str:
   }
   .notice-banner.visible { display: block; }
 
-  .controls { display: flex; flex-direction: column; align-items: center; gap: 6px; flex-shrink: 0; }
-  .call-btn {
-    width: 100%; border: 0; border-radius: 999px; padding: 13px 20px;
-    font-size: 15px; font-weight: 700; color: #fff; cursor: pointer;
+  .controls { display: flex; flex-direction: column; align-items: center; gap: 7px; flex-shrink: 0; }
+  .dual-input-bar {
+    display: flex; align-items: center; gap: 6px; width: 100%;
+    padding: 5px 6px 5px 13px; border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.18);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  }
+  .dual-input-bar:focus-within {
+    border-color: rgba(168, 85, 247, 0.65);
+    box-shadow: 0 0 0 2px rgba(168, 85, 247, 0.2), 0 8px 24px rgba(0, 0, 0, 0.3);
+  }
+  .dual-text-input {
+    flex: 1; min-width: 0; border: 0; background: transparent; color: #f8fafc;
+    font-size: 13.5px; padding: 6px 4px; outline: none;
+  }
+  .dual-text-input::placeholder { color: rgba(203, 213, 225, 0.68); font-size: 12.5px; }
+  .dual-send-btn {
+    width: 38px; height: 38px; flex-shrink: 0; border: 0; border-radius: 999px;
+    display: inline-flex; align-items: center; justify-content: center;
+    background: linear-gradient(135deg, var(--accent), var(--accent2));
+    color: #fff; font-size: 15px; font-weight: 700; cursor: pointer;
+    box-shadow: 0 4px 12px rgba(139, 92, 246, 0.35);
+    transition: transform 0.12s ease;
+  }
+  .dual-send-btn:active { transform: scale(0.94); }
+  .dual-mic-btn {
+    width: 42px; height: 42px; flex-shrink: 0; border: 0; border-radius: 999px;
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 18px; color: #fff; cursor: pointer;
     background: linear-gradient(135deg, #10b981, #059669);
-    box-shadow: 0 10px 26px rgba(16, 185, 129, 0.38);
-    transition: transform 0.14s ease, background 0.25s ease;
-    touch-action: none; user-select: none;
+    box-shadow: 0 6px 18px rgba(16, 185, 129, 0.4);
+    transition: transform 0.14s ease, background 0.22s ease, box-shadow 0.22s ease;
+    touch-action: manipulation; user-select: none;
   }
-  .call-btn:active { transform: scale(0.98); }
-  .call-btn.active-call {
+  .dual-mic-btn:active { transform: scale(0.94); }
+  .dual-mic-btn.active-call {
     background: linear-gradient(135deg, #ef4444, #dc2626);
-    box-shadow: 0 10px 26px rgba(239, 68, 68, 0.44);
-  }
-  .call-btn.ptt-idle {
-    background: linear-gradient(135deg, #2563eb, #4f46e5);
-    box-shadow: 0 10px 26px rgba(37, 99, 235, 0.4);
+    box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.28), 0 6px 20px rgba(239, 68, 68, 0.5);
   }
   .sub-actions { display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; }
   .mini-btn {
@@ -353,10 +374,6 @@ def render_live_avatar_html() -> str:
     </div>
 
     <div class="mode-row">
-      <div class="mode-switch" role="group" aria-label="Mic capture mode">
-        <button id="btnMicAuto" class="mode-chip active" type="button">🎙️ ស្វ័យប្រវត្តិ</button>
-        <button id="btnMicPtt" class="mode-chip" type="button">✋ ចុចនិយាយ</button>
-      </div>
       <div class="mode-switch" role="group" aria-label="Voice provider mode">
         <button id="btnVoiceFast" class="mode-chip active" type="button">⚡ រហ័ស</button>
         <button id="btnVoiceStudio" class="mode-chip" type="button">🎙️ សំឡេងពិត</button>
@@ -617,7 +634,7 @@ def render_live_avatar_html() -> str:
     <div class="status-row">
       <div id="statusPill" class="status-pill" data-state="idle">
         <span class="dot"></span>
-        <span id="statusText">រួចរាល់ — ចុចចាប់ផ្ដើមនិយាយផ្ទាល់</span>
+        <span id="statusText">រួចរាល់ — វាយសំណួរ ឬចុច 🎙️ និយាយ</span>
       </div>
       <div id="latencyBadge" class="latency-badge"></div>
     </div>
@@ -632,7 +649,7 @@ def render_live_avatar_html() -> str:
     </div>
 
     <div id="heardBox" class="heard-box"></div>
-    <div id="subtitleBox" class="subtitle-box">ចុច «📞 ចាប់ផ្ដើមនិយាយផ្ទាល់» ដើម្បីនិយាយឆ្លើយឆ្លងជាមួយ AI Avatar!</div>
+    <div id="subtitleBox" class="subtitle-box">វាយសំណួរខាងក្រោម ឬចុច «🎙️» ដើម្បីនិយាយស្វ័យប្រវត្តិជាមួយ AI Avatar!</div>
     <div id="retryBar" class="retry-bar">
       <button id="btnManualRetry" class="retry-btn" type="button">🔄 សាកម្ដងទៀត</button>
     </div>
@@ -640,13 +657,17 @@ def render_live_avatar_html() -> str:
   </div>
 
   <div class="controls">
-    <button id="btnCall" class="call-btn" type="button">📞 ចាប់ផ្ដើមនិយាយផ្ទាល់</button>
+    <div class="dual-input-bar">
+      <input id="mainTextInput" class="dual-text-input" type="text" placeholder="វាយសំណួរ ឬចុចមីក្រូហ្វូននិយាយ..." autocomplete="off">
+      <button id="btnMainSend" class="dual-send-btn" type="button" title="ផ្ញើសំណួរ">➤</button>
+      <button id="btnCall" class="dual-mic-btn" type="button" title="និយាយស្វ័យប្រវត្តិ Hands-Free">🎙️</button>
+    </div>
     <div class="sub-actions">
       <button id="btnUpload" class="mini-btn" type="button">🖼️ ប្ដូររូប</button>
       <button id="btnResetPhoto" class="mini-btn" type="button">↺ រូបដើម</button>
       <input id="avatarFile" type="file" accept="image/jpeg,image/png,image/webp" hidden>
     </div>
-    <div class="hint-line">ចុចលើតុក្កតា AI ពេលកំពុងនិយាយ ដើម្បីកាត់សម្ដីភ្លាម • ប្ដូរ «✋ ចុចនិយាយ» បើកន្លែងមានសំឡេងរំខាន</div>
+    <div class="hint-line">វាយសំណួរ ឬចុច 🎙️ និយាយស្វ័យប្រវត្តិ • ចុចលើតុក្កតា AI ពេលកំពុងនិយាយ ដើម្បីកាត់សម្ដីភ្លាម</div>
   </div>
 </div>
 
@@ -685,25 +706,23 @@ def render_live_avatar_html() -> str:
     male: "live_avatar_male",
     female: "live_avatar_female",
   };
-  const PREF_KEY = "live_avatar_prefs_v8";
+  const PREF_KEY = "live_avatar_prefs_v9";
 
-  // Realistic Adaptive Auto-VAD, PTT Bypass & Anti-Freeze Timing Constants
-  const MIC_CALIB_MS = 1500;
-  const PRE_ROLL_MS = 350;
+  // Smooth Hands-Free Auto-VAD & Anti-Freeze Timing Constants
+  const MIC_CALIB_MS = 1200;
+  const PRE_ROLL_MS = 400;
   const VAD_TRIGGER_MS = 180;
   const MIN_SPEECH_MS = 300;
   const VAD_THRESH_MIN = 0.014;
-  const VAD_THRESH_MAX = 0.045;
+  const VAD_THRESH_MAX = 0.04;
   const VAD_NOISE_MULT = 2.2;
-  const VAD_NOISE_OFFSET = 0.008;
+  const VAD_NOISE_OFFSET = 0.007;
   const MIN_AUDIO_BYTES = 1024;
-  const PTT_MIN_MS = 250;
-  const PTT_MIN_BYTES = 512;
-  const SILENCE_SEND_MS = 2000;
+  const SILENCE_SEND_MS = 1300;
   const AUDIO_REC_BITRATE = 32000;
   const MAX_UTTERANCE_MS = 18000;
   const ECHO_COOLDOWN_MS = 450;
-  const TURN_TIMEOUT_MS = 18000;
+  const TURN_TIMEOUT_MS = 10000;
   const CAMERA_MAX_WIDTH = 512;
   const CAMERA_MAX_JPEG_BYTES = 120 * 1024;
   // Disable Browser SpeechRecognition by default so Server AI (`gemini-2.5-flash` / `whisper-large-v3-turbo`)
@@ -794,8 +813,6 @@ def render_live_avatar_html() -> str:
   const btnCameraClose = document.getElementById("btnCameraClose");
   const btnDiag = document.getElementById("btnDiag");
   const btnDrawer = document.getElementById("btnDrawer");
-  const btnMicAuto = document.getElementById("btnMicAuto");
-  const btnMicPtt = document.getElementById("btnMicPtt");
   const btnVoiceFast = document.getElementById("btnVoiceFast");
   const btnVoiceStudio = document.getElementById("btnVoiceStudio");
   const voicePickerRow = document.getElementById("voicePickerRow");
@@ -849,6 +866,8 @@ def render_live_avatar_html() -> str:
   const retryBar = document.getElementById("retryBar");
   const btnManualRetry = document.getElementById("btnManualRetry");
   const noticeBanner = document.getElementById("noticeBanner");
+  const mainTextInput = document.getElementById("mainTextInput");
+  const btnMainSend = document.getElementById("btnMainSend");
   const btnCall = document.getElementById("btnCall");
   const btnUpload = document.getElementById("btnUpload");
   const btnResetPhoto = document.getElementById("btnResetPhoto");
@@ -880,7 +899,7 @@ def render_live_avatar_html() -> str:
     try {
       const saved = JSON.parse(localStorage.getItem(PREF_KEY) || "{}");
       if (saved.gender === "male" || saved.gender === "female") gender = saved.gender;
-      if (saved.micMode === "auto" || saved.micMode === "ptt") micMode = saved.micMode;
+      micMode = "auto";
       if (saved.voiceMode === "fast" || saved.voiceMode === "studio") voiceMode = saved.voiceMode;
       if (saved.selectedVoiceByGender && typeof saved.selectedVoiceByGender === "object") {
         if (STUDIO_VOICES.male.indexOf(saved.selectedVoiceByGender.male) >= 0) {
@@ -897,7 +916,6 @@ def render_live_avatar_html() -> str:
     try {
       localStorage.setItem(PREF_KEY, JSON.stringify({
         gender: gender,
-        micMode: micMode,
         voiceMode: voiceMode,
         selectedVoiceByGender: selectedVoiceByGender,
       }));
@@ -1045,28 +1063,18 @@ def render_live_avatar_html() -> str:
   }
 
   function updateCallButtonUI() {
-    btnCall.classList.remove("active-call", "ptt-idle");
-    if (micMode === "ptt") {
-      if (pttRecording) {
-        btnCall.classList.add("active-call");
-        btnCall.textContent = "⏹️ ឈប់ហើយផ្ញើ";
-      } else {
-        btnCall.classList.add("ptt-idle");
-        btnCall.textContent = "🎙️ ចុចដើម្បីនិយាយ";
-      }
-      return;
-    }
+    btnCall.classList.remove("active-call");
     if (inCall) {
       btnCall.classList.add("active-call");
-      btnCall.textContent = "🔴 បញ្ចប់ការហៅ";
+      btnCall.textContent = "🔴";
+      btnCall.title = "បិទមីក្រូហ្វូនស្វ័យប្រវត្តិ";
     } else {
-      btnCall.textContent = "📞 ចាប់ផ្ដើមនិយាយផ្ទាល់";
+      btnCall.textContent = "🎙️";
+      btnCall.title = "បើកនិយាយស្វ័យប្រវត្តិ Hands-Free";
     }
   }
 
   function applyModeUI() {
-    btnMicAuto.classList.toggle("active", micMode === "auto");
-    btnMicPtt.classList.toggle("active", micMode === "ptt");
     btnVoiceFast.classList.toggle("active", voiceMode === "fast");
     btnVoiceStudio.classList.toggle("active", voiceMode === "studio");
     renderVoicePicker();
@@ -1335,11 +1343,11 @@ def render_live_avatar_html() -> str:
     setTimeout(async function () {
       if (turnId !== activeTurnId) return;
       echoLocked = false;
-      if (micMode === "auto" && inCall && Date.now() >= cooldownUntilMs && !isRequestInFlight) {
+      if (inCall && Date.now() >= cooldownUntilMs && !isRequestInFlight) {
         const okLive = await ensureMicReady();
         if (okLive && turnId === activeTurnId) startListeningCycle();
       } else {
-        setStatus("idle", micMode === "ptt" ? "🎙️ ចុចដើម្បីនិយាយ" : "រួចរាល់ — ចុចចាប់ផ្ដើមនិយាយផ្ទាល់");
+        setStatus("idle", "រួចរាល់ — វាយសំណួរ ឬចុច 🎙️ និយាយ");
       }
     }, ECHO_COOLDOWN_MS);
   }
@@ -1762,73 +1770,7 @@ def render_live_avatar_html() -> str:
     }
     updateMicMeterUI(0, VAD_THRESH_MIN);
     updateCallButtonUI();
-    setStatus("idle", "បានបញ្ចប់ការហៅ");
-  }
-
-  async function startPttPress() {
-    // Push-to-Talk (`✋ ចុចនិយាយ`) 100% bypasses Auto-VAD & RMS gates!
-    if (isRequestInFlight || Date.now() < cooldownUntilMs) return;
-    ensurePlayAudioCtx();
-    interruptPlayback();
-    showNotice("");
-    const okMic = await ensureMicReady();
-    if (!okMic) return;
-
-    stopListeningQuietly();
-    const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus"];
-    recMime = "audio/webm";
-    for (let i = 0; i < candidates.length; i++) {
-      if (window.MediaRecorder && MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(candidates[i])) {
-        recMime = candidates[i];
-        break;
-      }
-    }
-    recChunks = [];
-    recordStartedAt = performance.now();
-    try {
-      mediaRecorder = new MediaRecorder(micStream, { mimeType: recMime, audioBitsPerSecond: AUDIO_REC_BITRATE });
-    } catch (_) {
-      mediaRecorder = new MediaRecorder(micStream);
-    }
-    mediaRecorder.ondataavailable = function (ev) {
-      if (ev.data && ev.data.size > 0) recChunks.push(ev.data);
-    };
-    mediaRecorder.onstop = function () {
-      const chunks = recChunks.slice();
-      recChunks = [];
-      const heldMs = performance.now() - recordStartedAt;
-      pttRecording = false;
-      updateCallButtonUI();
-      const blob = new Blob(chunks, { type: recMime });
-      const willSend = (heldMs >= PTT_MIN_MS && blob.size >= PTT_MIN_BYTES);
-      lastMicDebug = "ptt dur=" + Math.round(heldMs) + "ms / thresh=bypass / blob=" + blob.size + "B / sent=" + (willSend ? "yes" : "no");
-      if (!willSend) {
-        showTransientNotice("🔇 សំឡេងតិចពេក — សាកនិយាយឱ្យជិតមីក្រូហ្វូន ឬប្រើ «✋ ចុចនិយាយ»", 2200);
-        setStatus("idle", "🎙️ ចុចដើម្បីនិយាយ");
-        return;
-      }
-      setStatus("thinking", "📤 កំពុងផ្ញើទៅ AI...");
-      sendAudioTurn(blob, recMime);
-    };
-    pttRecording = true;
-    updateCallButtonUI();
-    setStatus("listening", "🎙️ កំពុងចាប់សំឡេង...");
-    mediaRecorder.start(200);
-  }
-
-  function releasePttPress() {
-    if (!pttRecording) return;
-    if (mediaRecorder && mediaRecorder.state === "recording") {
-      try { mediaRecorder.stop(); } catch (_) {}
-    } else {
-      pttRecording = false;
-      updateCallButtonUI();
-    }
-  }
-
-  function togglePttRecording() {
-    if (pttRecording) releasePttPress();
-    else startPttPress();
+    setStatus("idle", "បានបិទមីក្រូហ្វូន — អាចវាយសំណួរ ឬចុច 🎙️");
   }
 
   function startBrowserSttCycle() {
@@ -1982,7 +1924,7 @@ def render_live_avatar_html() -> str:
       const okSpeech = (dur >= MIN_SPEECH_MS && pk >= gate * 0.85 && audioBlob.size >= MIN_AUDIO_BYTES);
       lastMicDebug = "rms=" + pk.toFixed(3) + " / thresh=" + gate.toFixed(3) + " / blob=" + audioBlob.size + "B / sent=" + (okSpeech ? "yes" : "no");
       if (!okSpeech) {
-        showTransientNotice("🔇 សំឡេងតិចពេក — សាកនិយាយឱ្យជិតមីក្រូហ្វូន ឬប្រើ «✋ ចុចនិយាយ»", 2200);
+        showTransientNotice("🔇 សំឡេងតិចពេក — សាកនិយាយឱ្យជិតមីក្រូហ្វូន ឬវាយសំណួរខាងក្រោម", 2000);
         startIdleVadMonitor();
         return;
       }
@@ -2038,9 +1980,9 @@ def render_live_avatar_html() -> str:
       const dataUrl = String(reader.result || "");
       const b64 = dataUrl.includes(",") ? dataUrl.split(",")[1] : dataUrl;
       if (!b64) {
-        showTransientNotice("🔇 សំឡេងតិចពេក — សាកនិយាយឱ្យជិតមីក្រូហ្វូន ឬប្រើ «✋ ចុចនិយាយ»", 2200);
-        if (inCall && micMode === "auto") startListeningCycle();
-        else setStatus("idle", "🎙️ ចុចដើម្បីនិយាយ");
+        showTransientNotice("🔇 សំឡេងតិចពេក — សាកនិយាយម្ដងទៀត ឬវាយសំណួរខាងក្រោម", 2000);
+        if (inCall) startListeningCycle();
+        else setStatus("idle", "រួចរាល់ — វាយសំណួរ ឬចុច 🎙️ និយាយ");
         return;
       }
       executeSingleTurn({ audio_base64: b64, audio_mime: mime });
@@ -2181,9 +2123,9 @@ def render_live_avatar_html() -> str:
       if (resp.ok && data.ok && data.no_speech) {
         echoLocked = false;
         clearCooldown();
-        showTransientNotice("🔇 សំឡេងតិចពេក — សាកនិយាយឱ្យជិតមីក្រូហ្វូន ឬប្រើ «✋ ចុចនិយាយ»", 2200);
-        if (micMode === "auto" && inCall) startListeningCycle();
-        else setStatus("idle", micMode === "ptt" ? "🎙️ ចុចដើម្បីនិយាយ" : "👂 កំពុងស្ដាប់...");
+        showNotice("");
+        if (inCall) startListeningCycle();
+        else setStatus("idle", "រួចរាល់ — វាយសំណួរ ឬចុច 🎙️ និយាយ");
         return;
       }
 
@@ -2274,23 +2216,6 @@ def render_live_avatar_html() -> str:
   btnProbeApi.addEventListener("click", handleProbeApiClick);
   btnClearCooldown.addEventListener("click", handleClearCooldownClick);
 
-  btnMicAuto.addEventListener("click", function () {
-    if (micMode === "auto") return;
-    micMode = "auto";
-    stopListeningQuietly();
-    savePrefs();
-    applyModeUI();
-    setStatus("idle", "របៀបស្វ័យប្រវត្តិ — ចុចចាប់ផ្ដើមនិយាយផ្ទាល់");
-  });
-  btnMicPtt.addEventListener("click", function () {
-    if (micMode === "ptt") return;
-    if (inCall) endCall();
-    micMode = "ptt";
-    savePrefs();
-    applyModeUI();
-    setStatus("idle", "របៀបចុចនិយាយ — ចុចម្ដងចាប់ផ្ដើមថត រួចចុចម្ដងទៀតផ្ញើ");
-  });
-
   btnVoiceFast.addEventListener("click", function () {
     if (voiceMode === "fast") return;
     voiceMode = "fast";
@@ -2304,11 +2229,21 @@ def render_live_avatar_html() -> str:
     applyModeUI();
   });
 
+  function submitMainText() {
+    const txt = (mainTextInput.value || "").trim();
+    if (!txt || isRequestInFlight || Date.now() < cooldownUntilMs) return;
+    mainTextInput.value = "";
+    ensurePlayAudioCtx();
+    interruptPlayback();
+    stopListeningQuietly();
+    executeSingleTurn({ text: txt });
+  }
+  btnMainSend.addEventListener("click", submitMainText);
+  mainTextInput.addEventListener("keydown", function (e) {
+    if (e.key === "Enter") { e.preventDefault(); submitMainText(); }
+  });
+
   btnCall.addEventListener("click", function () {
-    if (micMode === "ptt") {
-      togglePttRecording();
-      return;
-    }
     if (inCall) endCall(); else startCall();
   });
 

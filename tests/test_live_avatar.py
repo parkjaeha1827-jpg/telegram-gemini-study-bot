@@ -384,31 +384,34 @@ class TestLiveAIAvatar(unittest.TestCase):
                 "lidL",
                 "browL",
                 "playAnalyser",
-                "MIC_CALIB_MS = 1500",
+                "MIC_CALIB_MS = 1200",
                 "VAD_TRIGGER_MS = 180",
                 "MIN_SPEECH_MS = 300",
                 "VAD_THRESH_MIN = 0.014",
-                "VAD_THRESH_MAX = 0.045",
+                "VAD_THRESH_MAX = 0.04",
                 "VAD_NOISE_MULT = 2.2",
-                "VAD_NOISE_OFFSET = 0.008",
+                "VAD_NOISE_OFFSET = 0.007",
                 "MIN_AUDIO_BYTES = 1024",
-                "PTT_MIN_MS = 250",
-                "PTT_MIN_BYTES = 512",
-                "SILENCE_SEND_MS = 2000",
+                "SILENCE_SEND_MS = 1300",
                 "AUDIO_REC_BITRATE = 32000",
                 'let micMode = "auto"',
+                'let voiceMode = "fast"',
+                "dual-input-bar",
+                "mainTextInput",
+                "btnMainSend",
+                "➤",
+                "submitMainText",
+                "🎙️",
+                "🔴",
                 "Primary LLM: Gemini AI Studio (",
                 "Backup LLM (Groq): ",
                 "🎙️ កំពុងស្ដាប់អ្នកនិយាយ...",
                 "⏳ ផ្ញើក្នុង ",
-                "PRE_ROLL_MS = 350",
-                "TURN_TIMEOUT_MS = 18000",
+                "PRE_ROLL_MS = 400",
+                "TURN_TIMEOUT_MS = 10000",
                 "stripDisplayTimestamps",
                 "isSeriousOrSpooky",
                 "USE_BROWSER_STT = false",
-                "🎙️ ចុចដើម្បីនិយាយ",
-                "⏹️ ឈប់ហើយផ្ញើ",
-                "🎙️ កំពុងចាប់សំឡេង...",
                 "📤 កំពុងផ្ញើទៅ AI...",
                 "💭 AI កំពុងគិត...",
                 "🔇 សំឡេងតិចពេក",
@@ -444,7 +447,6 @@ class TestLiveAIAvatar(unittest.TestCase):
                 'readyState === "live"',
                 "heardBox",
                 "🗣️ អ្នក៖ ",
-                "togglePttRecording",
                 "🎚️ កំពុងសម្របមីក្រូហ្វូន...",
                 "startIdleVadMonitor",
                 "startActiveSpeechRecording",
@@ -456,9 +458,6 @@ class TestLiveAIAvatar(unittest.TestCase):
                 "Primary LLM (Gemini): ",
                 "Gemini TTS: ",
                 "realWords.length >= 2",
-                "🎙️ ស្វ័យប្រវត្តិ",
-                "✋ ចុចនិយាយ",
-                "startPttPress",
                 "data.no_speech",
                 "សួស្ដី! សូមនិយាយមក ខ្ញុំកំពុងស្ដាប់...",
                 "btnClearCooldown",
@@ -479,6 +478,8 @@ class TestLiveAIAvatar(unittest.TestCase):
                 "GLTFLoader",
                 "វីដេអូ D-ID",
                 "btnDidToggle",
+                "✋ ចុចនិយាយ",
+                "btnMicPtt",
                 "(Piseth)",
                 "(Sreymom)",
                 "innerHTML",
@@ -784,7 +785,11 @@ class TestLiveAIAvatar(unittest.TestCase):
         self.assertEqual(las.GROQ_CHAT_MAX_TOKENS, 160)
         self.assertEqual(las.LIVE_TURN_MAX_OUTPUT_TOKENS, 220)
         self.assertEqual(las.LIVE_STORY_MAX_OUTPUT_TOKENS, 480)
-        self.assertEqual(las.GEMINI_TTS_TIMEOUT_SEC, 4.5)
+        self.assertEqual(las.GEMINI_TTS_TIMEOUT_SEC, 2.8)
+        self.assertEqual(las.GEMINI_TTS_COOLDOWN_SEC, 180)
+        self.assertLessEqual(las.LIVE_LLM_TEMPERATURE, 0.2)
+        self.assertEqual(las.LIVE_LLM_TEMPERATURE, 0.15)
+        self.assertEqual(las.LIVE_LLM_TOP_P, 0.85)
         self.assertGreaterEqual(las.GROQ_CHAT_FREQUENCY_PENALTY, 0.6)
         self.assertGreaterEqual(las.GROQ_CHAT_PRESENCE_PENALTY, 0.4)
         self.assertEqual(las.GROQ_CHAT_TEMPERATURE, 0.35)
@@ -1655,12 +1660,12 @@ class TestLiveAIAvatar(unittest.TestCase):
         self.assertTrue(res_ns["ok"])
         self.assertTrue(res_ns["no_speech"])
 
-        # 5) Gemini TTS hard 4.5s timeout + STRICT 1 ATTEMPT ONLY -> immediate Edge-TTS fallback (NEVER loops 5 keys / 16s!)
+        # 5) Gemini TTS hard 2.8s timeout + STRICT 1 ATTEMPT ONLY + 180s cooldown -> immediate Edge-TTS fallback (NEVER loops 5 keys / 15.5s!)
         tts_timeouts_seen = []
 
         def _fake_tts_timeout(url, headers=None, json=None, data=None, timeout=None):
             tts_timeouts_seen.append((url, timeout))
-            raise TimeoutError("simulated Gemini TTS slow > 4.5s")
+            raise TimeoutError("simulated Gemini TTS slow > 2.8s")
 
         las.reset_live_rotation_state()
         five_keys = [f"AIzaFiveKeyTest{i}_11111111111111" for i in range(5)]
@@ -1674,10 +1679,60 @@ class TestLiveAIAvatar(unittest.TestCase):
                 voice_mode="studio",
                 edge_tts_fn=lambda t, v: mp3_b64,
             )
-        self.assertEqual(len(tts_timeouts_seen), 1, "Gemini TTS MUST stop after 1 attempt on timeout (never loop 5 keys!)")
-        self.assertLessEqual(tts_timeouts_seen[0][1][1], 4.5)
-        self.assertEqual(out_prov, "edge-tts")
-        self.assertEqual(out_b64, mp3_b64)
+            self.assertEqual(len(tts_timeouts_seen), 1, "Gemini TTS MUST stop after 1 attempt on timeout (never loop 5 keys!)")
+            self.assertLessEqual(tts_timeouts_seen[0][1][1], 3.0)
+            self.assertLessEqual(tts_timeouts_seen[0][1][1], 2.8)
+            self.assertEqual(out_prov, "edge-tts")
+            self.assertEqual(out_b64, mp3_b64)
+            self.assertTrue(las.is_gemini_tts_cooldown_active()[0], "Slow/failed Gemini TTS must activate 180s cooldown!")
+
+            # Turn 2 during 180s cooldown -> 0 HTTP calls to Gemini TTS (instant 0ms skip to Edge-TTS!)
+            tts_timeouts_seen.clear()
+            out_b64_2, _, _, out_prov_2 = las.synthesize_human_tts(
+                "បាទ តេស្តជុំទី ២។",
+                gender="male",
+                voice_name="Charon",
+                voice_mode="studio",
+                edge_tts_fn=lambda t, v: mp3_b64,
+            )
+            self.assertEqual(len(tts_timeouts_seen), 0)
+            self.assertEqual(out_prov_2, "edge-tts")
+
+        # 6) Typed `text` input (`0ms` STT fast path) uses low factual temperature (0.15, topP 0.85) + factual precision prompt!
+        typed_bodies = []
+
+        def _fake_typed_post(url, headers=None, json=None, data=None, timeout=None):
+            typed_bodies.append(dict(json or {}))
+            return _FakeResp(200, {
+                "candidates": [{
+                    "finishReason": "STOP",
+                    "content": {
+                        "parts": [{"text": '{"user_transcript": "ផ្ទៃដីកម្ពុជាប៉ុន្មាន?", "reply_text": "ចាស ផ្ទៃដីប្រទេសកម្ពុជាមានចំនួន 181,035 គីឡូម៉ែត្រការ៉េ។", "emotion": "explaining"}'}]
+                    },
+                }]
+            })
+
+        las.reset_live_rotation_state()
+        with patch.dict(os.environ, env_cfg), \
+             patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaTypedFastKey_111111111111"]), \
+             patch("http_client.http_post", side_effect=_fake_typed_post):
+            st_t, res_t = las.handle_live_avatar_turn(
+                headers={"X-Telegram-Init-Data": valid_init},
+                raw_body=json.dumps({"gender": "female", "voice_mode": "fast", "text": "ផ្ទៃដីកម្ពុជាប៉ុន្មាន?"}).encode("utf-8"),
+                edge_tts_fn=lambda t, v: mp3_b64,
+            )
+        self.assertEqual(st_t, 200)
+        self.assertTrue(res_t["ok"])
+        self.assertEqual(res_t["timings"]["stt_ms"], 0)
+        self.assertIn("181035", res_t["reply_text"])
+        self.assertEqual(res_t["audio_base64"], mp3_b64)
+        self.assertEqual(res_t["emotion"], "explaining")
+        self.assertGreaterEqual(res_t["latency_ms"], 0)
+        self.assertLessEqual(typed_bodies[0]["generationConfig"]["temperature"], 0.2)
+        self.assertEqual(typed_bodies[0]["generationConfig"]["topP"], 0.85)
+        sys_txt = typed_bodies[0]["systemInstruction"]["parts"][0]["text"]
+        self.assertIn("181,035", sys_txt)
+        self.assertIn("ហាមស្មាន", sys_txt)
 
 
 if __name__ == "__main__":
