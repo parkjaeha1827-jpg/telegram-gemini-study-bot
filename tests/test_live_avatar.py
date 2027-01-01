@@ -394,7 +394,9 @@ class TestLiveAIAvatar(unittest.TestCase):
                 "VAD_NOISE_MULT = 2.2",
                 "VAD_NOISE_OFFSET = 0.007",
                 "MIN_AUDIO_BYTES = 3200",
-                "SILENCE_SEND_MS = 1400",
+                "SILENCE_SEND_MS = 1100",
+                "trimTrailingPcmSilence",
+                "skipped 403",
                 'let micMode = "auto"',
                 'let voiceMode = "fast"',
                 "dual-input-bar",
@@ -794,9 +796,10 @@ class TestLiveAIAvatar(unittest.TestCase):
     def test_13_groq_khmer_safe_priority_penalties_160_tokens_and_whisper_turbo(self):
         self.assertLessEqual(las.GROQ_CHAT_MAX_TOKENS, 180)
         self.assertEqual(las.GROQ_CHAT_MAX_TOKENS, 160)
-        self.assertEqual(las.LIVE_TURN_MAX_OUTPUT_TOKENS, 220)
+        self.assertEqual(las.LIVE_TURN_MAX_OUTPUT_TOKENS, 200)
         self.assertEqual(las.LIVE_STORY_MAX_OUTPUT_TOKENS, 480)
-        self.assertEqual(las.GEMINI_TTS_TIMEOUT_SEC, 3.0)
+        self.assertEqual(las.GEMINI_TTS_TIMEOUT_SEC, 2.2)
+        self.assertEqual(las.TTS_TIMEOUT_SEC, 2.4)
         self.assertEqual(las.GEMINI_TTS_COOLDOWN_SEC, 180)
         self.assertEqual(las.EDGE_TTS_RATE, "+6%")
         self.assertLessEqual(las.LIVE_LLM_TEMPERATURE, 0.2)
@@ -895,7 +898,11 @@ class TestLiveAIAvatar(unittest.TestCase):
             self.assertEqual(st1, 200)
             self.assertEqual(r1["tts_provider_used"], "edge-tts")
             self.assertEqual(r1["tts_fallback_reason"], "Gemini 403")
-            self.assertTrue(las.is_gemini_403_fast_fail_active()[0])
+            self.assertTrue(las.is_gemini_tts_cooldown_active()[0])
+            self.assertFalse(
+                las.is_gemini_403_fast_fail_active()[0],
+                "1 bad key out of 4 MUST NOT poison healthy sibling keys!",
+            )
 
             # Turn 2: MUST make 0 Gemini TTS HTTP calls (instant fast-fail to edge-tts)!
             gem_tts_calls.clear()
@@ -1578,7 +1585,7 @@ class TestLiveAIAvatar(unittest.TestCase):
         self.assertTrue(intent_story["is_story"])
         self.assertTrue(intent_story["is_spooky"])
         self.assertEqual(intent_story["max_output_tokens"], 480)
-        self.assertEqual(las.detect_live_turn_intent("តើថ្ងៃនេះសុខសប្បាយទេ?")["max_output_tokens"], 220)
+        self.assertEqual(las.detect_live_turn_intent("តើថ្ងៃនេះសុខសប្បាយទេ?")["max_output_tokens"], 200)
 
         # 3) Audio turn with active Gemini keys calls Gemini Native Audio (`gemini-3.5-flash-lite`) FIRST with
         # `responseMimeType="application/json"` & `responseSchema` -> 0 calls to Groq Whisper or Groq LLM!
@@ -1701,7 +1708,7 @@ class TestLiveAIAvatar(unittest.TestCase):
                 edge_tts_fn=lambda t, v: mp3_b64,
             )
             self.assertEqual(len(tts_timeouts_seen), 1, "Gemini TTS MUST stop after 1 attempt on timeout (never loop 5 keys!)")
-            self.assertLessEqual(tts_timeouts_seen[0][1][1], 3.0)
+            self.assertLessEqual(tts_timeouts_seen[0][1][1], 2.2)
             self.assertEqual(out_prov, "edge-tts")
             self.assertEqual(out_b64, mp3_b64)
             self.assertTrue(las.is_gemini_tts_cooldown_active()[0], "Slow/failed Gemini TTS must activate 180s cooldown!")
@@ -1753,6 +1760,70 @@ class TestLiveAIAvatar(unittest.TestCase):
         sys_txt = typed_bodies[0]["systemInstruction"]["parts"][0]["text"]
         self.assertIn("181,035", sys_txt)
         self.assertIn("ហាមស្មាន", sys_txt)
+
+        # 7) AI Studio ONLY (ZERO aiplatform.googleapis.com), single-key 403 quarantine, and in-memory short-reply TTS cache!
+        for sample_k in ("AIzaStudioOnlyKey_111111111111", "AQ.LegacyVertexKey_222222222222"):
+            urls = las._build_gemini_urls_for_key("gemini-3.5-flash-lite", sample_k)
+            self.assertEqual(len(urls), 1)
+            self.assertTrue(urls[0].startswith("https://generativelanguage.googleapis.com/v1beta/models/"))
+            self.assertNotIn("aiplatform.googleapis.com", urls[0])
+
+        # Single bad 403 key is quarantined for 30 min without poisoning healthy sibling key!
+        bad_k = "AIzaBadProject403Key_1111111111"
+        good_k = "AIzaGoodStudioKey_222222222222"
+        seen_keys_turn = []
+
+        def _fake_mixed_403_post(url, headers=None, json=None, data=None, timeout=None):
+            used_k = (headers or {}).get("x-goog-api-key", "")
+            seen_keys_turn.append(used_k)
+            if used_k == bad_k:
+                return _FakeResp(403, {"error": {"status": "PERMISSION_DENIED", "message": "API has not been used in project 903577583866"}})
+            return _FakeResp(200, {
+                "candidates": [{
+                    "finishReason": "STOP",
+                    "content": {"parts": [{"text": '{"user_transcript": "សួស្ដី", "reply_text": "បាទ សួស្ដីបង!", "emotion": "happy"}'}]},
+                }]
+            })
+
+        las.reset_live_rotation_state()
+        with patch.dict(os.environ, env_cfg), \
+             patch("gemini_key_manager.get_ordered_keys", return_value=[bad_k, good_k]), \
+             patch("http_client.http_post", side_effect=_fake_mixed_403_post):
+            # Turn 1: hits 403 on bad_k, quarantines ONLY bad_k, immediately succeeds on good_k!
+            r_mix1 = las._call_gemini_live_reply_detailed(gender="male", text="សួស្ដី")
+            self.assertTrue(r_mix1["ok"], r_mix1)
+            self.assertEqual(seen_keys_turn, [bad_k, good_k])
+
+            # Turn 2: skips quarantined bad_k completely (0 calls to bad_k)!
+            seen_keys_turn.clear()
+            r_mix2 = las._call_gemini_live_reply_detailed(gender="male", text="តេស្ត ២")
+            self.assertTrue(r_mix2["ok"], r_mix2)
+            self.assertEqual(seen_keys_turn, [good_k])
+
+            # Diag reports honest 1/2 active (1 skipped 403) and NOT all-403!
+            st_dg, dg = las.handle_live_avatar_diag(headers={"X-Telegram-Init-Data": valid_init})
+            self.assertEqual(st_dg, 200)
+            self.assertEqual(dg["keys_count"], 2)
+            self.assertEqual(dg["keys_active"], 1)
+            self.assertEqual(dg["keys_403_skipped"], 1)
+            self.assertFalse(dg["gemini_403_fast_fail"])
+
+        # Short-reply in-memory TTS cache avoids repeated synthesis calls for identical greetings/short replies!
+        edge_calls = []
+
+        def _counting_edge(text, voice):
+            edge_calls.append((text, voice))
+            return mp3_b64
+
+        las.reset_live_rotation_state()
+        with patch.object(las, "synthesize_khmer_edge_tts", side_effect=_counting_edge):
+            a1, _, _, p1 = las.synthesize_human_tts("បាទ សួស្ដីបង!", gender="male", voice_mode="fast")
+            a2, _, _, p2 = las.synthesize_human_tts("បាទ សួស្ដីបង!", gender="male", voice_mode="fast")
+        self.assertEqual(a1, mp3_b64)
+        self.assertEqual(a2, mp3_b64)
+        self.assertEqual(p1, "edge-tts")
+        self.assertEqual(p2, "edge-tts")
+        self.assertEqual(len(edge_calls), 1, "Second identical short reply MUST hit in-memory TTS cache!")
 
 
 if __name__ == "__main__":

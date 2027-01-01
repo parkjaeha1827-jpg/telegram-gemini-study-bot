@@ -730,7 +730,7 @@ def render_live_avatar_html() -> str:
   const VAD_NOISE_OFFSET = 0.007;
   const PCM_TARGET_RATE = 16000;
   const MIN_AUDIO_BYTES = 3200;
-  const SILENCE_SEND_MS = 1400;
+  const SILENCE_SEND_MS = 1100;
   const MAX_UTTERANCE_MS = 12000;
   const ECHO_COOLDOWN_MS = 450;
   const TURN_TIMEOUT_MS = 12000;
@@ -1176,9 +1176,10 @@ def render_live_avatar_html() -> str:
         return;
       }
       const edgeVoice = (gender === "male") ? "km-KH-PisethNeural" : "km-KH-SreymomNeural";
-      const gemStatus = d.gemini_403_fast_fail
+      const skipped403 = Number(d.keys_403_skipped || 0);
+      const gemStatus = (d.gemini_403_fast_fail && Number(d.keys_active || 0) === 0)
         ? ("HTTP403 (" + String(d.last_gemini_reason || "ប្ដូរ Key ថ្មីពី aistudio.google.com/apikey") + ")")
-        : (String(d.keys_active || 0) + "/" + String(d.keys_count || 0) + " active (" + String(d.last_gemini_error || "OK") + ")");
+        : (String(d.keys_active || 0) + "/" + String(d.keys_count || 0) + " active" + (skipped403 > 0 ? (" (" + skipped403 + " skipped 403)") : (" (" + String(d.last_gemini_error || "OK") + ")")));
       const primaryModel = String(d.primary_llm_model || "gemini-3.5-flash-lite");
       const groqModel = String(d.groq_backup_model || "");
       const groqLine = d.groq_enabled
@@ -2011,6 +2012,30 @@ def render_live_avatar_html() -> str:
     vadRaf = requestAnimationFrame(monitorLoop);
   }
 
+  function trimTrailingPcmSilence(samples, sampleRate, gate) {
+    // Cuts trailing silence tail (`~1.1s`) down to a crisp 160ms tail so WAV uploads 2x faster (`~35-55KB`)!
+    const sr = sampleRate || PCM_TARGET_RATE;
+    const frameLen = Math.max(160, Math.floor(sr * 0.02)); // 20ms frame
+    const tailKeep = Math.floor(sr * 0.16);                // keep 160ms natural fade tail
+    const minKeep = Math.floor(sr * 0.35);
+    if (!samples || samples.length <= minKeep + tailKeep) return samples;
+    const silenceThresh = Math.max(0.008, (gate || VAD_THRESH_MIN) * 0.65);
+    let lastActiveEnd = samples.length;
+    for (let end = samples.length; end >= frameLen; end -= frameLen) {
+      let sq = 0;
+      const start = Math.max(0, end - frameLen);
+      for (let i = start; i < end; i++) sq += samples[i] * samples[i];
+      const rms = Math.sqrt(sq / Math.max(1, end - start));
+      if (rms >= silenceThresh) {
+        lastActiveEnd = Math.min(samples.length, end + tailKeep);
+        break;
+      }
+      lastActiveEnd = start;
+    }
+    const finalLen = Math.max(Math.min(samples.length, minKeep), Math.min(samples.length, lastActiveEnd));
+    return finalLen < samples.length ? samples.subarray(0, finalLen) : samples;
+  }
+
   function finalizePcmWavRecording() {
     isRecordingPcm = false;
     const chunks = pcmActiveChunks.slice();
@@ -2030,7 +2055,8 @@ def render_live_avatar_html() -> str:
       merged.set(chunks[j], pos);
       pos += chunks[j].length;
     }
-    const wavBuf = encodePcm16Wav(merged, PCM_TARGET_RATE);
+    const trimmed = trimTrailingPcmSilence(merged, PCM_TARGET_RATE, gate);
+    const wavBuf = encodePcm16Wav(trimmed, PCM_TARGET_RATE);
     const audioBlob = new Blob([wavBuf], { type: "audio/wav" });
     const okSpeech = (dur >= MIN_SPEECH_MS && pk >= gate * 0.85 && audioBlob.size >= MIN_AUDIO_BYTES);
     lastMicDebug = "wav rms=" + pk.toFixed(3) + " / thresh=" + gate.toFixed(3) + " / blob=" + audioBlob.size + "B / sent=" + (okSpeech ? "yes" : "no");

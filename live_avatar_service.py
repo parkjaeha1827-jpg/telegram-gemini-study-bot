@@ -76,7 +76,7 @@ _AVATAR_BYTES_CACHE: Dict[str, bytes] = {}
 MAX_AUDIO_BYTES = int(2.5 * 1024 * 1024)  # 2.5 MB
 MAX_CAMERA_IMAGE_BYTES = 300 * 1024       # 300 KB max camera snapshot
 MAX_HISTORY_TURNS = 4
-LIVE_TURN_MAX_OUTPUT_TOKENS = 220
+LIVE_TURN_MAX_OUTPUT_TOKENS = 200
 LIVE_STORY_MAX_OUTPUT_TOKENS = 480
 LIVE_MAX_OUTPUT_TOKENS = 1024  # Backward-compatible default for /api/live/reply
 GROQ_CHAT_MAX_TOKENS = 160
@@ -88,15 +88,15 @@ GROQ_CHAT_PRESENCE_PENALTY = 0.5
 GROQ_USER_AGENT = "ai-agent-live/1.0"
 LIVE_CD_PREFIX = "live:v2:cd"
 LIVE_LEGACY_CD_PREFIX = "live:cd"
-LIVE_LLM_BUDGET_SEC = 10.0
+LIVE_LLM_BUDGET_SEC = 9.0
 LIVE_LLM_TEMPERATURE = 0.15          # Low-hallucination factual & numeric precision (`181,035` km², `1953`)
 LIVE_LLM_TOP_P = 0.85
-GEMINI_TTS_TIMEOUT_SEC = 3.0         # Strict 3.0s hard cap (1 Key, 1 Attempt ONLY!) -> instant Edge-TTS fallback!
+GEMINI_TTS_TIMEOUT_SEC = 2.2         # Strict 2.2s hard cap (1 active AI Studio key, 1 attempt ONLY, ZERO aiplatform!)
 GEMINI_TTS_COOLDOWN_SEC = 180        # 180s cooldown after slow/failed Gemini TTS so turns stay ~2s!
-ELEVENLABS_TTS_TIMEOUT_SEC = 3.5
-GEMINI_ALL_403_TTL_SEC = 300         # 5-min fast-fail cache when Gemini keys return 403
+ELEVENLABS_TTS_TIMEOUT_SEC = 3.0
+GEMINI_ALL_403_TTL_SEC = 300         # 5-min fast-fail cache ONLY when ALL keys return 403
 DID_TURN_TIMEOUT_SEC = 16.0          # Legacy D-ID timeout (disabled in default /api/live/turn)
-TTS_TIMEOUT_SEC = 3.0                # Fast Edge-TTS cap (`~0.5s` MP3, never stalls!)
+TTS_TIMEOUT_SEC = 2.4                # Fast Edge-TTS cap (`~0.5s` MP3, never stalls 6.0s!)
 LIVE_REDIS_COOLDOWN_SEC = 65
 LIVE_KEY_403_COOLDOWN_SEC = 1800     # 30 min for invalid/forbidden key
 LIVE_GROQ_STICKY_SEC = 600           # 10 min sticky Groq failover after Gemini 429
@@ -118,6 +118,8 @@ ALLOWED_IMAGE_MIMES = frozenset({
 })
 
 _GREETING_TTS_CACHE: Dict[str, str] = {}
+_LIVE_TTS_MEM_CACHE: Dict[Tuple[str, str, str, str], Tuple[str, str, str, str]] = {}
+_LIVE_TTS_MEM_CACHE_MAX = 64
 _FAST_GREETING_SET = frozenset({
     "សួស្ដី",
     "សួស្តី",
@@ -388,6 +390,7 @@ def reset_live_rotation_state() -> None:
         _GEMINI_MODELS_CACHE.clear()
         _GEMINI_NO_THINKING_MODELS.clear()
         _GEMINI_NO_SCHEMA_MODELS.clear()
+        _LIVE_TTS_MEM_CACHE.clear()
         _LIVE_MEM_PREFER_GROQ_UNTIL = 0.0
         _LIVE_MEM_GEMINI_403_UNTIL = 0.0
         _LIVE_MEM_GEMINI_403_REASON = ""
@@ -582,18 +585,47 @@ def _upstash_pipeline(commands: List[List[Any]], timeout_sec: float = 1.5) -> Op
 
 
 def get_live_gemini_keys() -> List[str]:
-    """Collects & deduplicates ALL configured Gemini API keys preserving order."""
+    """Collects & deduplicates ALL configured Gemini API keys, prioritizing standard `AIza...` AI Studio keys first!"""
     import gemini_key_manager as _gkm
 
     raw_keys = _gkm.get_ordered_keys() or []
-    deduped: List[str] = []
+    aiza_keys: List[str] = []
+    other_keys: List[str] = []
     seen: set = set()
     for k in raw_keys:
         clean = str(k or "").strip().strip('"').strip("'").strip()
         if clean and clean not in seen:
             seen.add(clean)
-            deduped.append(clean)
-    return deduped
+            if clean.startswith("AIza"):
+                aiza_keys.append(clean)
+            else:
+                other_keys.append(clean)
+    return aiza_keys + other_keys
+
+
+def quarantine_live_403_key(key_idx: int, api_key: str, reason: str = "HTTP403") -> None:
+    """
+    Immediately quarantines a SINGLE `HTTP 401/403` key for 30 minutes across ALL live LLM & TTS models
+    in memory + Redis (`< 5ms` skip on all future calls) WITHOUT poisoning healthy sibling keys!
+    """
+    import gemini_key_manager as _gkm
+
+    clean_r = str(reason or "HTTP403")[:24]
+    _gkm.mark_key_cooldown(api_key, seconds=float(LIVE_KEY_403_COOLDOWN_SEC), reason=clean_r)
+    now_ts = time.time()
+    ttl = int(LIVE_KEY_403_COOLDOWN_SEC)
+    stored_val = f"{int(now_ts)}:{clean_r}"
+    all_models = LIVE_AVATAR_MODELS + GEMINI_TTS_MODELS
+    cmds: List[List[Any]] = []
+    with _LIVE_ROT_LOCK:
+        for m in all_models:
+            cm = _clean_gemini_model_name(m)
+            rk = f"{LIVE_CD_PREFIX}:{key_idx}:{cm}"
+            _LIVE_MEM_CD[rk] = (now_ts + float(ttl), now_ts, clean_r)
+            cmds.append(["SET", rk, stored_val, "EX", ttl])
+    redis_url, redis_tok = _get_upstash_redis_config()
+    if redis_url and redis_tok and cmds:
+        _upstash_pipeline(cmds, timeout_sec=0.9)
 
 
 def get_clean_groq_api_key() -> str:
@@ -1209,12 +1241,9 @@ def _post_gemini_generate_content(
 
 
 def _build_gemini_urls_for_key(model: str, api_key: str) -> List[str]:
-    """Matches `poetry_engine.py` exact working URL order (`generativelanguage` v1beta first, zero `models/models/`)."""
+    """100% Google AI Studio (`generativelanguage.googleapis.com/v1beta`) ONLY — NEVER falls back to `aiplatform.googleapis.com`!"""
     clean_m = _clean_gemini_model_name(model)
-    urls = [f"https://generativelanguage.googleapis.com/v1beta/models/{clean_m}:generateContent"]
-    if str(api_key or "").startswith("AQ."):
-        urls.append(f"https://aiplatform.googleapis.com/v1/publishers/google/models/{clean_m}:generateContent?key={api_key}")
-    return urls
+    return [f"https://generativelanguage.googleapis.com/v1beta/models/{clean_m}:generateContent"]
 
 
 # ---------------------------------------------------------------------------
@@ -2759,8 +2788,7 @@ def _call_gemini_live_reply_detailed(
             if sc in (401, 403):
                 dead_keys.add(k)
                 saw_auth_code = str(sc)
-                _gkm.mark_key_cooldown(k, seconds=float(LIVE_KEY_403_COOLDOWN_SEC), reason=f"HTTP{sc}")
-                mark_live_key_model_cooldown(key_idx, clean_m, ttl_sec=LIVE_KEY_403_COOLDOWN_SEC, reason=f"HTTP{sc}")
+                quarantine_live_403_key(key_idx, k, reason=f"HTTP{sc}")
                 return None, False
             if sc == 404:
                 # CRITICAL: HTTP 404 is a Model Error — NEVER cool down ANY API key!
@@ -3210,13 +3238,19 @@ def synthesize_gemini_native_tts(
         model=picked_model,
         api_key=k,
         payload=payload,
-        timeout=(min(1.2, hard_timeout), hard_timeout),
+        timeout=(min(1.0, hard_timeout), hard_timeout),
+        aistudio_only=True,
     )
     if not ok_req:
         if sc in (401, 403):
-            _gkm.mark_key_cooldown(k, seconds=float(LIVE_KEY_403_COOLDOWN_SEC), reason=f"TTS_HTTP{sc}")
-            mark_live_key_model_cooldown(picked_idx, picked_model, ttl_sec=600, reason=f"TTS{sc}")
-            mark_gemini_all_403(err_reason or f"HTTP{sc}")
+            quarantine_live_403_key(picked_idx, k, reason=f"TTS_HTTP{sc}")
+            # ONLY trip global all-403 fast-fail if EVERY configured key is now quarantined!
+            all_403_now = all(
+                _gkm.is_model_key_in_cooldown(picked_model, kc) or (i, picked_model) in cooled_map
+                for i, kc in enumerate(keys)
+            )
+            if all_403_now:
+                mark_gemini_all_403(err_reason or f"HTTP{sc}")
             mark_gemini_tts_cooldown(f"HTTP{sc}", ttl_sec=GEMINI_TTS_COOLDOWN_SEC)
             _record_diag(error_source="gemini_tts", error_kind=f"HTTP{sc}", gemini_reason=err_reason or f"HTTP{sc}")
         elif sc > 0:
@@ -3228,7 +3262,7 @@ def synthesize_gemini_native_tts(
         else:
             mark_gemini_tts_cooldown(err_reason or "timeout", ttl_sec=GEMINI_TTS_COOLDOWN_SEC)
             _record_diag(error_source="gemini_tts", error_kind=err_reason or "timeout")
-        # STRICT 1 KEY, 1 MODEL, 1 ATTEMPT -> immediate Edge-TTS fallback (`~0.5s`) + 180s TTS cooldown!
+        # STRICT 1 ACTIVE AI STUDIO KEY, 1 MODEL, 1 ATTEMPT (<=2.2s) -> immediate Edge-TTS fallback (`~0.5s`) + 180s TTS cooldown!
         return None
 
     for cand in (data.get("candidates") or []):
@@ -3282,7 +3316,7 @@ def synthesize_khmer_edge_tts(
                     buf.extend(chunk["data"])
             return bytes(buf)
 
-        return asyncio.run(asyncio.wait_for(_stream(), timeout=min(3.0, float(timeout_sec))))
+        return asyncio.run(asyncio.wait_for(_stream(), timeout=min(2.4, float(timeout_sec))))
 
     # Run directly without spawning a fresh ThreadPoolExecutor when no event loop is running (cuts latency!)
     has_running_loop = False
@@ -3292,19 +3326,23 @@ def synthesize_khmer_edge_tts(
     except RuntimeError:
         has_running_loop = False
 
+    t_edge_start = time.monotonic()
     for attempt in range(2):
         try:
             if not has_running_loop:
                 raw_mp3 = _run_edge_once()
             else:
                 import http_client as _hc
-                raw_mp3 = _hc.SHARED_IO_POOL.submit(_run_edge_once).result(timeout=min(3.0, float(timeout_sec)) + 0.4)
+                raw_mp3 = _hc.SHARED_IO_POOL.submit(_run_edge_once).result(timeout=min(2.4, float(timeout_sec)) + 0.3)
             if raw_mp3 and len(raw_mp3) > 128:
                 return base64.b64encode(raw_mp3).decode("ascii")
         except Exception as exc:
             print(f"[LiveAvatar EdgeTTS Attempt {attempt + 1}] voice={voice} err={type(exc).__name__}")
-        if attempt == 0:
-            time.sleep(0.1)
+        # Only retry fast if attempt 1 failed quickly (< 1.0s) — NEVER waste 3s + 3s = 6.0s!
+        if attempt == 0 and (time.monotonic() - t_edge_start) < 1.0:
+            time.sleep(0.08)
+        else:
+            break
     return None
 
 
@@ -3328,26 +3366,43 @@ def synthesize_human_tts(
     edge_voice = EDGE_FALLBACK_VOICES[norm_gender]
     e_caller = edge_tts_fn or synthesize_khmer_edge_tts
 
+    # In-memory short-reply / greeting audio cache (0ms TTS on repeated greetings & short replies!)
+    use_mem_cache = (gemini_tts_fn is None and edge_tts_fn is None and len(clean_txt) <= 120)
+    cache_key = (mode, norm_gender, target_voice if mode != "fast" else edge_voice, clean_txt)
+    if use_mem_cache:
+        with _LIVE_ROT_LOCK:
+            hit = _LIVE_TTS_MEM_CACHE.get(cache_key)
+        if hit and hit[0]:
+            return hit[0], hit[1], hit[2], hit[3]
+
+    def _store_cache(res_t: Tuple[Optional[str], Optional[str], str, str]) -> Tuple[Optional[str], Optional[str], str, str]:
+        if use_mem_cache and res_t[0] and res_t[1]:
+            with _LIVE_ROT_LOCK:
+                if len(_LIVE_TTS_MEM_CACHE) >= _LIVE_TTS_MEM_CACHE_MAX:
+                    _LIVE_TTS_MEM_CACHE.pop(next(iter(_LIVE_TTS_MEM_CACHE)), None)
+                _LIVE_TTS_MEM_CACHE[cache_key] = (res_t[0], res_t[1], res_t[2], res_t[3])
+        return res_t
+
     if mode == "fast":
         try:
             mp3_b64 = e_caller(clean_txt, edge_voice)
             if mp3_b64:
-                return mp3_b64, "audio/mpeg", edge_voice, "edge-tts"
+                return _store_cache((mp3_b64, "audio/mpeg", edge_voice, "edge-tts"))
         except Exception as exc:
             print(f"[LiveAvatar FastEdgeTTS Exception] {type(exc).__name__}")
         return None, None, edge_voice, "none"
 
-    # Studio / Natural real human voice mode: ElevenLabs `eleven_flash_v2_5` -> Google AI Studio Neural TTS -> silent fallback Edge-TTS
+    # Studio / Natural real human voice mode: ElevenLabs `eleven_flash_v2_5` -> Google AI Studio Neural TTS (<=2.2s, 1 attempt) -> instant Edge-TTS fallback
     if gemini_tts_fn is None and (os.environ.get("ELEVENLABS_API_KEY") or "").strip():
         el_res = synthesize_elevenlabs_tts(clean_txt, norm_gender)
         if el_res:
-            return el_res[0], el_res[1], el_res[2], "elevenlabs"
+            return _store_cache((el_res[0], el_res[1], el_res[2], "elevenlabs"))
 
     g_caller = gemini_tts_fn or synthesize_gemini_native_tts
     try:
         g_res = g_caller(clean_txt, norm_gender, target_voice)
         if g_res and g_res[0]:
-            return g_res[0], g_res[1], g_res[2], "gemini-tts"
+            return _store_cache((g_res[0], g_res[1], g_res[2], "gemini-tts"))
     except Exception as exc:
         print(f"[LiveAvatar GeminiTTS Exception] {type(exc).__name__}")
         _record_diag(error_source="gemini_tts", error_kind=type(exc).__name__)
@@ -3355,7 +3410,7 @@ def synthesize_human_tts(
     try:
         mp3_b64 = e_caller(clean_txt, edge_voice)
         if mp3_b64:
-            return mp3_b64, "audio/mpeg", edge_voice, "edge-tts"
+            return _store_cache((mp3_b64, "audio/mpeg", edge_voice, "edge-tts"))
     except Exception as exc:
         print(f"[LiveAvatar EdgeTTS Exception] {type(exc).__name__}")
 
@@ -3392,9 +3447,19 @@ def handle_live_avatar_diag(
     num_keys = len(keys)
     _off, cooled_map, prefer_groq_sticky = get_live_rotation_and_cooldowns(num_keys, LIVE_AVATAR_MODELS)
 
+    import gemini_key_manager as _gkm
+
     cooled_key_indices = set()
+    quarantined_403_indices = set()
+    primary_m = _clean_gemini_model_name(LIVE_AVATAR_MODELS[0])
     for idx in range(num_keys):
-        if all((idx, m) in cooled_map for m in LIVE_AVATAR_MODELS):
+        k_i = keys[idx]
+        is_m0_cd = (idx, LIVE_AVATAR_MODELS[0]) in cooled_map or _gkm.is_model_key_in_cooldown(primary_m, k_i)
+        rsn0 = str((cooled_map.get((idx, LIVE_AVATAR_MODELS[0])) or (0.0, ""))[1])
+        if "403" in rsn0 or "401" in rsn0:
+            quarantined_403_indices.add(idx)
+            cooled_key_indices.add(idx)
+        elif is_m0_cd and all((idx, m) in cooled_map for m in LIVE_AVATAR_MODELS):
             cooled_key_indices.add(idx)
 
     r_url, r_tok = _get_upstash_redis_config()
@@ -3417,11 +3482,15 @@ def handle_live_avatar_diag(
     if last_m.startswith("gemini-"):
         primary_llm_model = last_m
 
+    keys_active_count = max(0, num_keys - len(cooled_key_indices))
+    all_403_flag = is_gemini_403_fast_fail_active()[0] and (keys_active_count == 0)
+
     return 200, {
         "ok": True,
         "keys_count": num_keys,
-        "keys_active": max(0, num_keys - len(cooled_key_indices)),
+        "keys_active": keys_active_count,
         "keys_cooled_down": len(cooled_key_indices),
+        "keys_403_skipped": len(quarantined_403_indices),
         "live_model_chain": list(LIVE_AVATAR_MODELS),
         "primary_llm_model": primary_llm_model,
         "groq_backup_model": groq_backup_model,
@@ -3441,7 +3510,7 @@ def handle_live_avatar_diag(
         "last_model_used": diag_snap.get("last_model_used", ""),
         "last_turn_trace": diag_snap.get("last_turn_trace", "idle"),
         "last_turn_timing": diag_snap.get("last_turn_timing", "idle"),
-        "gemini_403_fast_fail": is_gemini_403_fast_fail_active()[0],
+        "gemini_403_fast_fail": all_403_flag,
     }
 
 
