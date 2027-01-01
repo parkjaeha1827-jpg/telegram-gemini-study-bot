@@ -376,6 +376,18 @@ class TestLiveAIAvatar(unittest.TestCase):
                 "MIN_PEAK_RMS = 0.09",
                 "VAD_NOISE_MULT = 4.0",
                 "MIN_AUDIO_BYTES = 4096",
+                "SILENCE_SEND_MS = 1400",
+                "PRE_ROLL_MS = 400",
+                "AbortController",
+                "startPlaybackWatchdog",
+                "onstalled",
+                'readyState === "live"',
+                "btnDidToggle",
+                "🎬 វីដេអូ D-ID",
+                "didVideoEnabled = false",
+                "heardBox",
+                "🗣️ អ្នក៖ ",
+                "togglePttRecording",
                 "🎚️ កំពុងសម្របមីក្រូហ្វូន...",
                 "startIdleVadMonitor",
                 "startActiveSpeechRecording",
@@ -622,7 +634,8 @@ class TestLiveAIAvatar(unittest.TestCase):
              patch("http_client.http_get", side_effect=_fake_get), \
              patch("http_client.http_post", side_effect=_fake_post):
             discovered = las.discover_groq_chat_models("gsk_disc_test_key_123456")
-            self.assertEqual(discovered, ["llama-3.3-70b-versatile", "qwen/qwen3-32b", "openai/gpt-oss-20b"])
+            # Non-thinking models (`llama-3.3-70b-versatile`, `openai/gpt-oss-20b`) MUST rank BEFORE `qwen/qwen3-32b`!
+            self.assertEqual(discovered, ["llama-3.3-70b-versatile", "openai/gpt-oss-20b", "qwen/qwen3-32b"])
             self.assertEqual(get_calls[0][0], "https://api.groq.com/openai/v1/models")
             self.assertEqual(get_calls[0][1].get("User-Agent"), "ai-agent-live/1.0")
 
@@ -630,11 +643,11 @@ class TestLiveAIAvatar(unittest.TestCase):
             _ = las.discover_groq_chat_models("gsk_disc_test_key_123456")
             self.assertEqual(len(get_calls), 1)
 
-            # Model #1 returns 404 -> seamlessly falls back to model #2 (`qwen/qwen3-32b`) and succeeds!
+            # Model #1 returns 404 -> seamlessly falls back to next non-thinking model (`openai/gpt-oss-20b`)!
             res = las._call_groq_live_backup_detailed(gender="male", text="សួស្ដី")
             self.assertTrue(res["ok"], res)
-            self.assertEqual(res["model_used"], "groq:qwen/qwen3-32b")
-            self.assertEqual(post_models, ["llama-3.3-70b-versatile", "qwen/qwen3-32b"])
+            self.assertEqual(res["model_used"], "groq:openai/gpt-oss-20b")
+            self.assertEqual(post_models, ["llama-3.3-70b-versatile", "openai/gpt-oss-20b"])
 
     def test_12_probe_exposes_sanitized_error_reasons_and_scrubs_all_secrets(self):
         valid_init = _build_signed_init_data(self.BOT_TOKEN, user_id=777001)
@@ -686,6 +699,179 @@ class TestLiveAIAvatar(unittest.TestCase):
         self.assertNotIn(leaked_groq, raw_txt)
         self.assertNotIn("AIzaSy", raw_txt)
         self.assertNotIn("gsk_", raw_txt)
+
+    def test_13_groq_non_thinking_priority_1024_tokens_think_strip_and_whisper_v3(self):
+        self.assertGreaterEqual(las.GROQ_CHAT_MAX_TOKENS, 1024)
+        self.assertGreaterEqual(las.LIVE_TURN_MAX_OUTPUT_TOKENS, 1024)
+        self.assertEqual(las.GROQ_WHISPER_MODELS[0], "whisper-large-v3")
+
+        whisper_bodies = []
+        chat_payloads = []
+
+        def _fake_get(url, headers=None, timeout=None):
+            return _FakeResp(200, {
+                "data": [
+                    {"id": "qwen/qwen3-32b", "active": True},
+                    {"id": "llama-3.3-70b-versatile", "active": True},
+                    {"id": "llama-3.1-8b-instant", "active": True},
+                ]
+            })
+
+        def _fake_post(url, headers=None, json=None, data=None, timeout=None):
+            if "audio/transcriptions" in url:
+                whisper_bodies.append(data or b"")
+                return _FakeResp(200, {"text": "ផ្ទៃដីប្រទេសកម្ពុជាប៉ុន្មាន?"})
+            chat_payloads.append(dict(json or {}))
+            return _FakeResp(200, {
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {
+                        "content": (
+                            "<think>internal reasoning...</think>\n"
+                            "[[EMOTION]] explaining\n"
+                            "[[REPLY]] បាទ ប្រទេសកម្ពុជាមានផ្ទៃដីសរុបប្រហែល ១៨១០៣៥ គីឡូម៉ែត្រការ៉េ។ "
+                            "ប្រទេសនេះស្ថិតនៅតំបន់អាស៊ីអាគ្នេយ៍។"
+                        )
+                    },
+                }]
+            })
+
+        audio_b64 = base64.b64encode(bytes(range(256)) * 16).decode("ascii")
+        with patch.dict(os.environ, {"GROQ_API_KEY": "gsk_test_nonthink_123"}), \
+             patch("http_client.http_get", side_effect=_fake_get), \
+             patch("http_client.http_post", side_effect=_fake_post):
+            res = las._call_groq_live_backup_detailed(gender="male", audio_b64=audio_b64, audio_mime="audio/webm")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["model_used"], "groq:llama-3.3-70b-versatile")
+        self.assertNotIn("<think>", res["reply_text"])
+        self.assertTrue(res["reply_text"].endswith("។"))
+        self.assertGreaterEqual(chat_payloads[0]["max_tokens"], 1024)
+        self.assertIn(b"whisper-large-v3", whisper_bodies[0])
+        self.assertIn("ប្រទេសកម្ពុជា".encode("utf-8"), whisper_bodies[0])
+
+        # Dangling cut protection (`ផ្ទៃដីប្រទេសកម្ពុជា ប្រហែល`) NEVER leaks mid-word!
+        trimmed, was_t = las.trim_incomplete_sentence("បាទ សួស្ដីបង។ ផ្ទៃដីប្រទេសកម្ពុជា ប្រហែល", was_max_tokens=True)
+        self.assertTrue(was_t)
+        self.assertEqual(trimmed, "បាទ សួស្ដីបង។")
+
+    def test_14_gemini_403_fast_fail_skips_4_key_tts_loop_and_returns_fallback_reason(self):
+        valid_init = _build_signed_init_data(self.BOT_TOKEN, user_id=777001)
+        mp3_b64 = base64.b64encode(b"ID3_EDGE_FASTFAIL_" + b"\x00" * 160).decode("ascii")
+        keys = ["AIzaK1_11111111111111111111111", "AIzaK2_22222222222222222222222", "AIzaK3_33333333333333333333333", "AIzaK4_44444444444444444444444"]
+        gem_tts_calls = []
+
+        def _fake_403(url, headers=None, json=None, data=None, timeout=None):
+            gem_tts_calls.append(url)
+            return _FakeResp(403, {"error": {"status": "PERMISSION_DENIED", "message": "Agent Platform API has not been used"}})
+
+        env_cfg = {
+            "TELEGRAM_BOT_TOKEN": self.BOT_TOKEN,
+            "LIVE_DEV_BYPASS": "false",
+            "BOT_ACCESS_LOCK_ENABLED": "false",
+            "UPSTASH_REDIS_REST_URL": "",
+            "UPSTASH_REDIS_REST_TOKEN": "",
+            "ELEVENLABS_API_KEY": "",
+            "D_ID_API_KEY": "",
+        }
+        with patch.dict(os.environ, env_cfg), \
+             patch("gemini_key_manager.get_ordered_keys", return_value=keys), \
+             patch("http_client.http_post", side_effect=_fake_403):
+            # Turn 1: hits 403 across keys and caches 5-min fast-fail circuit breaker
+            st1, r1 = las.handle_live_avatar_turn(
+                headers={"X-Telegram-Init-Data": valid_init},
+                raw_body=json.dumps({"gender": "male", "voice_mode": "natural", "text": "សួស្ដី"}).encode("utf-8"),
+                llm_fn=lambda **kw: (True, "សួស្ដី", "បាទ សួស្ដីបង!", "happy", False, ""),
+                edge_tts_fn=lambda t, v: mp3_b64,
+            )
+            self.assertEqual(st1, 200)
+            self.assertEqual(r1["tts_provider_used"], "edge-tts")
+            self.assertEqual(r1["tts_fallback_reason"], "Gemini 403")
+            self.assertTrue(las.is_gemini_403_fast_fail_active()[0])
+
+            # Turn 2: MUST make 0 Gemini TTS HTTP calls (instant fast-fail to edge-tts)!
+            gem_tts_calls.clear()
+            st2, r2 = las.handle_live_avatar_turn(
+                headers={"X-Telegram-Init-Data": valid_init},
+                raw_body=json.dumps({"gender": "male", "voice_mode": "natural", "text": "តេស្ត ២"}).encode("utf-8"),
+                llm_fn=lambda **kw: (True, "តេស្ត ២", "បាទ លឿនណាស់!", "happy", False, ""),
+                edge_tts_fn=lambda t, v: mp3_b64,
+            )
+            self.assertEqual(st2, 200)
+            self.assertEqual(len(gem_tts_calls), 0, "Cached 403 MUST skip all Gemini TTS HTTP calls!")
+            self.assertEqual(r2["tts_fallback_reason"], "Gemini 403")
+            self.assertIn("timings", r2)
+
+    def test_15_did_upload_image_audio_talk_poll_image_cache_and_credits_probe(self):
+        import talking_head as th
+
+        th.reset_did_caches()
+        valid_init = _build_signed_init_data(self.BOT_TOKEN, user_id=777001)
+        secret_did = "user@example.com:SUPER_SECRET_DID_PASS_999"
+        calls = []
+
+        def _fake_did_post(url, headers=None, json=None, data=None, timeout=None):
+            calls.append(("POST", url))
+            if url == th.D_ID_IMAGES_ENDPOINT:
+                return _FakeResp(201, {"url": "https://d-id-images.s3.amazonaws.com/img1.jpg"})
+            if url == th.D_ID_AUDIOS_ENDPOINT:
+                return _FakeResp(201, {"url": "https://d-id-audios.s3.amazonaws.com/aud1.mp3"})
+            if url == th.D_ID_TALKS_ENDPOINT:
+                return _FakeResp(201, {"id": "tlk_test_001", "status": "created"})
+            if "api.groq.com" in url:
+                return _FakeResp(200, {"choices": [{"message": {"content": "សួស្ដី"}}]})
+            return _FakeResp(200, {"candidates": [{"content": {"parts": [{"text": "សួស្ដី"}]}}]})
+
+        def _fake_did_get(url, headers=None, timeout=None):
+            calls.append(("GET", url))
+            if url == th.D_ID_CREDITS_ENDPOINT:
+                return _FakeResp(200, {"remaining": 18, "total": 20})
+            if url.endswith("/tlk_test_001"):
+                return _FakeResp(200, {"id": "tlk_test_001", "status": "done", "result_url": "https://d-id-talks.s3.amazonaws.com/vid1.mp4"})
+            if "api.groq.com/openai/v1/models" in url:
+                return _FakeResp(200, {"data": [{"id": "llama-3.3-70b-versatile", "active": True}]})
+            return _FakeResp(404)
+
+        img_b64 = base64.b64encode(b"\xff\xd8\xff\xe0" + b"A" * 200).decode("ascii")
+        aud_b64 = base64.b64encode(b"ID3" + b"B" * 200).decode("ascii")
+
+        env_cfg = {
+            "TELEGRAM_BOT_TOKEN": self.BOT_TOKEN,
+            "LIVE_DEV_BYPASS": "false",
+            "BOT_ACCESS_LOCK_ENABLED": "false",
+            "D_ID_API_KEY": secret_did,
+            "GROQ_API_KEY": "gsk_did_probe_key",
+            "UPSTASH_REDIS_REST_URL": "",
+            "UPSTASH_REDIS_REST_TOKEN": "",
+        }
+        with patch.dict(os.environ, env_cfg), \
+             patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaDidProbeKey_11111111111111"]), \
+             patch("http_client.http_post", side_effect=_fake_did_post), \
+             patch("http_client.http_get", side_effect=_fake_did_get), \
+             patch.object(las, "synthesize_khmer_edge_tts", return_value=aud_b64):
+            # 1) Full D-ID flow: /images -> /audios -> /talks -> poll -> video_url
+            ok1, res1 = th.create_did_talk_from_media(image_b64=img_b64, audio_b64=aud_b64, poll_interval_sec=0.01)
+            self.assertTrue(ok1, res1)
+            self.assertEqual(res1["video_url"], "https://d-id-talks.s3.amazonaws.com/vid1.mp4")
+            self.assertEqual(sum(1 for m, u in calls if u == th.D_ID_IMAGES_ENDPOINT), 1)
+
+            # 2) Second turn with same portrait reuses cached D-ID image URL (0 extra /images upload!)
+            ok2, res2 = th.create_did_talk_from_media(image_b64=img_b64, audio_b64=aud_b64, poll_interval_sec=0.01)
+            self.assertTrue(ok2, res2)
+            self.assertEqual(sum(1 for m, u in calls if u == th.D_ID_IMAGES_ENDPOINT), 1)
+
+            # 3) /api/live/probe checks REAL D-ID /credits and returns remaining credits with ZERO secret leak!
+            st_p, _, body_p = _http_call(
+                "POST", "/api/live/probe", body=b"{}",
+                headers={"Content-Type": "application/json", "X-Telegram-Init-Data": valid_init},
+            )
+        self.assertEqual(st_p, 200)
+        raw_p = body_p.decode("utf-8")
+        pj = json.loads(raw_p)
+        self.assertTrue(pj["d_id"]["ok"])
+        self.assertEqual(pj["d_id"]["remaining"], 18)
+        self.assertIn("D-ID: OK (remaining: 18 credits", pj["summary_text"])
+        self.assertNotIn(secret_did, raw_p)
+        self.assertNotIn("SUPER_SECRET_DID_PASS", raw_p)
 
 
 if __name__ == "__main__":

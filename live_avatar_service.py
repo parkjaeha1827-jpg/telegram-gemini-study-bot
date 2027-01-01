@@ -75,20 +75,22 @@ _AVATAR_BYTES_CACHE: Dict[str, bytes] = {}
 
 MAX_AUDIO_BYTES = int(2.5 * 1024 * 1024)  # 2.5 MB
 MAX_HISTORY_TURNS = 4
-LIVE_TURN_MAX_OUTPUT_TOKENS = 512
+LIVE_TURN_MAX_OUTPUT_TOKENS = 1024
 LIVE_MAX_OUTPUT_TOKENS = 1024  # Backward-compatible default for /api/live/reply
-GROQ_CHAT_MAX_TOKENS = 300
+GROQ_CHAT_MAX_TOKENS = 1024
 GROQ_USER_AGENT = "ai-agent-live/1.0"
 LIVE_CD_PREFIX = "live:v2:cd"
 LIVE_LEGACY_CD_PREFIX = "live:cd"
 LIVE_LLM_BUDGET_SEC = 18.0
 GEMINI_TTS_TIMEOUT_SEC = 4.5
-DID_TURN_TIMEOUT_SEC = 9.0
+GEMINI_ALL_403_TTL_SEC = 300         # 5-min fast-fail cache when Gemini keys return 403
+DID_TURN_TIMEOUT_SEC = 16.0          # Official D-ID render budget when D-ID toggle is ON
 TTS_TIMEOUT_SEC = 7.5
 LIVE_REDIS_COOLDOWN_SEC = 65
 LIVE_KEY_403_COOLDOWN_SEC = 1800     # 30 min for invalid/forbidden key
 LIVE_GROQ_STICKY_SEC = 600           # 10 min sticky Groq failover after Gemini 429
-EDGE_TTS_RATE = "+6%"
+EDGE_TTS_RATE = "+2%"
+EDGE_TTS_PITCH = "+0Hz"
 
 ALLOWED_AUDIO_MIMES = frozenset({
     "audio/webm",
@@ -135,13 +137,46 @@ GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_WHISPER_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models"
 GROQ_MODELS_CACHE_TTL_SEC = 900  # 15 minutes
+GROQ_WHISPER_MODELS: Tuple[str, ...] = (
+    "whisper-large-v3",
+    "whisper-large-v3-turbo",
+)
+GROQ_WHISPER_KHMER_PROMPT = "សួស្ដី ភាសាខ្មែរ ប្រទេសកម្ពុជា សូមជួយប្រាប់"
+# Strict non-thinking priority first (llama-3.3-70b -> llama-3.1-8b -> llama-4-scout); Qwen3 thinking models LAST!
 GROQ_PREFERRED_MODELS: Tuple[str, ...] = (
     "llama-3.3-70b-versatile",
     "llama-3.1-8b-instant",
-    "qwen/qwen3-32b",
-    "openai/gpt-oss-20b",
+    "meta-llama/llama-4-scout-17b-16e-instruct",
 )
 GROQ_CHAT_MODELS: Tuple[str, ...] = GROQ_PREFERRED_MODELS
+
+_GROQ_THINKING_TOKENS: Tuple[str, ...] = (
+    "qwen3",
+    "deepseek-r1",
+    "qwq",
+    "reasoning",
+    "thinking",
+)
+_THINK_TAG_RE = re.compile(r"<think>[\s\S]*?(?:</think>|$)", flags=re.IGNORECASE)
+_DANGLING_KH_END_WORDS: Tuple[str, ...] = (
+    "ប្រហែល",
+    "ប្រមាណ",
+    "គឺ",
+    "និង",
+    "ដែល",
+    "នៃ",
+    "នៅ",
+    "សម្រាប់",
+    "ដោយ",
+    "ព្រោះ",
+    "ជា",
+    "មាន",
+    "ក្នុង",
+    "លើ",
+    "ពី",
+    "ទៅ",
+    "ឬ",
+)
 
 _GROQ_SKIP_MODEL_TOKENS: Tuple[str, ...] = (
     "whisper",
@@ -231,6 +266,8 @@ _LIVE_MEM_RR: int = 0
 _LIVE_MEM_CD: Dict[str, Tuple[float, float, str]] = {}
 _GROQ_MODELS_CACHE: Dict[str, Tuple[float, List[str]]] = {}
 _LIVE_MEM_PREFER_GROQ_UNTIL: float = 0.0
+_LIVE_MEM_GEMINI_403_UNTIL: float = 0.0
+_LIVE_MEM_GEMINI_403_REASON: str = ""
 _LIVE_DIAG_STATE: Dict[str, Any] = {
     "last_error_source": "none",
     "last_error_kind": "",
@@ -239,18 +276,21 @@ _LIVE_DIAG_STATE: Dict[str, Any] = {
     "last_model_used": "",
     "last_status": "200 OK",
     "last_turn_trace": "idle",
+    "last_turn_timing": "idle",
     "last_turn_ts": 0,
 }
 
 
 def reset_live_rotation_state() -> None:
-    """Clears local in-memory rotation, cooldown, Groq model cache, sticky Groq & diagnostic state."""
-    global _LIVE_MEM_RR, _LIVE_MEM_PREFER_GROQ_UNTIL
+    """Clears local in-memory rotation, cooldown, Groq model cache, Gemini 403 fast-fail, sticky Groq & diagnostic state."""
+    global _LIVE_MEM_RR, _LIVE_MEM_PREFER_GROQ_UNTIL, _LIVE_MEM_GEMINI_403_UNTIL, _LIVE_MEM_GEMINI_403_REASON
     with _LIVE_ROT_LOCK:
         _LIVE_MEM_RR = 0
         _LIVE_MEM_CD.clear()
         _GROQ_MODELS_CACHE.clear()
         _LIVE_MEM_PREFER_GROQ_UNTIL = 0.0
+        _LIVE_MEM_GEMINI_403_UNTIL = 0.0
+        _LIVE_MEM_GEMINI_403_REASON = ""
         _LIVE_DIAG_STATE["last_error_source"] = "none"
         _LIVE_DIAG_STATE["last_error_kind"] = ""
         _LIVE_DIAG_STATE["last_gemini_error"] = "200 OK"
@@ -258,6 +298,7 @@ def reset_live_rotation_state() -> None:
         _LIVE_DIAG_STATE["last_model_used"] = ""
         _LIVE_DIAG_STATE["last_status"] = "200 OK"
         _LIVE_DIAG_STATE["last_turn_trace"] = "idle"
+        _LIVE_DIAG_STATE["last_turn_timing"] = "idle"
         _LIVE_DIAG_STATE["last_turn_ts"] = 0
 
 
@@ -269,6 +310,7 @@ def _record_diag(
     gemini_error: Optional[str] = None,
     gemini_reason: Optional[str] = None,
     turn_trace: Optional[str] = None,
+    turn_timing: Optional[str] = None,
 ) -> None:
     with _LIVE_ROT_LOCK:
         if error_source is not None:
@@ -282,10 +324,44 @@ def _record_diag(
         if gemini_error is not None:
             _LIVE_DIAG_STATE["last_gemini_error"] = str(gemini_error)[:48]
         if gemini_reason is not None:
-            _LIVE_DIAG_STATE["last_gemini_reason"] = sanitize_api_error_reason(gemini_reason, max_len=80)
+            _LIVE_DIAG_STATE["last_gemini_reason"] = sanitize_api_error_reason(gemini_reason, max_len=180)
         if turn_trace is not None:
-            _LIVE_DIAG_STATE["last_turn_trace"] = str(turn_trace)[:180]
+            _LIVE_DIAG_STATE["last_turn_trace"] = str(turn_trace)[:200]
+        if turn_timing is not None:
+            _LIVE_DIAG_STATE["last_turn_timing"] = str(turn_timing)[:160]
         _LIVE_DIAG_STATE["last_turn_ts"] = int(time.time())
+
+
+def mark_gemini_all_403(reason: str = "", ttl_sec: int = GEMINI_ALL_403_TTL_SEC) -> None:
+    """Caches Gemini all-keys-403 fast-fail state for 5 minutes so TTS/turns skip 4-key 403 loops in 0ms!"""
+    global _LIVE_MEM_GEMINI_403_UNTIL, _LIVE_MEM_GEMINI_403_REASON
+    clean_r = sanitize_api_error_reason(reason or "HTTP403", max_len=180)
+    ttl = max(60, int(ttl_sec or GEMINI_ALL_403_TTL_SEC))
+    with _LIVE_ROT_LOCK:
+        _LIVE_MEM_GEMINI_403_UNTIL = time.time() + float(ttl)
+        _LIVE_MEM_GEMINI_403_REASON = clean_r
+    redis_url, redis_tok = _get_upstash_redis_config()
+    if redis_url and redis_tok:
+        _upstash_pipeline([["SET", "live:v2:gem403", clean_r or "HTTP403", "EX", ttl]], timeout_sec=1.0)
+
+
+def is_gemini_403_fast_fail_active() -> Tuple[bool, str]:
+    """Returns `(True, reason)` when Gemini 403 5-min fast-fail circuit breaker is active."""
+    global _LIVE_MEM_GEMINI_403_UNTIL, _LIVE_MEM_GEMINI_403_REASON
+    now = time.time()
+    with _LIVE_ROT_LOCK:
+        if _LIVE_MEM_GEMINI_403_UNTIL > now:
+            return True, _LIVE_MEM_GEMINI_403_REASON or "HTTP403"
+    redis_url, redis_tok = _get_upstash_redis_config()
+    if redis_url and redis_tok:
+        res = _upstash_pipeline([["GET", "live:v2:gem403"]], timeout_sec=1.0)
+        if res and res[0] is not None and str(res[0]).strip():
+            clean_r = sanitize_api_error_reason(str(res[0]), max_len=180)
+            with _LIVE_ROT_LOCK:
+                _LIVE_MEM_GEMINI_403_UNTIL = now + 60.0
+                _LIVE_MEM_GEMINI_403_REASON = clean_r
+            return True, clean_r
+    return False, ""
 
 
 def _get_upstash_redis_config() -> Tuple[str, str]:
@@ -471,8 +547,8 @@ def mark_live_prefer_groq(ttl_sec: int = LIVE_GROQ_STICKY_SEC) -> None:
 
 
 def clear_live_cooldowns() -> int:
-    """Clears BOTH legacy `live:cd:*` AND new `live:v2:cd:*` Redis & memory cooldowns + sticky Groq flag."""
-    global _LIVE_MEM_PREFER_GROQ_UNTIL
+    """Clears BOTH legacy `live:cd:*` AND new `live:v2:cd:*` Redis & memory cooldowns + Gemini 403 fast-fail + sticky Groq."""
+    global _LIVE_MEM_PREFER_GROQ_UNTIL, _LIVE_MEM_GEMINI_403_UNTIL, _LIVE_MEM_GEMINI_403_REASON
     import gemini_key_manager as _gkm
 
     keys = get_live_gemini_keys()
@@ -480,8 +556,12 @@ def clear_live_cooldowns() -> int:
 
     with _LIVE_ROT_LOCK:
         _LIVE_MEM_CD.clear()
+        _GROQ_MODELS_CACHE.clear()
         _LIVE_MEM_PREFER_GROQ_UNTIL = 0.0
+        _LIVE_MEM_GEMINI_403_UNTIL = 0.0
+        _LIVE_MEM_GEMINI_403_REASON = ""
         _LIVE_DIAG_STATE["last_gemini_error"] = "200 OK (cleared)"
+        _LIVE_DIAG_STATE["last_gemini_reason"] = ""
         _LIVE_DIAG_STATE["last_status"] = "OK (cleared)"
         _LIVE_DIAG_STATE["last_error_source"] = "none"
         _LIVE_DIAG_STATE["last_error_kind"] = ""
@@ -490,7 +570,7 @@ def clear_live_cooldowns() -> int:
     _gkm.clear_key_cooldowns(remove_disk_file=False)
 
     all_models = LIVE_AVATAR_MODELS + _LEGACY_RETIRED_LIVE_MODELS + GEMINI_TTS_MODELS
-    redis_keys_to_del: List[str] = ["live:prefer_groq"]
+    redis_keys_to_del: List[str] = ["live:prefer_groq", "live:v2:gem403"]
     for m in all_models:
         clean_m = _clean_gemini_model_name(m)
         for idx in range(max_idx):
@@ -565,6 +645,16 @@ def _is_groq_text_chat_model(model_id: str) -> bool:
     return not any(tok in mid for tok in _GROQ_SKIP_MODEL_TOKENS)
 
 
+def _is_groq_thinking_model(model_id: str) -> bool:
+    mid = str(model_id or "").strip().lower()
+    return any(tok in mid for tok in _GROQ_THINKING_TOKENS)
+
+
+def _strip_thinking_tags(text: str) -> str:
+    """Removes `<think>...</think>` (and any unclosed `<think>...`) blocks emitted by reasoning models."""
+    return _THINK_TAG_RE.sub("", str(text or "")).strip()
+
+
 def discover_groq_chat_models(
     groq_key: str,
     timeout_sec: float = 3.5,
@@ -572,8 +662,12 @@ def discover_groq_chat_models(
 ) -> List[str]:
     """
     Discovers active Groq chat models from `GET https://api.groq.com/openai/v1/models`
-    (cached 15 minutes per key hash), prioritized by `GROQ_PREFERRED_MODELS` then any other
-    active text chat model (skipping whisper/guard/tts/moderation models).
+    (cached 15 minutes per key hash), strictly prioritizing NON-THINKING models first:
+    1) `llama-3.3-70b-versatile`
+    2) `llama-3.1-8b-instant`
+    3) `meta-llama/llama-4-scout-17b-16e-instruct`
+    4) Any other active non-thinking text chat models
+    5) `qwen/qwen3*` / thinking models ONLY as last resort!
     """
     if not groq_key:
         return list(GROQ_PREFERRED_MODELS)
@@ -623,6 +717,10 @@ def discover_groq_chat_models(
         for pref in GROQ_PREFERRED_MODELS:
             if pref in avail_set and pref not in ordered:
                 ordered.append(pref)
+        # Non-thinking active models BEFORE any Qwen3 / thinking models!
+        for mid in discovered_ids:
+            if mid not in ordered and not _is_groq_thinking_model(mid):
+                ordered.append(mid)
         for mid in discovered_ids:
             if mid not in ordered:
                 ordered.append(mid)
@@ -686,7 +784,9 @@ def _post_gemini_generate_content(
                     body_txt = json.dumps(resp.json() or {})[:600]
                 except Exception:
                     body_txt = ""
-            last_reason = sanitize_api_error_reason(body_txt, max_len=80)
+            ep_tag = "aiplatform" if "aiplatform.googleapis.com" in url else "aistudio"
+            raw_reason = sanitize_api_error_reason(body_txt, max_len=165)
+            last_reason = f"[{ep_tag}] {raw_reason}" if raw_reason else f"[{ep_tag}] HTTP{sc}"
             if url_idx + 1 < len(urls) and sc in (400, 401, 403, 404):
                 continue
             return False, sc, {}, last_reason
@@ -1057,26 +1157,60 @@ def select_khmer_voice(gender: str) -> Tuple[str, str]:
     return g, EDGE_FALLBACK_VOICES[g]
 
 
+def prepare_text_for_natural_khmer_tts(text: str) -> str:
+    """Cleans markdown, emojis, stray brackets/symbols & normalizes spacing for smooth Khmer TTS."""
+    s = clean_text_for_tts(text)
+    s = re.sub(r"[\[\]{}()<>\"'«»]+", " ", s)
+    # Remove thousands commas inside numbers (e.g. `181,035` -> `181035`) so Khmer TTS reads fluidly
+    s = re.sub(r"(?<=\d),(?=\d{3}\b)", "", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s[:900]
+
+
 def trim_incomplete_sentence(text: str, was_max_tokens: bool = False) -> Tuple[str, bool]:
-    s = strip_markdown_for_speech(text)
+    """
+    Guarantees NO reply is cut mid-word or ends on a dangling Khmer connector (like `ប្រហែល` / `គឺ`).
+    Runs on `was_max_tokens=True` AND whenever the reply lacks terminal punctuation!
+    """
+    s = strip_markdown_for_speech(_strip_thinking_tags(text))
     if not s:
         return "", False
-    if not was_max_tokens:
+    term_chars = ("។", "៕", "?", "!", "？", "！", ".")
+    ends_cleanly = s[-1] in term_chars
+    if ends_cleanly and not was_max_tokens:
         return s, False
-    if s[-1] in ("។", "៕", "?", "!", "？", "！", "."):
-        return s, False
+
     last_end = -1
-    for ch in ("។", "៕", "?", "!", "？", "！", "."):
+    for ch in term_chars:
         pos = s.rfind(ch)
         if pos > last_end:
             last_end = pos
-    if last_end >= 8:
-        return s[:last_end + 1].strip(), True
-    if " " in s:
-        head = s.rsplit(" ", 1)[0].strip()
-        if len(head) >= 8:
-            return head + "។", True
-    return s + "។", True
+
+    if was_max_tokens:
+        if last_end >= 10:
+            return s[: last_end + 1].strip(), True
+        # Single incomplete sentence cut by length: strip dangling trailing connector word(s)
+        parts = s.split()
+        while len(parts) > 1 and any(parts[-1].endswith(dw) for dw in _DANGLING_KH_END_WORDS):
+            parts.pop()
+        cleaned = " ".join(parts).strip()
+        if cleaned and cleaned[-1] not in term_chars:
+            cleaned += "។"
+        return cleaned or (s + "។"), True
+
+    # Not flagged max_tokens, yet missing terminal punctuation: check dangling connector
+    if any(s.endswith(dw) for dw in _DANGLING_KH_END_WORDS):
+        if last_end >= 10:
+            return s[: last_end + 1].strip(), True
+        parts = s.split()
+        while len(parts) > 1 and any(parts[-1].endswith(dw) for dw in _DANGLING_KH_END_WORDS):
+            parts.pop()
+        cleaned = " ".join(parts).strip()
+        if cleaned and cleaned[-1] not in term_chars:
+            cleaned += "។"
+        return cleaned or (s + "។"), True
+
+    return s, False
 
 
 def split_spoken_sentences(text: str, max_chunks: int = 4) -> List[str]:
@@ -1131,27 +1265,27 @@ def _build_live_avatar_system_prompt(gender: str, has_audio: bool, concise_turn:
             "ដាច់ខាតហាមប្រើពាក្យ «បាទ» ឬ «ខ្ញុំបាទ»!"
         )
 
-    sentence_rule = "១ ទៅ ២ ប្រយោគពេញលេញ (ខ្លី រហ័ស ធម្មជាតិ)" if concise_turn else "២ ទៅ ៣ ប្រយោគពេញលេញ"
+    sentence_rule = "២ ទៅ ៣ ប្រយោគពេញលេញ (ច្បាស់លាស់ ពេញន័យ ធម្មជាតិ មិនកាត់ផ្ដាច់ពាក្យ)" if concise_turn else "២ ទៅ ៣ ប្រយោគពេញលេញ"
     fmt_block = (
-        "ឆ្លើយតាមទម្រង់នេះគត់ (គ្មាន Markdown)៖\n"
+        "ឆ្លើយតាមទម្រង់នេះគត់ (គ្មាន Markdown គ្មាន <think>)៖\n"
         "[[EMOTION]] happy|thinking|calm|explaining\n"
     )
     if has_audio:
         fmt_block += (
             "ប្រសិនបើសំឡេងស្ងាត់ ឬមានតែសំឡេងរំខានគ្មានពាក្យមនុស្សនិយាយ សូមឆ្លើយតែ [[NO_SPEECH]] មួយម៉ាត់គត់!\n"
             "[[USER]]\n<ពាក្យខ្លីៗដែលអ្នកប្រើបាននិយាយ>\n"
-            f"[[REPLY]]\n<ចម្លើយនិយាយ {sentence_rule} ចប់ដោយសញ្ញា «។»>"
+            f"[[REPLY]]\n<ចម្លើយនិយាយ {sentence_rule} បញ្ចប់ពេញលេញដោយសញ្ញា «។»>"
         )
     else:
         fmt_block += (
-            f"[[REPLY]]\n<ចម្លើយនិយាយ {sentence_rule} ចប់ដោយសញ្ញា «។»>"
+            f"[[REPLY]]\n<ចម្លើយនិយាយ {sentence_rule} បញ្ចប់ពេញលេញដោយសញ្ញា «។»>"
         )
 
     return (
         f"{persona}\n"
         "ច្បាប់សន្ទនាសំឡេងផ្ទាល់ (Live Call Spoken Rules)៖\n"
-        f"1. ឆ្លើយជាភាសាខ្មែរធម្មជាតិ ច្បាស់ ងាយស្ដាប់ ត្រឹម {sentence_rule} ចប់សព្វគ្រប់ដោយសញ្ញា «។» (ហាមដាច់ពាក្យកណ្ដាលទី!)។\n"
-        "2. ហាមដាច់ខាតប្រើ Markdown ដូច **, *, #, `, ```, bullet points ឬ code blocks។\n"
+        f"1. ឆ្លើយជាភាសាខ្មែរធម្មជាតិ ច្បាស់ ពេញន័យ ត្រឹម {sentence_rule} ហើយត្រូវតែបញ្ចប់ប្រយោគពេញលេញដោយសញ្ញា «។» ជានិច្ច (ហាមដាច់ពាក្យកណ្ដាលទីដូច «ប្រហែល» ឬ «គឺ» ដាច់ខាត!)។\n"
+        "2. ហាមដាច់ខាតប្រើ Markdown ដូច **, *, #, `, ```, bullet points, <think> ឬ code blocks។\n"
         "3. ប្រើតែអក្សរខ្មែរ Unicode សុទ្ធ (ហាមលាយអក្សរថៃ ឡាវ ឬភូមា)។\n"
         "4. រើសអារម្មណ៍ [[EMOTION]] មួយក្នុងចំណោម happy, thinking, calm, explaining។\n\n"
         f"{fmt_block}"
@@ -1159,8 +1293,8 @@ def _build_live_avatar_system_prompt(gender: str, has_audio: bool, concise_turn:
 
 
 def _parse_structured_live_reply(raw_text: str, default_user: str = "") -> Tuple[str, str, str, bool]:
-    """Parses `[[NO_SPEECH]]`, `[[EMOTION]]`, `[[USER]]`, and `[[REPLY]]`."""
-    txt = str(raw_text or "").strip()
+    """Strips `<think>...</think>` first, then parses `[[NO_SPEECH]]`, `[[EMOTION]]`, `[[USER]]`, and `[[REPLY]]`."""
+    txt = _strip_thinking_tags(str(raw_text or ""))
     if "[[NO_SPEECH]]" in txt.upper():
         return "", "", "calm", True
 
@@ -1252,8 +1386,11 @@ def _call_groq_live_backup_detailed(
 
     import http_client as _hc
 
+    stt_ms = 0
+    llm_ms = 0
     user_text = (text or "").strip()
     if not user_text and audio_b64:
+        t_stt = time.monotonic()
         try:
             raw_aud = base64.b64decode(audio_b64)
             if is_silent_or_empty_audio_bytes(raw_aud):
@@ -1263,71 +1400,96 @@ def _call_groq_live_backup_detailed(
                     "user_transcript": "",
                     "reply_text": "",
                     "emotion": "calm",
+                    "was_max_tokens": False,
                     "model_used": "groq:whisper-no-speech",
                     "trace_tag": "groq:no_speech",
                     "error_kind": "",
                     "error_code": "",
+                    "error_reason": "",
+                    "stt_ms": 0,
+                    "llm_ms": 0,
                 }
             fname, ctype = _groq_audio_filename_and_mime(audio_mime)
-            boundary = f"----GroqWhisp{uuid.uuid4().hex}"
-            body = b"".join([
-                f"--{boundary}\r\n".encode("ascii"),
-                f'Content-Disposition: form-data; name="file"; filename="{fname}"\r\n'.encode("utf-8"),
-                f"Content-Type: {ctype}\r\n\r\n".encode("ascii"),
-                raw_aud,
-                f"\r\n--{boundary}\r\n".encode("ascii"),
-                b'Content-Disposition: form-data; name="model"\r\n\r\nwhisper-large-v3-turbo\r\n',
-                f"--{boundary}\r\n".encode("ascii"),
-                b'Content-Disposition: form-data; name="language"\r\n\r\nkm\r\n',
-                f"--{boundary}\r\n".encode("ascii"),
-                b'Content-Disposition: form-data; name="response_format"\r\n\r\njson\r\n',
-                f"--{boundary}--\r\n".encode("ascii"),
-            ])
-            w_resp = _hc.http_post(
-                GROQ_WHISPER_URL,
-                headers={
-                    "Authorization": f"Bearer {groq_key}",
-                    "User-Agent": GROQ_USER_AGENT,
-                    "Accept": "application/json",
-                    "Content-Type": f"multipart/form-data; boundary={boundary}",
-                },
-                data=body,
-                timeout=(3.0, min(6.5, float(timeout_sec))),
-            )
-            if w_resp.status_code == 200:
-                wj = w_resp.json() or {}
-                user_text = str(wj.get("text") or "").strip()
-                word_chars = re.sub(r"[\s.។,!?…\-]+", "", user_text)
-                if len(word_chars) < 2:
-                    return {
-                        "ok": True,
-                        "no_speech": True,
-                        "user_transcript": "",
-                        "reply_text": "",
-                        "emotion": "calm",
-                        "model_used": "groq:whisper-no-speech",
-                        "trace_tag": "groq:no_speech",
-                        "error_kind": "",
-                        "error_code": "",
-                        "error_reason": "",
-                    }
-            else:
+            last_w_tag = "groq:HTTP503"
+            last_w_reason = ""
+            stt_done = False
+            for w_model in GROQ_WHISPER_MODELS:
+                boundary = f"----GroqWhisp{uuid.uuid4().hex}"
+                body = b"".join([
+                    f"--{boundary}\r\n".encode("ascii"),
+                    f'Content-Disposition: form-data; name="file"; filename="{fname}"\r\n'.encode("utf-8"),
+                    f"Content-Type: {ctype}\r\n\r\n".encode("ascii"),
+                    raw_aud,
+                    f"\r\n--{boundary}\r\n".encode("ascii"),
+                    f'Content-Disposition: form-data; name="model"\r\n\r\n{w_model}\r\n'.encode("ascii"),
+                    f"--{boundary}\r\n".encode("ascii"),
+                    b'Content-Disposition: form-data; name="language"\r\n\r\nkm\r\n',
+                    f"--{boundary}\r\n".encode("ascii"),
+                    b'Content-Disposition: form-data; name="temperature"\r\n\r\n0\r\n',
+                    f"--{boundary}\r\n".encode("ascii"),
+                    f'Content-Disposition: form-data; name="prompt"\r\n\r\n{GROQ_WHISPER_KHMER_PROMPT}\r\n'.encode("utf-8"),
+                    f"--{boundary}\r\n".encode("ascii"),
+                    b'Content-Disposition: form-data; name="response_format"\r\n\r\njson\r\n',
+                    f"--{boundary}--\r\n".encode("ascii"),
+                ])
+                w_resp = _hc.http_post(
+                    GROQ_WHISPER_URL,
+                    headers={
+                        "Authorization": f"Bearer {groq_key}",
+                        "User-Agent": GROQ_USER_AGENT,
+                        "Accept": "application/json",
+                        "Content-Type": f"multipart/form-data; boundary={boundary}",
+                    },
+                    data=body,
+                    timeout=(3.0, min(7.0, float(timeout_sec))),
+                )
+                stt_ms = int((time.monotonic() - t_stt) * 1000)
+                if w_resp.status_code == 200:
+                    wj = w_resp.json() or {}
+                    user_text = str(wj.get("text") or "").strip()
+                    word_chars = re.sub(r"[\s.។,!?…\-]+", "", user_text)
+                    if len(word_chars) < 2:
+                        return {
+                            "ok": True,
+                            "no_speech": True,
+                            "user_transcript": "",
+                            "reply_text": "",
+                            "emotion": "calm",
+                            "was_max_tokens": False,
+                            "model_used": f"groq:{w_model}-no-speech",
+                            "trace_tag": "groq:no_speech",
+                            "error_kind": "",
+                            "error_code": "",
+                            "error_reason": "",
+                            "stt_ms": stt_ms,
+                            "llm_ms": 0,
+                        }
+                    stt_done = True
+                    break
                 w_txt = str(getattr(w_resp, "text", "") or "")[:600]
-                tag = _format_groq_error_tag(w_resp.status_code, w_txt, stage="whisper")
-                ecode = tag.split(":", 1)[1]
+                last_w_tag = _format_groq_error_tag(w_resp.status_code, w_txt, stage="whisper")
+                last_w_reason = sanitize_api_error_reason(w_txt, max_len=120)
+                if w_resp.status_code in (400, 401, 403):
+                    break
+            if not stt_done:
+                ecode = last_w_tag.split(":", 1)[1] if ":" in last_w_tag else last_w_tag
                 return {
                     "ok": False,
                     "no_speech": False,
                     "user_transcript": "",
                     "reply_text": "",
                     "emotion": "calm",
+                    "was_max_tokens": False,
                     "model_used": "",
-                    "trace_tag": tag,
+                    "trace_tag": last_w_tag,
                     "error_kind": _groq_error_kind_from_code(ecode),
                     "error_code": ecode,
-                    "error_reason": sanitize_api_error_reason(w_txt, max_len=80),
+                    "error_reason": last_w_reason,
+                    "stt_ms": stt_ms,
+                    "llm_ms": 0,
                 }
         except Exception as exc:
+            stt_ms = int((time.monotonic() - t_stt) * 1000)
             ename = type(exc).__name__
             is_to = "timeout" in ename.lower()
             ecode = "timeout" if is_to else ename[:20]
@@ -1337,11 +1499,14 @@ def _call_groq_live_backup_detailed(
                 "user_transcript": "",
                 "reply_text": "",
                 "emotion": "calm",
+                "was_max_tokens": False,
                 "model_used": "",
                 "trace_tag": f"groq:{ecode}",
                 "error_kind": "timeout" if is_to else "upstream",
                 "error_code": ecode,
                 "error_reason": ecode,
+                "stt_ms": stt_ms,
+                "llm_ms": 0,
             }
 
     if len(re.sub(r"[\s.។,!?…\-]+", "", user_text)) < 1:
@@ -1351,11 +1516,14 @@ def _call_groq_live_backup_detailed(
             "user_transcript": "",
             "reply_text": "",
             "emotion": "calm",
+            "was_max_tokens": False,
             "model_used": "groq:no-speech",
             "trace_tag": "groq:no_speech",
             "error_kind": "",
             "error_code": "",
             "error_reason": "",
+            "stt_ms": stt_ms,
+            "llm_ms": 0,
         }
 
     sys_prompt = _build_live_avatar_system_prompt(gender, has_audio=False, concise_turn=True)
@@ -1372,8 +1540,17 @@ def _call_groq_live_backup_detailed(
     candidate_models = discover_groq_chat_models(groq_key)
     last_tag = "groq:HTTP503"
     last_reason = ""
+    t_llm = time.monotonic()
     for g_model in candidate_models:
         try:
+            req_body: Dict[str, Any] = {
+                "model": g_model,
+                "messages": msgs,
+                "temperature": 0.55,
+                "max_tokens": GROQ_CHAT_MAX_TOKENS,
+            }
+            if _is_groq_thinking_model(g_model):
+                req_body["reasoning_effort"] = "none"
             c_resp = _hc.http_post(
                 GROQ_CHAT_URL,
                 headers={
@@ -1382,19 +1559,30 @@ def _call_groq_live_backup_detailed(
                     "Accept": "application/json",
                     "Content-Type": "application/json",
                 },
-                json={
-                    "model": g_model,
-                    "messages": msgs,
-                    "temperature": 0.55,
-                    "max_tokens": GROQ_CHAT_MAX_TOKENS,
-                },
+                json=req_body,
                 timeout=(3.0, float(timeout_sec)),
             )
+            if c_resp.status_code == 400 and "reasoning_effort" in req_body:
+                req_body.pop("reasoning_effort", None)
+                c_resp = _hc.http_post(
+                    GROQ_CHAT_URL,
+                    headers={
+                        "Authorization": f"Bearer {groq_key}",
+                        "User-Agent": GROQ_USER_AGENT,
+                        "Accept": "application/json",
+                        "Content-Type": "application/json",
+                    },
+                    json=req_body,
+                    timeout=(3.0, float(timeout_sec)),
+                )
+            llm_ms = int((time.monotonic() - t_llm) * 1000)
             if c_resp.status_code == 200:
                 cj = c_resp.json() or {}
                 choices = cj.get("choices") or []
                 if choices:
-                    raw_txt = str(((choices[0].get("message") or {}).get("content")) or "").strip()
+                    ch0 = choices[0] or {}
+                    finish_r = str(ch0.get("finish_reason") or "").lower()
+                    raw_txt = str(((ch0.get("message") or {}).get("content")) or "").strip()
                     if raw_txt:
                         _u, rep, emo, is_ns = _parse_structured_live_reply(raw_txt, default_user=user_text)
                         rep = enforce_gender_pronouns(rep, gender)
@@ -1404,22 +1592,25 @@ def _call_groq_live_backup_detailed(
                             "user_transcript": user_text,
                             "reply_text": rep,
                             "emotion": emo,
+                            "was_max_tokens": finish_r == "length",
                             "model_used": f"groq:{g_model}",
                             "trace_tag": f"groq:OK({g_model})",
                             "error_kind": "",
                             "error_code": "",
                             "error_reason": "",
+                            "stt_ms": stt_ms,
+                            "llm_ms": llm_ms,
                         }
                 last_tag = "groq:empty"
             else:
                 c_txt = str(getattr(c_resp, "text", "") or "")[:600]
                 last_tag = _format_groq_error_tag(c_resp.status_code, c_txt, stage="chat")
-                last_reason = sanitize_api_error_reason(c_txt, max_len=80)
+                last_reason = sanitize_api_error_reason(c_txt, max_len=120)
                 if c_resp.status_code in (401, 403):
                     break
-                # On 404 (model_not_found), 429, or 5xx -> immediately try next model in chain!
                 continue
         except Exception as exc:
+            llm_ms = int((time.monotonic() - t_llm) * 1000)
             ename = type(exc).__name__
             last_tag = "groq:timeout" if "timeout" in ename.lower() else f"groq:{ename[:20]}"
             last_reason = "timeout" if "timeout" in ename.lower() else ename[:40]
@@ -1432,11 +1623,14 @@ def _call_groq_live_backup_detailed(
         "user_transcript": "",
         "reply_text": "",
         "emotion": "calm",
+        "was_max_tokens": False,
         "model_used": "",
         "trace_tag": last_tag,
         "error_kind": _groq_error_kind_from_code(ecode_final),
         "error_code": ecode_final,
         "error_reason": last_reason,
+        "stt_ms": stt_ms,
+        "llm_ms": llm_ms,
     }
 
 
@@ -1521,12 +1715,14 @@ def _call_gemini_live_reply_detailed(
                 "user_transcript": str(g_res.get("user_transcript") or ""),
                 "reply_text": str(g_res.get("reply_text") or ""),
                 "emotion": str(g_res.get("emotion") or "calm"),
-                "was_max_tokens": False,
+                "was_max_tokens": bool(g_res.get("was_max_tokens")),
                 "model_used": str(g_res.get("model_used") or "groq"),
                 "error_source": "none",
                 "error_kind": "",
                 "error_code": "",
                 "retry_after_sec": 0,
+                "stt_ms": int(g_res.get("stt_ms") or 0),
+                "llm_ms": int(g_res.get("llm_ms") or 0),
             }
         last_groq_err = g_res
 
@@ -1558,12 +1754,14 @@ def _call_gemini_live_reply_detailed(
                 "user_transcript": str(g_res.get("user_transcript") or ""),
                 "reply_text": str(g_res.get("reply_text") or ""),
                 "emotion": str(g_res.get("emotion") or "calm"),
-                "was_max_tokens": False,
+                "was_max_tokens": bool(g_res.get("was_max_tokens")),
                 "model_used": str(g_res.get("model_used") or "groq"),
                 "error_source": "none",
                 "error_kind": "",
                 "error_code": "",
                 "retry_after_sec": 0,
+                "stt_ms": int(g_res.get("stt_ms") or 0),
+                "llm_ms": int(g_res.get("llm_ms") or 0),
             }
         last_groq_err = g_res
 
@@ -1894,6 +2092,8 @@ def _call_gemini_live_reply_detailed(
         retry_after = 15
         err_code = saw_auth_code
         gemini_err_tag = f"HTTP{saw_auth_code}"
+        if len(dead_keys) >= num_keys and num_keys > 0:
+            mark_gemini_all_403(last_gemini_reason or gemini_err_tag)
     elif saw_timeout:
         err_kind = "timeout"
         retry_after = 10
@@ -1999,10 +2199,11 @@ def parse_pcm_sample_rate(mime_type: str, default: int = 24000) -> int:
 
 
 def synthesize_elevenlabs_tts(text: str, gender: str, timeout_sec: float = 5.5) -> Optional[Tuple[str, str, str]]:
-    api_key = (os.environ.get("ELEVENLABS_API_KEY") or "").strip()
+    """Optional high-realism ElevenLabs TTS (`ELEVENLABS_API_KEY`): tries `eleven_flash_v2_5` then `eleven_multilingual_v2`."""
+    api_key = (os.environ.get("ELEVENLABS_API_KEY") or "").strip().strip('"').strip("'")
     if not api_key:
         return None
-    clean_txt = clean_text_for_tts(text)
+    clean_txt = prepare_text_for_natural_khmer_tts(text)
     if not clean_txt:
         return None
 
@@ -2014,25 +2215,29 @@ def synthesize_elevenlabs_tts(text: str, gender: str, timeout_sec: float = 5.5) 
         or default_vid
     ).strip()
     url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
-    try:
-        resp = _hc.http_post(
-            url,
-            headers={
-                "xi-api-key": api_key,
-                "Content-Type": "application/json",
-                "Accept": "audio/mpeg",
-            },
-            json={
-                "text": clean_txt,
-                "model_id": "eleven_multilingual_v2",
-                "voice_settings": {"stability": 0.45, "similarity_boost": 0.78},
-            },
-            timeout=(2.5, float(timeout_sec)),
-        )
-        if resp.status_code == 200 and getattr(resp, "content", None) and len(resp.content) > 256:
-            return base64.b64encode(resp.content).decode("ascii"), "audio/mpeg", f"elevenlabs:{voice_id[:8]}"
-    except Exception as exc:
-        print(f"[LiveAvatar ElevenLabs Fallback] err={type(exc).__name__}")
+    for el_model in ("eleven_flash_v2_5", "eleven_multilingual_v2"):
+        try:
+            resp = _hc.http_post(
+                url,
+                headers={
+                    "xi-api-key": api_key,
+                    "Content-Type": "application/json",
+                    "Accept": "audio/mpeg",
+                },
+                json={
+                    "text": clean_txt,
+                    "model_id": el_model,
+                    "voice_settings": {"stability": 0.45, "similarity_boost": 0.78},
+                },
+                timeout=(2.5, float(timeout_sec)),
+            )
+            if resp.status_code == 200 and getattr(resp, "content", None) and len(resp.content) > 256:
+                return base64.b64encode(resp.content).decode("ascii"), "audio/mpeg", f"elevenlabs:{voice_id[:8]}"
+            if resp.status_code in (401, 403):
+                break
+        except Exception as exc:
+            print(f"[LiveAvatar ElevenLabs Fallback] model={el_model} err={type(exc).__name__}")
+            continue
     return None
 
 
@@ -2042,12 +2247,17 @@ def synthesize_gemini_native_tts(
     voice_name: str = "",
     timeout_sec: float = GEMINI_TTS_TIMEOUT_SEC,
 ) -> Optional[Tuple[str, str, str]]:
-    clean_txt = clean_text_for_tts(text)
+    clean_txt = prepare_text_for_natural_khmer_tts(text)
     if not clean_txt:
         return None
 
+    # 0ms Fast-Fail when Gemini keys are cached as HTTP 403 (saves 2-5s per turn!)
+    is_403_cached, cached_403_reason = is_gemini_403_fast_fail_active()
+    if is_403_cached:
+        _record_diag(error_source="gemini_tts", error_kind="HTTP403_fastfail", gemini_reason=cached_403_reason)
+        return None
+
     import gemini_key_manager as _gkm
-    import http_client as _hc
 
     keys = get_live_gemini_keys()
     if not keys:
@@ -2065,6 +2275,7 @@ def synthesize_gemini_native_tts(
 
     deadline = time.monotonic() + float(timeout_sec)
     dead_keys: set = set()
+    last_403_reason = ""
 
     for model in GEMINI_TTS_MODELS:
         for key_idx in rotated_indices:
@@ -2101,6 +2312,7 @@ def synthesize_gemini_native_tts(
                     return None
                 if sc in (401, 403):
                     dead_keys.add(k)
+                    last_403_reason = err_reason or f"HTTP{sc}"
                     _gkm.mark_key_cooldown(k, seconds=float(LIVE_KEY_403_COOLDOWN_SEC), reason=f"TTS_HTTP{sc}")
                     mark_live_key_model_cooldown(key_idx, model, ttl_sec=600, reason=f"TTS{sc}")
                     continue
@@ -2132,6 +2344,10 @@ def synthesize_gemini_native_tts(
                     wav_bytes = wrap_pcm16_to_wav_bytes(raw_bytes, sample_rate=sample_rate, channels=1)
                     return base64.b64encode(wav_bytes).decode("ascii"), "audio/wav", target_voice
 
+    if dead_keys and len(dead_keys) >= num_keys:
+        mark_gemini_all_403(last_403_reason or "HTTP403")
+        _record_diag(error_source="gemini_tts", error_kind="HTTP403", gemini_error="HTTP403", gemini_reason=last_403_reason)
+
     return None
 
 
@@ -2140,8 +2356,9 @@ def synthesize_khmer_edge_tts(
     voice: str,
     timeout_sec: float = TTS_TIMEOUT_SEC,
     rate: str = EDGE_TTS_RATE,
+    pitch: str = EDGE_TTS_PITCH,
 ) -> Optional[str]:
-    clean_txt = clean_text_for_tts(text)
+    clean_txt = prepare_text_for_natural_khmer_tts(text)
     if not clean_txt:
         return None
 
@@ -2150,9 +2367,12 @@ def synthesize_khmer_edge_tts(
 
         async def _stream() -> bytes:
             try:
-                comm = edge_tts.Communicate(clean_txt, voice, rate=rate)
+                comm = edge_tts.Communicate(clean_txt, voice, rate=rate, pitch=pitch)
             except TypeError:
-                comm = edge_tts.Communicate(clean_txt, voice)
+                try:
+                    comm = edge_tts.Communicate(clean_txt, voice, rate=rate)
+                except TypeError:
+                    comm = edge_tts.Communicate(clean_txt, voice)
             buf = bytearray()
             async for chunk in comm.stream():
                 if chunk.get("type") == "audio" and chunk.get("data"):
@@ -2288,6 +2508,8 @@ def handle_live_avatar_diag(
         "last_error_kind": diag_snap.get("last_error_kind", ""),
         "last_model_used": diag_snap.get("last_model_used", ""),
         "last_turn_trace": diag_snap.get("last_turn_trace", "idle"),
+        "last_turn_timing": diag_snap.get("last_turn_timing", "idle"),
+        "gemini_403_fast_fail": is_gemini_403_fast_fail_active()[0],
     }
 
 
@@ -2323,6 +2545,14 @@ def _probe_groq_provider() -> Dict[str, Any]:
     last_reason = ""
     for g_model in candidate_models:
         try:
+            probe_body: Dict[str, Any] = {
+                "model": g_model,
+                "messages": [{"role": "user", "content": "សួស្ដី"}],
+                "temperature": 0.2,
+                "max_tokens": 32,
+            }
+            if _is_groq_thinking_model(g_model):
+                probe_body["reasoning_effort"] = "none"
             resp = _hc.http_post(
                 GROQ_CHAT_URL,
                 headers={
@@ -2331,19 +2561,27 @@ def _probe_groq_provider() -> Dict[str, Any]:
                     "Accept": "application/json",
                     "Content-Type": "application/json",
                 },
-                json={
-                    "model": g_model,
-                    "messages": [{"role": "user", "content": "សួស្ដី"}],
-                    "temperature": 0.2,
-                    "max_tokens": 16,
-                },
+                json=probe_body,
                 timeout=(2.5, 6.0),
             )
+            if resp.status_code == 400 and "reasoning_effort" in probe_body:
+                probe_body.pop("reasoning_effort", None)
+                resp = _hc.http_post(
+                    GROQ_CHAT_URL,
+                    headers={
+                        "Authorization": f"Bearer {g_key}",
+                        "User-Agent": GROQ_USER_AGENT,
+                        "Accept": "application/json",
+                        "Content-Type": "application/json",
+                    },
+                    json=probe_body,
+                    timeout=(2.5, 6.0),
+                )
             ms = max(1, int((time.monotonic() - t0) * 1000))
             if resp.status_code == 200:
                 cj = resp.json() or {}
                 choices = cj.get("choices") or []
-                txt = str(((choices[0].get("message") or {}).get("content")) if choices else "").strip()
+                txt = _strip_thinking_tags(str(((choices[0].get("message") or {}).get("content")) if choices else ""))
                 if txt:
                     return {
                         "ok": True,
@@ -2358,10 +2596,9 @@ def _probe_groq_provider() -> Dict[str, Any]:
                 body_txt = str(getattr(resp, "text", "") or "")[:600]
                 tag = _format_groq_error_tag(resp.status_code, body_txt, stage="chat")
                 last_code = tag.split(":", 1)[1]
-                last_reason = sanitize_api_error_reason(body_txt, max_len=80)
+                last_reason = sanitize_api_error_reason(body_txt, max_len=140)
                 if resp.status_code in (401, 403):
                     break
-                # On 404 (model_not_found), immediately try next model in discovered/fallback chain!
                 continue
         except Exception as exc:
             ename = type(exc).__name__
@@ -2393,6 +2630,7 @@ def _probe_gemini_provider() -> Dict[str, Any]:
         "contents": [{"role": "user", "parts": [{"text": "សួស្ដី"}]}],
         "generationConfig": {"maxOutputTokens": 24, "thinkingConfig": {"thinkingBudget": 0}},
     }
+    all_403_count = 0
     for k in keys:
         ok_req, sc, data, err_reason = _post_gemini_generate_content(
             model=probe_model,
@@ -2420,6 +2658,8 @@ def _probe_gemini_provider() -> Dict[str, Any]:
                 }
             last_code = "empty"
         else:
+            if sc in (401, 403):
+                all_403_count += 1
             last_code = f"HTTP{sc}" if sc > 0 else (err_reason or "error")[:20]
             if err_reason:
                 last_reason = err_reason
@@ -2433,6 +2673,8 @@ def _probe_gemini_provider() -> Dict[str, Any]:
                     "latency_ms": ms,
                     "label": label,
                 }
+    if all_403_count >= len(keys) and keys:
+        mark_gemini_all_403(last_reason or last_code)
     ms_end = max(1, int((time.monotonic() - t0) * 1000))
     label = f"FAIL {last_code} ({last_reason}, {ms_end}ms)" if last_reason else f"FAIL {last_code} ({ms_end}ms)"
     return {
@@ -2468,8 +2710,8 @@ def handle_live_avatar_probe(
 ) -> Tuple[int, Dict[str, Any]]:
     """
     Protected `POST /api/live/probe` (`🧪 តេស្ត API` button in `🩺` modal):
-    Sends 1-word `"សួស្ដី"` test concurrently to Groq, Gemini (`gemini-2.5-flash`), and Edge-TTS,
-    returning sanitized status + latency (`ms`) with ZERO secret leak!
+    Concurrently probes Groq, Gemini (`gemini-2.5-flash`), Edge-TTS, and D-ID (`GET /credits`),
+    returning sanitized status + latency (`ms`) + scrubbed error reasons with ZERO secret leak!
     """
     ok_a, st_a, r_a = _authorize_diag_or_reset(headers, remote_host=remote_host, bot_token=bot_token)
     if not ok_a:
@@ -2477,36 +2719,37 @@ def handle_live_avatar_probe(
 
     import talking_head as _th
 
-    pool = ThreadPoolExecutor(max_workers=3)
+    pool = ThreadPoolExecutor(max_workers=4)
     try:
         f_groq = pool.submit(_probe_groq_provider)
         f_gem = pool.submit(_probe_gemini_provider)
         f_edge = pool.submit(_probe_edge_tts_provider, edge_tts_fn)
+        f_did = pool.submit(_th.probe_did_credits, 5.0)
         groq_res = f_groq.result(timeout=8.0)
         gem_res = f_gem.result(timeout=8.0)
         edge_res = f_edge.result(timeout=8.0)
+        did_res = f_did.result(timeout=8.0)
     except Exception as exc:
         ename = type(exc).__name__[:20]
         groq_res = {"ok": False, "status": f"FAIL {ename}", "latency_ms": 0, "label": f"FAIL {ename}"}
         gem_res = {"ok": False, "status": f"FAIL {ename}", "latency_ms": 0, "label": f"FAIL {ename}"}
         edge_res = {"ok": False, "status": f"FAIL {ename}", "latency_ms": 0, "label": f"FAIL {ename}"}
+        did_res = {"ok": False, "enabled": bool(_th.get_did_api_key()), "status": f"FAIL {ename}", "latency_ms": 0, "label": f"FAIL {ename}"}
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
-    did_on = bool(_th.get_did_api_key())
-    did_label = "ACTIVE" if did_on else "NOT SET"
     summary_lines = [
         f"Groq LLM: {groq_res['label']}",
         f"Gemini (2.5-flash): {gem_res['label']}",
         f"Edge-TTS: {edge_res['label']}",
-        f"D-ID: {did_label}",
+        f"D-ID: {did_res['label']}",
     ]
     return 200, {
         "ok": True,
         "groq": groq_res,
         "gemini": gem_res,
         "edge_tts": edge_res,
-        "d_id": {"ok": did_on, "status": did_label, "label": did_label},
+        "d_id": did_res,
         "summary_lines": summary_lines,
         "summary_text": "\n".join(summary_lines),
     }
@@ -2550,6 +2793,12 @@ def handle_live_avatar_turn(
     custom_photo_b64 = str(req.get("custom_photo_base64") or "").strip()
     custom_photo_mime = str(req.get("custom_photo_mime") or "image/jpeg").strip()
     use_default_portrait_did = bool(req.get("use_default_portrait_did", False))
+    enable_did_req = req.get("enable_did")
+    if enable_did_req is None:
+        # Backward compat: only run D-ID if caller explicitly passed photo/default flag
+        did_requested = bool(custom_photo_b64 or use_default_portrait_did)
+    else:
+        did_requested = bool(enable_did_req)
 
     if audio_b64_in:
         ok_aud, aud_status, aud_err, norm_mime = validate_audio_payload(audio_b64_in, audio_mime_in)
@@ -2689,7 +2938,8 @@ def handle_live_avatar_turn(
     clean_reply, was_trimmed = trim_incomplete_sentence(clean_reply, was_max_tokens=bool(llm_res.get("was_max_tokens")))
     norm_emo = llm_res.get("emotion") if llm_res.get("emotion") in VALID_EMOTIONS else "calm"
 
-    # 2) Single TTS call
+    # 2) Single TTS call (timed)
+    t_tts = time.monotonic()
     audio_b64_out, audio_mime_out, voice_used, tts_provider = synthesize_human_tts(
         clean_reply,
         gender=gender,
@@ -2698,54 +2948,79 @@ def handle_live_avatar_turn(
         gemini_tts_fn=gemini_tts_fn,
         edge_tts_fn=edge_tts_fn,
     )
+    tts_ms = int((time.monotonic() - t_tts) * 1000)
 
-    # 3) Optional Real Human Photo Talking-Head Video (`D_ID_API_KEY`, max 9s; NEVER fails the turn!)
+    tts_fallback_reason = ""
+    if voice_mode == "natural" and tts_provider == "edge-tts":
+        is_403_now, _r403 = is_gemini_403_fast_fail_active()
+        if is_403_now:
+            tts_fallback_reason = "Gemini 403"
+        else:
+            with _LIVE_ROT_LOCK:
+                ek = str(_LIVE_DIAG_STATE.get("last_error_kind") or "")
+            if "403" in ek:
+                tts_fallback_reason = "Gemini 403"
+            elif ek:
+                tts_fallback_reason = f"Gemini {ek[:16]}"
+
+    # 3) Optional Real Human Photo Talking-Head Video (`D_ID_API_KEY`, OFF by default in fast mode; 16s when ON!)
     import talking_head as _th
 
     th_enabled = _th.is_talking_head_enabled()
     video_url: Optional[str] = None
     d_id_fallback = False
+    d_id_error = ""
+    did_ms = 0
 
-    did_photo_b64 = custom_photo_b64
-    did_photo_mime = custom_photo_mime
-    if not did_photo_b64 and use_default_portrait_did and (talking_head_fn is not None or _th.get_did_api_key()):
-        def_bytes, def_mime = get_default_avatar_image_bytes(gender)
-        if def_bytes:
-            did_photo_b64 = base64.b64encode(def_bytes).decode("ascii")
-            did_photo_mime = def_mime
+    if did_requested and audio_b64_out and (talking_head_fn is not None or _th.get_did_api_key()):
+        did_photo_b64 = custom_photo_b64
+        did_photo_mime = custom_photo_mime
+        if not did_photo_b64:
+            def_bytes, def_mime = get_default_avatar_image_bytes(gender)
+            if def_bytes:
+                did_photo_b64 = base64.b64encode(def_bytes).decode("ascii")
+                did_photo_mime = def_mime
 
-    if did_photo_b64 and audio_b64_out and (talking_head_fn is not None or _th.get_did_api_key()):
-        th_caller = talking_head_fn or _th.create_did_talk_from_media
-        try:
+        if did_photo_b64:
+            t_did = time.monotonic()
+            th_caller = talking_head_fn or _th.create_did_talk_from_media
             try:
-                ok_vid, vid_payload = th_caller(
-                    image_b64=did_photo_b64,
-                    image_mime=did_photo_mime,
-                    audio_b64=audio_b64_out,
-                    audio_mime=audio_mime_out or "audio/mpeg",
-                    timeout_sec=DID_TURN_TIMEOUT_SEC,
-                )
-            except TypeError:
-                ok_vid, vid_payload = th_caller(
-                    image_b64=did_photo_b64,
-                    image_mime=did_photo_mime,
-                    audio_b64=audio_b64_out,
-                    audio_mime=audio_mime_out or "audio/mpeg",
-                )
-            if ok_vid and isinstance(vid_payload, dict) and str(vid_payload.get("video_url") or "").startswith("https://"):
-                video_url = str(vid_payload["video_url"])
-            else:
+                try:
+                    ok_vid, vid_payload = th_caller(
+                        image_b64=did_photo_b64,
+                        image_mime=did_photo_mime,
+                        audio_b64=audio_b64_out,
+                        audio_mime=audio_mime_out or "audio/mpeg",
+                        timeout_sec=DID_TURN_TIMEOUT_SEC,
+                    )
+                except TypeError:
+                    ok_vid, vid_payload = th_caller(
+                        image_b64=did_photo_b64,
+                        image_mime=did_photo_mime,
+                        audio_b64=audio_b64_out,
+                        audio_mime=audio_mime_out or "audio/mpeg",
+                    )
+                did_ms = int((time.monotonic() - t_did) * 1000)
+                if ok_vid and isinstance(vid_payload, dict) and str(vid_payload.get("video_url") or "").startswith("https://"):
+                    video_url = str(vid_payload["video_url"])
+                else:
+                    d_id_fallback = True
+                    d_id_error = str((vid_payload or {}).get("error") or "d_id_unavailable")[:48]
+                    _record_diag(error_source="d_id", error_kind=d_id_error[:32])
+            except Exception as exc:
+                did_ms = int((time.monotonic() - t_did) * 1000)
                 d_id_fallback = True
-                _record_diag(
-                    error_source="d_id",
-                    error_kind=str((vid_payload or {}).get("error") or "d_id_unavailable")[:32],
-                )
-        except Exception as exc:
-            d_id_fallback = True
-            _record_diag(error_source="d_id", error_kind=type(exc).__name__)
-            print(f"[LiveAvatar TalkingHead Fallback] err={type(exc).__name__}")
+                d_id_error = type(exc).__name__
+                _record_diag(error_source="d_id", error_kind=d_id_error)
+                print(f"[LiveAvatar TalkingHead Fallback] err={d_id_error}")
 
     latency_ms = int((time.monotonic() - t0) * 1000)
+    stt_ms = int(llm_res.get("stt_ms") or 0)
+    llm_ms = int(llm_res.get("llm_ms") or max(0, latency_ms - stt_ms - tts_ms - did_ms))
+    did_timing_str = f"{did_ms / 1000:.1f}s" if did_requested else "off"
+    timing_summary = f"{latency_ms / 1000:.1f}s (stt={stt_ms / 1000:.1f}s llm={llm_ms / 1000:.1f}s tts={tts_ms / 1000:.1f}s did={did_timing_str})"
+    _record_diag(turn_timing=timing_summary)
+
     return 200, {
         "ok": True,
         "no_speech": False,
@@ -2759,11 +3034,21 @@ def handle_live_avatar_turn(
         "audio_mime": audio_mime_out,
         "voice_used": voice_used,
         "tts_provider_used": tts_provider,
+        "tts_fallback_reason": tts_fallback_reason,
         "video_url": video_url,
         "d_id_fallback": d_id_fallback,
+        "d_id_error": d_id_error,
         "talking_head_enabled": th_enabled,
         "truncated_trimmed": was_trimmed,
         "latency_ms": latency_ms,
+        "timings": {
+            "stt_ms": stt_ms,
+            "llm_ms": llm_ms,
+            "tts_ms": tts_ms,
+            "did_ms": did_ms,
+            "total_ms": latency_ms,
+            "summary": timing_summary,
+        },
     }
 
 
@@ -3052,6 +3337,21 @@ def get_live_avatar_html() -> str:
     padding: 4px 9px; font-size: 11px; font-weight: 700; cursor: pointer; transition: all 0.2s ease;
   }
   .mode-chip.active { background: rgba(255,255,255,0.16); color: #fff; }
+  .did-toggle {
+    border: 1px solid var(--border); background: rgba(255,255,255,0.06); color: var(--muted);
+    border-radius: 999px; padding: 4px 10px; font-size: 11px; font-weight: 700; cursor: pointer;
+    transition: all 0.2s ease;
+  }
+  .did-toggle.active {
+    border-color: rgba(16, 185, 129, 0.7); background: rgba(16, 185, 129, 0.22); color: #d1fae5;
+  }
+  .heard-box {
+    display: none; width: 100%; padding: 5px 12px; border-radius: 12px;
+    background: rgba(56, 189, 248, 0.11); border: 1px solid rgba(56, 189, 248, 0.26);
+    text-align: center; font-size: 12px; line-height: 1.45; color: #bae6fd;
+    overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  }
+  .heard-box.visible { display: block; }
   .voice-chips { display: flex; align-items: center; justify-content: center; gap: 5px; width: 100%; }
   .voice-chips.hidden { display: none; }
   .v-chip {
@@ -3273,6 +3573,7 @@ def get_live_avatar_html() -> str:
         <button id="btnMicAuto" class="mode-chip active" type="button">🎙️ ស្វ័យប្រវត្តិ</button>
         <button id="btnMicPtt" class="mode-chip" type="button">✋ ចុចនិយាយ</button>
       </div>
+      <button id="btnDidToggle" class="did-toggle" type="button" title="បើក/បិទ វីដេអូមុខកម្រើក D-ID">🎬 វីដេអូ D-ID: បិទ</button>
       <div id="voiceChips" class="voice-chips hidden"></div>
     </div>
   </div>
@@ -3314,6 +3615,7 @@ def get_live_avatar_html() -> str:
       <span id="micMeterLabel" class="mic-meter-label">ស្ងាត់</span>
     </div>
 
+    <div id="heardBox" class="heard-box"></div>
     <div id="subtitleBox" class="subtitle-box">ចុច «📞 ចាប់ផ្ដើមនិយាយផ្ទាល់» ដើម្បីនិយាយឆ្លើយឆ្លងជាមួយ AI Avatar!</div>
     <div id="retryBar" class="retry-bar">
       <button id="btnManualRetry" class="retry-btn" type="button">🔄 សាកម្ដងទៀត</button>
@@ -3381,26 +3683,30 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
     male: "avatar_custom_male",
     female: "avatar_custom_female",
   };
-  const PREF_KEY = "live_avatar_prefs_v6";
+  const PREF_KEY = "live_avatar_prefs_v7";
 
   // Strict Anti-False-Trigger VAD & 3-Layer Speech Gate:
   // 1) 1800ms ambient mic calibration (ZERO recording, ZERO API calls!)
-  // 2) Idle VAD monitor starts MediaRecorder ONLY when rms > max(0.08, noiseFloor * 4.0) continuously >= 350ms
+  // 2) Idle VAD monitor + 400ms rolling pre-roll; starts MediaRecorder ONLY when rms > max(0.08, noiseFloor * 4.0) >= 350ms
   // 3) 3-Layer pre-send gate: speechDurationMs >= 650 && peakRms >= max(0.09, noiseFloor * 4.0) && audioBlob.size >= 4096
   const MIC_CALIB_MS = 1800;
+  const PRE_ROLL_MS = 400;
   const VAD_TRIGGER_MS = 350;
   const MIN_SPEECH_MS = 650;
   const VAD_START_FLOOR = 0.08;
   const MIN_PEAK_RMS = 0.09;
   const VAD_NOISE_MULT = 4.0;
   const MIN_AUDIO_BYTES = 4096;
-  const SILENCE_SEND_MS = 1050;
-  const MAX_UTTERANCE_MS = 11000;
+  const SILENCE_SEND_MS = 1400;
+  const MAX_UTTERANCE_MS = 12000;
   const ECHO_COOLDOWN_MS = 450;
+  const TURN_TIMEOUT_VOICE_MS = 15000;
+  const TURN_TIMEOUT_DID_MS = 26000;
 
   let gender = "female";
   let voiceMode = "fast";
   let micMode = "auto"; // "auto" (`🎙️ ស្វ័យប្រវត្តិ`) | "ptt" (`✋ ចុចនិយាយ`)
+  let didVideoEnabled = false; // OFF by default in fast mode (`⚡ រហ័ស` ~1.5-2.5s); user toggles ON for D-ID video!
   let selectedVoice = { male: "Charon", female: "Aoede" };
   let history = [];
   let inCall = false;
@@ -3408,13 +3714,16 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
   let state = "idle";
   let activeAvatarKind = "portrait";
 
-  // Strict single-flight lock & single-place countdown guard
+  // Strict single-flight lock, AbortController, & playback watchdog
   let isRequestInFlight = false;
+  let activeFetchController = null;
+  let playbackWatchdogTimer = null;
   let echoLocked = false;
   let cooldownUntilMs = 0;
   let cooldownInterval = null;
   let lastFailedPayload = null;
   let activeTurnId = 0;
+  let preRollRmsRing = [];
 
   // Hybrid Browser SpeechRecognition (`km-KH`) -> MediaRecorder fallback
   const SpeechRecCtor = window.SpeechRecognition || window.webkitSpeechRecognition || null;
@@ -3475,7 +3784,9 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
   const btnModeNatural = document.getElementById("btnModeNatural");
   const btnMicAuto = document.getElementById("btnMicAuto");
   const btnMicPtt = document.getElementById("btnMicPtt");
+  const btnDidToggle = document.getElementById("btnDidToggle");
   const voiceChips = document.getElementById("voiceChips");
+  const heardBox = document.getElementById("heardBox");
   const avatarWrap = document.getElementById("avatarWrap");
   const avatarFrame = document.getElementById("avatarFrame");
   const portraitImg = document.getElementById("portraitImg");
@@ -3615,11 +3926,13 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
       if (saved.gender === "male" || saved.gender === "female") gender = saved.gender;
       if (saved.voiceMode === "fast" || saved.voiceMode === "natural") voiceMode = saved.voiceMode;
       if (saved.micMode === "auto" || saved.micMode === "ptt") micMode = saved.micMode;
+      if (typeof saved.didVideoEnabled === "boolean") didVideoEnabled = saved.didVideoEnabled;
       if (saved.selectedVoice && typeof saved.selectedVoice === "object") {
         if (VOICE_CATALOG.male.includes(saved.selectedVoice.male)) selectedVoice.male = saved.selectedVoice.male;
         if (VOICE_CATALOG.female.includes(saved.selectedVoice.female)) selectedVoice.female = saved.selectedVoice.female;
       }
     } catch (_) {}
+    if (!LIVE_CFG.talkingHeadEnabled) didVideoEnabled = false;
   }
 
   function savePrefs() {
@@ -3628,6 +3941,7 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
         gender: gender,
         voiceMode: voiceMode,
         micMode: micMode,
+        didVideoEnabled: didVideoEnabled,
         selectedVoice: selectedVoice,
       }));
     } catch (_) {}
@@ -3649,11 +3963,22 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
     statusText.textContent = label;
   }
 
+  function setHeardText(text) {
+    const clean = String(text || "").trim();
+    if (!clean) {
+      heardBox.classList.remove("visible");
+      heardBox.textContent = "";
+      return;
+    }
+    heardBox.textContent = "🗣️ អ្នក៖ " + clean;
+    heardBox.classList.add("visible");
+  }
+
   function setSubtitle(text) {
     subtitleBox.textContent = text || "";
   }
 
-  function setLatencyBadge(latencyMs, provider) {
+  function setLatencyBadge(latencyMs, provider, fallbackReason) {
     if (!latencyMs) {
       latencyBadge.classList.remove("visible");
       latencyBadge.textContent = "";
@@ -3661,7 +3986,8 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
     }
     const secStr = (latencyMs / 1000).toFixed(1) + "s";
     const provShort = provider === "gemini-tts" ? "gemini" : (provider === "elevenlabs" ? "11labs" : "edge");
-    latencyBadge.textContent = secStr + " • " + provShort;
+    const fbSuffix = fallbackReason ? (" (" + String(fallbackReason) + ")") : "";
+    latencyBadge.textContent = secStr + " • " + provShort + fbSuffix;
     latencyBadge.classList.add("visible");
   }
 
@@ -3703,10 +4029,10 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
     if (micMode === "ptt") {
       if (pttRecording) {
         btnCall.classList.add("active-call");
-        btnCall.textContent = "🔴 កំពុងថតសំឡេង... (លែងដើម្បីផ្ញើ)";
+        btnCall.textContent = "⏹️ កំពុងថត... ចុចម្ដងទៀតដើម្បីផ្ញើ";
       } else {
         btnCall.classList.add("ptt-idle");
-        btnCall.textContent = "✋ ចុចឱ្យជាប់ដើម្បីនិយាយ";
+        btnCall.textContent = "🎤 ចុចម្ដងដើម្បីនិយាយ";
       }
       return;
     }
@@ -3723,6 +4049,8 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
     btnModeNatural.classList.toggle("active", voiceMode === "natural");
     btnMicAuto.classList.toggle("active", micMode === "auto");
     btnMicPtt.classList.toggle("active", micMode === "ptt");
+    btnDidToggle.classList.toggle("active", didVideoEnabled);
+    btnDidToggle.textContent = didVideoEnabled ? "🎬 វីដេអូ D-ID: បើក" : "🎬 វីដេអូ D-ID: បិទ";
     renderVoiceChips();
     updateCallButtonUI();
   }
@@ -3833,8 +4161,9 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
         "Last Gemini: " + gemDetail,
         "Groq backup: " + (d.groq_enabled ? "ACTIVE" : "NOT SET") + " (priority: " + String(d.llm_priority || "auto") + ")",
         "TTS mode: " + ttsLabel,
-        "D-ID Talking-Head: " + (d.d_id_enabled ? "ACTIVE" : "NOT SET"),
-        "Last turn trace: " + String(d.last_turn_trace || "idle"),
+        "D-ID Talking-Head: " + (d.d_id_enabled ? "ACTIVE" : "NOT SET") + " (toggle: " + (didVideoEnabled ? "ON" : "OFF") + ")",
+        "Last turn: " + String(d.last_turn_timing || "idle"),
+        "Last trace: " + String(d.last_turn_trace || "idle"),
       ];
       if (lastProbeSummary) {
         lines.push("----------------");
@@ -3934,8 +4263,40 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
     }
   }
 
+  function clearPlaybackWatchdog() {
+    if (playbackWatchdogTimer) {
+      clearTimeout(playbackWatchdogTimer);
+      playbackWatchdogTimer = null;
+    }
+  }
+
+  function startPlaybackWatchdog(maxMs, turnId) {
+    clearPlaybackWatchdog();
+    const safeMs = Math.min(25000, Math.max(6000, Math.round(maxMs || 25000)));
+    playbackWatchdogTimer = setTimeout(function () {
+      playbackWatchdogTimer = null;
+      if (turnId !== activeTurnId) return;
+      if (currentAudioEl) {
+        try { currentAudioEl.pause(); currentAudioEl.src = ""; } catch (_) {}
+        currentAudioEl = null;
+      }
+      if (currentVideoEl) {
+        try { currentVideoEl.pause(); currentVideoEl.src = ""; } catch (_) {}
+        talkingHeadVideo.style.display = "none";
+        if (activeAvatarKind === "portrait") portraitImg.style.display = "block";
+        currentVideoEl = null;
+      }
+      finishSpeakingCycle(turnId);
+    }, safeMs);
+  }
+
   function interruptPlayback() {
     activeTurnId += 1;
+    clearPlaybackWatchdog();
+    if (activeFetchController) {
+      try { activeFetchController.abort(); } catch (_) {}
+      activeFetchController = null;
+    }
     isRequestInFlight = false;
     if (currentAudioEl) {
       try { currentAudioEl.pause(); currentAudioEl.src = ""; } catch (_) {}
@@ -3959,16 +4320,18 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
 
   function finishSpeakingCycle(turnId) {
     if (turnId !== activeTurnId) return;
+    clearPlaybackWatchdog();
     playLevel = 0;
     lipJaw = 0;
     lipRound = 0;
-    setTimeout(function () {
+    setTimeout(async function () {
       if (turnId !== activeTurnId) return;
       echoLocked = false;
       if (micMode === "auto" && inCall && Date.now() >= cooldownUntilMs && !isRequestInFlight) {
-        startListeningCycle();
+        const okLive = await ensureMicReady();
+        if (okLive && turnId === activeTurnId) startListeningCycle();
       } else {
-        setStatus("idle", micMode === "ptt" ? "រួចរាល់ — ចុចឱ្យជាប់ដើម្បីនិយាយ" : "រួចរាល់ — ចុចចាប់ផ្ដើមនិយាយផ្ទាល់");
+        setStatus("idle", micMode === "ptt" ? "រួចរាល់ — ចុចម្ដងដើម្បីនិយាយ" : "រួចរាល់ — ចុចចាប់ផ្ដើមនិយាយផ្ទាល់");
       }
     }, ECHO_COOLDOWN_MS);
   }
@@ -3978,28 +4341,36 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
     stopListeningQuietly();
 
     if (videoUrl && activeAvatarKind === "portrait") {
-      setStatus("speaking", "កំពុងនិយាយ (Talking-Head)...");
+      setStatus("speaking", "🎬 កំពុងនិយាយ (D-ID Video)...");
       portraitImg.style.display = "none";
       talkingHeadVideo.style.display = "block";
+      talkingHeadVideo.muted = false;
       talkingHeadVideo.src = videoUrl;
       currentVideoEl = talkingHeadVideo;
+      startPlaybackWatchdog(25000, turnId);
+      talkingHeadVideo.onloadedmetadata = function () {
+        if (turnId !== activeTurnId) return;
+        const d = Number(talkingHeadVideo.duration);
+        if (isFinite(d) && d > 0) startPlaybackWatchdog((d + 3) * 1000, turnId);
+      };
+      const fallbackToAudio = function () {
+        if (turnId !== activeTurnId) return;
+        talkingHeadVideo.style.display = "none";
+        portraitImg.style.display = "block";
+        currentVideoEl = null;
+        if (audioB64) playSingleTurnAudio(audioB64, audioMime, turnId);
+        else finishSpeakingCycle(turnId);
+      };
       talkingHeadVideo.onended = function () {
         talkingHeadVideo.style.display = "none";
         portraitImg.style.display = "block";
         currentVideoEl = null;
         finishSpeakingCycle(turnId);
       };
-      talkingHeadVideo.onerror = function () {
-        talkingHeadVideo.style.display = "none";
-        portraitImg.style.display = "block";
-        currentVideoEl = null;
-        if (audioB64) playSingleTurnAudio(audioB64, audioMime, turnId);
-        else finishSpeakingCycle(turnId);
-      };
-      talkingHeadVideo.play().catch(function () {
-        if (audioB64) playSingleTurnAudio(audioB64, audioMime, turnId);
-        else finishSpeakingCycle(turnId);
-      });
+      talkingHeadVideo.onerror = fallbackToAudio;
+      talkingHeadVideo.onstalled = fallbackToAudio;
+      talkingHeadVideo.onabort = fallbackToAudio;
+      talkingHeadVideo.play().catch(fallbackToAudio);
       return;
     }
 
@@ -4028,9 +4399,22 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
         } catch (_) {}
       }
       setStatus("speaking", "កំពុងនិយាយ...");
-      audio.onended = function () { currentAudioEl = null; finishSpeakingCycle(turnId); };
-      audio.onerror = function () { currentAudioEl = null; finishSpeakingCycle(turnId); };
-      audio.play().catch(function () { currentAudioEl = null; finishSpeakingCycle(turnId); });
+      startPlaybackWatchdog(25000, turnId);
+      audio.onloadedmetadata = function () {
+        if (turnId !== activeTurnId) return;
+        const d = Number(audio.duration);
+        if (isFinite(d) && d > 0) startPlaybackWatchdog((d + 3) * 1000, turnId);
+      };
+      const doneAudio = function () {
+        if (turnId !== activeTurnId) return;
+        currentAudioEl = null;
+        finishSpeakingCycle(turnId);
+      };
+      audio.onended = doneAudio;
+      audio.onerror = doneAudio;
+      audio.onstalled = doneAudio;
+      audio.onabort = doneAudio;
+      audio.play().catch(doneAudio);
     } catch (_) {
       finishSpeakingCycle(turnId);
     }
@@ -4176,9 +4560,24 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
   }
 
   async function ensureMicReady() {
+    // Auto-recover dead mic track (`readyState !== "live"`) after playback or backgrounding!
     if (micStream) {
-      if (!meterRaf) startMicMeterLoop();
-      return true;
+      const tracks = micStream.getAudioTracks ? micStream.getAudioTracks() : [];
+      const isLive = tracks.length > 0 && tracks[0].readyState === "live";
+      if (isLive && vadAnalyser) {
+        if (vadAudioCtx && vadAudioCtx.state === "suspended") {
+          try { vadAudioCtx.resume(); } catch (_) {}
+        }
+        if (!meterRaf) startMicMeterLoop();
+        return true;
+      }
+      try { micStream.getTracks().forEach(function (t) { t.stop(); }); } catch (_) {}
+      micStream = null;
+      if (vadAudioCtx) {
+        try { vadAudioCtx.close(); } catch (_) {}
+        vadAudioCtx = null;
+        vadAnalyser = null;
+      }
     }
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       showNotice("Browser នេះមិនគាំទ្រមីក្រូហ្វូនទេ — សូមប្រើប្រអប់ 💬 ដើម្បីវាយអក្សរជំនួស។");
@@ -4309,7 +4708,7 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
       pttRecording = false;
       updateCallButtonUI();
       if (heldMs < 350) {
-        setStatus("idle", "ចុចឱ្យជាប់យ៉ាងតិច 0.5 វិនាទីដើម្បីនិយាយ");
+        setStatus("idle", "សំឡេងខ្លីពេក — ចុចម្ដងដើម្បីនិយាយ រួចចុចម្ដងទៀតដើម្បីផ្ញើ");
         return;
       }
       const blob = new Blob(chunks, { type: recMime });
@@ -4321,7 +4720,7 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
     };
     pttRecording = true;
     updateCallButtonUI();
-    setStatus("listening", "កំពុងថតសំឡេង (លែងប៊ូតុងដើម្បីផ្ញើ)...");
+    setStatus("listening", "🎤 កំពុងថតសំឡេង... ចុចម្ដងទៀតដើម្បីផ្ញើ!");
     mediaRecorder.start(200);
   }
 
@@ -4333,6 +4732,11 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
       pttRecording = false;
       updateCallButtonUI();
     }
+  }
+
+  function togglePttRecording() {
+    if (pttRecording) releasePttPress();
+    else startPttPress();
   }
 
   function startBrowserSttCycle() {
@@ -4424,13 +4828,23 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
       const now = performance.now();
       const startGate = getCurrentStartGate();
 
+      // Maintain 400ms rolling pre-roll rms window while idle (zero MediaRecorder overhead!)
+      preRollRmsRing.push({ ts: now, rms: rms });
+      while (preRollRmsRing.length > 0 && now - preRollRmsRing[0].ts > PRE_ROLL_MS) {
+        preRollRmsRing.shift();
+      }
+
       if (rms > startGate) {
         if (rms > peakRms) peakRms = rms;
         if (!activeStreakStartAt) activeStreakStartAt = now;
         const streakMs = now - activeStreakStartAt;
         if (streakMs >= VAD_TRIGGER_MS) {
           vadRaf = 0;
-          startActiveSpeechRecording(streakMs, peakRms);
+          let preActiveMs = 0;
+          for (let k = 0; k < preRollRmsRing.length; k++) {
+            if (preRollRmsRing[k].rms > startGate * 0.7) preActiveMs += 16;
+          }
+          startActiveSpeechRecording(Math.max(streakMs, Math.min(PRE_ROLL_MS, preActiveMs)), peakRms);
           return;
         }
       } else {
@@ -4543,14 +4957,16 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
     stopListeningQuietly();
     setStatus("thinking", "កំពុងគិត...");
 
+    const useDidThisTurn = Boolean(didVideoEnabled && activeAvatarKind === "portrait" && LIVE_CFG.talkingHeadEnabled);
     const bodyObj = Object.assign({
       gender: gender,
       voice_mode: voiceMode,
       voice_name: selectedVoice[gender] || "",
+      enable_did: useDidThisTurn,
       history: history.slice(-4),
     }, payloadPart);
 
-    if (activeAvatarKind === "portrait" && LIVE_CFG.talkingHeadEnabled) {
+    if (useDidThisTurn) {
       const savedPhoto = getSavedPhotoForGender(gender);
       if (savedPhoto) {
         bodyObj.custom_photo_base64 = savedPhoto;
@@ -4560,6 +4976,13 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
       }
     }
 
+    const turnTimeoutMs = useDidThisTurn ? TURN_TIMEOUT_DID_MS : TURN_TIMEOUT_VOICE_MS;
+    const ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
+    activeFetchController = ctrl;
+    const fetchTimer = setTimeout(function () {
+      if (ctrl) { try { ctrl.abort(); } catch (_) {} }
+    }, turnTimeoutMs);
+
     try {
       const resp = await fetch("/api/live/turn", {
         method: "POST",
@@ -4568,7 +4991,10 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
           "X-Telegram-Init-Data": getInitDataHeader(),
         },
         body: JSON.stringify(bodyObj),
+        signal: ctrl ? ctrl.signal : undefined,
       });
+      clearTimeout(fetchTimer);
+      if (activeFetchController === ctrl) activeFetchController = null;
       const data = await resp.json().catch(function () { return {}; });
       if (turnId !== activeTurnId) return;
       isRequestInFlight = false;
@@ -4594,22 +5020,38 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
 
       lastFailedPayload = null;
       if (data.user_transcript) {
+        setHeardText(data.user_transcript);
         history.push({ role: "user", text: data.user_transcript });
         appendDrawerMessage("user", data.user_transcript);
       }
       if (data.reply_text) {
         history.push({ role: "model", text: data.reply_text });
         appendDrawerMessage("ai", data.reply_text);
-        setSubtitle(data.reply_text);
+        setSubtitle("🤖 AI៖ " + data.reply_text);
       }
       if (history.length > 8) history = history.slice(-8);
 
-      setLatencyBadge(data.latency_ms || 0, data.tts_provider_used || "edge-tts");
+      if (data.d_id_fallback && data.d_id_error) {
+        showNotice("🎬 D-ID មិនអាចបង្កើតវីដេអូ (" + String(data.d_id_error) + ") — បន្តដោយសំឡេង & រូប 2.5D");
+      } else {
+        showNotice("");
+      }
+
+      setLatencyBadge(data.latency_ms || 0, data.tts_provider_used || "edge-tts", data.tts_fallback_reason || "");
       playSingleTurnMedia(data.audio_base64, data.audio_mime, data.video_url, turnId);
-    } catch (_) {
+    } catch (err) {
+      clearTimeout(fetchTimer);
+      if (activeFetchController === ctrl) activeFetchController = null;
       if (turnId !== activeTurnId) return;
       isRequestInFlight = false;
       echoLocked = false;
+      const isAbort = err && err.name === "AbortError";
+      if (isAbort) {
+        showNotice("⏳ ការឆ្លើយតបលើសពេលកំណត់ — ប្រព័ន្ធបានស្ដារឡើងវិញដោយស្វ័យប្រវត្តិ!");
+        if (micMode === "auto" && inCall) startListeningCycle();
+        else setStatus("idle", "👂 រួចរាល់ — សូមសាកម្ដងទៀត");
+        return;
+      }
       startSingleCountdown(10, "⚠️ ការតភ្ជាប់យឺត (network) — សូមនិយាយម្ដងទៀត!", "network", payloadPart);
     }
   }
@@ -4661,8 +5103,23 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
   btnProbeApi.addEventListener("click", handleProbeApiClick);
   btnClearCooldown.addEventListener("click", handleClearCooldownClick);
 
-  btnModeFast.addEventListener("click", function () { voiceMode = "fast"; savePrefs(); applyModeUI(); });
+  btnModeFast.addEventListener("click", function () {
+    voiceMode = "fast";
+    didVideoEnabled = false;
+    savePrefs();
+    applyModeUI();
+  });
   btnModeNatural.addEventListener("click", function () { voiceMode = "natural"; savePrefs(); applyModeUI(); });
+  btnDidToggle.addEventListener("click", function () {
+    if (!LIVE_CFG.talkingHeadEnabled) {
+      showNotice("⚠️ មិនទាន់បានកំណត់ D_ID_API_KEY ក្នុង Vercel ទេ — ចុច 🩺 ដើម្បីពិនិត្យ!");
+      return;
+    }
+    didVideoEnabled = !didVideoEnabled;
+    savePrefs();
+    applyModeUI();
+    showNotice(didVideoEnabled ? "🎬 បានបើកវីដេអូមុខកម្រើក D-ID (~6–12s/ជុំ)" : "⚡ បានបិទវីដេអូ D-ID (របៀបល្បឿនលឿន ~1.8s/ជុំ)");
+  });
 
   btnMicAuto.addEventListener("click", function () {
     if (micMode === "auto") return;
@@ -4678,24 +5135,16 @@ window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
     micMode = "ptt";
     savePrefs();
     applyModeUI();
-    setStatus("idle", "របៀបចុចនិយាយ — ចុចប៊ូតុងឱ្យជាប់ពេលនិយាយ");
+    setStatus("idle", "របៀបចុចនិយាយ — ចុចម្ដងចាប់ផ្ដើមថត រួចចុចម្ដងទៀតផ្ញើ");
   });
 
-  // Auto mode uses click; Push-to-Talk uses pointerdown/pointerup!
+  // Auto mode starts/ends call; Push-to-Talk uses easy Tap-to-Record / Tap-to-Send!
   btnCall.addEventListener("click", function () {
-    if (micMode === "ptt") return;
+    if (micMode === "ptt") {
+      togglePttRecording();
+      return;
+    }
     if (inCall) endCall(); else startCall();
-  });
-  btnCall.addEventListener("pointerdown", function (e) {
-    if (micMode !== "ptt") return;
-    e.preventDefault();
-    startPttPress();
-  });
-  btnCall.addEventListener("pointerup", function () {
-    if (micMode === "ptt") releasePttPress();
-  });
-  btnCall.addEventListener("pointercancel", function () {
-    if (micMode === "ptt") releasePttPress();
   });
 
   btnManualRetry.addEventListener("click", function () {
