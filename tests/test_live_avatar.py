@@ -369,22 +369,29 @@ class TestLiveAIAvatar(unittest.TestCase):
             html_str = body_html.decode("utf-8")
 
             for required in (
-                "MIC_CALIB_MS = 1800",
+                "cartoonAvatarSvg",
+                "viseme_closed_smile",
+                "viseme_small_open",
+                "viseme_wide_aa",
+                "viseme_round_oo",
+                "viseme_teeth_ee",
+                "lidL",
+                "browL",
+                "playAnalyser",
+                "MIC_CALIB_MS = 1500",
                 "VAD_TRIGGER_MS = 350",
                 "MIN_SPEECH_MS = 650",
                 "VAD_START_FLOOR = 0.08",
                 "MIN_PEAK_RMS = 0.09",
                 "VAD_NOISE_MULT = 4.0",
                 "MIN_AUDIO_BYTES = 4096",
-                "SILENCE_SEND_MS = 1400",
-                "PRE_ROLL_MS = 400",
+                "SILENCE_SEND_MS = 1300",
+                "PRE_ROLL_MS = 350",
+                "TURN_TIMEOUT_MS = 14000",
                 "AbortController",
                 "startPlaybackWatchdog",
                 "onstalled",
                 'readyState === "live"',
-                "btnDidToggle",
-                "🎬 វីដេអូ D-ID",
-                "didVideoEnabled = false",
                 "heardBox",
                 "🗣️ អ្នក៖ ",
                 "togglePttRecording",
@@ -406,8 +413,6 @@ class TestLiveAIAvatar(unittest.TestCase):
                 "🧹 សម្អាត Cooldown",
                 "/api/live/reset-cooldown",
                 "/api/live/diag",
-                "/api/live/avatar-image?gender=male",
-                "/api/live/avatar-image?gender=female",
                 "live_avatar_male",
                 "live_avatar_female",
                 "isRequestInFlight",
@@ -418,6 +423,14 @@ class TestLiveAIAvatar(unittest.TestCase):
             for forbidden in (
                 "buildProceduralHuman3D",
                 "SphereGeometry",
+                "three.min.js",
+                "GLTFLoader",
+                "វីដេអូ D-ID",
+                "btnDidToggle",
+                "🎙️ ធម្មជាតិ",
+                "Aoede",
+                "Kore",
+                "Zephyr",
                 "(Piseth)",
                 "(Sreymom)",
                 "innerHTML",
@@ -700,9 +713,10 @@ class TestLiveAIAvatar(unittest.TestCase):
         self.assertNotIn("AIzaSy", raw_txt)
         self.assertNotIn("gsk_", raw_txt)
 
-    def test_13_groq_non_thinking_priority_1024_tokens_think_strip_and_whisper_v3(self):
-        self.assertGreaterEqual(las.GROQ_CHAT_MAX_TOKENS, 1024)
-        self.assertGreaterEqual(las.LIVE_TURN_MAX_OUTPUT_TOKENS, 1024)
+    def test_13_groq_non_thinking_priority_512_tokens_think_strip_and_whisper_v3(self):
+        self.assertEqual(las.GROQ_CHAT_MAX_TOKENS, 512)
+        self.assertEqual(las.LIVE_TURN_MAX_OUTPUT_TOKENS, 512)
+        self.assertEqual(las.GROQ_CHAT_TEMPERATURE, 0.45)
         self.assertEqual(las.GROQ_WHISPER_MODELS[0], "whisper-large-v3")
 
         whisper_bodies = []
@@ -745,7 +759,8 @@ class TestLiveAIAvatar(unittest.TestCase):
         self.assertEqual(res["model_used"], "groq:llama-3.3-70b-versatile")
         self.assertNotIn("<think>", res["reply_text"])
         self.assertTrue(res["reply_text"].endswith("។"))
-        self.assertGreaterEqual(chat_payloads[0]["max_tokens"], 1024)
+        self.assertEqual(chat_payloads[0]["max_tokens"], 512)
+        self.assertEqual(chat_payloads[0]["temperature"], 0.45)
         self.assertIn(b"whisper-large-v3", whisper_bodies[0])
         self.assertIn("ប្រទេសកម្ពុជា".encode("utf-8"), whisper_bodies[0])
 
@@ -776,10 +791,10 @@ class TestLiveAIAvatar(unittest.TestCase):
         with patch.dict(os.environ, env_cfg), \
              patch("gemini_key_manager.get_ordered_keys", return_value=keys), \
              patch("http_client.http_post", side_effect=_fake_403):
-            # Turn 1: hits 403 across keys and caches 5-min fast-fail circuit breaker
+            # Turn 1: hits 403 across keys and caches 5-min fast-fail circuit breaker (when allow_gemini_tts=True)
             st1, r1 = las.handle_live_avatar_turn(
                 headers={"X-Telegram-Init-Data": valid_init},
-                raw_body=json.dumps({"gender": "male", "voice_mode": "natural", "text": "សួស្ដី"}).encode("utf-8"),
+                raw_body=json.dumps({"gender": "male", "voice_mode": "natural", "allow_gemini_tts": True, "text": "សួស្ដី"}).encode("utf-8"),
                 llm_fn=lambda **kw: (True, "សួស្ដី", "បាទ សួស្ដីបង!", "happy", False, ""),
                 edge_tts_fn=lambda t, v: mp3_b64,
             )
@@ -792,7 +807,7 @@ class TestLiveAIAvatar(unittest.TestCase):
             gem_tts_calls.clear()
             st2, r2 = las.handle_live_avatar_turn(
                 headers={"X-Telegram-Init-Data": valid_init},
-                raw_body=json.dumps({"gender": "male", "voice_mode": "natural", "text": "តេស្ត ២"}).encode("utf-8"),
+                raw_body=json.dumps({"gender": "male", "voice_mode": "natural", "allow_gemini_tts": True, "text": "តេស្ត ២"}).encode("utf-8"),
                 llm_fn=lambda **kw: (True, "តេស្ត ២", "បាទ លឿនណាស់!", "happy", False, ""),
                 edge_tts_fn=lambda t, v: mp3_b64,
             )
@@ -872,6 +887,79 @@ class TestLiveAIAvatar(unittest.TestCase):
         self.assertIn("D-ID: OK (remaining: 18 credits", pj["summary_text"])
         self.assertNotIn(secret_did, raw_p)
         self.assertNotIn("SUPER_SECRET_DID_PASS", raw_p)
+
+    def test_16_default_turn_zero_did_zero_gemini_tts_and_khmer_sanitizer(self):
+        """Default /api/live/turn uses Groq + Edge-TTS directly (0 D-ID & 0 Gemini TTS calls) and sanitizes robotic Khmer."""
+        valid_init = _build_signed_init_data(self.BOT_TOKEN, user_id=777001)
+        mp3_b64 = base64.b64encode(b"ID3_FAST_CARTOON_" + b"\x00" * 160).decode("ascii")
+        urls_called = []
+
+        def _fake_get(url, headers=None, timeout=None):
+            urls_called.append(("GET", url))
+            if "api.groq.com/openai/v1/models" in url:
+                return _FakeResp(200, {"data": [{"id": "llama-3.3-70b-versatile", "active": True}]})
+            return _FakeResp(404)
+
+        def _fake_post(url, headers=None, json=None, data=None, timeout=None):
+            urls_called.append(("POST", url))
+            if "api.groq.com/openai/v1/chat/completions" in url:
+                return _FakeResp(200, {
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": (
+                                "[[EMOTION]] explaining\n"
+                                "[[REPLY]] ចាស, នាងខ្ញុំប្រទេសកម្ពុជាមានព្រំប្រទល់ជាប់ប្រទេសថៃ ឡាវ និងវៀតណាម។ "
+                                "ចាស, នាងខ្ញុំសូមជម្រាបបន្ថែមថា ប្រទេសកម្ពុជាស្ថិតនៅអាស៊ីអាគ្នេយ៍។"
+                            )
+                        },
+                    }]
+                })
+            raise AssertionError(f"Unexpected non-Groq HTTP call in default fast turn: {url}")
+
+        env_cfg = {
+            "TELEGRAM_BOT_TOKEN": self.BOT_TOKEN,
+            "LIVE_DEV_BYPASS": "false",
+            "BOT_ACCESS_LOCK_ENABLED": "false",
+            "GROQ_API_KEY": "gsk_fast_cartoon_default_key",
+            "LIVE_LLM_PRIORITY": "",
+            "D_ID_API_KEY": "user@example.com:should_not_be_called",
+            "UPSTASH_REDIS_REST_URL": "",
+            "UPSTASH_REDIS_REST_TOKEN": "",
+        }
+        with patch.dict(os.environ, env_cfg), \
+             patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaShouldNotBeCalled_11111111111"]), \
+             patch("http_client.http_get", side_effect=_fake_get), \
+             patch("http_client.http_post", side_effect=_fake_post):
+            st, res = las.handle_live_avatar_turn(
+                headers={"X-Telegram-Init-Data": valid_init},
+                raw_body=json.dumps({"gender": "female", "text": "កម្ពុជាជាប់ប្រទេសណាខ្លះ?"}).encode("utf-8"),
+                edge_tts_fn=lambda t, v: mp3_b64,
+            )
+
+        self.assertEqual(st, 200)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["model_used"], "groq:llama-3.3-70b-versatile")
+        self.assertEqual(res["tts_provider_used"], "edge-tts")
+        self.assertIsNone(res["video_url"])
+        self.assertFalse(any("d-id.com" in u for _m, u in urls_called), "Default turn must make 0 D-ID calls!")
+        self.assertFalse(any("generativelanguage.googleapis.com" in u for _m, u in urls_called), "Default turn must make 0 Gemini calls when Groq works!")
+
+        # Verify robotic Khmer sanitizer cleaned commas, glued pronoun `នាងខ្ញុំប្រទេសកម្ពុជា`, and repeated `ចាស នាងខ្ញុំ`!
+        reply_clean = res["reply_text"]
+        self.assertNotIn(",", reply_clean)
+        self.assertNotIn("នាងខ្ញុំប្រទេសកម្ពុជា", reply_clean)
+        self.assertIn("ប្រទេសកម្ពុជា", reply_clean)
+        self.assertLessEqual(reply_clean.count("នាងខ្ញុំ"), 1)
+
+        tts_ready = las.prepare_text_for_natural_khmer_tts(
+            "**ចាស**, នាងខ្ញុំប្រទេសកម្ពុជាមានផ្ទៃដី ១៨១,០៣៥ គីឡូម៉ែត្រការ៉េ។ ចាស, នាងខ្ញុំជាជំនួយការ AI។",
+            gender="female",
+        )
+        self.assertNotIn(",", tts_ready)
+        self.assertNotIn("**", tts_ready)
+        self.assertNotIn("នាងខ្ញុំប្រទេសកម្ពុជា", tts_ready)
+        self.assertLessEqual(tts_ready.count("ចាស"), 1)
 
 
 if __name__ == "__main__":

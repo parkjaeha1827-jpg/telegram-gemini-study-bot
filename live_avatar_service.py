@@ -75,21 +75,22 @@ _AVATAR_BYTES_CACHE: Dict[str, bytes] = {}
 
 MAX_AUDIO_BYTES = int(2.5 * 1024 * 1024)  # 2.5 MB
 MAX_HISTORY_TURNS = 4
-LIVE_TURN_MAX_OUTPUT_TOKENS = 1024
+LIVE_TURN_MAX_OUTPUT_TOKENS = 512
 LIVE_MAX_OUTPUT_TOKENS = 1024  # Backward-compatible default for /api/live/reply
-GROQ_CHAT_MAX_TOKENS = 1024
+GROQ_CHAT_MAX_TOKENS = 512
+GROQ_CHAT_TEMPERATURE = 0.45
 GROQ_USER_AGENT = "ai-agent-live/1.0"
 LIVE_CD_PREFIX = "live:v2:cd"
 LIVE_LEGACY_CD_PREFIX = "live:cd"
 LIVE_LLM_BUDGET_SEC = 18.0
 GEMINI_TTS_TIMEOUT_SEC = 4.5
 GEMINI_ALL_403_TTL_SEC = 300         # 5-min fast-fail cache when Gemini keys return 403
-DID_TURN_TIMEOUT_SEC = 16.0          # Official D-ID render budget when D-ID toggle is ON
+DID_TURN_TIMEOUT_SEC = 16.0          # Legacy D-ID timeout (disabled in default /api/live/turn)
 TTS_TIMEOUT_SEC = 7.5
 LIVE_REDIS_COOLDOWN_SEC = 65
 LIVE_KEY_403_COOLDOWN_SEC = 1800     # 30 min for invalid/forbidden key
 LIVE_GROQ_STICKY_SEC = 600           # 10 min sticky Groq failover after Gemini 429
-EDGE_TTS_RATE = "+2%"
+EDGE_TTS_RATE = "+4%"
 EDGE_TTS_PITCH = "+0Hz"
 
 ALLOWED_AUDIO_MIMES = frozenset({
@@ -1157,13 +1158,62 @@ def select_khmer_voice(gender: str) -> Tuple[str, str]:
     return g, EDGE_FALLBACK_VOICES[g]
 
 
-def prepare_text_for_natural_khmer_tts(text: str) -> str:
-    """Cleans markdown, emojis, stray brackets/symbols & normalizes spacing for smooth Khmer TTS."""
-    s = clean_text_for_tts(text)
+def sanitize_khmer_spoken_reply(text: str, gender: str = "female") -> str:
+    """
+    Cleans Khmer spoken text for natural display & smooth Edge-TTS playback:
+    - Strips `<think>...</think>`, markdown, brackets, and English commas `,` (which cause TTS stutter!).
+    - Removes glued persona pronouns before factual nouns (e.g. `នាងខ្ញុំប្រទេសកម្ពុជា` -> `ប្រទេសកម្ពុជា`).
+    - Deduplicates repeated `ចាស នាងខ្ញុំ` / `បាទ ខ្ញុំ` / `ចាស` / `បាទ` clutter so persona polite particle
+      appears AT MOST ONCE instead of repeating before every sentence!
+    """
+    s = strip_markdown_for_speech(_strip_thinking_tags(text))
+    if not s:
+        return ""
     s = re.sub(r"[\[\]{}()<>\"'«»]+", " ", s)
-    # Remove thousands commas inside numbers (e.g. `181,035` -> `181035`) so Khmer TTS reads fluidly
+    # Remove thousands commas inside numbers (`181,035` -> `181035`)
     s = re.sub(r"(?<=\d),(?=\d{3}\b)", "", s)
+    # Replace ALL remaining English/Arabic commas with clean space so Edge-TTS never pauses awkwardly
+    s = re.sub(r"[,،;]+", " ", s)
     s = re.sub(r"\s+", " ", s).strip()
+
+    # Enforce correct gender pronouns first
+    s = enforce_gender_pronouns(s, gender)
+
+    # Fix robotic glued pronoun before factual nouns (e.g. `នាងខ្ញុំប្រទេសកម្ពុជា` -> `ប្រទេសកម្ពុជា`)
+    s = re.sub(
+        r"(?:នាងខ្ញុំ|ខ្ញុំបាទ|ខ្ញុំ)(?=(?:ប្រទេស|កម្ពុជា|ភ្នំពេញ|ផែនដី|ពិភពលោក|អាស៊ី|តំបន់|ទឹកដី|ផ្ទៃដី))",
+        "",
+        s,
+    )
+
+    # Deduplicate repeated polite particle + self-pronoun clutter (`ចាស នាងខ្ញុំ... ចាស នាងខ្ញុំ...`)
+    if gender == "male":
+        lead_pat = re.compile(r"(?:^|(?<=[។៕?!？！\s]))បាទ(?:\s+ខ្ញុំ(?:បាទ)?)?(?=\s|$)")
+    else:
+        lead_pat = re.compile(r"(?:^|(?<=[។៕?!？！\s]))ចាស(?:\s+នាងខ្ញុំ)?(?=\s|$)")
+
+    seen_lead = False
+
+    def _dedup_lead(m: re.Match) -> str:
+        nonlocal seen_lead
+        tok = m.group(0)
+        if not seen_lead:
+            seen_lead = True
+            # Keep only concise polite particle on first occurrence if followed by factual clause
+            return "បាទ" if gender == "male" else "ចាស"
+        return ""
+
+    s = lead_pat.sub(_dedup_lead, s)
+    # Clean stray space before Khmer sentence end `។`
+    s = re.sub(r"\s+([។៕?!？！])", r"\1", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def prepare_text_for_natural_khmer_tts(text: str, gender: str = "female") -> str:
+    """Cleans markdown, emojis, commas, repeated persona clutter & spacing for smooth Edge-TTS."""
+    s = clean_text_for_tts(text)
+    s = sanitize_khmer_spoken_reply(s, gender=gender)
     return s[:900]
 
 
@@ -1254,20 +1304,25 @@ def enforce_gender_pronouns(text: str, gender: str) -> str:
 def _build_live_avatar_system_prompt(gender: str, has_audio: bool, concise_turn: bool = True) -> str:
     if gender == "male":
         persona = (
-            "អ្នកជាជំនួយការ AI ភេទប្រុសដែលរួសរាយ សុភាព និងឆ្លាតវៃ។ "
-            "ត្រូវប្រើពាក្យ «បាទ», «ខ្ញុំ» ឬ «ខ្ញុំបាទ» ជានិច្ច។ "
-            "ដាច់ខាតហាមប្រើពាក្យ «ចាស», «នាងខ្ញុំ», ឬឈ្មោះ «ស្រីមុំ»!"
+            "អ្នកជាជំនួយការ AI ភេទប្រុសដែលនិយាយភាសាខ្មែរធម្មជាតិ ខ្លី ច្បាស់ និងរលូន។ "
+            "ឆ្លើយត្រឹម ១–៣ ប្រយោគពេញន័យ។ "
+            "អាចប្រើពាក្យ «បាទ» តែម្ដងគត់នៅដើម ឬចុងចម្លើយបើសមរម្យ — ហាមដាក់ «បាទ ខ្ញុំ» នៅគ្រប់ដើមប្រយោគ! "
+            "ពេលឆ្លើយព័ត៌មានទូទៅ (ឧ. ប្រទេសកម្ពុជា) សូមនិយាយត្រង់ៗថា "
+            "«ប្រទេសកម្ពុជាមានព្រំប្រទល់ជាប់នឹងប្រទេសថៃ ឡាវ និងវៀតណាម។» កុំប្រើពាក្យ «ខ្ញុំប្រទេសកម្ពុជា»។ "
+            "ដាច់ខាតហាមប្រើពាក្យ «ចាស» ឬ «នាងខ្ញុំ» ហាមប្រើសញ្ញាក្បៀសអង់គ្លេស (,) និងហាមប្រើ Markdown!"
         )
     else:
         persona = (
-            "អ្នកជាជំនួយការ AI ភេទស្រីដែលរួសរាយ សុភាព និងឆ្លាតវៃ។ "
-            "ត្រូវប្រើពាក្យ «ចាស» ឬ «នាងខ្ញុំ» ជានិច្ច។ "
-            "ដាច់ខាតហាមប្រើពាក្យ «បាទ» ឬ «ខ្ញុំបាទ»!"
+            "អ្នកជាជំនួយការ AI ភេទស្រីដែលនិយាយភាសាខ្មែរធម្មជាតិ ខ្លី ច្បាស់ និងរលូន។ "
+            "ឆ្លើយត្រឹម ១–៣ ប្រយោគពេញន័យ។ "
+            "អាចប្រើពាក្យ «ចាស» តែម្ដងគត់នៅដើម ឬចុងចម្លើយបើសមរម្យ — ដាច់ខាតហាមដាក់ «ចាស នាងខ្ញុំ» នៅគ្រប់ដើមប្រយោគ! "
+            "ពេលឆ្លើយព័ត៌មានទូទៅ សូមនិយាយត្រង់ៗដោយធម្មជាតិ ដូចមនុស្សខ្មែរសន្ទនាគ្នា កុំប្រើពាក្យ «នាងខ្ញុំប្រទេសកម្ពុជា»។ "
+            "ដាច់ខាតហាមប្រើពាក្យ «បាទ» ឬ «ខ្ញុំបាទ» ហាមប្រើសញ្ញាក្បៀសអង់គ្លេស (,) និងហាមប្រើ Markdown!"
         )
 
-    sentence_rule = "២ ទៅ ៣ ប្រយោគពេញលេញ (ច្បាស់លាស់ ពេញន័យ ធម្មជាតិ មិនកាត់ផ្ដាច់ពាក្យ)" if concise_turn else "២ ទៅ ៣ ប្រយោគពេញលេញ"
+    sentence_rule = "១ ទៅ ៣ ប្រយោគពេញន័យ (ធម្មជាតិ រលូន ច្បាស់លាស់)" if concise_turn else "២ ទៅ ៣ ប្រយោគពេញន័យ"
     fmt_block = (
-        "ឆ្លើយតាមទម្រង់នេះគត់ (គ្មាន Markdown គ្មាន <think>)៖\n"
+        "ឆ្លើយតាមទម្រង់នេះគត់ (គ្មាន Markdown គ្មានសញ្ញាក្បៀស , គ្មាន <think>)៖\n"
         "[[EMOTION]] happy|thinking|calm|explaining\n"
     )
     if has_audio:
@@ -1284,8 +1339,8 @@ def _build_live_avatar_system_prompt(gender: str, has_audio: bool, concise_turn:
     return (
         f"{persona}\n"
         "ច្បាប់សន្ទនាសំឡេងផ្ទាល់ (Live Call Spoken Rules)៖\n"
-        f"1. ឆ្លើយជាភាសាខ្មែរធម្មជាតិ ច្បាស់ ពេញន័យ ត្រឹម {sentence_rule} ហើយត្រូវតែបញ្ចប់ប្រយោគពេញលេញដោយសញ្ញា «។» ជានិច្ច (ហាមដាច់ពាក្យកណ្ដាលទីដូច «ប្រហែល» ឬ «គឺ» ដាច់ខាត!)។\n"
-        "2. ហាមដាច់ខាតប្រើ Markdown ដូច **, *, #, `, ```, bullet points, <think> ឬ code blocks។\n"
+        f"1. ឆ្លើយជាភាសាខ្មែរធម្មជាតិ ច្បាស់ ពេញន័យ ត្រឹម {sentence_rule} ហើយបញ្ចប់ប្រយោគពេញលេញដោយសញ្ញា «។» (ហាមដាច់ពាក្យកណ្ដាលទី!)។\n"
+        "2. ហាមដាច់ខាតប្រើសញ្ញាក្បៀស (,) ឬ Markdown ដូច **, *, #, `, ```, bullet points, <think> ឬ code blocks។\n"
         "3. ប្រើតែអក្សរខ្មែរ Unicode សុទ្ធ (ហាមលាយអក្សរថៃ ឡាវ ឬភូមា)។\n"
         "4. រើសអារម្មណ៍ [[EMOTION]] មួយក្នុងចំណោម happy, thinking, calm, explaining។\n\n"
         f"{fmt_block}"
@@ -1546,7 +1601,7 @@ def _call_groq_live_backup_detailed(
             req_body: Dict[str, Any] = {
                 "model": g_model,
                 "messages": msgs,
-                "temperature": 0.55,
+                "temperature": GROQ_CHAT_TEMPERATURE,
                 "max_tokens": GROQ_CHAT_MAX_TOKENS,
             }
             if _is_groq_thinking_model(g_model):
@@ -1585,7 +1640,7 @@ def _call_groq_live_backup_detailed(
                     raw_txt = str(((ch0.get("message") or {}).get("content")) or "").strip()
                     if raw_txt:
                         _u, rep, emo, is_ns = _parse_structured_live_reply(raw_txt, default_user=user_text)
-                        rep = enforce_gender_pronouns(rep, gender)
+                        rep = sanitize_khmer_spoken_reply(rep, gender=gender)
                         return {
                             "ok": True,
                             "no_speech": is_ns,
@@ -1686,7 +1741,9 @@ def _call_gemini_live_reply_detailed(
     trace_steps: List[str] = []
     groq_key = get_clean_groq_api_key()
     has_groq = bool(groq_key)
-    llm_priority = (os.environ.get("LIVE_LLM_PRIORITY") or "auto").strip().lower()
+    # Default to Groq FIRST whenever GROQ_API_KEY is present (`< 0.7s`), unless explicitly set to `auto`/`gemini`!
+    raw_prio = (os.environ.get("LIVE_LLM_PRIORITY") or "").strip().lower()
+    llm_priority = raw_prio if raw_prio in ("groq", "auto", "gemini") else ("groq" if has_groq else "auto")
     groq_tried = False
     last_groq_err: Optional[Dict[str, Any]] = None
 
@@ -2358,11 +2415,12 @@ def synthesize_khmer_edge_tts(
     rate: str = EDGE_TTS_RATE,
     pitch: str = EDGE_TTS_PITCH,
 ) -> Optional[str]:
-    clean_txt = prepare_text_for_natural_khmer_tts(text)
+    gender_hint = "male" if "Piseth" in str(voice or "") else "female"
+    clean_txt = prepare_text_for_natural_khmer_tts(text, gender=gender_hint)
     if not clean_txt:
         return None
 
-    def _run_edge() -> Optional[bytes]:
+    def _run_edge_once() -> Optional[bytes]:
         import edge_tts
 
         async def _stream() -> bytes:
@@ -2379,20 +2437,23 @@ def synthesize_khmer_edge_tts(
                     buf.extend(chunk["data"])
             return bytes(buf)
 
-        return asyncio.run(asyncio.wait_for(_stream(), timeout=min(7.5, float(timeout_sec))))
+        return asyncio.run(asyncio.wait_for(_stream(), timeout=min(6.5, float(timeout_sec))))
 
-    pool = ThreadPoolExecutor(max_workers=1)
-    try:
-        fut = pool.submit(_run_edge)
-        raw_mp3 = fut.result(timeout=min(7.5, float(timeout_sec)) + 0.5)
-        if raw_mp3 and len(raw_mp3) > 128:
-            return base64.b64encode(raw_mp3).decode("ascii")
-        return None
-    except Exception as exc:
-        print(f"[LiveAvatar EdgeTTS Fallback] voice={voice} err={type(exc).__name__}")
-        return None
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+    # Up to 2 attempts (1 quick retry on transient network glitch so audio never drops!)
+    for attempt in range(2):
+        pool = ThreadPoolExecutor(max_workers=1)
+        try:
+            fut = pool.submit(_run_edge_once)
+            raw_mp3 = fut.result(timeout=min(6.5, float(timeout_sec)) + 0.5)
+            if raw_mp3 and len(raw_mp3) > 128:
+                return base64.b64encode(raw_mp3).decode("ascii")
+        except Exception as exc:
+            print(f"[LiveAvatar EdgeTTS Attempt {attempt + 1}] voice={voice} err={type(exc).__name__}")
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        if attempt == 0:
+            time.sleep(0.2)
+    return None
 
 
 def synthesize_human_tts(
@@ -2495,7 +2556,7 @@ def handle_live_avatar_diag(
         "keys_active": max(0, num_keys - len(cooled_key_indices)),
         "keys_cooled_down": len(cooled_key_indices),
         "live_model_chain": list(LIVE_AVATAR_MODELS),
-        "llm_priority": (os.environ.get("LIVE_LLM_PRIORITY") or "auto").strip().lower(),
+        "llm_priority": ((os.environ.get("LIVE_LLM_PRIORITY") or "").strip().lower() or ("groq" if get_clean_groq_api_key() else "auto")),
         "prefer_groq_sticky": prefer_groq_sticky,
         "redis_enabled": bool(r_url and r_tok),
         "d_id_enabled": bool(_th.get_did_api_key()),
@@ -2794,11 +2855,9 @@ def handle_live_avatar_turn(
     custom_photo_mime = str(req.get("custom_photo_mime") or "image/jpeg").strip()
     use_default_portrait_did = bool(req.get("use_default_portrait_did", False))
     enable_did_req = req.get("enable_did")
-    if enable_did_req is None:
-        # Backward compat: only run D-ID if caller explicitly passed photo/default flag
-        did_requested = bool(custom_photo_b64 or use_default_portrait_did)
-    else:
-        did_requested = bool(enable_did_req)
+    # Default `/api/live/turn` pipeline: 0 D-ID calls & 0 Gemini TTS calls (~1.5-2.2s ultra-fast)!
+    # D-ID runs ONLY if explicitly requested via `enable_did=True` (or unit-test `talking_head_fn` injection).
+    did_requested = bool(enable_did_req is True or talking_head_fn is not None)
 
     if audio_b64_in:
         ok_aud, aud_status, aud_err, norm_mime = validate_audio_payload(audio_b64_in, audio_mime_in)
@@ -2934,17 +2993,22 @@ def handle_live_avatar_turn(
             "retry_after_sec": retry_after,
         }
 
-    clean_reply = enforce_gender_pronouns(strip_markdown_for_speech(llm_res["reply_text"]), gender)
+    clean_reply = sanitize_khmer_spoken_reply(llm_res["reply_text"], gender=gender)
     clean_reply, was_trimmed = trim_incomplete_sentence(clean_reply, was_max_tokens=bool(llm_res.get("was_max_tokens")))
     norm_emo = llm_res.get("emotion") if llm_res.get("emotion") in VALID_EMOTIONS else "calm"
 
-    # 2) Single TTS call (timed)
+    # 2) Direct Edge-TTS call in default /api/live/turn (0 Gemini 403 TTS delay -> ~0.4s!)
+    # Only invokes `natural`/Gemini TTS if caller explicitly passed `voice_mode="natural"` AND `gemini_tts_fn` or explicit opt-in.
+    effective_tts_mode = "fast"
+    if voice_mode == "natural" and (gemini_tts_fn is not None or bool(req.get("allow_gemini_tts", False))):
+        effective_tts_mode = "natural"
+
     t_tts = time.monotonic()
     audio_b64_out, audio_mime_out, voice_used, tts_provider = synthesize_human_tts(
         clean_reply,
         gender=gender,
         voice_name=voice_name,
-        voice_mode=voice_mode,
+        voice_mode=effective_tts_mode,
         gemini_tts_fn=gemini_tts_fn,
         edge_tts_fn=edge_tts_fn,
     )
@@ -3017,8 +3081,10 @@ def handle_live_avatar_turn(
     latency_ms = int((time.monotonic() - t0) * 1000)
     stt_ms = int(llm_res.get("stt_ms") or 0)
     llm_ms = int(llm_res.get("llm_ms") or max(0, latency_ms - stt_ms - tts_ms - did_ms))
-    did_timing_str = f"{did_ms / 1000:.1f}s" if did_requested else "off"
-    timing_summary = f"{latency_ms / 1000:.1f}s (stt={stt_ms / 1000:.1f}s llm={llm_ms / 1000:.1f}s tts={tts_ms / 1000:.1f}s did={did_timing_str})"
+    if did_requested:
+        timing_summary = f"{latency_ms / 1000:.1f}s (stt={stt_ms / 1000:.1f}s llm={llm_ms / 1000:.1f}s tts={tts_ms / 1000:.1f}s did={did_ms / 1000:.1f}s)"
+    else:
+        timing_summary = f"{latency_ms / 1000:.1f}s (stt={stt_ms / 1000:.1f}s llm={llm_ms / 1000:.1f}s tts={tts_ms / 1000:.1f}s)"
     _record_diag(turn_timing=timing_summary)
 
     return 200, {
@@ -3235,1987 +3301,6 @@ def handle_live_avatar_chat(
 # ---------------------------------------------------------------------------
 
 def get_live_avatar_html() -> str:
-    """
-    Returns self-contained Human Portrait Living Avatar Mini App:
-    - ZERO API calls on Start Call (instant local welcome message in browser!)
-    - 1500ms Mic Warmup ignore + 650ms noise-floor calibration + strict consecutive human-voice
-      VAD gate (`rms > max(0.065, noiseFloor * 3.5)` for `>= 650ms`) + live mic volume meter
-    - `🧪 តេស្ត API` button in `🩺` modal (`POST /api/live/probe`)
-    - Compact `🎙️ ស្វ័យប្រវត្តិ` | `✋ ចុចនិយាយ` (Push-to-Talk) mode toggle alongside `⚡ រហ័ស | 🎙️ ធម្មជាតិ`
-    - Handles `{ok: true, no_speech: true}` silently without errors or cooldowns
-    - Upgraded `🩺` Diagnostics modal (`GET /api/live/diag`) + `🧹 សម្អាត Cooldown` button
-      (`POST /api/live/reset-cooldown`)
-    - Clean front-facing Male/Female Human Portraits (`/api/live/avatar-image`), 2.5D Living Portrait
-      animation, `.glb` upload via Three.js GLTFLoader ONLY, zero `innerHTML`!
-    """
-    try:
-        import talking_head as _th
-        th_status = _th.get_talking_head_status()
-    except Exception:
-        th_status = {"enabled": False, "provider": "none", "supports_photo_video": False, "supports_simli": False}
-
-    cfg_json = json.dumps({
-        "talkingHeadEnabled": bool(th_status.get("supports_photo_video")),
-        "talkingHeadProvider": str(th_status.get("provider") or "none"),
-    }, separators=(",", ":"))
-
-    html_tpl = r"""<!DOCTYPE html>
-<html lang="km">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
-<title>Live AI Call</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Battambang:wght@400;700&family=Noto+Sans+Khmer:wght@400;500;600;700&display=swap" rel="stylesheet">
-<script src="https://telegram.org/js/telegram-web-app.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js" defer></script>
-<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/loaders/GLTFLoader.js" defer></script>
-<style>
-  :root {
-    --bg1: #2b103f;
-    --bg2: #0a0819;
-    --accent: #ec4899;
-    --accent2: #a855f7;
-    --glow: rgba(236, 72, 153, 0.46);
-    --surface: rgba(255, 255, 255, 0.08);
-    --border: rgba(255, 255, 255, 0.14);
-    --text: #f8fafc;
-    --muted: #94a3b8;
-  }
-  body[data-gender="male"] {
-    --bg1: #0c2142;
-    --bg2: #050a16;
-    --accent: #38bdf8;
-    --accent2: #6366f1;
-    --glow: rgba(56, 189, 248, 0.46);
-  }
-  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-  html, body, button, div, span, pre {
-    font-family: "Noto Sans Khmer", "Battambang", "Khmer OS Battambang", sans-serif;
-    letter-spacing: 0;
-  }
-  html, body {
-    margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
-    background: radial-gradient(circle at 50% 28%, var(--bg1) 0%, var(--bg2) 66%, #03050b 100%);
-    color: var(--text);
-    transition: background 0.35s ease;
-  }
-  .shell {
-    position: relative; display: flex; flex-direction: column; justify-content: space-between;
-    height: 100dvh; max-width: 480px; margin: 0 auto;
-    padding: max(10px, env(safe-area-inset-top)) 14px max(14px, env(safe-area-inset-bottom));
-    gap: 6px;
-  }
-  .top-header { display: flex; flex-direction: column; gap: 6px; flex-shrink: 0; }
-  .top-row { display: flex; align-items: center; gap: 6px; }
-  .pill-switch {
-    display: grid; grid-template-columns: 1fr 1fr; flex: 1;
-    background: var(--surface); border: 1px solid var(--border); border-radius: 999px; padding: 3px;
-  }
-  .pill-btn {
-    border: 0; background: transparent; color: var(--muted); border-radius: 999px;
-    padding: 7px 10px; font-size: 13px; font-weight: 700; cursor: pointer;
-    transition: all 0.2s ease; line-height: 1.3;
-  }
-  .pill-btn.active {
-    background: linear-gradient(135deg, var(--accent), var(--accent2));
-    color: #fff; box-shadow: 0 3px 12px var(--glow);
-  }
-  .icon-btn {
-    border: 1px solid var(--border); background: var(--surface); color: var(--text);
-    border-radius: 999px; width: 37px; height: 37px; font-size: 15px; cursor: pointer;
-    display: flex; align-items: center; justify-content: center; flex-shrink: 0;
-  }
-  .mode-row { display: flex; align-items: center; justify-content: center; gap: 6px; flex-wrap: wrap; }
-  .mode-switch {
-    display: inline-flex; background: rgba(255,255,255,0.06);
-    border: 1px solid var(--border); border-radius: 999px; padding: 2px; gap: 2px;
-  }
-  .mode-chip {
-    border: 0; background: transparent; color: var(--muted); border-radius: 999px;
-    padding: 4px 9px; font-size: 11px; font-weight: 700; cursor: pointer; transition: all 0.2s ease;
-  }
-  .mode-chip.active { background: rgba(255,255,255,0.16); color: #fff; }
-  .did-toggle {
-    border: 1px solid var(--border); background: rgba(255,255,255,0.06); color: var(--muted);
-    border-radius: 999px; padding: 4px 10px; font-size: 11px; font-weight: 700; cursor: pointer;
-    transition: all 0.2s ease;
-  }
-  .did-toggle.active {
-    border-color: rgba(16, 185, 129, 0.7); background: rgba(16, 185, 129, 0.22); color: #d1fae5;
-  }
-  .heard-box {
-    display: none; width: 100%; padding: 5px 12px; border-radius: 12px;
-    background: rgba(56, 189, 248, 0.11); border: 1px solid rgba(56, 189, 248, 0.26);
-    text-align: center; font-size: 12px; line-height: 1.45; color: #bae6fd;
-    overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
-  }
-  .heard-box.visible { display: block; }
-  .voice-chips { display: flex; align-items: center; justify-content: center; gap: 5px; width: 100%; }
-  .voice-chips.hidden { display: none; }
-  .v-chip {
-    border: 1px solid var(--border); background: rgba(255,255,255,0.05); color: var(--muted);
-    border-radius: 999px; padding: 3px 10px; font-size: 11px; font-weight: 600; cursor: pointer;
-  }
-  .v-chip.active { border-color: var(--accent); color: #fff; background: rgba(255,255,255,0.15); }
-
-  .stage {
-    flex: 1; min-height: 0; display: flex; flex-direction: column;
-    align-items: center; justify-content: center; gap: 9px; position: relative;
-  }
-  .avatar-wrap {
-    position: relative; width: min(60vw, 240px); height: min(60vw, 240px);
-    display: flex; align-items: center; justify-content: center;
-    cursor: pointer; user-select: none; perspective: 720px;
-  }
-  .halo {
-    position: absolute; inset: -14px; border-radius: 50%;
-    background: radial-gradient(circle, var(--glow) 0%, transparent 72%);
-    opacity: 0.44; transition: transform 0.08s linear, opacity 0.25s ease;
-    pointer-events: none;
-  }
-  .halo-ring {
-    position: absolute; inset: -5px; border-radius: 50%;
-    border: 2.5px solid var(--accent); opacity: 0.34;
-    transition: transform 0.08s linear, opacity 0.2s ease, border-color 0.25s ease;
-    pointer-events: none;
-  }
-  .avatar-frame {
-    position: relative; width: 100%; height: 100%; border-radius: 50%; overflow: hidden;
-    border: 3px solid rgba(255, 255, 255, 0.3);
-    background: radial-gradient(circle at 50% 24%, rgba(255,255,255,0.14), rgba(10,16,34,0.96));
-    box-shadow: 0 22px 54px rgba(0, 0, 0, 0.62), inset 0 0 24px rgba(255,255,255,0.08);
-    transform-style: preserve-3d;
-    transition: transform 0.14s ease-out;
-  }
-  #portraitImg, #talkingHeadVideo, #glbCanvas3d {
-    position: absolute; inset: 0; width: 100%; height: 100%; display: block;
-  }
-  #portraitImg, #talkingHeadVideo { object-fit: cover; object-position: center 20%; }
-  #talkingHeadVideo, #glbCanvas3d { display: none; }
-
-  .viz-bar {
-    position: absolute; bottom: 10px; left: 50%; transform: translateX(-50%);
-    display: flex; align-items: flex-end; justify-content: center; gap: 3px;
-    height: 20px; padding: 3px 10px; border-radius: 999px;
-    background: rgba(8, 12, 24, 0.68); border: 1px solid rgba(255,255,255,0.18);
-    backdrop-filter: blur(6px); pointer-events: none;
-  }
-  .viz-stick {
-    width: 3px; height: 4px; border-radius: 3px;
-    background: linear-gradient(to top, var(--accent), #fff);
-    transition: height 0.06s linear;
-  }
-
-  .status-row { display: flex; align-items: center; justify-content: center; gap: 6px; flex-wrap: wrap; }
-  .status-pill {
-    display: inline-flex; align-items: center; gap: 6px; padding: 5px 13px;
-    border-radius: 999px; background: var(--surface); border: 1px solid var(--border);
-    font-size: 12px; font-weight: 600; color: #e2e8f0;
-  }
-  .latency-badge {
-    display: none; padding: 4px 9px; border-radius: 999px;
-    background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(16, 185, 129, 0.34);
-    color: #a7f3d0; font-size: 11px; font-weight: 700;
-  }
-  .latency-badge.visible { display: inline-flex; }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: #22c55e; box-shadow: 0 0 8px #22c55e; }
-  .status-pill[data-state="listening"] .dot { background: #ef4444; box-shadow: 0 0 10px #ef4444; }
-  .status-pill[data-state="thinking"] .dot { background: #f59e0b; box-shadow: 0 0 10px #f59e0b; }
-  .status-pill[data-state="speaking"] .dot { background: var(--accent); box-shadow: 0 0 12px var(--accent); }
-  .status-pill[data-state="cooldown"] .dot, .status-pill[data-state="error"] .dot { background: #f97316; box-shadow: 0 0 10px #f97316; }
-
-  .mic-meter-row {
-    display: flex; align-items: center; justify-content: center; gap: 7px;
-    width: min(86%, 280px); padding: 3px 10px; border-radius: 999px;
-    background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.11);
-    font-size: 10.5px; color: var(--muted);
-  }
-  .mic-meter-track {
-    position: relative; flex: 1; height: 6px; border-radius: 999px;
-    background: rgba(255, 255, 255, 0.1); overflow: hidden;
-  }
-  .mic-meter-fill {
-    height: 100%; width: 0%; border-radius: 999px;
-    background: linear-gradient(90deg, #38bdf8, #818cf8);
-    transition: width 0.05s linear, background 0.15s ease;
-  }
-  .mic-meter-fill.voice-active {
-    background: linear-gradient(90deg, #10b981, #34d399);
-  }
-  .mic-meter-gate {
-    position: absolute; top: 0; bottom: 0; left: 29%; width: 2px;
-    background: rgba(250, 204, 21, 0.85); pointer-events: none;
-  }
-  .mic-meter-label { min-width: 48px; text-align: right; font-weight: 600; }
-  .mic-meter-label.voice-active { color: #6ee7b7; }
-
-  .subtitle-box {
-    width: 100%; min-height: 48px; max-height: 76px; padding: 8px 13px;
-    border-radius: 16px; background: rgba(255, 255, 255, 0.06);
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    text-align: center; font-size: 13px; line-height: 1.5; color: #f8fafc;
-    overflow: hidden; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical;
-  }
-  .retry-bar { display: none; align-items: center; justify-content: center; width: 100%; }
-  .retry-bar.visible { display: flex; }
-  .retry-btn {
-    border: 1px solid rgba(251, 146, 60, 0.6); background: rgba(251, 146, 60, 0.2);
-    color: #fed7aa; border-radius: 999px; padding: 6px 16px; font-size: 12.5px; font-weight: 700; cursor: pointer;
-  }
-  .notice-banner {
-    display: none; width: 100%; padding: 6px 11px; border-radius: 11px;
-    background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.3);
-    color: #bae6fd; font-size: 11px; line-height: 1.45; text-align: center;
-  }
-  .notice-banner.visible { display: block; }
-
-  .controls { display: flex; flex-direction: column; align-items: center; gap: 6px; flex-shrink: 0; }
-  .call-btn {
-    width: 100%; border: 0; border-radius: 999px; padding: 13px 20px;
-    font-size: 15px; font-weight: 700; color: #fff; cursor: pointer;
-    background: linear-gradient(135deg, #10b981, #059669);
-    box-shadow: 0 10px 26px rgba(16, 185, 129, 0.38);
-    transition: transform 0.14s ease, background 0.25s ease;
-    touch-action: none; user-select: none;
-  }
-  .call-btn:active { transform: scale(0.98); }
-  .call-btn.active-call {
-    background: linear-gradient(135deg, #ef4444, #dc2626);
-    box-shadow: 0 10px 26px rgba(239, 68, 68, 0.44);
-  }
-  .call-btn.ptt-idle {
-    background: linear-gradient(135deg, #2563eb, #4f46e5);
-    box-shadow: 0 10px 26px rgba(37, 99, 235, 0.4);
-  }
-  .sub-actions { display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; }
-  .mini-btn {
-    border: 1px solid var(--border); background: var(--surface); color: #e2e8f0;
-    border-radius: 999px; padding: 6px 12px; font-size: 12px; font-weight: 600; cursor: pointer;
-  }
-  .hint-line { font-size: 11px; color: var(--muted); text-align: center; }
-
-  .drawer-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.58); display: none; z-index: 40; }
-  .drawer-backdrop.open { display: block; }
-  .history-drawer {
-    position: fixed; left: 50%; bottom: 0; transform: translate(-50%, 102%);
-    width: min(100%, 480px); max-height: 66dvh; z-index: 50;
-    background: #0f172a; border-top: 1px solid var(--border);
-    border-radius: 20px 20px 0 0; display: flex; flex-direction: column;
-    transition: transform 0.24s ease; padding: 12px 14px max(14px, env(safe-area-inset-bottom));
-  }
-  .history-drawer.open { transform: translate(-50%, 0); }
-  .drawer-head {
-    display: flex; align-items: center; justify-content: space-between;
-    padding-bottom: 8px; border-bottom: 1px solid var(--border); font-weight: 700; font-size: 14px;
-  }
-  .drawer-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding: 10px 0; }
-  .msg-row {
-    max-width: 88%; padding: 8px 12px; border-radius: 14px; font-size: 13px;
-    line-height: 1.5; white-space: pre-wrap; word-break: break-word;
-  }
-  .msg-row.user { align-self: flex-end; background: linear-gradient(135deg, #2563eb, #4f46e5); color: #fff; }
-  .msg-row.ai { align-self: flex-start; background: rgba(255,255,255,0.09); border: 1px solid var(--border); color: #f8fafc; }
-  .drawer-input-row { display: flex; gap: 7px; padding-top: 6px; border-top: 1px solid var(--border); }
-  .drawer-input {
-    flex: 1; border: 1px solid var(--border); background: rgba(255,255,255,0.07); color: #fff;
-    border-radius: 999px; padding: 9px 14px; font-size: 13px; outline: none;
-  }
-  .drawer-send {
-    border: 0; border-radius: 999px; padding: 0 16px; font-weight: 700; font-size: 13px;
-    background: linear-gradient(135deg, var(--accent), var(--accent2)); color: #fff; cursor: pointer;
-  }
-
-  .diag-modal {
-    position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%) scale(0.94);
-    width: min(92vw, 395px); z-index: 60; display: none;
-    background: #0f172a; border: 1px solid rgba(255,255,255,0.2);
-    border-radius: 18px; padding: 14px 16px; box-shadow: 0 24px 60px rgba(0,0,0,0.7);
-  }
-  .diag-modal.open { display: block; transform: translate(-50%, -50%) scale(1); }
-  .diag-pre {
-    margin: 10px 0 0; padding: 10px 12px; border-radius: 12px;
-    background: rgba(255,255,255,0.06); border: 1px solid var(--border);
-    font-size: 12px; line-height: 1.62; color: #e2e8f0; white-space: pre-wrap; word-break: break-word;
-  }
-  .diag-actions {
-    display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; flex-wrap: wrap;
-  }
-  .diag-probe-btn {
-    border: 1px solid rgba(16, 185, 129, 0.55); background: rgba(16, 185, 129, 0.18);
-    color: #a7f3d0; border-radius: 999px; padding: 6px 14px; font-size: 12px; font-weight: 700; cursor: pointer;
-  }
-  .diag-clear-btn {
-    border: 1px solid rgba(56, 189, 248, 0.5); background: rgba(56, 189, 248, 0.16);
-    color: #bae6fd; border-radius: 999px; padding: 6px 14px; font-size: 12px; font-weight: 700; cursor: pointer;
-  }
-</style>
-</head>
-<body data-gender="female">
-<div class="shell">
-  <div class="top-header">
-    <div class="top-row">
-      <div class="pill-switch" role="tablist">
-        <button id="btnMale" class="pill-btn" type="button">👨 ប្រុស</button>
-        <button id="btnFemale" class="pill-btn active" type="button">👩 ស្រី</button>
-      </div>
-      <button id="btnDiag" class="icon-btn" type="button" title="ឆែកស្ថានភាពប្រព័ន្ធ">🩺</button>
-      <button id="btnDrawer" class="icon-btn" type="button" title="ប្រវត្តិសន្ទនា & វាយអក្សរ">💬</button>
-    </div>
-
-    <div class="mode-row">
-      <div class="mode-switch" role="group" aria-label="Voice speed mode">
-        <button id="btnModeFast" class="mode-chip active" type="button">⚡ រហ័ស</button>
-        <button id="btnModeNatural" class="mode-chip" type="button">🎙️ ធម្មជាតិ</button>
-      </div>
-      <div class="mode-switch" role="group" aria-label="Mic capture mode">
-        <button id="btnMicAuto" class="mode-chip active" type="button">🎙️ ស្វ័យប្រវត្តិ</button>
-        <button id="btnMicPtt" class="mode-chip" type="button">✋ ចុចនិយាយ</button>
-      </div>
-      <button id="btnDidToggle" class="did-toggle" type="button" title="បើក/បិទ វីដេអូមុខកម្រើក D-ID">🎬 វីដេអូ D-ID: បិទ</button>
-      <div id="voiceChips" class="voice-chips hidden"></div>
-    </div>
-  </div>
-
-  <div class="stage">
-    <div id="avatarWrap" class="avatar-wrap" title="ចុចដើម្បីនិយាយកាត់ AI">
-      <div id="halo" class="halo"></div>
-      <div id="haloRing" class="halo-ring"></div>
-      <div id="avatarFrame" class="avatar-frame">
-        <img id="portraitImg" alt="AI Portrait" src="/api/live/avatar-image?gender=female">
-        <video id="talkingHeadVideo" playsinline></video>
-        <canvas id="glbCanvas3d"></canvas>
-        <div id="vizBar" class="viz-bar" aria-hidden="true">
-          <span class="viz-stick"></span>
-          <span class="viz-stick"></span>
-          <span class="viz-stick"></span>
-          <span class="viz-stick"></span>
-          <span class="viz-stick"></span>
-          <span class="viz-stick"></span>
-          <span class="viz-stick"></span>
-        </div>
-      </div>
-    </div>
-
-    <div class="status-row">
-      <div id="statusPill" class="status-pill" data-state="idle">
-        <span class="dot"></span>
-        <span id="statusText">រួចរាល់ — ចុចចាប់ផ្ដើមនិយាយផ្ទាល់</span>
-      </div>
-      <div id="latencyBadge" class="latency-badge"></div>
-    </div>
-
-    <div id="micMeterRow" class="mic-meter-row" title="កម្រិតសំឡេងមីក្រូហ្វូនផ្ទាល់ (ខ្សែលឿង = កម្រិតចាប់សំឡេងនិយាយ)">
-      <span>🎤</span>
-      <div class="mic-meter-track">
-        <div id="micMeterFill" class="mic-meter-fill"></div>
-        <div id="micMeterGate" class="mic-meter-gate"></div>
-      </div>
-      <span id="micMeterLabel" class="mic-meter-label">ស្ងាត់</span>
-    </div>
-
-    <div id="heardBox" class="heard-box"></div>
-    <div id="subtitleBox" class="subtitle-box">ចុច «📞 ចាប់ផ្ដើមនិយាយផ្ទាល់» ដើម្បីនិយាយឆ្លើយឆ្លងជាមួយ AI Avatar!</div>
-    <div id="retryBar" class="retry-bar">
-      <button id="btnManualRetry" class="retry-btn" type="button">🔄 សាកម្ដងទៀត</button>
-    </div>
-    <div id="noticeBanner" class="notice-banner"></div>
-  </div>
-
-  <div class="controls">
-    <button id="btnCall" class="call-btn" type="button">📞 ចាប់ផ្ដើមនិយាយផ្ទាល់</button>
-    <div class="sub-actions">
-      <button id="btnUpload" class="mini-btn" type="button">🖼️ ប្ដូររូប / 3D .glb</button>
-      <button id="btnResetPhoto" class="mini-btn" type="button">↺ រូបដើម</button>
-      <input id="avatarFile" type="file" accept="image/jpeg,image/png,image/webp,.glb,model/gltf-binary" hidden>
-    </div>
-    <div class="hint-line">ចុចលើរូប AI ពេលកំពុងនិយាយ ដើម្បីកាត់សម្ដីភ្លាម • ប្ដូរ «✋ ចុចនិយាយ» បើកន្លែងមានសំឡេងរំខាន</div>
-  </div>
-</div>
-
-<div id="drawerBackdrop" class="drawer-backdrop"></div>
-<div id="historyDrawer" class="history-drawer">
-  <div class="drawer-head">
-    <span>💬 ប្រវត្តិសន្ទនា</span>
-    <button id="btnCloseDrawer" class="mini-btn" type="button">✕ បិទ</button>
-  </div>
-  <div id="drawerList" class="drawer-list"></div>
-  <div class="drawer-input-row">
-    <input id="drawerInput" class="drawer-input" type="text" placeholder="វាយសំណួរ..." autocomplete="off">
-    <button id="drawerSend" class="drawer-send" type="button">ផ្ញើ</button>
-  </div>
-</div>
-
-<div id="diagModal" class="diag-modal" role="dialog" aria-label="System Diagnostics">
-  <div class="drawer-head">
-    <span>🩺 ស្ថានភាពប្រព័ន្ធ Live AI</span>
-    <button id="btnCloseDiag" class="mini-btn" type="button">✕ បិទ</button>
-  </div>
-  <pre id="diagText" class="diag-pre">កំពុងពិនិត្យស្ថានភាព...</pre>
-  <div class="diag-actions">
-    <button id="btnProbeApi" class="diag-probe-btn" type="button">🧪 តេស្ត API</button>
-    <button id="btnClearCooldown" class="diag-clear-btn" type="button">🧹 សម្អាត Cooldown</button>
-  </div>
-</div>
-
-<script>
-window.__LIVE_CFG__ = __LIVE_CFG_JSON__;
-(function () {
-  "use strict";
-  const tg = (window.Telegram && window.Telegram.WebApp) ? window.Telegram.WebApp : null;
-  if (tg) { try { tg.ready(); tg.expand(); } catch (_) {} }
-
-  const LIVE_CFG = window.__LIVE_CFG__ || { talkingHeadEnabled: false, talkingHeadProvider: "none" };
-  const VOICE_CATALOG = {
-    male: ["Charon", "Orus", "Puck"],
-    female: ["Aoede", "Kore", "Zephyr"],
-  };
-  const DEFAULT_PORTRAIT_URLS = {
-    male: "/api/live/avatar-image?gender=male",
-    female: "/api/live/avatar-image?gender=female",
-  };
-  const AVATAR_STORAGE_KEYS = {
-    male: "live_avatar_male",
-    female: "live_avatar_female",
-  };
-  const LEGACY_PHOTO_KEYS = {
-    male: "avatar_custom_male",
-    female: "avatar_custom_female",
-  };
-  const PREF_KEY = "live_avatar_prefs_v7";
-
-  // Strict Anti-False-Trigger VAD & 3-Layer Speech Gate:
-  // 1) 1800ms ambient mic calibration (ZERO recording, ZERO API calls!)
-  // 2) Idle VAD monitor + 400ms rolling pre-roll; starts MediaRecorder ONLY when rms > max(0.08, noiseFloor * 4.0) >= 350ms
-  // 3) 3-Layer pre-send gate: speechDurationMs >= 650 && peakRms >= max(0.09, noiseFloor * 4.0) && audioBlob.size >= 4096
-  const MIC_CALIB_MS = 1800;
-  const PRE_ROLL_MS = 400;
-  const VAD_TRIGGER_MS = 350;
-  const MIN_SPEECH_MS = 650;
-  const VAD_START_FLOOR = 0.08;
-  const MIN_PEAK_RMS = 0.09;
-  const VAD_NOISE_MULT = 4.0;
-  const MIN_AUDIO_BYTES = 4096;
-  const SILENCE_SEND_MS = 1400;
-  const MAX_UTTERANCE_MS = 12000;
-  const ECHO_COOLDOWN_MS = 450;
-  const TURN_TIMEOUT_VOICE_MS = 15000;
-  const TURN_TIMEOUT_DID_MS = 26000;
-
-  let gender = "female";
-  let voiceMode = "fast";
-  let micMode = "auto"; // "auto" (`🎙️ ស្វ័យប្រវត្តិ`) | "ptt" (`✋ ចុចនិយាយ`)
-  let didVideoEnabled = false; // OFF by default in fast mode (`⚡ រហ័ស` ~1.5-2.5s); user toggles ON for D-ID video!
-  let selectedVoice = { male: "Charon", female: "Aoede" };
-  let history = [];
-  let inCall = false;
-  let pttRecording = false;
-  let state = "idle";
-  let activeAvatarKind = "portrait";
-
-  // Strict single-flight lock, AbortController, & playback watchdog
-  let isRequestInFlight = false;
-  let activeFetchController = null;
-  let playbackWatchdogTimer = null;
-  let echoLocked = false;
-  let cooldownUntilMs = 0;
-  let cooldownInterval = null;
-  let lastFailedPayload = null;
-  let activeTurnId = 0;
-  let preRollRmsRing = [];
-
-  // Hybrid Browser SpeechRecognition (`km-KH`) -> MediaRecorder fallback
-  const SpeechRecCtor = window.SpeechRecognition || window.webkitSpeechRecognition || null;
-  let speechRec = null;
-  let browserSttFailed = false;
-
-  let micStream = null;
-  let vadAudioCtx = null;
-  let vadAnalyser = null;
-  let mediaRecorder = null;
-  let recChunks = [];
-  let recMime = "audio/webm";
-  let vadRaf = 0;
-  let meterRaf = 0;
-  let calibRaf = 0;
-  let isCalibratingMic = false;
-  let warmupTimer = null;
-  let lastProbeSummary = "";
-  let speechDetected = false;
-  let activeStreakStartAt = 0;
-  let lastVadFrameAt = 0;
-  let speechDurationMs = 0;
-  let peakRms = 0;
-  let noiseFloor = 0.015;
-  let noiseSamples = [];
-  let listenStartedAt = 0;
-  let lastVoiceAt = 0;
-  let recordStartedAt = 0;
-
-  // Audio playback & Living Portrait visualizer state
-  let playAudioCtx = null;
-  let playAnalyser = null;
-  let playFreqData = null;
-  let currentAudioEl = null;
-  let currentObjUrl = null;
-  let currentVideoEl = null;
-  let playLevel = 0;
-  let lipJaw = 0;
-  let lipRound = 0;
-  let blinkVal = 0;
-  let nextBlinkAt = performance.now() + 2600;
-  let blinkPhase = 0;
-
-  // Three.js WebGL used EXCLUSIVELY for uploaded `.glb` files
-  let threeRenderer = null;
-  let threeScene = null;
-  let threeCamera = null;
-  let activeGlbRoot = null;
-  let customGlbByGender = { male: null, female: null };
-  let customGlbMorphsByGender = { male: [], female: [] };
-
-  // DOM refs
-  const btnMale = document.getElementById("btnMale");
-  const btnFemale = document.getElementById("btnFemale");
-  const btnDiag = document.getElementById("btnDiag");
-  const btnDrawer = document.getElementById("btnDrawer");
-  const btnModeFast = document.getElementById("btnModeFast");
-  const btnModeNatural = document.getElementById("btnModeNatural");
-  const btnMicAuto = document.getElementById("btnMicAuto");
-  const btnMicPtt = document.getElementById("btnMicPtt");
-  const btnDidToggle = document.getElementById("btnDidToggle");
-  const voiceChips = document.getElementById("voiceChips");
-  const heardBox = document.getElementById("heardBox");
-  const avatarWrap = document.getElementById("avatarWrap");
-  const avatarFrame = document.getElementById("avatarFrame");
-  const portraitImg = document.getElementById("portraitImg");
-  const talkingHeadVideo = document.getElementById("talkingHeadVideo");
-  const glbCanvas3d = document.getElementById("glbCanvas3d");
-  const vizSticks = Array.from(document.querySelectorAll("#vizBar .viz-stick"));
-  const halo = document.getElementById("halo");
-  const haloRing = document.getElementById("haloRing");
-  const statusPill = document.getElementById("statusPill");
-  const statusText = document.getElementById("statusText");
-  const latencyBadge = document.getElementById("latencyBadge");
-  const subtitleBox = document.getElementById("subtitleBox");
-  const retryBar = document.getElementById("retryBar");
-  const btnManualRetry = document.getElementById("btnManualRetry");
-  const noticeBanner = document.getElementById("noticeBanner");
-  const btnCall = document.getElementById("btnCall");
-  const btnUpload = document.getElementById("btnUpload");
-  const btnResetPhoto = document.getElementById("btnResetPhoto");
-  const avatarFile = document.getElementById("avatarFile");
-  const btnCloseDrawer = document.getElementById("btnCloseDrawer");
-  const drawerBackdrop = document.getElementById("drawerBackdrop");
-  const historyDrawer = document.getElementById("historyDrawer");
-  const drawerList = document.getElementById("drawerList");
-  const drawerInput = document.getElementById("drawerInput");
-  const drawerSend = document.getElementById("drawerSend");
-  const diagModal = document.getElementById("diagModal");
-  const diagText = document.getElementById("diagText");
-  const btnCloseDiag = document.getElementById("btnCloseDiag");
-  const btnProbeApi = document.getElementById("btnProbeApi");
-  const btnClearCooldown = document.getElementById("btnClearCooldown");
-  const micMeterFill = document.getElementById("micMeterFill");
-  const micMeterGate = document.getElementById("micMeterGate");
-  const micMeterLabel = document.getElementById("micMeterLabel");
-
-  // -------------------------------------------------------------------------
-  // On-Demand Three.js GLB Loader (ONLY for uploaded `.glb` 3D files!)
-  // -------------------------------------------------------------------------
-  function ensureGlbThreeRenderer() {
-    if (threeRenderer) return true;
-    if (!window.THREE || !window.THREE.GLTFLoader || !glbCanvas3d) return false;
-    try {
-      const T = window.THREE;
-      threeRenderer = new T.WebGLRenderer({ canvas: glbCanvas3d, antialias: true, alpha: true, powerPreference: "high-performance" });
-      threeRenderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-      const rect = avatarFrame.getBoundingClientRect();
-      const sz = Math.max(220, Math.round(rect.width || 240));
-      threeRenderer.setSize(sz, sz, false);
-
-      threeScene = new T.Scene();
-      threeCamera = new T.PerspectiveCamera(34, 1, 0.1, 30);
-      threeCamera.position.set(0, 0.04, 3.15);
-      threeScene.add(new T.HemisphereLight(0xf8fafc, 0x1e293b, 1.0));
-      const key = new T.DirectionalLight(0xfff5eb, 1.05);
-      key.position.set(2.2, 2.8, 3.2);
-      threeScene.add(key);
-      return true;
-    } catch (_) {
-      threeRenderer = null;
-      return false;
-    }
-  }
-
-  function loadCustomGlbFile(file) {
-    if (!ensureGlbThreeRenderer()) {
-      showNotice("ឧបករណ៍នេះមិនគាំទ្រ WebGL 3D .glb ទេ — សូមប្រើរូបភាព JPG/PNG ឬរូបមនុស្សដើម!");
-      return;
-    }
-    const targetG = gender;
-    const url = URL.createObjectURL(file);
-    const loader = new window.THREE.GLTFLoader();
-    loader.load(
-      url,
-      function (gltf) {
-        URL.revokeObjectURL(url);
-        const root = gltf.scene;
-        const morphs = [];
-        const T = window.THREE;
-        const box = new T.Box3().setFromObject(root);
-        const size = new T.Vector3();
-        const center = new T.Vector3();
-        box.getSize(size);
-        box.getCenter(center);
-        const maxDim = Math.max(size.x, size.y, size.z) || 1;
-        const scale = 2.0 / maxDim;
-        root.scale.setScalar(scale);
-        root.position.set(-center.x * scale, -center.y * scale - (size.y > size.x * 1.6 ? 0.52 : 0.05), -center.z * scale);
-        root.traverse(function (obj) {
-          if (obj.isMesh && obj.morphTargetDictionary && obj.morphTargetInfluences) {
-            morphs.push(obj);
-          }
-        });
-        customGlbByGender[targetG] = root;
-        customGlbMorphsByGender[targetG] = morphs;
-        try {
-          localStorage.removeItem(AVATAR_STORAGE_KEYS[targetG]);
-          localStorage.removeItem(LEGACY_PHOTO_KEYS[targetG]);
-        } catch (_) {}
-        if (gender === targetG) {
-          applyAvatarDisplay();
-          showNotice("បានដាក់ 3D Human Avatar (.glb) សម្រាប់ភេទ" + (targetG === "male" ? "ប្រុស" : "ស្រី") + "រួចរាល់!");
-        }
-      },
-      undefined,
-      function () {
-        URL.revokeObjectURL(url);
-        showNotice("មិនអាចអានឯកសារ .glb នេះបានទេ — សូមពិនិត្យឯកសារ 3D ឡើងវិញ។");
-      }
-    );
-  }
-
-  function applyGlbMorph(names, value) {
-    const meshes = customGlbMorphsByGender[gender] || [];
-    for (let i = 0; i < meshes.length; i++) {
-      const dict = meshes[i].morphTargetDictionary;
-      const inf = meshes[i].morphTargetInfluences;
-      for (let j = 0; j < names.length; j++) {
-        const idx = dict[names[j]];
-        if (typeof idx === "number") inf[idx] = value;
-      }
-    }
-  }
-
-  // -------------------------------------------------------------------------
-  // Preferences, Isolated Per-Gender Portraits & Safe DOM (`textContent` ONLY!)
-  // -------------------------------------------------------------------------
-  function getSavedPhotoForGender(g) {
-    try {
-      const raw = localStorage.getItem(AVATAR_STORAGE_KEYS[g]);
-      if (raw && raw.startsWith("data:image/")) return raw;
-    } catch (_) {}
-    return "";
-  }
-
-  function loadPrefs() {
-    try {
-      const saved = JSON.parse(localStorage.getItem(PREF_KEY) || "{}");
-      if (saved.gender === "male" || saved.gender === "female") gender = saved.gender;
-      if (saved.voiceMode === "fast" || saved.voiceMode === "natural") voiceMode = saved.voiceMode;
-      if (saved.micMode === "auto" || saved.micMode === "ptt") micMode = saved.micMode;
-      if (typeof saved.didVideoEnabled === "boolean") didVideoEnabled = saved.didVideoEnabled;
-      if (saved.selectedVoice && typeof saved.selectedVoice === "object") {
-        if (VOICE_CATALOG.male.includes(saved.selectedVoice.male)) selectedVoice.male = saved.selectedVoice.male;
-        if (VOICE_CATALOG.female.includes(saved.selectedVoice.female)) selectedVoice.female = saved.selectedVoice.female;
-      }
-    } catch (_) {}
-    if (!LIVE_CFG.talkingHeadEnabled) didVideoEnabled = false;
-  }
-
-  function savePrefs() {
-    try {
-      localStorage.setItem(PREF_KEY, JSON.stringify({
-        gender: gender,
-        voiceMode: voiceMode,
-        micMode: micMode,
-        didVideoEnabled: didVideoEnabled,
-        selectedVoice: selectedVoice,
-      }));
-    } catch (_) {}
-  }
-
-  function showNotice(msg) {
-    if (!msg) {
-      noticeBanner.classList.remove("visible");
-      noticeBanner.textContent = "";
-      return;
-    }
-    noticeBanner.textContent = msg;
-    noticeBanner.classList.add("visible");
-  }
-
-  function setStatus(newState, label) {
-    state = newState;
-    statusPill.setAttribute("data-state", newState);
-    statusText.textContent = label;
-  }
-
-  function setHeardText(text) {
-    const clean = String(text || "").trim();
-    if (!clean) {
-      heardBox.classList.remove("visible");
-      heardBox.textContent = "";
-      return;
-    }
-    heardBox.textContent = "🗣️ អ្នក៖ " + clean;
-    heardBox.classList.add("visible");
-  }
-
-  function setSubtitle(text) {
-    subtitleBox.textContent = text || "";
-  }
-
-  function setLatencyBadge(latencyMs, provider, fallbackReason) {
-    if (!latencyMs) {
-      latencyBadge.classList.remove("visible");
-      latencyBadge.textContent = "";
-      return;
-    }
-    const secStr = (latencyMs / 1000).toFixed(1) + "s";
-    const provShort = provider === "gemini-tts" ? "gemini" : (provider === "elevenlabs" ? "11labs" : "edge");
-    const fbSuffix = fallbackReason ? (" (" + String(fallbackReason) + ")") : "";
-    latencyBadge.textContent = secStr + " • " + provShort + fbSuffix;
-    latencyBadge.classList.add("visible");
-  }
-
-  function appendDrawerMessage(role, text) {
-    const clean = String(text || "").trim();
-    if (!clean) return;
-    const div = document.createElement("div");
-    div.className = "msg-row " + (role === "user" ? "user" : "ai");
-    div.textContent = clean;
-    drawerList.appendChild(div);
-    drawerList.scrollTop = drawerList.scrollHeight;
-  }
-
-  function renderVoiceChips() {
-    while (voiceChips.firstChild) voiceChips.removeChild(voiceChips.firstChild);
-    if (voiceMode !== "natural") {
-      voiceChips.classList.add("hidden");
-      return;
-    }
-    voiceChips.classList.remove("hidden");
-    const list = VOICE_CATALOG[gender] || [];
-    const cur = selectedVoice[gender] || list[0];
-    list.forEach(function (vName) {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = "v-chip" + (vName === cur ? " active" : "");
-      b.textContent = vName;
-      b.addEventListener("click", function () {
-        selectedVoice[gender] = vName;
-        savePrefs();
-        renderVoiceChips();
-      });
-      voiceChips.appendChild(b);
-    });
-  }
-
-  function updateCallButtonUI() {
-    btnCall.classList.remove("active-call", "ptt-idle");
-    if (micMode === "ptt") {
-      if (pttRecording) {
-        btnCall.classList.add("active-call");
-        btnCall.textContent = "⏹️ កំពុងថត... ចុចម្ដងទៀតដើម្បីផ្ញើ";
-      } else {
-        btnCall.classList.add("ptt-idle");
-        btnCall.textContent = "🎤 ចុចម្ដងដើម្បីនិយាយ";
-      }
-      return;
-    }
-    if (inCall) {
-      btnCall.classList.add("active-call");
-      btnCall.textContent = "🔴 បញ្ចប់ការហៅ";
-    } else {
-      btnCall.textContent = "📞 ចាប់ផ្ដើមនិយាយផ្ទាល់";
-    }
-  }
-
-  function applyModeUI() {
-    btnModeFast.classList.toggle("active", voiceMode === "fast");
-    btnModeNatural.classList.toggle("active", voiceMode === "natural");
-    btnMicAuto.classList.toggle("active", micMode === "auto");
-    btnMicPtt.classList.toggle("active", micMode === "ptt");
-    btnDidToggle.classList.toggle("active", didVideoEnabled);
-    btnDidToggle.textContent = didVideoEnabled ? "🎬 វីដេអូ D-ID: បើក" : "🎬 វីដេអូ D-ID: បិទ";
-    renderVoiceChips();
-    updateCallButtonUI();
-  }
-
-  function applyAvatarDisplay() {
-    talkingHeadVideo.style.display = "none";
-    const genderGlb = customGlbByGender[gender];
-    if (threeScene && activeGlbRoot) {
-      threeScene.remove(activeGlbRoot);
-      activeGlbRoot = null;
-    }
-    if (genderGlb && threeScene && threeRenderer) {
-      activeAvatarKind = "glb";
-      activeGlbRoot = genderGlb;
-      threeScene.add(activeGlbRoot);
-      portraitImg.style.display = "none";
-      glbCanvas3d.style.display = "block";
-      return;
-    }
-    activeAvatarKind = "portrait";
-    glbCanvas3d.style.display = "none";
-    const savedPhoto = getSavedPhotoForGender(gender);
-    portraitImg.src = savedPhoto || DEFAULT_PORTRAIT_URLS[gender];
-    portraitImg.style.display = "block";
-  }
-
-  function switchGender(newGender) {
-    if (newGender !== "male" && newGender !== "female") return;
-    const changed = (newGender !== gender);
-    gender = newGender;
-    document.body.setAttribute("data-gender", gender);
-    btnMale.classList.toggle("active", gender === "male");
-    btnFemale.classList.toggle("active", gender === "female");
-    if (changed) {
-      history = [];
-      clearCooldown();
-      interruptPlayback();
-      while (drawerList.firstChild) drawerList.removeChild(drawerList.firstChild);
-      setSubtitle(gender === "male" ? "បាទ! បានប្ដូរទៅ AI ភេទប្រុសរួចរាល់។" : "ចាស! បានប្ដូរទៅ AI ភេទស្រីរួចរាល់។");
-    }
-    savePrefs();
-    renderVoiceChips();
-    applyAvatarDisplay();
-  }
-
-  function getInitDataHeader() {
-    if (tg && tg.initData) return tg.initData;
-    return "";
-  }
-
-  // -------------------------------------------------------------------------
-  // Single-Place Countdown & Diagnostics Popup (`🩺` + `🧹 សម្អាត Cooldown`)
-  // -------------------------------------------------------------------------
-  function clearCooldown() {
-    cooldownUntilMs = 0;
-    if (cooldownInterval) { clearInterval(cooldownInterval); cooldownInterval = null; }
-    retryBar.classList.remove("visible");
-  }
-
-  function startSingleCountdown(seconds, reasonMsg, errorKind, failedPayload) {
-    stopListeningQuietly();
-    clearCooldown();
-    lastFailedPayload = failedPayload || null;
-    setSubtitle(reasonMsg);
-
-    if (errorKind === "daily_quota" || errorKind === "auth_error" || errorKind === "upstream" || errorKind === "timeout" || errorKind === "network") {
-      setStatus("error", errorKind === "daily_quota" ? "អស់កូតា Gemini ប្រចាំថ្ងៃ" : "មានបញ្ហាតភ្ជាប់ — អាចសាកម្ដងទៀត");
-      retryBar.classList.add("visible");
-      return;
-    }
-
-    const waitSec = Math.max(5, Math.round(seconds || 15));
-    cooldownUntilMs = Date.now() + waitSec * 1000;
-    retryBar.classList.remove("visible");
-
-    function tick() {
-      const rem = Math.max(0, Math.ceil((cooldownUntilMs - Date.now()) / 1000));
-      if (rem > 0) {
-        setStatus("cooldown", "⏳ រង់ចាំ " + rem + " វិនាទី...");
-      } else {
-        if (cooldownInterval) { clearInterval(cooldownInterval); cooldownInterval = null; }
-        cooldownUntilMs = 0;
-        setStatus("idle", "អាចនិយាយ ឬសាកម្ដងទៀតបានហើយ");
-        retryBar.classList.add("visible");
-      }
-    }
-    tick();
-    cooldownInterval = setInterval(tick, 1000);
-  }
-
-  async function refreshDiagModal() {
-    diagText.textContent = "កំពុងពិនិត្យស្ថានភាពប្រព័ន្ធ...";
-    try {
-      const resp = await fetch("/api/live/diag", {
-        method: "GET",
-        headers: { "X-Telegram-Init-Data": getInitDataHeader() },
-      });
-      const d = await resp.json().catch(function () { return {}; });
-      if (!resp.ok || !d.ok) {
-        diagText.textContent = "⚠️ មិនអាចទាញស្ថានភាពបានទេ (HTTP " + resp.status + ")";
-        return;
-      }
-      const keyDetail = String(d.keys_active || 0) + " active / " + String(d.keys_cooled_down || 0) + " cooled_down";
-      const ttsLabel = voiceMode === "fast" ? "fast (edge-tts)" : "natural (gemini -> edge fallback)";
-      const gemDetail = String(d.last_gemini_error || "200 OK") + (d.last_gemini_reason ? (" (" + String(d.last_gemini_reason) + ")") : "");
-      const lines = [
-        "Gemini keys: " + String(d.keys_count || 0) + " (" + keyDetail + ")",
-        "Last Gemini: " + gemDetail,
-        "Groq backup: " + (d.groq_enabled ? "ACTIVE" : "NOT SET") + " (priority: " + String(d.llm_priority || "auto") + ")",
-        "TTS mode: " + ttsLabel,
-        "D-ID Talking-Head: " + (d.d_id_enabled ? "ACTIVE" : "NOT SET") + " (toggle: " + (didVideoEnabled ? "ON" : "OFF") + ")",
-        "Last turn: " + String(d.last_turn_timing || "idle"),
-        "Last trace: " + String(d.last_turn_trace || "idle"),
-      ];
-      if (lastProbeSummary) {
-        lines.push("----------------");
-        lines.push(lastProbeSummary);
-      }
-      diagText.textContent = lines.join("\n");
-    } catch (_) {
-      diagText.textContent = "⚠️ មិនអាចភ្ជាប់ទៅ /api/live/diag បានទេ";
-    }
-  }
-
-  async function openDiagModal() {
-    drawerBackdrop.classList.add("open");
-    diagModal.classList.add("open");
-    await refreshDiagModal();
-  }
-
-  async function handleProbeApiClick() {
-    btnProbeApi.disabled = true;
-    btnProbeApi.textContent = "⏳ កំពុងតេស្ត...";
-    diagText.textContent = "⏳ កំពុងតេស្ត Groq + Gemini (2.5-flash) + Edge-TTS...";
-    try {
-      const resp = await fetch("/api/live/probe", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Telegram-Init-Data": getInitDataHeader(),
-        },
-        body: "{}",
-      });
-      const d = await resp.json().catch(function () { return {}; });
-      if (resp.ok && d.ok && d.summary_text) {
-        lastProbeSummary = String(d.summary_text);
-        await refreshDiagModal();
-      } else {
-        diagText.textContent = "⚠️ មិនអាចតេស្ត API បានទេ (HTTP " + resp.status + ")";
-      }
-    } catch (_) {
-      diagText.textContent = "⚠️ មិនអាចភ្ជាប់ទៅ /api/live/probe បានទេ";
-    } finally {
-      btnProbeApi.disabled = false;
-      btnProbeApi.textContent = "🧪 តេស្ត API";
-    }
-  }
-
-  async function handleClearCooldownClick() {
-    btnClearCooldown.disabled = true;
-    btnClearCooldown.textContent = "⏳ កំពុងសម្អាត...";
-    try {
-      const resp = await fetch("/api/live/reset-cooldown", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Telegram-Init-Data": getInitDataHeader(),
-        },
-        body: "{}",
-      });
-      const d = await resp.json().catch(function () { return {}; });
-      if (resp.ok && d.ok) {
-        lastProbeSummary = "";
-        clearCooldown();
-        setStatus("idle", "បានសម្អាត Cooldown រួចរាល់!");
-        await refreshDiagModal();
-      } else {
-        diagText.textContent = "⚠️ មិនអាចសម្អាត Cooldown បានទេ (HTTP " + resp.status + ")";
-      }
-    } catch (_) {
-      diagText.textContent = "⚠️ មិនអាចភ្ជាប់ទៅ /api/live/reset-cooldown បានទេ";
-    } finally {
-      btnClearCooldown.disabled = false;
-      btnClearCooldown.textContent = "🧹 សម្អាត Cooldown";
-    }
-  }
-
-  function closeAllOverlays() {
-    drawerBackdrop.classList.remove("open");
-    historyDrawer.classList.remove("open");
-    diagModal.classList.remove("open");
-  }
-
-  // -------------------------------------------------------------------------
-  // Audio + Talking-Head Playback & 2.5D Living Portrait Animation Loop
-  // -------------------------------------------------------------------------
-  function ensurePlayAudioCtx() {
-    if (!playAudioCtx) {
-      const AC = window.AudioContext || window.webkitAudioContext;
-      if (AC) {
-        playAudioCtx = new AC();
-        playAnalyser = playAudioCtx.createAnalyser();
-        playAnalyser.fftSize = 256;
-        playAnalyser.smoothingTimeConstant = 0.55;
-        playFreqData = new Uint8Array(playAnalyser.frequencyBinCount);
-      }
-    }
-    if (playAudioCtx && playAudioCtx.state === "suspended") {
-      try { playAudioCtx.resume(); } catch (_) {}
-    }
-  }
-
-  function clearPlaybackWatchdog() {
-    if (playbackWatchdogTimer) {
-      clearTimeout(playbackWatchdogTimer);
-      playbackWatchdogTimer = null;
-    }
-  }
-
-  function startPlaybackWatchdog(maxMs, turnId) {
-    clearPlaybackWatchdog();
-    const safeMs = Math.min(25000, Math.max(6000, Math.round(maxMs || 25000)));
-    playbackWatchdogTimer = setTimeout(function () {
-      playbackWatchdogTimer = null;
-      if (turnId !== activeTurnId) return;
-      if (currentAudioEl) {
-        try { currentAudioEl.pause(); currentAudioEl.src = ""; } catch (_) {}
-        currentAudioEl = null;
-      }
-      if (currentVideoEl) {
-        try { currentVideoEl.pause(); currentVideoEl.src = ""; } catch (_) {}
-        talkingHeadVideo.style.display = "none";
-        if (activeAvatarKind === "portrait") portraitImg.style.display = "block";
-        currentVideoEl = null;
-      }
-      finishSpeakingCycle(turnId);
-    }, safeMs);
-  }
-
-  function interruptPlayback() {
-    activeTurnId += 1;
-    clearPlaybackWatchdog();
-    if (activeFetchController) {
-      try { activeFetchController.abort(); } catch (_) {}
-      activeFetchController = null;
-    }
-    isRequestInFlight = false;
-    if (currentAudioEl) {
-      try { currentAudioEl.pause(); currentAudioEl.src = ""; } catch (_) {}
-      currentAudioEl = null;
-    }
-    if (currentVideoEl) {
-      try { currentVideoEl.pause(); currentVideoEl.src = ""; } catch (_) {}
-      talkingHeadVideo.style.display = "none";
-      if (activeAvatarKind === "portrait") portraitImg.style.display = "block";
-      currentVideoEl = null;
-    }
-    if (currentObjUrl) {
-      try { URL.revokeObjectURL(currentObjUrl); } catch (_) {}
-      currentObjUrl = null;
-    }
-    playLevel = 0;
-    lipJaw = 0;
-    lipRound = 0;
-    echoLocked = false;
-  }
-
-  function finishSpeakingCycle(turnId) {
-    if (turnId !== activeTurnId) return;
-    clearPlaybackWatchdog();
-    playLevel = 0;
-    lipJaw = 0;
-    lipRound = 0;
-    setTimeout(async function () {
-      if (turnId !== activeTurnId) return;
-      echoLocked = false;
-      if (micMode === "auto" && inCall && Date.now() >= cooldownUntilMs && !isRequestInFlight) {
-        const okLive = await ensureMicReady();
-        if (okLive && turnId === activeTurnId) startListeningCycle();
-      } else {
-        setStatus("idle", micMode === "ptt" ? "រួចរាល់ — ចុចម្ដងដើម្បីនិយាយ" : "រួចរាល់ — ចុចចាប់ផ្ដើមនិយាយផ្ទាល់");
-      }
-    }, ECHO_COOLDOWN_MS);
-  }
-
-  function playSingleTurnMedia(audioB64, audioMime, videoUrl, turnId) {
-    echoLocked = true;
-    stopListeningQuietly();
-
-    if (videoUrl && activeAvatarKind === "portrait") {
-      setStatus("speaking", "🎬 កំពុងនិយាយ (D-ID Video)...");
-      portraitImg.style.display = "none";
-      talkingHeadVideo.style.display = "block";
-      talkingHeadVideo.muted = false;
-      talkingHeadVideo.src = videoUrl;
-      currentVideoEl = talkingHeadVideo;
-      startPlaybackWatchdog(25000, turnId);
-      talkingHeadVideo.onloadedmetadata = function () {
-        if (turnId !== activeTurnId) return;
-        const d = Number(talkingHeadVideo.duration);
-        if (isFinite(d) && d > 0) startPlaybackWatchdog((d + 3) * 1000, turnId);
-      };
-      const fallbackToAudio = function () {
-        if (turnId !== activeTurnId) return;
-        talkingHeadVideo.style.display = "none";
-        portraitImg.style.display = "block";
-        currentVideoEl = null;
-        if (audioB64) playSingleTurnAudio(audioB64, audioMime, turnId);
-        else finishSpeakingCycle(turnId);
-      };
-      talkingHeadVideo.onended = function () {
-        talkingHeadVideo.style.display = "none";
-        portraitImg.style.display = "block";
-        currentVideoEl = null;
-        finishSpeakingCycle(turnId);
-      };
-      talkingHeadVideo.onerror = fallbackToAudio;
-      talkingHeadVideo.onstalled = fallbackToAudio;
-      talkingHeadVideo.onabort = fallbackToAudio;
-      talkingHeadVideo.play().catch(fallbackToAudio);
-      return;
-    }
-
-    if (audioB64) playSingleTurnAudio(audioB64, audioMime, turnId);
-    else finishSpeakingCycle(turnId);
-  }
-
-  function playSingleTurnAudio(audioB64, audioMime, turnId) {
-    try {
-      ensurePlayAudioCtx();
-      const binStr = atob(audioB64);
-      const bytes = new Uint8Array(binStr.length);
-      for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
-      const blob = new Blob([bytes], { type: audioMime || "audio/mpeg" });
-      if (currentObjUrl) { try { URL.revokeObjectURL(currentObjUrl); } catch (_) {} }
-      currentObjUrl = URL.createObjectURL(blob);
-
-      const audio = new Audio(currentObjUrl);
-      audio.crossOrigin = "anonymous";
-      currentAudioEl = audio;
-      if (playAudioCtx && playAnalyser) {
-        try {
-          const src = playAudioCtx.createMediaElementSource(audio);
-          src.connect(playAnalyser);
-          playAnalyser.connect(playAudioCtx.destination);
-        } catch (_) {}
-      }
-      setStatus("speaking", "កំពុងនិយាយ...");
-      startPlaybackWatchdog(25000, turnId);
-      audio.onloadedmetadata = function () {
-        if (turnId !== activeTurnId) return;
-        const d = Number(audio.duration);
-        if (isFinite(d) && d > 0) startPlaybackWatchdog((d + 3) * 1000, turnId);
-      };
-      const doneAudio = function () {
-        if (turnId !== activeTurnId) return;
-        currentAudioEl = null;
-        finishSpeakingCycle(turnId);
-      };
-      audio.onended = doneAudio;
-      audio.onerror = doneAudio;
-      audio.onstalled = doneAudio;
-      audio.onabort = doneAudio;
-      audio.play().catch(doneAudio);
-    } catch (_) {
-      finishSpeakingCycle(turnId);
-    }
-  }
-
-  function animateAvatar(now) {
-    if (now >= nextBlinkAt && blinkPhase === 0) blinkPhase = 1;
-    if (blinkPhase === 1) {
-      blinkVal += 0.22;
-      if (blinkVal >= 1) { blinkVal = 1; blinkPhase = 2; }
-    } else if (blinkPhase === 2) {
-      blinkVal -= 0.16;
-      if (blinkVal <= 0) {
-        blinkVal = 0;
-        blinkPhase = 0;
-        nextBlinkAt = now + 2400 + Math.random() * 2600;
-      }
-    }
-
-    let targetJaw = 0;
-    let targetRound = 0;
-    const bandHeights = [4, 4, 4, 4, 4, 4, 4];
-
-    if (state === "speaking" && playAnalyser && playFreqData && currentAudioEl && !currentAudioEl.paused) {
-      playAnalyser.getByteFrequencyData(playFreqData);
-      let lowSum = 0, midSum = 0, highSum = 0;
-      for (let i = 1; i < 8; i++) lowSum += playFreqData[i];
-      for (let i = 8; i < 24; i++) midSum += playFreqData[i];
-      for (let i = 24; i < 48; i++) highSum += playFreqData[i];
-      const low = (lowSum / 7) / 255;
-      const mid = (midSum / 16) / 255;
-      const high = (highSum / 24) / 255;
-      playLevel = Math.min(1, low * 0.45 + mid * 0.45 + high * 0.25);
-      targetJaw = Math.min(1, Math.max(0, (mid * 1.15 + low * 0.55 - 0.08) * 1.35));
-      targetRound = Math.min(1, Math.max(0, (low - high * 0.65) * 1.25));
-      for (let b = 0; b < 7; b++) {
-        const binVal = (playFreqData[2 + b * 4] || 0) / 255;
-        bandHeights[b] = Math.round(4 + binVal * 14);
-      }
-    } else if (state === "listening") {
-      playLevel *= 0.85;
-      for (let b = 0; b < 7; b++) {
-        bandHeights[b] = Math.round(4 + (Math.sin(now * 0.006 + b * 0.8) * 0.5 + 0.5) * 5);
-      }
-    } else {
-      playLevel *= 0.84;
-    }
-
-    lipJaw += (targetJaw - lipJaw) * 0.36;
-    lipRound += (targetRound - lipRound) * 0.3;
-
-    for (let s = 0; s < vizSticks.length; s++) {
-      vizSticks[s].style.height = bandHeights[s] + "px";
-    }
-
-    const pulse = 1 + playLevel * 0.18 + (state === "listening" ? 0.04 : 0);
-    halo.style.transform = "scale(" + pulse.toFixed(3) + ")";
-    halo.style.opacity = (0.38 + playLevel * 0.56).toFixed(2);
-    haloRing.style.transform = "scale(" + (1 + playLevel * 0.075).toFixed(3) + ")";
-    haloRing.style.opacity = (0.3 + playLevel * 0.65).toFixed(2);
-
-    if (activeAvatarKind === "portrait" && talkingHeadVideo.style.display !== "block") {
-      const breathScale = 1.02 + Math.sin(now * 0.0021) * 0.012 + playLevel * 0.036;
-      const tiltY = Math.sin(now * 0.0014) * (state === "speaking" ? 3.8 : 1.5);
-      const tiltX = Math.cos(now * 0.0019) * (state === "speaking" ? 2.2 : 0.9) - playLevel * 1.9;
-      avatarFrame.style.transform = "rotateY(" + tiltY.toFixed(2) + "deg) rotateX(" + tiltX.toFixed(2) + "deg) scale(" + breathScale.toFixed(3) + ")";
-    } else {
-      avatarFrame.style.transform = "";
-    }
-
-    if (activeAvatarKind === "glb" && activeGlbRoot && threeRenderer && threeScene && threeCamera) {
-      const headYaw = Math.sin(now * 0.0013) * (state === "speaking" ? 0.12 : 0.05);
-      const headPitch = Math.sin(now * 0.0026) * (playLevel * 0.07);
-      const headRoll = Math.sin(now * 0.0011) * 0.035;
-      activeGlbRoot.rotation.set(headPitch, headYaw, headRoll);
-      applyGlbMorph(["jawOpen", "mouthOpen", "viseme_aa"], lipJaw * 0.85);
-      applyGlbMorph(["mouthFunnel", "viseme_O", "viseme_U"], lipRound * 0.7);
-      applyGlbMorph(["eyeBlinkLeft", "eyeBlinkRight", "eyesClosed"], blinkVal);
-      threeRenderer.render(threeScene, threeCamera);
-    }
-
-    requestAnimationFrame(animateAvatar);
-  }
-
-  // -------------------------------------------------------------------------
-  // ZERO-Premature-Call 1800ms Mic Calibration + On-Demand Recording + 3-Layer Speech Gate
-  // -------------------------------------------------------------------------
-  function getCurrentStartGate() {
-    return Math.max(VAD_START_FLOOR, noiseFloor * VAD_NOISE_MULT);
-  }
-
-  function updateMicMeterUI(rms, threshold) {
-    if (!micMeterFill || !micMeterGate || !micMeterLabel) return;
-    const gate = threshold || VAD_START_FLOOR;
-    const scaleMax = 0.25;
-    const pct = Math.min(100, Math.max(0, Math.round((rms / scaleMax) * 100)));
-    const gatePct = Math.min(92, Math.max(12, Math.round((gate / scaleMax) * 100)));
-    const active = rms > gate;
-    micMeterFill.style.width = pct + "%";
-    micMeterGate.style.left = gatePct + "%";
-    micMeterFill.classList.toggle("voice-active", active);
-    micMeterLabel.classList.toggle("voice-active", active);
-    micMeterLabel.textContent = isCalibratingMic ? "សម្រប..." : (active ? "ចាប់សំឡេង" : "ស្ងាត់");
-  }
-
-  function startMicMeterLoop() {
-    if (meterRaf) cancelAnimationFrame(meterRaf);
-    function sampleMeter() {
-      if (!micStream || !vadAnalyser) {
-        updateMicMeterUI(0, VAD_START_FLOOR);
-        meterRaf = 0;
-        return;
-      }
-      const buf = new Float32Array(vadAnalyser.fftSize);
-      vadAnalyser.getFloatTimeDomainData(buf);
-      let sumSq = 0;
-      for (let i = 0; i < buf.length; i++) sumSq += buf[i] * buf[i];
-      const rms = Math.sqrt(sumSq / buf.length);
-      updateMicMeterUI(echoLocked ? 0 : rms, getCurrentStartGate());
-      meterRaf = requestAnimationFrame(sampleMeter);
-    }
-    meterRaf = requestAnimationFrame(sampleMeter);
-  }
-
-  function stopListeningQuietly() {
-    if (warmupTimer) { clearTimeout(warmupTimer); warmupTimer = null; }
-    if (calibRaf) { cancelAnimationFrame(calibRaf); calibRaf = 0; }
-    isCalibratingMic = false;
-    if (vadRaf) { cancelAnimationFrame(vadRaf); vadRaf = 0; }
-    if (speechRec) {
-      try { speechRec.onend = null; speechRec.onerror = null; speechRec.onresult = null; speechRec.abort(); } catch (_) {}
-      speechRec = null;
-    }
-    if (mediaRecorder && mediaRecorder.state === "recording") {
-      try { mediaRecorder.onstop = null; mediaRecorder.stop(); } catch (_) {}
-    }
-    mediaRecorder = null;
-    recChunks = [];
-    speechDetected = false;
-    activeStreakStartAt = 0;
-    pttRecording = false;
-    updateCallButtonUI();
-  }
-
-  async function ensureMicReady() {
-    // Auto-recover dead mic track (`readyState !== "live"`) after playback or backgrounding!
-    if (micStream) {
-      const tracks = micStream.getAudioTracks ? micStream.getAudioTracks() : [];
-      const isLive = tracks.length > 0 && tracks[0].readyState === "live";
-      if (isLive && vadAnalyser) {
-        if (vadAudioCtx && vadAudioCtx.state === "suspended") {
-          try { vadAudioCtx.resume(); } catch (_) {}
-        }
-        if (!meterRaf) startMicMeterLoop();
-        return true;
-      }
-      try { micStream.getTracks().forEach(function (t) { t.stop(); }); } catch (_) {}
-      micStream = null;
-      if (vadAudioCtx) {
-        try { vadAudioCtx.close(); } catch (_) {}
-        vadAudioCtx = null;
-        vadAnalyser = null;
-      }
-    }
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      showNotice("Browser នេះមិនគាំទ្រមីក្រូហ្វូនទេ — សូមប្រើប្រអប់ 💬 ដើម្បីវាយអក្សរជំនួស។");
-      return false;
-    }
-    try {
-      micStream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
-      });
-      const AC = window.AudioContext || window.webkitAudioContext;
-      vadAudioCtx = new AC();
-      const src = vadAudioCtx.createMediaStreamSource(micStream);
-      vadAnalyser = vadAudioCtx.createAnalyser();
-      vadAnalyser.fftSize = 2048;
-      src.connect(vadAnalyser);
-      startMicMeterLoop();
-      return true;
-    } catch (_) {
-      showNotice("មិនអាចបើកមីក្រូហ្វូនបានទេ — សូមអនុញ្ញាត Microphone ឬប្រើប្រអប់ 💬។");
-      return false;
-    }
-  }
-
-  async function startCall() {
-    // ZERO API calls on Start Call! Calibrate ambient noiseFloor for 1800ms with ZERO recording!
-    ensurePlayAudioCtx();
-    showNotice("");
-    clearCooldown();
-    const okMic = await ensureMicReady();
-    if (!okMic) return;
-
-    stopListeningQuietly();
-    inCall = true;
-    echoLocked = false;
-    isCalibratingMic = true;
-    noiseSamples = [];
-    noiseFloor = 0.015;
-    updateCallButtonUI();
-    setSubtitle("សួស្ដី! សូមនិយាយមក ខ្ញុំកំពុងស្ដាប់...");
-    setStatus("listening", "🎚️ កំពុងសម្របមីក្រូហ្វូន...");
-
-    const calibStart = performance.now();
-    function runCalibStep() {
-      if (!inCall || micMode !== "auto" || !vadAnalyser) {
-        isCalibratingMic = false;
-        calibRaf = 0;
-        return;
-      }
-      const buf = new Float32Array(vadAnalyser.fftSize);
-      vadAnalyser.getFloatTimeDomainData(buf);
-      let sumSq = 0;
-      for (let i = 0; i < buf.length; i++) sumSq += buf[i] * buf[i];
-      const rms = Math.sqrt(sumSq / buf.length);
-      // Skip initial 350ms hardware mic pop, then sample ambient room noise
-      if (performance.now() - calibStart >= 350) {
-        noiseSamples.push(rms);
-      }
-      if (performance.now() - calibStart < MIC_CALIB_MS) {
-        calibRaf = requestAnimationFrame(runCalibStep);
-        return;
-      }
-      calibRaf = 0;
-      isCalibratingMic = false;
-      if (noiseSamples.length > 0) {
-        let s = 0;
-        for (let j = 0; j < noiseSamples.length; j++) s += noiseSamples[j];
-        noiseFloor = Math.min(0.08, Math.max(0.01, (s / noiseSamples.length) * 1.2));
-      }
-      if (inCall && micMode === "auto" && !echoLocked && !isRequestInFlight && Date.now() >= cooldownUntilMs) {
-        startListeningCycle();
-      }
-    }
-    calibRaf = requestAnimationFrame(runCalibStep);
-  }
-
-  function endCall() {
-    inCall = false;
-    clearCooldown();
-    interruptPlayback();
-    stopListeningQuietly();
-    if (meterRaf) { cancelAnimationFrame(meterRaf); meterRaf = 0; }
-    if (micStream) {
-      try { micStream.getTracks().forEach(function (t) { t.stop(); }); } catch (_) {}
-      micStream = null;
-    }
-    if (vadAudioCtx) {
-      try { vadAudioCtx.close(); } catch (_) {}
-      vadAudioCtx = null;
-      vadAnalyser = null;
-    }
-    updateMicMeterUI(0, VAD_START_FLOOR);
-    updateCallButtonUI();
-    setStatus("idle", "បានបញ្ចប់ការហៅ");
-  }
-
-  // Push-to-Talk (`✋ ចុចនិយាយ`): records ONLY while user holds button -> ZERO accidental API calls!
-  async function startPttPress() {
-    if (isRequestInFlight || Date.now() < cooldownUntilMs) return;
-    ensurePlayAudioCtx();
-    interruptPlayback();
-    showNotice("");
-    const okMic = await ensureMicReady();
-    if (!okMic) return;
-
-    stopListeningQuietly();
-    const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus"];
-    recMime = "audio/webm";
-    for (let i = 0; i < candidates.length; i++) {
-      if (window.MediaRecorder && MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(candidates[i])) {
-        recMime = candidates[i];
-        break;
-      }
-    }
-    recChunks = [];
-    recordStartedAt = performance.now();
-    try {
-      mediaRecorder = new MediaRecorder(micStream, { mimeType: recMime, audioBitsPerSecond: 16000 });
-    } catch (_) {
-      mediaRecorder = new MediaRecorder(micStream);
-    }
-    mediaRecorder.ondataavailable = function (ev) {
-      if (ev.data && ev.data.size > 0) recChunks.push(ev.data);
-    };
-    mediaRecorder.onstop = function () {
-      const chunks = recChunks.slice();
-      recChunks = [];
-      const heldMs = performance.now() - recordStartedAt;
-      pttRecording = false;
-      updateCallButtonUI();
-      if (heldMs < 350) {
-        setStatus("idle", "សំឡេងខ្លីពេក — ចុចម្ដងដើម្បីនិយាយ រួចចុចម្ដងទៀតដើម្បីផ្ញើ");
-        return;
-      }
-      const blob = new Blob(chunks, { type: recMime });
-      if (blob.size < 1024) {
-        setStatus("idle", "សំឡេងខ្លីពេក — សូមសាកម្ដងទៀត");
-        return;
-      }
-      sendAudioTurn(blob, recMime);
-    };
-    pttRecording = true;
-    updateCallButtonUI();
-    setStatus("listening", "🎤 កំពុងថតសំឡេង... ចុចម្ដងទៀតដើម្បីផ្ញើ!");
-    mediaRecorder.start(200);
-  }
-
-  function releasePttPress() {
-    if (!pttRecording) return;
-    if (mediaRecorder && mediaRecorder.state === "recording") {
-      try { mediaRecorder.stop(); } catch (_) {}
-    } else {
-      pttRecording = false;
-      updateCallButtonUI();
-    }
-  }
-
-  function togglePttRecording() {
-    if (pttRecording) releasePttPress();
-    else startPttPress();
-  }
-
-  function startBrowserSttCycle() {
-    if (!SpeechRecCtor || browserSttFailed) return false;
-    try {
-      const rec = new SpeechRecCtor();
-      rec.lang = "km-KH";
-      rec.interimResults = true;
-      rec.continuous = false;
-      rec.maxAlternatives = 1;
-      let finalTranscript = "";
-
-      rec.onresult = function (ev) {
-        let interim = "";
-        for (let i = ev.resultIndex; i < ev.results.length; i++) {
-          const t = String(ev.results[i][0].transcript || "").trim();
-          if (ev.results[i].isFinal) finalTranscript = (finalTranscript + " " + t).trim();
-          else interim = (interim + " " + t).trim();
-        }
-        if (interim || finalTranscript) setSubtitle("🎙️ " + (finalTranscript || interim));
-      };
-
-      rec.onerror = function (ev) {
-        const errName = String((ev && ev.error) || "");
-        speechRec = null;
-        // On `no-speech` or `aborted`: NEVER call /api/live/turn, NEVER show error box — quietly keep listening!
-        if (errName === "no-speech" || errName === "aborted" || !errName) {
-          if (inCall && micMode === "auto" && !echoLocked && !isRequestInFlight && Date.now() >= cooldownUntilMs) {
-            setTimeout(startListeningCycle, 300);
-          }
-          return;
-        }
-        browserSttFailed = true;
-        if (inCall && micMode === "auto" && !echoLocked && !isRequestInFlight && Date.now() >= cooldownUntilMs) {
-          startIdleVadMonitor();
-        }
-      };
-
-      rec.onend = function () {
-        speechRec = null;
-        if (!inCall || micMode !== "auto" || echoLocked || isRequestInFlight || Date.now() < cooldownUntilMs) return;
-        const spoken = finalTranscript.trim();
-        const realWords = spoken.replace(/[\s.។,!?…\-]+/g, "");
-        // Send to /api/live/turn ONLY when transcript.trim().length >= 2 real characters!
-        if (spoken.length >= 2 && realWords.length >= 2) executeSingleTurn({ text: spoken });
-        else setTimeout(startListeningCycle, 300);
-      };
-
-      speechRec = rec;
-      rec.start();
-      setStatus("listening", "👂 កំពុងស្ដាប់...");
-      return true;
-    } catch (_) {
-      browserSttFailed = true;
-      return false;
-    }
-  }
-
-  function startListeningCycle() {
-    if (!inCall || micMode !== "auto" || echoLocked || isRequestInFlight || isCalibratingMic || Date.now() < cooldownUntilMs) return;
-    stopListeningQuietly();
-    // Prioritize Browser SpeechRecognition (`km-KH`) whenever supported — zero ambient noise uploads!
-    if (SpeechRecCtor && !browserSttFailed) {
-      if (startBrowserSttCycle()) return;
-    }
-    startIdleVadMonitor();
-  }
-
-  // Idle VAD Monitor: NEVER runs MediaRecorder while room is quiet (`ស្ងាត់`)!
-  // Only starts MediaRecorder after rms > max(0.08, noiseFloor * 4.0) continuously for >= 350ms!
-  function startIdleVadMonitor() {
-    if (!inCall || micMode !== "auto" || !micStream || !vadAnalyser || echoLocked || isRequestInFlight || Date.now() < cooldownUntilMs) return;
-    stopListeningQuietly();
-    activeStreakStartAt = 0;
-    peakRms = 0;
-    speechDurationMs = 0;
-    setStatus("listening", "👂 កំពុងស្ដាប់...");
-
-    function monitorLoop() {
-      if (!inCall || micMode !== "auto" || !vadAnalyser || echoLocked || isRequestInFlight || mediaRecorder) {
-        vadRaf = 0;
-        return;
-      }
-      const buf = new Float32Array(vadAnalyser.fftSize);
-      vadAnalyser.getFloatTimeDomainData(buf);
-      let sumSq = 0;
-      for (let i = 0; i < buf.length; i++) sumSq += buf[i] * buf[i];
-      const rms = Math.sqrt(sumSq / buf.length);
-      const now = performance.now();
-      const startGate = getCurrentStartGate();
-
-      // Maintain 400ms rolling pre-roll rms window while idle (zero MediaRecorder overhead!)
-      preRollRmsRing.push({ ts: now, rms: rms });
-      while (preRollRmsRing.length > 0 && now - preRollRmsRing[0].ts > PRE_ROLL_MS) {
-        preRollRmsRing.shift();
-      }
-
-      if (rms > startGate) {
-        if (rms > peakRms) peakRms = rms;
-        if (!activeStreakStartAt) activeStreakStartAt = now;
-        const streakMs = now - activeStreakStartAt;
-        if (streakMs >= VAD_TRIGGER_MS) {
-          vadRaf = 0;
-          let preActiveMs = 0;
-          for (let k = 0; k < preRollRmsRing.length; k++) {
-            if (preRollRmsRing[k].rms > startGate * 0.7) preActiveMs += 16;
-          }
-          startActiveSpeechRecording(Math.max(streakMs, Math.min(PRE_ROLL_MS, preActiveMs)), peakRms);
-          return;
-        }
-      } else {
-        activeStreakStartAt = 0;
-        peakRms = 0;
-        // Slowly adapt ambient noiseFloor downward/upward during quiet periods
-        noiseFloor = Math.min(0.08, Math.max(0.01, noiseFloor * 0.985 + rms * 0.015));
-      }
-      vadRaf = requestAnimationFrame(monitorLoop);
-    }
-    vadRaf = requestAnimationFrame(monitorLoop);
-  }
-
-  function startActiveSpeechRecording(initialSpeechMs, initialPeakRms) {
-    if (!inCall || micMode !== "auto" || !micStream || echoLocked || isRequestInFlight || Date.now() < cooldownUntilMs) return;
-    const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus"];
-    recMime = "audio/webm";
-    for (let i = 0; i < candidates.length; i++) {
-      if (window.MediaRecorder && MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(candidates[i])) {
-        recMime = candidates[i];
-        break;
-      }
-    }
-    recChunks = [];
-    speechDetected = true;
-    speechDurationMs = Math.max(0, initialSpeechMs || 0);
-    peakRms = Math.max(0, initialPeakRms || 0);
-    recordStartedAt = performance.now();
-    lastVoiceAt = recordStartedAt;
-    lastVadFrameAt = recordStartedAt;
-
-    try {
-      mediaRecorder = new MediaRecorder(micStream, { mimeType: recMime, audioBitsPerSecond: 16000 });
-    } catch (_) {
-      mediaRecorder = new MediaRecorder(micStream);
-    }
-    mediaRecorder.ondataavailable = function (ev) {
-      if (ev.data && ev.data.size > 0) recChunks.push(ev.data);
-    };
-    mediaRecorder.onstop = function () {
-      const chunks = recChunks.slice();
-      recChunks = [];
-      mediaRecorder = null;
-      const dur = speechDurationMs;
-      const pk = peakRms;
-      const peakGate = Math.max(MIN_PEAK_RMS, noiseFloor * VAD_NOISE_MULT);
-      if (!inCall || micMode !== "auto" || echoLocked || isRequestInFlight || Date.now() < cooldownUntilMs) return;
-      const audioBlob = new Blob(chunks, { type: recMime });
-      // Strict 3-Layer Pre-Send Gate: (1) speechDurationMs >= 650, (2) peakRms >= max(0.09, noiseFloor * 4.0), (3) audioBlob.size >= 4096
-      if (dur < MIN_SPEECH_MS || pk < peakGate || audioBlob.size < MIN_AUDIO_BYTES) {
-        startIdleVadMonitor();
-        return;
-      }
-      sendAudioTurn(audioBlob, recMime);
-    };
-
-    mediaRecorder.start(220);
-    setStatus("listening", "🎙️ កំពុងស្ដាប់សំឡេងអ្នក...");
-    runActiveRecordLoop();
-  }
-
-  function runActiveRecordLoop() {
-    if (!inCall || micMode !== "auto" || !vadAnalyser || !mediaRecorder || mediaRecorder.state !== "recording" || echoLocked || isRequestInFlight) return;
-    const buf = new Float32Array(vadAnalyser.fftSize);
-    vadAnalyser.getFloatTimeDomainData(buf);
-    let sumSq = 0;
-    for (let i = 0; i < buf.length; i++) sumSq += buf[i] * buf[i];
-    const rms = Math.sqrt(sumSq / buf.length);
-    const now = performance.now();
-    const dt = Math.min(120, Math.max(0, now - lastVadFrameAt));
-    lastVadFrameAt = now;
-
-    const gate = getCurrentStartGate();
-    if (rms > gate) {
-      if (rms > peakRms) peakRms = rms;
-      speechDurationMs += dt;
-      lastVoiceAt = now;
-    }
-
-    const silenceFor = now - lastVoiceAt;
-    const totalFor = now - recordStartedAt;
-    if (silenceFor >= SILENCE_SEND_MS || totalFor >= MAX_UTTERANCE_MS) {
-      if (mediaRecorder && mediaRecorder.state === "recording") {
-        try { mediaRecorder.stop(); } catch (_) {}
-      }
-      return;
-    }
-    vadRaf = requestAnimationFrame(runActiveRecordLoop);
-  }
-
-  function sendAudioTurn(blob, mime) {
-    const reader = new FileReader();
-    reader.onloadend = function () {
-      const dataUrl = String(reader.result || "");
-      const b64 = dataUrl.includes(",") ? dataUrl.split(",")[1] : dataUrl;
-      if (!b64) { if (inCall && micMode === "auto") startListeningCycle(); return; }
-      executeSingleTurn({ audio_base64: b64, audio_mime: mime });
-    };
-    reader.readAsDataURL(blob);
-  }
-
-  async function executeSingleTurn(payloadPart) {
-    if (isRequestInFlight) return;
-    if (Date.now() < cooldownUntilMs) return;
-
-    isRequestInFlight = true;
-    const turnId = ++activeTurnId;
-    echoLocked = true;
-    clearCooldown();
-    stopListeningQuietly();
-    setStatus("thinking", "កំពុងគិត...");
-
-    const useDidThisTurn = Boolean(didVideoEnabled && activeAvatarKind === "portrait" && LIVE_CFG.talkingHeadEnabled);
-    const bodyObj = Object.assign({
-      gender: gender,
-      voice_mode: voiceMode,
-      voice_name: selectedVoice[gender] || "",
-      enable_did: useDidThisTurn,
-      history: history.slice(-4),
-    }, payloadPart);
-
-    if (useDidThisTurn) {
-      const savedPhoto = getSavedPhotoForGender(gender);
-      if (savedPhoto) {
-        bodyObj.custom_photo_base64 = savedPhoto;
-        bodyObj.custom_photo_mime = "image/jpeg";
-      } else {
-        bodyObj.use_default_portrait_did = true;
-      }
-    }
-
-    const turnTimeoutMs = useDidThisTurn ? TURN_TIMEOUT_DID_MS : TURN_TIMEOUT_VOICE_MS;
-    const ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
-    activeFetchController = ctrl;
-    const fetchTimer = setTimeout(function () {
-      if (ctrl) { try { ctrl.abort(); } catch (_) {} }
-    }, turnTimeoutMs);
-
-    try {
-      const resp = await fetch("/api/live/turn", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Telegram-Init-Data": getInitDataHeader(),
-        },
-        body: JSON.stringify(bodyObj),
-        signal: ctrl ? ctrl.signal : undefined,
-      });
-      clearTimeout(fetchTimer);
-      if (activeFetchController === ctrl) activeFetchController = null;
-      const data = await resp.json().catch(function () { return {}; });
-      if (turnId !== activeTurnId) return;
-      isRequestInFlight = false;
-
-      // Silent / empty audio -> quietly return to `👂 កំពុងស្ដាប់...` with ZERO error banner & ZERO retry button!
-      if (resp.ok && data.ok && data.no_speech) {
-        echoLocked = false;
-        clearCooldown();
-        showNotice("");
-        setStatus("listening", "👂 កំពុងស្ដាប់...");
-        if (micMode === "auto" && inCall) startListeningCycle();
-        return;
-      }
-
-      if (!resp.ok || !data.ok) {
-        const errKind = String(data.error_kind || (resp.status === 429 ? "rpm" : "upstream"));
-        const retrySec = Math.max(10, parseInt(data.retry_after_sec || (errKind === "daily_quota" ? 60 : 15), 10) || 15);
-        const errMsg = data.error || ("⚠️ ការតភ្ជាប់យឺត (HTTP " + resp.status + ") — សូមនិយាយម្ដងទៀត!");
-        echoLocked = false;
-        startSingleCountdown(retrySec, errMsg, errKind, payloadPart);
-        return;
-      }
-
-      lastFailedPayload = null;
-      if (data.user_transcript) {
-        setHeardText(data.user_transcript);
-        history.push({ role: "user", text: data.user_transcript });
-        appendDrawerMessage("user", data.user_transcript);
-      }
-      if (data.reply_text) {
-        history.push({ role: "model", text: data.reply_text });
-        appendDrawerMessage("ai", data.reply_text);
-        setSubtitle("🤖 AI៖ " + data.reply_text);
-      }
-      if (history.length > 8) history = history.slice(-8);
-
-      if (data.d_id_fallback && data.d_id_error) {
-        showNotice("🎬 D-ID មិនអាចបង្កើតវីដេអូ (" + String(data.d_id_error) + ") — បន្តដោយសំឡេង & រូប 2.5D");
-      } else {
-        showNotice("");
-      }
-
-      setLatencyBadge(data.latency_ms || 0, data.tts_provider_used || "edge-tts", data.tts_fallback_reason || "");
-      playSingleTurnMedia(data.audio_base64, data.audio_mime, data.video_url, turnId);
-    } catch (err) {
-      clearTimeout(fetchTimer);
-      if (activeFetchController === ctrl) activeFetchController = null;
-      if (turnId !== activeTurnId) return;
-      isRequestInFlight = false;
-      echoLocked = false;
-      const isAbort = err && err.name === "AbortError";
-      if (isAbort) {
-        showNotice("⏳ ការឆ្លើយតបលើសពេលកំណត់ — ប្រព័ន្ធបានស្ដារឡើងវិញដោយស្វ័យប្រវត្តិ!");
-        if (micMode === "auto" && inCall) startListeningCycle();
-        else setStatus("idle", "👂 រួចរាល់ — សូមសាកម្ដងទៀត");
-        return;
-      }
-      startSingleCountdown(10, "⚠️ ការតភ្ជាប់យឺត (network) — សូមនិយាយម្ដងទៀត!", "network", payloadPart);
-    }
-  }
-
-  // -------------------------------------------------------------------------
-  // Upload Photo (JPG/PNG) or Real 3D `.glb` — Strictly Isolated Per Gender!
-  // -------------------------------------------------------------------------
-  function handleFileUpload(file) {
-    if (!file) return;
-    const fname = (file.name || "").toLowerCase();
-    if (fname.endsWith(".glb") || file.type === "model/gltf-binary") {
-      loadCustomGlbFile(file);
-      return;
-    }
-    if (!file.type || !file.type.startsWith("image/")) {
-      showNotice("សូមជ្រើសឯកសាររូបភាព JPG/PNG ឬ 3D .glb ប៉ុណ្ណោះ។");
-      return;
-    }
-    const targetG = gender;
-    const reader = new FileReader();
-    reader.onload = function (ev) {
-      const img = new Image();
-      img.onload = function () {
-        const maxSide = 512;
-        const scale = Math.min(1, maxSide / Math.max(img.width || 1, img.height || 1));
-        const cw = Math.max(64, Math.round(img.width * scale));
-        const ch = Math.max(64, Math.round(img.height * scale));
-        const c = document.createElement("canvas");
-        c.width = cw; c.height = ch;
-        c.getContext("2d").drawImage(img, 0, 0, cw, ch);
-        const compressed = c.toDataURL("image/jpeg", 0.85);
-        try { localStorage.setItem(AVATAR_STORAGE_KEYS[targetG], compressed); } catch (_) {}
-        customGlbByGender[targetG] = null;
-        customGlbMorphsByGender[targetG] = [];
-        if (gender === targetG) applyAvatarDisplay();
-      };
-      img.src = String(ev.target.result || "");
-    };
-    reader.readAsDataURL(file);
-  }
-
-  // -------------------------------------------------------------------------
-  // Event Wiring
-  // -------------------------------------------------------------------------
-  btnMale.addEventListener("click", function () { switchGender("male"); });
-  btnFemale.addEventListener("click", function () { switchGender("female"); });
-  btnDiag.addEventListener("click", openDiagModal);
-  btnCloseDiag.addEventListener("click", closeAllOverlays);
-  btnProbeApi.addEventListener("click", handleProbeApiClick);
-  btnClearCooldown.addEventListener("click", handleClearCooldownClick);
-
-  btnModeFast.addEventListener("click", function () {
-    voiceMode = "fast";
-    didVideoEnabled = false;
-    savePrefs();
-    applyModeUI();
-  });
-  btnModeNatural.addEventListener("click", function () { voiceMode = "natural"; savePrefs(); applyModeUI(); });
-  btnDidToggle.addEventListener("click", function () {
-    if (!LIVE_CFG.talkingHeadEnabled) {
-      showNotice("⚠️ មិនទាន់បានកំណត់ D_ID_API_KEY ក្នុង Vercel ទេ — ចុច 🩺 ដើម្បីពិនិត្យ!");
-      return;
-    }
-    didVideoEnabled = !didVideoEnabled;
-    savePrefs();
-    applyModeUI();
-    showNotice(didVideoEnabled ? "🎬 បានបើកវីដេអូមុខកម្រើក D-ID (~6–12s/ជុំ)" : "⚡ បានបិទវីដេអូ D-ID (របៀបល្បឿនលឿន ~1.8s/ជុំ)");
-  });
-
-  btnMicAuto.addEventListener("click", function () {
-    if (micMode === "auto") return;
-    micMode = "auto";
-    stopListeningQuietly();
-    savePrefs();
-    applyModeUI();
-    setStatus("idle", "របៀបស្វ័យប្រវត្តិ — ចុចចាប់ផ្ដើមនិយាយផ្ទាល់");
-  });
-  btnMicPtt.addEventListener("click", function () {
-    if (micMode === "ptt") return;
-    if (inCall) endCall();
-    micMode = "ptt";
-    savePrefs();
-    applyModeUI();
-    setStatus("idle", "របៀបចុចនិយាយ — ចុចម្ដងចាប់ផ្ដើមថត រួចចុចម្ដងទៀតផ្ញើ");
-  });
-
-  // Auto mode starts/ends call; Push-to-Talk uses easy Tap-to-Record / Tap-to-Send!
-  btnCall.addEventListener("click", function () {
-    if (micMode === "ptt") {
-      togglePttRecording();
-      return;
-    }
-    if (inCall) endCall(); else startCall();
-  });
-
-  btnManualRetry.addEventListener("click", function () {
-    if (Date.now() < cooldownUntilMs || isRequestInFlight) return;
-    clearCooldown();
-    if (lastFailedPayload) {
-      const retryPayload = lastFailedPayload;
-      lastFailedPayload = null;
-      executeSingleTurn(retryPayload);
-    } else if (micMode === "auto" && inCall) {
-      startListeningCycle();
-    }
-  });
-
-  avatarWrap.addEventListener("click", function () {
-    if (state === "speaking" || state === "thinking") {
-      interruptPlayback();
-      if (micMode === "auto" && inCall && Date.now() >= cooldownUntilMs) startListeningCycle();
-      else setStatus("idle", "បានផ្អាក — រួចរាល់");
-    }
-  });
-
-  btnUpload.addEventListener("click", function () { avatarFile.click(); });
-  avatarFile.addEventListener("change", function (e) {
-    const f = e.target.files && e.target.files[0];
-    avatarFile.value = "";
-    handleFileUpload(f);
-  });
-
-  btnResetPhoto.addEventListener("click", function () {
-    try {
-      localStorage.removeItem(AVATAR_STORAGE_KEYS[gender]);
-      localStorage.removeItem(LEGACY_PHOTO_KEYS[gender]);
-    } catch (_) {}
-    customGlbByGender[gender] = null;
-    customGlbMorphsByGender[gender] = [];
-    applyAvatarDisplay();
-    showNotice("");
-  });
-
-  btnDrawer.addEventListener("click", function () {
-    diagModal.classList.remove("open");
-    drawerBackdrop.classList.add("open");
-    historyDrawer.classList.add("open");
-  });
-  btnCloseDrawer.addEventListener("click", closeAllOverlays);
-  drawerBackdrop.addEventListener("click", closeAllOverlays);
-
-  function submitDrawerText() {
-    const txt = (drawerInput.value || "").trim();
-    if (!txt || isRequestInFlight || Date.now() < cooldownUntilMs) return;
-    drawerInput.value = "";
-    closeAllOverlays();
-    ensurePlayAudioCtx();
-    interruptPlayback();
-    executeSingleTurn({ text: txt });
-  }
-  drawerSend.addEventListener("click", submitDrawerText);
-  drawerInput.addEventListener("keydown", function (e) {
-    if (e.key === "Enter") { e.preventDefault(); submitDrawerText(); }
-  });
-
-  loadPrefs();
-  document.body.setAttribute("data-gender", gender);
-  btnMale.classList.toggle("active", gender === "male");
-  btnFemale.classList.toggle("active", gender === "female");
-  applyModeUI();
-  applyAvatarDisplay();
-  requestAnimationFrame(animateAvatar);
-})();
-</script>
-</body>
-</html>"""
-    return html_tpl.replace("__LIVE_CFG_JSON__", cfg_json)
+    """Returns Expressive 60fps 2D Cartoon/Anime SVG Live AI Call Mini App (lazy-loaded)."""
+    from live_avatar_ui import render_live_avatar_html
+    return render_live_avatar_html()
