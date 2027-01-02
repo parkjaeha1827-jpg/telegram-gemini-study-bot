@@ -94,6 +94,7 @@ KNOWN_CAPABILITY_MODULES: Tuple[str, ...] = (
     "pc_control_plugin",
     "access_control",
     "exercise_marker",
+    "pdf_converter",
 )
 
 # Files never imported automatically during Layer 1 folder scan

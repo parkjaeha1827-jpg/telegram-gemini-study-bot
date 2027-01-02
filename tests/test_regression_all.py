@@ -9498,6 +9498,67 @@ class TestZeroRegressionAll(unittest.TestCase):
             self.assertEqual(res_turn["tts_provider_used"], "edge-tts")
             self.assertEqual(res_turn["emotion"], "happy")
 
+    def test_59_khmer_pdf_converter_docx_pptx_and_webhook(self):
+        import io
+        import docx
+        import pptx
+        import pypdf
+        import feature_router
+        import help_registry
+        import pdf_converter as pc
+
+        pc.reset_pdf_converter_state()
+
+        # 1) Route & Help Registry integrity + zero heavy packages in requirements.txt
+        audit = feature_router.audit_route_integrity()
+        self.assertIn("pdfconv:", audit["callback_prefixes"])
+        self.assertEqual(audit["duplicate_callbacks"], [])
+        self.assertEqual(audit["shadow_conflicts"], [])
+        self.assertIn("/pdf", {c.get("command") for c in help_registry.build_capability_registry()})
+
+        with open(os.path.join(ROOT_DIR, "requirements.txt"), "r", encoding="utf-8") as rf:
+            req_low = rf.read().lower()
+        for banned in ("pdf2docx", "opencv-python", "opencv-python-headless", "libreoffice", "torch"):
+            self.assertNotIn(banned, req_low)
+        self.assertIn("pypdfium2==", req_low)
+        self.assertNotIn("aiplatform.googleapis.com", pc.build_aistudio_url("gemini-3.5-flash-lite"))
+
+        # 2) DOCX with Khmer w:cs XML & native table + Editable PPTX + Visual PPTX
+        pages = [
+            {
+                "page_number": 1,
+                "blocks": [
+                    {"type": "heading", "level": 1, "align": "center", "text": "វិញ្ញាសាសាកល្បងខ្មែរ"},
+                    {"type": "table", "headers": ["ល.រ", "ឈ្មោះ"], "rows": [["១", "សុខា"]]},
+                ],
+            }
+        ]
+        docx_b = pc.build_docx_from_pages(pages)
+        d_obj = docx.Document(io.BytesIO(docx_b))
+        self.assertEqual(len(d_obj.tables), 1)
+        self.assertIn('w:cs="Khmer OS Moul Light"', d_obj.element.body.xml)
+        self.assertIn('w:cs="Khmer OS Battambang"', d_obj.element.body.xml)
+
+        pptx_edit_b = pc.build_pptx_editable(pages)
+        p_edit = pptx.Presentation(io.BytesIO(pptx_edit_b))
+        self.assertEqual(len(p_edit.slides), 1)
+        self.assertTrue(any(sh.has_table for sh in p_edit.slides[0].shapes))
+
+        w = pypdf.PdfWriter()
+        w.add_blank_page(width=595, height=842)
+        w.add_blank_page(width=595, height=842)
+        pdf_buf = io.BytesIO()
+        w.write(pdf_buf)
+        pptx_vis_b, s_p, e_p, tot_p = pc.convert_pdf_to_visual_pptx(pdf_buf.getvalue(), scale=1.2)
+        self.assertEqual((s_p, e_p, tot_p), (1, 2, 2))
+        self.assertEqual(len(pptx.Presentation(io.BytesIO(pptx_vis_b)).slides), 2)
+
+        # 3) Page range + >15MB rejection + 4 inline buttons
+        self.assertEqual(pc.parse_page_range("/pdf2word 13-24", 30, 12), (13, 24, False))
+        self.assertFalse(pc.validate_pdf_document({"file_id": "x", "file_name": "a.pdf", "mime_type": "application/pdf", "file_size": 16 * 1024 * 1024})[0])
+        cb_ids = [b["callback_data"] for r in pc.build_pdf_action_keyboard()["inline_keyboard"] for b in r]
+        self.assertEqual(cb_ids, ["pdfconv:docx", "pdfconv:pptx_edit", "pdfconv:pptx_visual", "pdfconv:ask"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

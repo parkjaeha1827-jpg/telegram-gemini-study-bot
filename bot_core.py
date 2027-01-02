@@ -4492,6 +4492,23 @@ class TelegramBot:
             except Exception as e:
                 print(f"[VoiceReader Document Error] {e}")
 
+        # Handle Incoming / Forwarded `.pdf` Document -> Khmer PDF Converter (Word .docx / PowerPoint .pptx / Summary)
+        if document:
+            try:
+                import feature_router as _feature_router
+                if _feature_router.dispatch_pdf_document(
+                    self,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    caption=caption,
+                    document=document,
+                    reply_to_msg=reply_to_msg,
+                    user_id=(message.get("from") or {}).get("id"),
+                ):
+                    return
+            except Exception as e:
+                print(f"[PdfConverter Document Route Error] {e}")
+
         # Handle Uploaded Code Document (Fix/Edit/Preview Code Files)
         if document:
             doc_name = (document.get("file_name") or "").strip()

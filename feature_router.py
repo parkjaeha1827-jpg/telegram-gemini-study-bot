@@ -215,6 +215,7 @@ CALLBACK_ROUTES: Tuple[Tuple[str, Optional[str], str, str, str], ...] = (
     ("sheet_render:", "sheet_marker", "handle_sheet_callback", "⚠️ មុខងារបំពេញសន្លឹកចម្លើយមានបញ្ហាបណ្ដោះអាសន្ន", "pc_cb"),
     ("sheet_cancel:", "sheet_marker", "handle_sheet_callback", "⚠️ មុខងារបំពេញសន្លឹកចម្លើយមានបញ្ហាបណ្ដោះអាសន្ន", "pc_cb"),
     ("solve_next:", "solution_template", "handle_solve_next_callback", "⚠️ មុខងារដោះស្រាយផ្នែកបន្ទាប់មានបញ្ហា", "pc_cb"),
+    ("pdfconv:", "pdf_converter", "handle_pdfconv_callback", "⚠️ មុខងារបម្លែងឯកសារ PDF មានបញ្ហាបណ្ដោះអាសន្ន", "pdf_cb"),
     ("vc:", "voice_clone", "handle_voice_clone_callback", "⚠️ មុខងារសំឡេងកំពុងរវល់", "vc_cb"),
 )
 
@@ -340,6 +341,9 @@ def dispatch_callback(
                     return True
             elif style == "pc_cb":
                 if fn(bot, cq_id=cq_id, chat_id=chat_id, message_id=message_id, data=raw_data, user_id=user_id):
+                    return True
+            elif style == "pdf_cb":
+                if fn(bot, cq_id=cq_id, chat_id=chat_id, message_id=message_id, data=raw_data, msg=msg, user_id=user_id):
                     return True
             elif style in ("essay_cb", "vc_cb"):
                 if fn(bot, cq_id=cq_id, chat_id=chat_id, message_id=message_id, data=raw_data):
@@ -761,6 +765,24 @@ def dispatch_slash_command(
             _safe_send_err(bot, chat_id, message_id, "⚠️ មុខងារ Live AI Avatar មានបញ្ហាបណ្ដោះអាសន្ន។")
         return True
 
+    # 20. Khmer-Accurate PDF Converter (`/pdf`, `/pdf2word`, `/pdf2ppt`, `/pdf2ppt_visual`)
+    if cmd in ("/pdf", "/pdf2word", "/pdf2ppt", "/pdf2ppt_visual"):
+        try:
+            pc_pdf = importlib.import_module("pdf_converter")
+            pc_pdf.dispatch_pdf_command(
+                bot,
+                chat_id=chat_id,
+                message_id=message_id,
+                raw_text=text,
+                document=document,
+                reply_to_msg=reply_to_msg,
+                user_id=user_id,
+            )
+        except Exception as e:
+            print(f"[PdfConverter Command Error] {e}")
+            _safe_send_err(bot, chat_id, message_id, "⚠️ មុខងារបម្លែងឯកសារ PDF កំពុងរវល់បណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត។")
+        return True
+
     return False
 
 
@@ -995,6 +1017,41 @@ def dispatch_sheet_document_command(
     except Exception as e:
         print(f"[SheetDocument Command Error] {e}")
         _safe_send_err(bot, chat_id, message_id, "⚠️ មុខងារបំពេញសន្លឹកចម្លើយមានបញ្ហាបណ្ដោះអាសន្ន។")
+        return True
+
+
+def dispatch_pdf_document(
+    bot: Any,
+    chat_id: int,
+    message_id: Any,
+    caption: str,
+    document: Any,
+    reply_to_msg: Optional[Dict[str, Any]] = None,
+    user_id: Optional[int] = None,
+) -> bool:
+    """Routes incoming/forwarded `.pdf` documents to the Khmer PDF Converter action menu or command."""
+    if not isinstance(document, dict):
+        return False
+    mime = str(document.get("mime_type") or "").strip().lower()
+    fname = str(document.get("file_name") or "").strip().lower()
+    if mime != "application/pdf" and not fname.endswith(".pdf"):
+        return False
+    try:
+        pc_pdf = importlib.import_module("pdf_converter")
+        return bool(
+            pc_pdf.handle_incoming_pdf_document(
+                bot,
+                chat_id=chat_id,
+                message_id=message_id,
+                document=document,
+                caption=caption,
+                reply_to_msg=reply_to_msg,
+                user_id=user_id,
+            )
+        )
+    except Exception as e:
+        print(f"[PdfConverter Document Error] {e}")
+        _safe_send_err(bot, chat_id, message_id, "⚠️ មុខងារបម្លែងឯកសារ PDF កំពុងរវល់បណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត។")
         return True
 
 
