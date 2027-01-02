@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import base64
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
+from datetime import datetime, timedelta, timezone
 import html
 import io
 import json
@@ -289,6 +290,123 @@ def _choose_best_output_filename(
                             if not is_mangled_khmer_filename(recovered):
                                 return recovered
     return safe_khmer_filename(orig_name, new_ext)
+
+
+_KHMER_SCRIPT_RE = re.compile(r"[\u1780-\u17FF]")
+
+
+def _has_telegram_stripped_marks(text: str) -> bool:
+    """
+    Returns True if `text` contains Khmer script (`\\u1780-\\u17FF`, including combining vowels/Coeng
+    `\\u17B4-\\u17DD`) or any Unicode combining mark (`Mn`/`Mc`) that Telegram Bot API's
+    `api.telegram.org/sendDocument` server strips from multipart attachment filenames.
+    """
+    s = _nfc(text)
+    if _KHMER_SCRIPT_RE.search(s):
+        return True
+    for ch in s:
+        if unicodedata.category(ch) in ("Mn", "Mc"):
+            return True
+    return False
+
+
+def telegram_safe_attachment_name(
+    original_name: str,
+    new_ext: str = ".docx",
+    now_dt: Optional[datetime] = None,
+) -> str:
+    """
+    Produces a clean Telegram `sendDocument` attachment filename so `api.telegram.org`
+    NEVER mangles Khmer filenames into consonant-only garbage (`បរវតតវតត...docx`):
+    - Clean Latin/ASCII filenames (no Khmer script and no Unicode `Mn`/`Mc` combining marks)
+      are preserved unchanged (e.g. `Report_2027.pdf` -> `Report_2027.docx`).
+    - Khmer (or combining-mark) filenames become a clean, professional ASCII filename
+      (`Khmer_Word_YYYYMMDD_HHMM.docx` / `Khmer_PPT_YYYYMMDD_HHMM.pptx`, <= 45 chars),
+      while the full intact Khmer filename is displayed as crisp normal text inside the caption.
+    """
+    ext = (new_ext or ".docx").strip().lower()
+    if not ext.startswith("."):
+        ext = f".{ext}"
+
+    clean_full = safe_khmer_filename(original_name, ext)
+    stem = os.path.splitext(clean_full)[0]
+    if stem and not _has_telegram_stripped_marks(stem):
+        return clean_full
+
+    dt = now_dt if now_dt is not None else datetime.now(timezone(timedelta(hours=7)))
+    stamp = dt.strftime("%Y%m%d_%H%M")
+    if ext == ".docx":
+        prefix = "Khmer_Word"
+    elif ext == ".pptx":
+        prefix = "Khmer_PPT"
+    else:
+        prefix = "Khmer_Doc"
+    return f"{prefix}_{stamp}{ext}"
+
+
+def _clean_caption_display_stem(original_display_name: str) -> str:
+    """Extracts the full readable NFC filename stem (without extension/path/backticks) for captions."""
+    name = _nfc(original_display_name or "").strip()
+    name = name.replace("\\", "/").split("/")[-1].replace("`", "")
+    base, old_ext = os.path.splitext(name)
+    if old_ext.lower() in (".pdf", ".docx", ".pptx", ".doc", ".ppt"):
+        name = base
+    name = re.sub(r"[\x00-\x1f\x7f]+", "", name)
+    name = re.sub(r"\s+", " ", name).strip(" .")
+    return name or "converted_document"
+
+
+def build_pdf_result_caption(
+    mode: str,
+    original_display_name: str,
+    start_page: int,
+    end_page: int,
+    total_pages: int,
+    elapsed_sec: float,
+    pages_count: Optional[int] = None,
+    para_count: int = 0,
+    table_count: int = 0,
+    fallback_pages: int = 0,
+    next_range: Optional[Tuple[int, int]] = None,
+) -> str:
+    """
+    Builds a crisp, Windows- & mobile-safe Telegram HTML caption for PDF conversion results:
+    - NEVER wraps Khmer filenames in `<code>`, `<pre>`, or backticks (avoids monospace dotted circles `◌`
+      on Telegram Desktop Windows).
+    - Preserves full NFC Khmer Unicode in normal font and safely escapes HTML `<`, `>`, `&`.
+    """
+    safe_stem = html.escape(_clean_caption_display_stem(original_display_name), quote=False)
+    p_cnt = int(pages_count if pages_count is not None else max(1, end_page - start_page + 1))
+
+    if mode == "docx":
+        fb_note = f" • 🖼️ {int(fallback_pages)} ទំព័ររូបភាព" if int(fallback_pages) > 0 else ""
+        cap = (
+            "✅ <b>បម្លែងជា Word (.docx) រួចរាល់!</b>\n"
+            f"📄 ឯកសារដើម៖ {safe_stem}\n"
+            f"📑 ទំព័រទី {start_page}–{end_page} (គ្រប់ {p_cnt}/{total_pages} ទំព័រ • {int(para_count)} កថាខណ្ឌ • {int(table_count)} តារាង{fb_note} • ⏱️ {elapsed_sec:.1f}s)"
+        )
+        if next_range:
+            cap += f"\n💡 <i>ចុចប៊ូតុងខាងក្រោម ឬ Reply វាយ</i> /pdf2word {next_range[0]}-{next_range[1]}"
+        return cap
+
+    if mode == "pptx_edit":
+        cap = (
+            "✅ <b>បម្លែងជា PowerPoint កែអក្សរបាន (.pptx) រួចរាល់!</b>\n"
+            f"📄 ឯកសារដើម៖ {safe_stem}\n"
+            f"📊 ទំព័រទី {start_page}–{end_page} (គ្រប់ {p_cnt}/{total_pages} ទំព័រ • {int(para_count)} កថាខណ្ឌ • {int(table_count)} តារាង • ⏱️ {elapsed_sec:.1f}s)"
+        )
+        if next_range:
+            cap += f"\n💡 <i>ចុចប៊ូតុងខាងក្រោម ឬ Reply វាយ</i> /pdf2ppt {next_range[0]}-{next_range[1]}"
+        return cap
+
+    cap = (
+        "✅ <b>បម្លែងជា PowerPoint រក្សាទ្រង់ទ្រាយ ១០០% (.pptx) រួចរាល់!</b>\n"
+        f"📄 ឯកសារដើម៖ {safe_stem}\n"
+        f"🖼️ ទំព័រទី {start_page}–{end_page} (គ្រប់ {p_cnt}/{total_pages} ស្លាយ • ⏱️ {elapsed_sec:.1f}s)"
+    )
+    if next_range:
+        cap += f"\n💡 <i>ចុចប៊ូតុងខាងក្រោម ឬ Reply វាយ</i> /pdf2ppt {next_range[0]}-{next_range[1]} visual"
+    return cap
 
 
 def parse_page_range(
@@ -2338,10 +2456,10 @@ def send_pdf_action_menu(
 
     size_label = f"{fsize / (1024.0 * 1024.0):.2f} MB" if fsize >= 1024 * 1024 else (f"{max(1, fsize // 1024)} KB" if fsize > 0 else "")
     size_line = f" ({size_label})" if size_label else ""
-    safe_name = html.escape(fname, quote=False)
+    safe_name = html.escape(fname.replace("`", ""), quote=False)
 
     prompt_txt = (
-        f"📄 <b>ទទួលបានឯកសារ PDF៖</b> <code>{safe_name}</code>{size_line}\n\n"
+        f"📄 <b>ទទួលបានឯកសារ PDF៖</b> {safe_name}{size_line}\n\n"
         "👇 <i>សូមជ្រើសរើសទម្រង់ដែលអ្នកចង់បម្លែង ឬសួរអំពីឯកសារនេះ៖</i>"
     )
     bot.send_message(
@@ -2493,9 +2611,10 @@ def _execute_pdf_conversion(
                 else f"\n\n⏱️ <i>{tot_p} ទំព័រ • {elapsed:.1f}s</i>"
             )
             safe_sum = html.escape(summary[:3500], quote=False)
+            safe_orig_name = html.escape(orig_name.replace("`", ""), quote=False)
             bot.send_message(
                 chat_id,
-                f"💬 <b>សង្ខេបឯកសារ PDF៖</b> <code>{html.escape(orig_name, quote=False)}</code>\n\n{safe_sum}{note_more}",
+                f"💬 <b>សង្ខេបឯកសារ PDF៖</b> {safe_orig_name}\n\n{safe_sum}{note_more}",
                 reply_to_message_id=reply_to_message_id,
                 parse_mode="HTML",
             )
@@ -2510,29 +2629,34 @@ def _execute_pdf_conversion(
                 deadline_sec=rem_budget,
                 gemini_fn=gemini_fn,
             )
-            out_name = _choose_best_output_filename(orig_name, ".docx", pages=pages)
-            out_bytes = build_docx_from_pages(pages, pdf_bytes=pdf_bytes, document_title=os.path.splitext(out_name)[0])
+            display_name = _choose_best_output_filename(orig_name, ".docx", pages=pages)
+            attachment_name = telegram_safe_attachment_name(display_name, ".docx")
+            out_bytes = build_docx_from_pages(pages, pdf_bytes=pdf_bytes, document_title=os.path.splitext(display_name)[0])
             elapsed = time.monotonic() - t0
-            pages_count = len(pages)
-            para_n = int(meta.get("paragraph_blocks") or 0)
-            tbl_n = int(meta.get("table_blocks") or 0)
-            fb_n = int(meta.get("fallback_pages") or 0)
-            fb_note = f" • 🖼️ {fb_n} ទំព័ររូបភាព" if fb_n > 0 else ""
-            cap = (
-                f"✅ <b>បម្លែងជា Word (.docx) រួចរាល់!</b>\n"
-                f"📁 <code>{html.escape(out_name, quote=False)}</code>\n"
-                f"📄 ទំព័រទី {s_p}–{e_p} (គ្រប់ {pages_count}/{tot_p} ទំព័រ • {para_n} កថាខណ្ឌ • {tbl_n} តារាង{fb_note} • ⏱️ {elapsed:.1f}s)"
-            )
+            next_range = None
             next_markup = None
             if e_p < tot_p:
                 next_s = e_p + 1
                 next_e = min(tot_p, next_s + MAX_AI_EDITABLE_PAGES - 1)
-                cap += f"\n💡 <i>ចុចប៊ូតុងខាងក្រោម ឬ Reply វាយ</i> <code>/pdf2word {next_s}-{next_e}</code>"
+                next_range = (next_s, next_e)
                 next_markup = build_next_range_keyboard("docx", next_s, next_e)
+            cap = build_pdf_result_caption(
+                mode="docx",
+                original_display_name=display_name,
+                start_page=s_p,
+                end_page=e_p,
+                total_pages=tot_p,
+                elapsed_sec=elapsed,
+                pages_count=len(pages),
+                para_count=int(meta.get("paragraph_blocks") or 0),
+                table_count=int(meta.get("table_blocks") or 0),
+                fallback_pages=int(meta.get("fallback_pages") or 0),
+                next_range=next_range,
+            )
             bot.send_document(
                 chat_id,
                 out_bytes,
-                filename=out_name,
+                filename=attachment_name,
                 mime_type=DOCX_MIME,
                 caption=cap,
                 reply_to_message_id=reply_to_message_id,
@@ -2550,27 +2674,33 @@ def _execute_pdf_conversion(
                 deadline_sec=rem_budget,
                 gemini_fn=gemini_fn,
             )
-            out_name = _choose_best_output_filename(orig_name, ".pptx", pages=pages)
+            display_name = _choose_best_output_filename(orig_name, ".pptx", pages=pages)
+            attachment_name = telegram_safe_attachment_name(display_name, ".pptx")
             out_bytes = build_pptx_editable(pages, pdf_bytes=pdf_bytes)
             elapsed = time.monotonic() - t0
-            pages_count = len(pages)
-            para_n = int(meta.get("paragraph_blocks") or 0)
-            tbl_n = int(meta.get("table_blocks") or 0)
-            cap = (
-                f"✅ <b>បម្លែងជា PowerPoint កែអក្សរបាន (.pptx) រួចរាល់!</b>\n"
-                f"📁 <code>{html.escape(out_name, quote=False)}</code>\n"
-                f"📊 ទំព័រទី {s_p}–{e_p} (គ្រប់ {pages_count}/{tot_p} ទំព័រ • {para_n} កថាខណ្ឌ • {tbl_n} តារាង • ⏱️ {elapsed:.1f}s)"
-            )
+            next_range = None
             next_markup = None
             if e_p < tot_p:
                 next_s = e_p + 1
                 next_e = min(tot_p, next_s + MAX_AI_EDITABLE_PAGES - 1)
-                cap += f"\n💡 <i>ចុចប៊ូតុងខាងក្រោម ឬ Reply វាយ</i> <code>/pdf2ppt {next_s}-{next_e}</code>"
+                next_range = (next_s, next_e)
                 next_markup = build_next_range_keyboard("pptx_edit", next_s, next_e)
+            cap = build_pdf_result_caption(
+                mode="pptx_edit",
+                original_display_name=display_name,
+                start_page=s_p,
+                end_page=e_p,
+                total_pages=tot_p,
+                elapsed_sec=elapsed,
+                pages_count=len(pages),
+                para_count=int(meta.get("paragraph_blocks") or 0),
+                table_count=int(meta.get("table_blocks") or 0),
+                next_range=next_range,
+            )
             bot.send_document(
                 chat_id,
                 out_bytes,
-                filename=out_name,
+                filename=attachment_name,
                 mime_type=PPTX_MIME,
                 caption=cap,
                 reply_to_message_id=reply_to_message_id,
@@ -2586,24 +2716,30 @@ def _execute_pdf_conversion(
                 start_page=s_p,
                 end_page=e_p,
             )
-            out_name = sanitize_filename(orig_name, ".pptx")
+            display_name = sanitize_filename(orig_name, ".pptx")
+            attachment_name = telegram_safe_attachment_name(display_name, ".pptx")
             elapsed = time.monotonic() - t0
-            pages_count = e_p - s_p + 1
-            cap = (
-                f"✅ <b>បម្លែងជា PowerPoint រក្សាទ្រង់ទ្រាយ ១០០% (.pptx) រួចរាល់!</b>\n"
-                f"📁 <code>{html.escape(out_name, quote=False)}</code>\n"
-                f"🖼️ ទំព័រទី {s_p}–{e_p} (គ្រប់ {pages_count}/{tot_p} ស្លាយ • ⏱️ {elapsed:.1f}s)"
-            )
+            next_range = None
             next_markup = None
             if e_p < tot_p:
                 next_s = e_p + 1
                 next_e = min(tot_p, next_s + MAX_VISUAL_PPTX_PAGES - 1)
-                cap += f"\n💡 <i>ចុចប៊ូតុងខាងក្រោម ឬ Reply វាយ</i> <code>/pdf2ppt {next_s}-{next_e} visual</code>"
+                next_range = (next_s, next_e)
                 next_markup = build_next_range_keyboard("pptx_visual", next_s, next_e)
+            cap = build_pdf_result_caption(
+                mode="pptx_visual",
+                original_display_name=display_name,
+                start_page=s_p,
+                end_page=e_p,
+                total_pages=tot_p,
+                elapsed_sec=elapsed,
+                pages_count=(e_p - s_p + 1),
+                next_range=next_range,
+            )
             bot.send_document(
                 chat_id,
                 out_bytes,
-                filename=out_name,
+                filename=attachment_name,
                 mime_type=PPTX_MIME,
                 caption=cap,
                 reply_to_message_id=reply_to_message_id,

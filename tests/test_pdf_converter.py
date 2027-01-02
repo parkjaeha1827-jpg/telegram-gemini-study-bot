@@ -494,7 +494,12 @@ class TestKhmerPdfConverter(unittest.TestCase):
             self.assertTrue(all(m == "image/jpeg" for _, m, _ in vision_calls))
             self.assertTrue(all("gemini-3.5-flash-lite:generateContent" in u for u, _, _ in vision_calls))
             self.assertEqual(len(sent_docs), 1)
-            self.assertEqual(sent_docs[0]["filename"], "ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង_និង_របាយការណ៍សង្ខេប.docx")
+            self.assertRegex(sent_docs[0]["filename"], r"^Khmer_Word_\d{8}_\d{4}\.docx$")
+            self.assertNotIn("បរវតត", sent_docs[0]["filename"])
+            self.assertIn("📄 ឯកសារដើម៖ ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង_និង_របាយការណ៍សង្ខេប", sent_docs[0]["caption"])
+            self.assertNotIn("<code>", sent_docs[0]["caption"])
+            self.assertNotIn("<pre>", sent_docs[0]["caption"])
+            self.assertNotIn("`", sent_docs[0]["caption"])
             self.assertIn("ទំព័រទី 1–6", sent_docs[0]["caption"])
             next_btn = sent_docs[0]["markup"]["inline_keyboard"][0][0]
             self.assertEqual(next_btn["callback_data"], "pdfconv:docx:7-8")
@@ -615,7 +620,7 @@ class TestKhmerPdfConverter(unittest.TestCase):
                 b"PK\x03\x04fake_docx",
                 filename=out_name,
                 mime_type=pc.DOCX_MIME,
-                caption=f"📁 <code>{out_name}</code>",
+                caption=f"📄 ឯកសារដើម៖ {out_name}",
             )
             self.assertEqual(fid, "tg_doc_123")
 
@@ -630,6 +635,76 @@ class TestKhmerPdfConverter(unittest.TestCase):
         m_rfc = re.search(r"filename\*=UTF-8''([^\r\n;]+)", decoded)
         self.assertIsNotNone(m_rfc)
         self.assertEqual(urllib.parse.unquote(m_rfc.group(1)), expected_docx)
+
+    def test_09_telegram_safe_attachment_name_and_clean_khmer_caption(self):
+        from datetime import datetime, timedelta, timezone
+
+        fixed_dt = datetime(2027, 1, 2, 11, 55, tzinfo=timezone(timedelta(hours=7)))
+
+        # 1) Clean Latin filenames MUST be preserved unchanged
+        self.assertEqual(pc.telegram_safe_attachment_name("Report_2027.pdf", ".docx", now_dt=fixed_dt), "Report_2027.docx")
+        self.assertEqual(pc.telegram_safe_attachment_name("Math_Lesson-01.pdf", ".pptx", now_dt=fixed_dt), "Math_Lesson-01.pptx")
+
+        # 2) Khmer filenames MUST NEVER produce mangled consonant-only Khmer (`បរវតត...docx`)
+        kh_pdf = "ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង_និង_របាយការណ៍សង្ខេប.pdf"
+        att_word = pc.telegram_safe_attachment_name(kh_pdf, ".docx", now_dt=fixed_dt)
+        att_ppt = pc.telegram_safe_attachment_name(kh_pdf, ".pptx", now_dt=fixed_dt)
+        att_mangled = pc.telegram_safe_attachment_name("បរវតតវតតតជសទធរម.pdf", ".docx", now_dt=fixed_dt)
+        self.assertEqual(att_word, "Khmer_Word_20270102_1155.docx")
+        self.assertEqual(att_ppt, "Khmer_PPT_20270102_1155.pptx")
+        self.assertEqual(att_mangled, "Khmer_Word_20270102_1155.docx")
+        for att in (att_word, att_ppt, att_mangled):
+            self.assertLessEqual(len(att), 45)
+            self.assertTrue(att.isascii(), f"Khmer attachment name must be clean ASCII: {att!r}")
+            self.assertNotIn("បរវតត", att)
+
+        # 3) Caption builder NEVER wraps Khmer in <code>/<pre>/backticks, keeps full Khmer & escapes HTML!
+        for mode in ("docx", "pptx_edit", "pptx_visual"):
+            cap = pc.build_pdf_result_caption(
+                mode=mode,
+                original_display_name=kh_pdf,
+                start_page=1,
+                end_page=6,
+                total_pages=6,
+                elapsed_sec=8.5,
+                pages_count=6,
+                para_count=58,
+                table_count=4,
+            )
+            self.assertIn("📄 ឯកសារដើម៖ ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង_និង_របាយការណ៍សង្ខេប", cap)
+            self.assertNotIn("<code>", cap)
+            self.assertNotIn("<pre>", cap)
+            self.assertNotIn("`", cap)
+
+        # HTML special characters (<, >, &) + stray backticks are safely escaped
+        cap_esc = pc.build_pdf_result_caption(
+            mode="docx",
+            original_display_name="ប្រវត្តិ <វត្ត> & `របាយការណ៍`.pdf",
+            start_page=1,
+            end_page=2,
+            total_pages=2,
+            elapsed_sec=4.2,
+        )
+        self.assertIn("📄 ឯកសារដើម៖ ប្រវត្តិ &lt;វត្ត&gt; &amp; របាយការណ៍", cap_esc)
+        self.assertNotIn("<វត្ត>", cap_esc)
+        self.assertNotIn("<code>", cap_esc)
+        self.assertNotIn("`", cap_esc)
+
+        # Action menu prompt also NEVER wraps Khmer filename in <code> or backticks
+        menu_msgs = []
+        class _DummyBot:
+            def send_message(self, chat_id, text, reply_to_message_id=None, reply_markup=None, parse_mode=None):
+                menu_msgs.append(text)
+        pc.send_pdf_action_menu(
+            _DummyBot(),
+            chat_id=777001,
+            message_id=10,
+            document={"file_id": "f1", "file_name": kh_pdf, "mime_type": "application/pdf", "file_size": 20480},
+        )
+        self.assertEqual(len(menu_msgs), 1)
+        self.assertIn("ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង_និង_របាយការណ៍សង្ខេប.pdf", menu_msgs[0])
+        self.assertNotIn("<code>", menu_msgs[0])
+        self.assertNotIn("`", menu_msgs[0])
 
 
 if __name__ == "__main__":
