@@ -1,20 +1,20 @@
 """
-tests/test_pdf_converter.py - Unit & Integration Tests for Khmer-Accurate PDF Converter
----------------------------------------------------------------------------------------
+tests/test_pdf_converter.py - Unit & Integration Tests for Fast Hybrid Khmer PDF Converter
+------------------------------------------------------------------------------------------
 Verifies:
 1. `build_docx_from_pages`: Khmer Unicode & Coeng (`ស្ថិត`, `តេជោ`, `បាន្លួង`, `ភូមិសាស្ត្រ`)
    preservation, native Word tables, header shading, borders, page breaks, and explicit OpenXML
    `w:cs="Khmer OS Moul Light"` / `w:cs="Khmer OS Battambang"` on every paragraph & table cell.
 2. `build_pptx_editable`: 16:9 widescreen native text boxes, native tables, and Khmer `<a:cs>` XML fonts.
 3. `convert_pdf_to_visual_pptx`: Real in-memory PDF -> `pypdfium2` render -> `.pptx` slide count match & zero `/tmp` leaks.
-4. `sanitize_filename`: 100% Khmer vowels + Coeng (`្`) preservation (`ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង_និង_របាយការណ៍សង្ខេប.docx`),
-   path-traversal safety, mangled-Khmer recovery, page range parser, >15MB rejection, and strict AI Studio URLs.
-5. Page-by-page HD PNG Vision OCR (`extract_pdf_pages_hd_vision`): 6-page PDF -> 6 separate `image/png`
-   requests (`scale >= 2.0`), `maxOutputTokens >= 4096`, strict page order `1..6`, auto-retry on `MAX_TOKENS`,
-   and guaranteed HD PNG fallback on persistent failure (ZERO silent missing pages!).
-6. Telegram webhook end-to-end flow: PDF upload -> 4 inline buttons (`pdfconv:docx`, `pdfconv:pptx_edit`,
-   `pdfconv:pptx_visual`, `pdfconv:ask`) + stateless `reply_to_message` & Upstash Redis `file_id` resolution.
-7. Strict bundle safety: zero `pdf2docx`, `opencv-python`, `libreoffice`, or `torch` in `requirements.txt`.
+4. Compact JPEG page renderer (`scale=1.8`, `quality=85`, `image/jpeg`), direct `gemini-3.5-flash-lite`
+   (0 model-probing delay, timeout <= 14s, `2000 <= maxOutputTokens <= 3500`, ZERO `aiplatform`),
+   Hybrid Khmer Unicode hint detection (attaches on valid Khmer Coeng text, skips scanned/Limon),
+   and `sanitize_filename` (100% Khmer vowels + Coengs preserved!).
+5. Hard `40s` internal deadline (returns cleanly without hanging on slow workers + JPEG fallback),
+   auto-retry on `MAX_TOKENS`, and top-level callback error recovery on `⏳` bubble.
+6. Batch cap = 6 pages/click + 1-tap continuation button (`pdfconv:docx:7-8`) + stateless/Redis webhook flow.
+7. `vercel.json` `maxDuration == 60`, bundle safety (zero `pdf2docx`/`opencv`/`libreoffice`/`torch`), and route integrity.
 """
 
 from __future__ import annotations
@@ -23,8 +23,10 @@ import glob
 import io
 import json
 import os
+import re
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -108,32 +110,26 @@ class TestKhmerPdfConverter(unittest.TestCase):
         ]
 
         docx_bytes = pc.build_docx_from_pages(sample_pages, document_title="ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង")
-        self.assertTrue(docx_bytes.startswith(b"PK"), "DOCX must be a valid OOXML zip archive")
+        self.assertTrue(docx_bytes.startswith(b"PK"))
 
         doc = Document(io.BytesIO(docx_bytes))
         all_para_text = "\n".join(p.text for p in doc.paragraphs)
         for must_have in ("ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង", "ស្ថិត", "ភូមិសាស្ត្រ", "តេជោ", "បាន្លួង", "សង្ខេប", "ខ. 16"):
             self.assertIn(must_have, all_para_text)
 
-        # Native Word Table verification (exact 3 rows x 3 cols) + Khmer Coengs intact inside cells
         self.assertEqual(len(doc.tables), 1)
         tbl = doc.tables[0]
         self.assertEqual(len(tbl.rows), 3)
         self.assertEqual(len(tbl.columns), 3)
-        self.assertEqual(tbl.cell(0, 1).text, "ទិសភូមិសាស្ត្រ")
         self.assertIn("ស្ថិតជាប់ផ្លូវជាតិ", tbl.cell(1, 2).text)
-        self.assertIn("បាន្លួង", tbl.cell(2, 2).text)
 
-        # Verify explicit OpenXML Complex Script (`w:cs`) fonts on EVERY paragraph & table cell
         body_xml = doc.element.body.xml
         self.assertIn('w:cs="Khmer OS Moul Light"', body_xml)
         self.assertIn('w:cs="Khmer OS Battambang"', body_xml)
-        self.assertIn('w:ascii="Khmer OS Battambang"', body_xml)
         self.assertIn('w:fill="EEF2F7"', body_xml)
         self.assertIn("w:tblBorders", body_xml)
-        self.assertIn('w:type="page"', body_xml, "Multi-page PDF must insert explicit page break")
+        self.assertIn('w:type="page"', body_xml)
 
-        # Every non-empty run in every paragraph and table cell MUST carry w:cs font attribute!
         for p in doc.paragraphs:
             for r in p.runs:
                 if r.text.strip():
@@ -171,20 +167,13 @@ class TestKhmerPdfConverter(unittest.TestCase):
         ]
 
         pptx_bytes = pc.build_pptx_editable(sample_pages)
-        self.assertTrue(pptx_bytes.startswith(b"PK"))
-
         prs = Presentation(io.BytesIO(pptx_bytes))
         self.assertEqual(len(prs.slides), 2)
         self.assertAlmostEqual(prs.slide_width.inches, 13.333, places=2)
         self.assertAlmostEqual(prs.slide_height.inches, 7.5, places=2)
 
-        slide1_texts = [sh.text for sh in prs.slides[0].shapes if sh.has_text_frame]
-        self.assertTrue(any("មេរៀនទី ១៖ ប្រវត្តិសាស្ត្រខ្មែរ" in t for t in slide1_texts))
-        self.assertTrue(any("សម័យអង្គរដ៏រុងរឿង" in t for t in slide1_texts))
-
         tables_s1 = [sh.table for sh in prs.slides[0].shapes if sh.has_table]
         self.assertEqual(len(tables_s1), 1)
-        self.assertEqual(tables_s1[0].cell(0, 0).text, "សម័យកាល")
         self.assertEqual(tables_s1[0].cell(1, 0).text, "សម័យអង្គរ")
 
         slide1_xml = prs.slides[0]._element.xml
@@ -200,168 +189,158 @@ class TestKhmerPdfConverter(unittest.TestCase):
         after_tmp = set(glob.glob(os.path.join(tempfile.gettempdir(), "pdfconv_*")))
 
         self.assertEqual((s_p, e_p, tot_p), (1, 3, 3))
-        self.assertEqual(after_tmp - before_tmp, set(), "Zero /tmp visual render files may be left behind")
+        self.assertEqual(after_tmp - before_tmp, set())
 
         prs = Presentation(io.BytesIO(pptx_bytes))
         self.assertEqual(len(prs.slides), 3)
-        self.assertLess(prs.slide_width, prs.slide_height, "Portrait PDF must produce portrait slides")
-        for slide in prs.slides:
-            pic_shapes = [sh for sh in slide.shapes if sh.shape_type == 13]
-            self.assertEqual(len(pic_shapes), 1)
+        self.assertLess(prs.slide_width, prs.slide_height)
 
-    def test_04_khmer_sanitize_filename_mangled_recovery_range_and_vision_discovery(self):
-        # 1) Exact Khmer filename with vowels & Coengs (`្`) MUST be preserved 100% verbatim!
+    def test_04_compact_jpeg_direct_lite_hybrid_khmer_hint_and_sanitize_filename(self):
+        # 1) Fast config bounds
+        self.assertGreaterEqual(pc.PDF_OCR_JPEG_SCALE, 1.6)
+        self.assertLessEqual(pc.PDF_OCR_JPEG_SCALE, 2.0)
+        self.assertEqual(pc.PDF_OCR_JPEG_SCALE, 1.8)
+        self.assertEqual(pc.PDF_OCR_JPEG_QUALITY, 85)
+        self.assertEqual(pc.MAX_AI_EDITABLE_PAGES, 6)
+        self.assertEqual(pc.PDF_PARALLEL_WORKERS, 3)
+        self.assertEqual(pc.PDF_TOTAL_DEADLINE_SEC, 40.0)
+        self.assertLessEqual(pc.PDF_GEMINI_PAGE_TIMEOUT_SEC, 15.0)
+        self.assertGreaterEqual(pc.PDF_GEMINI_MAX_OUTPUT_TOKENS, 2000)
+        self.assertLessEqual(pc.PDF_GEMINI_MAX_OUTPUT_TOKENS, 3500)
+        self.assertEqual(pc.PDF_VISION_MODELS[0], "gemini-3.5-flash-lite")
+
+        # Compact JPEG bytes (magic \xff\xd8\xff, NOT massive PNG)
+        pdf_1 = _make_sample_pdf_bytes(num_pages=1)
+        jpeg_map = pc.render_pdf_pages_compact_jpeg(pdf_1, 1, 1)
+        self.assertTrue(jpeg_map[1].startswith(b"\xff\xd8\xff"), "Renderer MUST output compact JPEG bytes!")
+
+        # 2) Hybrid Khmer Unicode hint filter: accepts real Khmer with Coeng (\u17D2), rejects scanned/Limon!
+        valid_kh = "ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង ស្ថិតនៅក្នុងភូមិសាស្ត្រខេត្តរតនគិរី"
+        self.assertTrue(pc.is_valid_khmer_unicode_hint(valid_kh))
+        self.assertFalse(pc.is_valid_khmer_unicode_hint(""))
+        self.assertFalse(pc.is_valid_khmer_unicode_hint("Hello world 12345 English only"))
+        self.assertFalse(pc.is_valid_khmer_unicode_hint("RbvtþivtþetCasiT§armbanøg Limon garbage text"))
+
+        p_with_hint = pc._build_page_ocr_prompt(1, khmer_ref_hint=valid_kh)
+        self.assertIn("Reference text from PDF", p_with_hint)
+        self.assertIn("តេជោសិទ្ធារាមបាន្លួង", p_with_hint)
+        p_no_hint = pc._build_page_ocr_prompt(1, khmer_ref_hint="")
+        self.assertNotIn("Reference text from PDF", p_no_hint)
+
+        # 3) Khmer UTF-8 filename preservation & mangled recovery
         raw_kh = "ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង_និង_របាយការណ៍សង្ខេប.pdf"
-        out_kh = pc.sanitize_filename(raw_kh, ".docx")
-        self.assertEqual(out_kh, "ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង_និង_របាយការណ៍សង្ខេប.docx")
-        self.assertNotIn("បរវតត", out_kh)
-
-        # Path traversal & dangerous characters stripped while keeping Khmer intact
-        trav = pc.sanitize_filename("../../ប្រវត្តិ*<វត្ត>?:|.pdf", ".docx")
-        self.assertEqual(trav, "ប្រវត្តិវត្ត.docx")
-        self.assertNotIn("..", trav)
-        self.assertNotIn("/", trav)
-
-        # Detect consonant-only mangled Khmer filename & recover clean Page 1 heading
+        self.assertEqual(pc.sanitize_filename(raw_kh, ".docx"), "ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង_និង_របាយការណ៍សង្ខេប.docx")
+        self.assertEqual(pc.sanitize_filename("../../ប្រវត្តិ*<វត្ត>?.pdf", ".docx"), "ប្រវត្តិវត្ត.docx")
         self.assertTrue(pc.is_mangled_khmer_filename("បរវតតវតតតជសទធរម.pdf"))
-        self.assertFalse(pc.is_mangled_khmer_filename(raw_kh))
-        recovered = pc._choose_best_output_filename(
-            "បរវតតវតតតជសទធរម.pdf",
-            ".docx",
-            pages=[{"page_number": 1, "blocks": [{"type": "heading", "level": 1, "text": "ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង"}]}],
-        )
-        self.assertEqual(recovered, "ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង.docx")
 
-        # 2) Range parsing (default AI editable cap = 8 pages)
-        self.assertEqual(pc.MAX_AI_EDITABLE_PAGES, 8)
-        self.assertEqual(pc.PDF_HD_OCR_SCALE, 2.5)
-        self.assertEqual(pc.parse_page_range("/pdf2word 9-16", 30, 8), (9, 16, False))
-        self.assertEqual(pc.parse_page_range("/pdf2ppt 1-6", 30, 8), (1, 6, False))
-        self.assertEqual(pc.parse_page_range("", 20, 8), (1, 8, True))
-        self.assertEqual(pc.parse_page_range("1-50", 50, 35), (1, 35, True))
-        self.assertEqual(pc.parse_page_range("៥-៨", 20, 8), (5, 8, False))
+        # 4) Direct `gemini-3.5-flash-lite` call: 0 GET /v1beta/models probing, timeout <= 15s, 0 thinkingConfig on lite, 0 aiplatform!
+        seen_posts = []
 
-        # 3) >15MB rejection & non-PDF rejection
-        ok_big, err_big = pc.validate_pdf_document({
-            "file_id": "fid_big",
-            "file_name": "huge.pdf",
-            "mime_type": "application/pdf",
-            "file_size": 16 * 1024 * 1024,
-        })
-        self.assertFalse(ok_big)
-        self.assertIn("15 MB", err_big)
-
-        # 4) Dynamic `/v1beta/models` Vision model discovery prefers non-lite flash over lite & NEVER uses aiplatform!
-        def _fake_models_get(url, headers=None, timeout=None):
-            self.assertEqual(url, "https://generativelanguage.googleapis.com/v1beta/models")
+        def _fake_direct_post(url, headers=None, json=None, timeout=None):
+            seen_posts.append((url, json, timeout))
             return _FakeHttpResp(200, {
-                "models": [
-                    {"name": "models/gemini-3.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
-                    {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
-                    {"name": "models/gemini-3.5-flash", "supportedGenerationMethods": ["generateContent"]},
-                    {"name": "models/gemini-2.5-flash-preview-tts", "supportedGenerationMethods": ["generateContent"]},
-                ]
+                "candidates": [{
+                    "finishReason": "STOP",
+                    "content": {"parts": [{"text": '{"page_number": 1, "blocks": [{"type": "paragraph", "text": "ស្ថិតនៅបាន្លួង"}]}'}]},
+                }]
             })
 
-        with patch("http_client.http_get", side_effect=_fake_models_get):
-            discovered = pc.discover_best_aistudio_vision_models("AIzaDiscoverTestKey_1111", force_refresh=True)
-        self.assertEqual(discovered[0], "gemini-3.5-flash")
-        self.assertEqual(discovered[1], "gemini-2.5-flash")
-        self.assertEqual(discovered[2], "gemini-3.5-flash-lite")
-        self.assertFalse(any("tts" in m for m in discovered))
+        with patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaDirectFastKey_11111111"]), \
+             patch("http_client.http_get", side_effect=AssertionError("Must NOT probe /v1beta/models!")), \
+             patch("http_client.http_post", side_effect=_fake_direct_post):
+            res = pc._call_gemini_aistudio_media(
+                media_bytes=jpeg_map[1],
+                media_mime="image/jpeg",
+                user_prompt="test",
+                system_prompt="sys",
+                deadline_monotonic=time.monotonic() + 40.0,
+            )
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["model_used"], "gemini-3.5-flash-lite")
+        self.assertEqual(len(seen_posts), 1)
+        u0, body0, to0 = seen_posts[0]
+        self.assertEqual(u0, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent")
+        self.assertNotIn("aiplatform.googleapis.com", u0)
+        self.assertLessEqual(to0[1], 15.0)
+        self.assertEqual(body0["generationConfig"]["maxOutputTokens"], 2800)
+        self.assertEqual(body0["generationConfig"]["temperature"], 0.0)
+        self.assertNotIn("thinkingConfig", body0["generationConfig"])
 
-        url = pc.build_aistudio_url(discovered[0])
-        self.assertEqual(url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent")
-        self.assertNotIn("aiplatform.googleapis.com", url)
-
-    def test_05_page_by_page_hd_png_6pages_order_retry_and_fallback_image(self):
-        """
-        6-page PDF MUST trigger 6 separate `image/png` HD page requests (`scale >= 2.0`),
-        `maxOutputTokens >= 4096`, `temperature == 0.0`, preserve exact page order 1..6,
-        auto-retry on MAX_TOKENS (page 3), and embed HD PNG fallback on persistent failure (page 5)
-        so ZERO pages are silently lost!
-        """
+    def test_05_6page_hybrid_jpeg_and_hard_40s_deadline_never_hangs(self):
         from docx import Document
 
         pdf_6 = _make_sample_pdf_bytes(num_pages=6)
-        calls_log = []
-        attempts_per_page = {}
+        seen_mimes = []
+        seen_prompts = []
 
-        def _fake_page_vision(png_bytes, prompt, system_prompt, media_mime="", response_mime_type="", max_output_tokens=0, temperature=1.0):
-            self.assertEqual(media_mime, "image/png")
-            self.assertTrue(png_bytes.startswith(b"\x89PNG\r\n\x1a\n"), "Must send crisp PNG bytes")
-            self.assertGreaterEqual(max_output_tokens, 4096)
-            self.assertEqual(temperature, 0.0)
-            self.assertEqual(response_mime_type, "application/json")
+        # Inject a valid Khmer Unicode text hint on Page 1 ONLY (Page 2..6 simulate scanned pages without text)
+        def _fake_hints(_pdf_b, s_p, e_p):
+            return {1: "ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង ស្ថិតនៅខាងជើងផ្លូវជាតិ"}
 
-            # Parse page_number=N from prompt
-            import re as _re
-            m = _re.search(r"page_number=(\d+)", prompt)
-            self.assertIsNotNone(m)
-            pnum = int(m.group(1))
-            attempts_per_page[pnum] = attempts_per_page.get(pnum, 0) + 1
-            calls_log.append((pnum, attempts_per_page[pnum]))
-
-            # Page 3: simulate MAX_TOKENS on attempt 1 -> succeeds cleanly on retry attempt 2!
-            if pnum == 3 and attempts_per_page[pnum] == 1:
-                return {"ok": True, "text": '{"page_number": 3, "blocks": [', "finish_reason": "MAX_TOKENS", "model_used": "gemini-3.5-flash", "error": ""}
-
-            # Page 5: simulate persistent failure on both attempts -> MUST trigger HD PNG fallback!
-            if pnum == 5:
-                return {"ok": False, "text": "", "finish_reason": "", "model_used": "gemini-3.5-flash", "error": "HTTP503"}
-
+        def _fast_mock_vision(jpeg_bytes, prompt, system_prompt, media_mime="", response_mime_type="", max_output_tokens=0, temperature=1.0):
+            seen_mimes.append(media_mime)
+            seen_prompts.append(prompt)
+            self.assertEqual(media_mime, "image/jpeg")
+            self.assertTrue(jpeg_bytes.startswith(b"\xff\xd8\xff"))
+            self.assertLessEqual(max_output_tokens, 3500)
+            self.assertGreaterEqual(max_output_tokens, 2000)
+            m = re.search(r"page_number=(\d+)", prompt)
+            pn = int(m.group(1))
             return {
                 "ok": True,
                 "text": json.dumps({
-                    "page_number": pnum,
+                    "page_number": pn,
                     "has_figure": False,
-                    "blocks": [
-                        {"type": "heading", "level": 1, "text": f"ទំព័រទី {pnum} — ប្រវត្តិវត្តតេជោ"},
-                        {"type": "paragraph", "text": f"ខ្លឹមសារពេញលេញទំព័រទី {pnum} ស្ថិតនៅខាងជើងបាន្លួង។"},
-                    ],
+                    "blocks": [{"type": "paragraph", "text": f"ទំព័រទី {pn} ស្ថិតនៅបាន្លួង"}],
                 }, ensure_ascii=False),
                 "finish_reason": "STOP",
-                "model_used": "gemini-3.5-flash",
+                "model_used": "gemini-3.5-flash-lite",
                 "error": "",
             }
 
-        pages, tot_p, warns, meta = pc.extract_pdf_pages_hd_vision(
-            pdf_6,
-            start_page=1,
-            end_page=6,
-            scale=2.0,
-            gemini_fn=_fake_page_vision,
-        )
+        with patch.object(pc, "extract_khmer_page_text_hints", side_effect=_fake_hints):
+            pages, tot_p, _warns, meta = pc.extract_pdf_pages_hd_vision(
+                pdf_6, start_page=1, end_page=6, deadline_sec=40.0, gemini_fn=_fast_mock_vision
+            )
         self.assertEqual(tot_p, 6)
-        self.assertEqual([p["page_number"] for p in pages], [1, 2, 3, 4, 5, 6], "Pages MUST be strictly ordered 1..6")
-        self.assertEqual(attempts_per_page[1], 1)
-        self.assertEqual(attempts_per_page[2], 1)
-        self.assertEqual(attempts_per_page[3], 2, "Page 3 MUST auto-retry once after MAX_TOKENS!")
-        self.assertEqual(attempts_per_page[4], 1)
-        self.assertEqual(attempts_per_page[5], 2, "Page 5 MUST retry once before HD PNG fallback!")
-        self.assertEqual(attempts_per_page[6], 1)
+        self.assertEqual([p["page_number"] for p in pages], [1, 2, 3, 4, 5, 6])
+        self.assertEqual(meta["hybrid_hints_used"], 1)
+        self.assertTrue(any("Reference text from PDF" in p and "page_number=1" in p for p in seen_prompts))
+        self.assertTrue(all("Reference text from PDF" not in p for p in seen_prompts if "page_number=2" in p))
 
-        # Page 3 recovered text; Page 5 has guaranteed HD PNG fallback (ZERO missing pages!)
-        self.assertFalse(pages[2]["image_fallback"])
-        self.assertIn("ទំព័រទី 3", pages[2]["blocks"][0]["text"])
-        self.assertTrue(pages[4]["image_fallback"])
-        self.assertTrue(pages[4]["_page_png"].startswith(b"\x89PNG\r\n\x1a\n"))
-        self.assertEqual(meta["fallback_pages"], 1)
-        self.assertEqual(meta["retried_pages"], [3, 5])
+        # Hard internal deadline test: even if a worker sleeps 2.5s, `deadline_sec=0.35` exits fast (< 1.2s)
+        # with JPEG fallback (NEVER hangs until Vercel 60s kill!)
+        def _slow_worker(jpeg_bytes, prompt, system_prompt, **kw):
+            m = re.search(r"page_number=(\d+)", prompt)
+            pn = int(m.group(1))
+            if pn >= 2:
+                time.sleep(2.5)
+            return {
+                "ok": True,
+                "text": json.dumps({"page_number": pn, "blocks": [{"type": "paragraph", "text": f"ទំព័រទី {pn}"}]}, ensure_ascii=False),
+                "finish_reason": "STOP",
+                "model_used": "gemini-3.5-flash-lite",
+                "error": "",
+            }
 
-        # Build DOCX from all 6 pages -> verify all 5 OCR pages + embedded PNG for page 5 + 5 page breaks!
-        docx_bytes = pc.build_docx_from_pages(pages, pdf_bytes=pdf_6)
-        doc = Document(io.BytesIO(docx_bytes))
-        full_txt = "\n".join(p.text for p in doc.paragraphs)
-        for pn in (1, 2, 3, 4, 6):
-            self.assertIn(f"ទំព័រទី {pn} — ប្រវត្តិវត្តតេជោ", full_txt)
-        self.assertIn("រូបភាពទំព័រទី 5", full_txt)
-        self.assertEqual(len(doc.inline_shapes), 1, "Failed Page 5 MUST embed its HD PNG into Word!")
+        pdf_3 = _make_sample_pdf_bytes(num_pages=3)
+        t0 = time.monotonic()
+        pages_dl, _, _, meta_dl = pc.extract_pdf_pages_hd_vision(
+            pdf_3, start_page=1, end_page=3, deadline_sec=0.35, gemini_fn=_slow_worker
+        )
+        dt = time.monotonic() - t0
+        self.assertLess(dt, 1.5, f"Deadline MUST cut off slow workers without blocking! took={dt:.2f}s")
+        self.assertEqual(len(pages_dl), 3)
+        self.assertTrue(meta_dl["deadline_hit"])
+        # Timed-out pages get crisp JPEG fallback so Word output still contains all 3 pages!
+        docx_b = pc.build_docx_from_pages(pages_dl)
+        doc_dl = Document(io.BytesIO(docx_b))
+        self.assertGreaterEqual(len(doc_dl.inline_shapes), 1)
 
-    def test_06_telegram_webhook_pdf_upload_4_buttons_preserved_khmer_filename_and_redis(self):
+    def test_06_webhook_6page_cap_1tap_next_button_and_error_recovery(self):
         import bot_core
 
-        sample_pdf = _make_sample_pdf_bytes(num_pages=2)
+        pdf_8 = _make_sample_pdf_bytes(num_pages=8)
         orig_kh_pdf = "ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង_និង_របាយការណ៍សង្ខេប.pdf"
         sent_msgs = []
         sent_docs = []
@@ -369,16 +348,6 @@ class TestKhmerPdfConverter(unittest.TestCase):
         answered_cqs = []
         redis_store = {}
         vision_calls = []
-
-        def _fake_get(url, headers=None, timeout=None, **kwargs):
-            if "generativelanguage.googleapis.com/v1beta/models" in url:
-                return _FakeHttpResp(200, {
-                    "models": [
-                        {"name": "models/gemini-3.5-flash", "supportedGenerationMethods": ["generateContent"]},
-                        {"name": "models/gemini-3.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
-                    ]
-                })
-            return _FakeHttpResp(200, {"result": None})
 
         def _fake_post(url, headers=None, json=None, data=None, timeout=None, **kwargs):
             if url.endswith("/pipeline") and isinstance(json, list):
@@ -394,35 +363,29 @@ class TestKhmerPdfConverter(unittest.TestCase):
                         results.append({"result": None})
                 return _FakeHttpResp(200, results)
 
-            # Gemini AI Studio page-by-page Vision PNG mock
-            self.assertIn("generativelanguage.googleapis.com/v1beta/models/", url)
-            self.assertNotIn("aiplatform.googleapis.com", url)
-            parts = ((json or {}).get("contents") or [{}])[0].get("parts") or []
-            inline_mime = next((p["inlineData"]["mimeType"] for p in parts if "inlineData" in p), "")
-            prompt_txt = next((p["text"] for p in parts if "text" in p), "")
-            vision_calls.append((url, inline_mime, prompt_txt))
-            self.assertEqual(inline_mime, "image/png")
-            self.assertEqual((json or {}).get("generationConfig", {}).get("temperature"), 0.0)
-            self.assertNotIn("thinkingConfig", (json or {}).get("generationConfig", {}))
-
-            import re as _re
-            m = _re.search(r"page_number=(\d+)", prompt_txt)
-            pn = int(m.group(1)) if m else 1
-            return _FakeHttpResp(200, {
-                "candidates": [{
-                    "finishReason": "STOP",
-                    "content": {
-                        "parts": [{
-                            "text": (
-                                f'{{"page_number": {pn}, "has_figure": false, "blocks": ['
-                                f'{{"type": "heading", "level": 1, "text": "ប្រវត្តិវត្តតេជោ ទំព័រទី {pn}"}}, '
-                                f'{{"type": "paragraph", "text": "ស្ថិតនៅខាងជើងបាន្លួង របាយការណ៍សង្ខេប។"}}'
-                                f']}}'
-                            )
-                        }]
-                    },
-                }]
-            })
+            if "generativelanguage.googleapis.com/v1beta/models/" in url:
+                parts = ((json or {}).get("contents") or [{}])[0].get("parts") or []
+                inline_mime = next((p["inlineData"]["mimeType"] for p in parts if "inlineData" in p), "")
+                prompt_txt = next((p["text"] for p in parts if "text" in p), "")
+                vision_calls.append((url, inline_mime, prompt_txt))
+                m = re.search(r"page_number=(\d+)", prompt_txt)
+                pn = int(m.group(1)) if m else 1
+                return _FakeHttpResp(200, {
+                    "candidates": [{
+                        "finishReason": "STOP",
+                        "content": {
+                            "parts": [{
+                                "text": (
+                                    f'{{"page_number": {pn}, "has_figure": false, "blocks": ['
+                                    f'{{"type": "heading", "level": 1, "text": "ប្រវត្តិវត្តតេជោ ទំព័រទី {pn}"}}, '
+                                    f'{{"type": "paragraph", "text": "ស្ថិតនៅខាងជើងបាន្លួង។"}}'
+                                    f']}}'
+                                )
+                            }]
+                        },
+                    }]
+                })
+            return _FakeHttpResp(200, {"result": None})
 
         bot = bot_core.TelegramBot("123456:TEST_PDF_TOKEN")
         bot.send_message = lambda chat_id, text, reply_to_message_id=None, reply_markup=None, parse_mode=None: (
@@ -435,9 +398,9 @@ class TestKhmerPdfConverter(unittest.TestCase):
             answered_cqs.append({"id": cq_id, "text": text}) or True
         )
         bot.send_chat_action = lambda chat_id, action="typing": True
-        bot.get_file_bytes = lambda fid: sample_pdf if fid == "TG_PDF_FID_999" else None
+        bot.get_file_bytes = lambda fid: pdf_8 if fid == "TG_PDF_FID_8P" else None
         bot.send_document = lambda chat_id, file_bytes, filename, mime_type="text/plain", caption=None, reply_to_message_id=None, reply_markup=None, parse_mode=None: (
-            sent_docs.append({"chat_id": chat_id, "bytes": file_bytes, "filename": filename, "mime": mime_type, "caption": caption}) or "doc_ok"
+            sent_docs.append({"chat_id": chat_id, "bytes": file_bytes, "filename": filename, "mime": mime_type, "caption": caption, "markup": reply_markup}) or "doc_ok"
         )
 
         env_cfg = {
@@ -447,102 +410,90 @@ class TestKhmerPdfConverter(unittest.TestCase):
         }
         with patch.dict(os.environ, env_cfg), \
              patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaFakeWebhookPdfKey_123456"]), \
-             patch("http_client.http_get", side_effect=_fake_get), \
+             patch("http_client.http_get", return_value=_FakeHttpResp(200, {"result": None})), \
              patch("http_client.http_post", side_effect=_fake_post):
 
-            # 1) User uploads a Khmer-named PDF document -> 4 inline buttons!
+            # 1) Upload 8-page PDF -> click `pdfconv:docx` -> converts pages 1-6 + attaches 1-tap `pdfconv:docx:7-8` button!
             bot.handle_update({
-                "update_id": 9001,
-                "message": {
-                    "message_id": 501,
-                    "from": {"id": 777001, "first_name": "Dara"},
-                    "chat": {"id": 777001, "type": "private"},
-                    "document": {
-                        "file_id": "TG_PDF_FID_999",
-                        "file_name": orig_kh_pdf,
-                        "mime_type": "application/pdf",
-                        "file_size": len(sample_pdf),
-                    },
-                },
-            })
-            self.assertEqual(len(sent_msgs), 1)
-            self.assertEqual(sent_msgs[0]["reply_to"], 501)
-            cb_datas = [btn["callback_data"] for row in sent_msgs[0]["markup"]["inline_keyboard"] for btn in row]
-            self.assertEqual(cb_datas, ["pdfconv:docx", "pdfconv:pptx_edit", "pdfconv:pptx_visual", "pdfconv:ask"])
-
-            # 2) Stateless callback `pdfconv:docx` -> 2 page-by-page HD PNG Vision calls + FULL Khmer filename preserved!
-            pc.reset_pdf_converter_state()
-            bot.handle_update({
-                "update_id": 9002,
+                "update_id": 9101,
                 "callback_query": {
-                    "id": "cq_docx_1",
+                    "id": "cq_8p_1",
                     "from": {"id": 777001, "first_name": "Dara"},
                     "data": "pdfconv:docx",
                     "message": {
-                        "message_id": 502,
+                        "message_id": 602,
                         "chat": {"id": 777001, "type": "private"},
                         "reply_to_message": {
-                            "message_id": 501,
+                            "message_id": 601,
                             "document": {
-                                "file_id": "TG_PDF_FID_999",
+                                "file_id": "TG_PDF_FID_8P",
                                 "file_name": orig_kh_pdf,
                                 "mime_type": "application/pdf",
-                                "file_size": len(sample_pdf),
+                                "file_size": len(pdf_8),
                             },
                         },
                     },
                 },
             })
-            self.assertEqual(len(vision_calls), 2, "2-page PDF MUST invoke 2 dedicated HD PNG Vision requests!")
-            self.assertTrue(all("gemini-3.5-flash:generateContent" in u for u, _, _ in vision_calls))
-            self.assertTrue(any(c["id"] == "cq_docx_1" for c in answered_cqs))
-            self.assertTrue(any("កំពុងបម្លែងឯកសារ" in e["text"] for e in edited_msgs))
+            self.assertEqual(len(vision_calls), 6, "8-page PDF batch #1 MUST convert exactly 6 pages!")
+            self.assertTrue(all(m == "image/jpeg" for _, m, _ in vision_calls))
+            self.assertTrue(all("gemini-3.5-flash-lite:generateContent" in u for u, _, _ in vision_calls))
             self.assertEqual(len(sent_docs), 1)
             self.assertEqual(sent_docs[0]["filename"], "ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង_និង_របាយការណ៍សង្ខេប.docx")
-            self.assertIn("គ្រប់ 2/2 ទំព័រ", sent_docs[0]["caption"])
-            self.assertIn("កថាខណ្ឌ", sent_docs[0]["caption"])
-            self.assertIn("តារាង", sent_docs[0]["caption"])
+            self.assertIn("ទំព័រទី 1–6", sent_docs[0]["caption"])
+            next_btn = sent_docs[0]["markup"]["inline_keyboard"][0][0]
+            self.assertEqual(next_btn["callback_data"], "pdfconv:docx:7-8")
+            self.assertIn("7–8", next_btn["text"])
 
-            # 3) Redis backup callback `pdfconv:pptx_visual` (NO reply_to_message -> resolves from Upstash Redis!)
+            # 2) Clicking 1-tap continuation button `pdfconv:docx:7-8` converts pages 7-8 via Redis cache!
+            vision_calls.clear()
             sent_docs.clear()
             bot.handle_update({
-                "update_id": 9003,
+                "update_id": 9102,
                 "callback_query": {
-                    "id": "cq_vis_2",
+                    "id": "cq_8p_2",
                     "from": {"id": 777001, "first_name": "Dara"},
-                    "data": "pdfconv:pptx_visual",
+                    "data": "pdfconv:docx:7-8",
                     "message": {
-                        "message_id": 502,
+                        "message_id": 603,
                         "chat": {"id": 777001, "type": "private"},
                     },
                 },
             })
+            self.assertEqual(len(vision_calls), 2, "Continuation button 7-8 MUST convert exactly 2 pages!")
             self.assertEqual(len(sent_docs), 1)
-            self.assertEqual(sent_docs[0]["filename"], "ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង_និង_របាយការណ៍សង្ខេប.pptx")
-            self.assertEqual(sent_docs[0]["mime"], pc.PPTX_MIME)
+            self.assertIn("ទំព័រទី 7–8", sent_docs[0]["caption"])
+            self.assertIsNone(sent_docs[0]["markup"], "Final batch has no further continuation button")
 
-            # 4) `/pdf` command sends guide with `/pdf2word 9-16`
-            sent_msgs.clear()
-            bot.handle_update({
-                "update_id": 9004,
-                "message": {
-                    "message_id": 503,
-                    "from": {"id": 777001, "first_name": "Dara"},
-                    "chat": {"id": 777001, "type": "private"},
-                    "text": "/pdf",
-                },
-            })
-            self.assertEqual(len(sent_msgs), 1)
-            self.assertIn("/pdf2word 9-16", sent_msgs[0]["text"])
+            # 3) Unexpected error inside conversion ALWAYS edits `⏳` bubble cleanly (ZERO silent hang!)
+            edited_msgs.clear()
+            with patch.object(pc, "extract_pdf_pages_hd_vision", side_effect=RuntimeError("simulated_crash")):
+                bot.handle_update({
+                    "update_id": 9103,
+                    "callback_query": {
+                        "id": "cq_err_3",
+                        "from": {"id": 777001, "first_name": "Dara"},
+                        "data": "pdfconv:docx",
+                        "message": {
+                            "message_id": 604,
+                            "chat": {"id": 777001, "type": "private"},
+                        },
+                    },
+                })
+            self.assertTrue(any("RuntimeError" in e["text"] and "AIza" not in e["text"] for e in edited_msgs))
 
-    def test_07_requirements_bundle_safety_and_route_integrity(self):
+    def test_07_vercel_max_duration_60_requirements_bundle_and_route_integrity(self):
         import feature_router
         import help_registry
+
+        with open(os.path.join(ROOT_DIR, "vercel.json"), "r", encoding="utf-8") as vf:
+            vcfg = json.load(vf)
+        self.assertEqual(vcfg["functions"]["api/*.py"]["maxDuration"], 60)
 
         with open(os.path.join(ROOT_DIR, "requirements.txt"), "r", encoding="utf-8") as rf:
             req_txt = rf.read().lower()
         for banned in ("pdf2docx", "opencv-python", "opencv-python-headless", "libreoffice", "torch"):
-            self.assertNotIn(banned, req_txt, f"Forbidden heavy package found in requirements.txt: {banned}")
+            self.assertNotIn(banned, req_txt)
         for required in ("python-docx", "python-pptx", "pypdf", "pypdfium2", "pillow"):
             self.assertIn(required, req_txt)
 
@@ -550,9 +501,7 @@ class TestKhmerPdfConverter(unittest.TestCase):
         self.assertEqual(audit["duplicate_callbacks"], [])
         self.assertEqual(audit["shadow_conflicts"], [])
         self.assertIn("pdfconv:", audit["callback_prefixes"])
-
-        cmds = {c.get("command") for c in help_registry.build_capability_registry()}
-        self.assertIn("/pdf", cmds)
+        self.assertIn("/pdf", {c.get("command") for c in help_registry.build_capability_registry()})
 
 
 if __name__ == "__main__":

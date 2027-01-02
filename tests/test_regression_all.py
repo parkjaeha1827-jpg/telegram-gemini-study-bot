@@ -9553,15 +9553,21 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertEqual((s_p, e_p, tot_p), (1, 2, 2))
         self.assertEqual(len(pptx.Presentation(io.BytesIO(pptx_vis_b)).slides), 2)
 
-        # 3) Page range + Khmer filename preservation + HD OCR config + >15MB rejection + 4 inline buttons
-        self.assertEqual(pc.PDF_HD_OCR_SCALE, 2.5)
-        self.assertEqual(pc.MAX_AI_EDITABLE_PAGES, 8)
-        self.assertEqual(pc.PDF_VISION_MODELS[0], "gemini-3.5-flash")
+        # 3) Fast Hybrid JPEG OCR config + 40s deadline + 6-page cap + Khmer filename + 1-tap next button
+        self.assertEqual(pc.PDF_OCR_JPEG_SCALE, 1.8)
+        self.assertEqual(pc.PDF_OCR_JPEG_QUALITY, 85)
+        self.assertEqual(pc.MAX_AI_EDITABLE_PAGES, 6)
+        self.assertEqual(pc.PDF_TOTAL_DEADLINE_SEC, 40.0)
+        self.assertLessEqual(pc.PDF_GEMINI_PAGE_TIMEOUT_SEC, 15.0)
+        self.assertEqual(pc.PDF_VISION_MODELS[0], "gemini-3.5-flash-lite")
+        self.assertTrue(pc.is_valid_khmer_unicode_hint("ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង ស្ថិតនៅភូមិសាស្ត្រ"))
+        self.assertFalse(pc.is_valid_khmer_unicode_hint("English scanned empty"))
         self.assertEqual(
             pc.sanitize_filename("ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង_និង_របាយការណ៍សង្ខេប.pdf", ".docx"),
             "ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង_និង_របាយការណ៍សង្ខេប.docx",
         )
-        self.assertEqual(pc.parse_page_range("/pdf2word 9-16", 30, 8), (9, 16, False))
+        self.assertEqual(pc.parse_page_range("/pdf2word 7-12", 30, 6), (7, 12, False))
+        self.assertEqual(pc.build_next_range_keyboard("docx", 7, 12)["inline_keyboard"][0][0]["callback_data"], "pdfconv:docx:7-12")
         self.assertFalse(pc.validate_pdf_document({"file_id": "x", "file_name": "a.pdf", "mime_type": "application/pdf", "file_size": 16 * 1024 * 1024})[0])
         cb_ids = [b["callback_data"] for r in pc.build_pdf_action_keyboard()["inline_keyboard"] for b in r]
         self.assertEqual(cb_ids, ["pdfconv:docx", "pdfconv:pptx_edit", "pdfconv:pptx_visual", "pdfconv:ask"])
