@@ -95,6 +95,7 @@ KNOWN_CAPABILITY_MODULES: Tuple[str, ...] = (
     "access_control",
     "exercise_marker",
     "pdf_converter",
+    "cambodia_calendar",
 )
 
 # Files never imported automatically during Layer 1 folder scan

@@ -216,6 +216,7 @@ CALLBACK_ROUTES: Tuple[Tuple[str, Optional[str], str, str, str], ...] = (
     ("sheet_cancel:", "sheet_marker", "handle_sheet_callback", "⚠️ មុខងារបំពេញសន្លឹកចម្លើយមានបញ្ហាបណ្ដោះអាសន្ន", "pc_cb"),
     ("solve_next:", "solution_template", "handle_solve_next_callback", "⚠️ មុខងារដោះស្រាយផ្នែកបន្ទាប់មានបញ្ហា", "pc_cb"),
     ("pdfconv:", "pdf_converter", "handle_pdfconv_callback", "⚠️ មុខងារបម្លែងឯកសារ PDF មានបញ្ហាបណ្ដោះអាសន្ន", "pdf_cb"),
+    ("khcal:", "cambodia_calendar", "handle_calendar_callback", "⚠️ មុខងារប្រតិទិនកម្ពុជាមានបញ្ហាបណ្ដោះអាសន្ន", "std"),
     ("vc:", "voice_clone", "handle_voice_clone_callback", "⚠️ មុខងារសំឡេងកំពុងរវល់", "vc_cb"),
 )
 
@@ -781,6 +782,21 @@ def dispatch_slash_command(
         except Exception as e:
             print(f"[PdfConverter Command Error] {e}")
             _safe_send_err(bot, chat_id, message_id, "⚠️ មុខងារបម្លែងឯកសារ PDF កំពុងរវល់បណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត។")
+        return True
+
+    # 21. Cambodia Calendar & Public Holiday Briefing (`/today`, `/calendar`, `/holidays`, `/weekend`)
+    if cmd in ("/today", "/calendar", "/holidays", "/weekend"):
+        try:
+            cal_mod = importlib.import_module("cambodia_calendar")
+            cal_mod.dispatch_calendar_command(
+                bot,
+                chat_id=chat_id,
+                message_id=message_id,
+                raw_text=text,
+            )
+        except Exception as e:
+            print(f"[CambodiaCalendar Command Error] {e}")
+            _safe_send_err(bot, chat_id, message_id, "⚠️ មុខងារប្រតិទិនកម្ពុជាមានបញ្ហាបណ្ដោះអាសន្ន សូមព្យាយាមម្ដងទៀត។")
         return True
 
     return False

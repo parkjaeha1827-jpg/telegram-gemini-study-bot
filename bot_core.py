@@ -3379,7 +3379,23 @@ class TelegramBot:
         except Exception:
             user_lang = "km"
         for idx, (slot_key, label_html) in enumerate(slots):
-            msg_text = gen_fn(slot_key, language=user_lang, polish_with_ai=True)
+            if slot_key == "morning":
+                try:
+                    import cambodia_calendar as _khcal
+                    wk_m = _khcal.get_user_weekend_mode(chat_id)
+                    day_st = _khcal.get_day_calendar_status(weekend_days=wk_m)
+                    cal_blk = _khcal.format_khmer_calendar_briefing(weekend_days=wk_m)
+                    try:
+                        msg_text, _ = _lazy("generate_caring_proactive_message_with_meta")(
+                            slot_key, language=user_lang, polish_with_ai=True, day_status=day_st
+                        )
+                    except Exception:
+                        msg_text = gen_fn(slot_key, language=user_lang, polish_with_ai=True)
+                    msg_text = f"{msg_text}\n\n{cal_blk}"
+                except Exception:
+                    msg_text = gen_fn(slot_key, language=user_lang, polish_with_ai=True)
+            else:
+                msg_text = gen_fn(slot_key, language=user_lang, polish_with_ai=True)
             full_msg = f"{label_html}\n{html.escape(msg_text)}"
             if idx == len(slots) - 1:
                 full_msg += (

@@ -9599,6 +9599,52 @@ class TestZeroRegressionAll(unittest.TestCase):
         cb_ids = [b["callback_data"] for r in pc.build_pdf_action_keyboard()["inline_keyboard"] for b in r]
         self.assertEqual(cb_ids, ["pdfconv:docx", "pdfconv:docx_visual", "pdfconv:pptx_edit", "pdfconv:pptx_visual", "pdfconv:ask"])
 
+    def test_60_cambodia_calendar_morning_briefing_and_commands(self):
+        import datetime
+        import cambodia_calendar as khcal
+        import feature_router
+        import help_registry
+        import proactive_service as prs
+
+        khcal.reset_calendar_caches()
+
+        # 1) Asia/Phnom_Penh UTC+7 formatting & fixed official holidays
+        utc_7am = datetime.datetime(2027, 1, 2, 0, 0, tzinfo=datetime.timezone.utc)
+        self.assertEqual(khcal.format_khmer_date(utc_7am), "ថ្ងៃសៅរ៍ ទី០២ ខែមករា ឆ្នាំ២០២៧")
+        b_jan7 = khcal.format_khmer_calendar_briefing(datetime.date(2027, 1, 7), allow_network=False)
+        self.assertIn("ឈប់សម្រាក! (ថ្ងៃឈប់សម្រាកផ្លូវការ)", b_jan7)
+        self.assertIn("ទិវាជ័យជម្នះលើរបបប្រល័យពូជសាសន៍", b_jan7)
+        b_dec29 = khcal.format_khmer_calendar_briefing(datetime.date(2027, 12, 29), allow_network=False)
+        self.assertIn("ទិវាសន្តិភាពនៅកម្ពុជា", b_dec29)
+
+        # 2) Weekend toggle & exact countdown
+        b_jan3 = khcal.format_khmer_calendar_briefing(datetime.date(2027, 1, 3), weekend_days="sun", allow_network=False)
+        self.assertIn("ឈប់សម្រាកចុងសប្ដាហ៍!", b_jan3)
+        self.assertIn("នៅសល់ 4 ថ្ងៃទៀត — ទិវាជ័យជម្នះលើរបបប្រល័យពូជសាសន៍", b_jan3)
+        self.assertIn("ថ្ងៃធ្វើការធម្មតា", khcal.format_khmer_calendar_briefing(datetime.date(2027, 1, 2), weekend_days="sun", allow_network=False))
+        self.assertIn("ឈប់សម្រាកចុងសប្ដាហ៍!", khcal.format_khmer_calendar_briefing(datetime.date(2027, 1, 2), weekend_days="sat,sun", allow_network=False))
+
+        # 3) ICS parser maps movable holidays to clean Khmer
+        ics_mini = (
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\nDTSTART;VALUE=DATE:20270520\nDTEND;VALUE=DATE:20270521\n"
+            "SUMMARY:Visak Bochea\nEND:VEVENT\nBEGIN:VEVENT\nDTSTART;VALUE=DATE:20270929\nDTEND;VALUE=DATE:20271002\n"
+            "SUMMARY:Pchum Ben\nEND:VEVENT\nEND:VCALENDAR"
+        )
+        parsed = khcal.parse_google_kh_ics(ics_mini, 2027)
+        self.assertEqual(parsed.get("2027-05-20"), "ពិធីបុណ្យពិសាខបូជា")
+        self.assertEqual(parsed.get("2027-10-01"), "ពិធីបុណ្យភ្ជុំបិណ្ឌ")
+
+        # 4) Route integrity, `/sync_menu` commands & zero aiplatform in proactive_service
+        audit = feature_router.audit_route_integrity()
+        self.assertEqual(audit["duplicate_callbacks"], [])
+        self.assertEqual(audit["shadow_conflicts"], [])
+        self.assertIn("khcal:", audit["callback_prefixes"])
+        caps = {c.get("command") for c in help_registry.build_capability_registry()}
+        self.assertTrue({"/today", "/holidays", "/weekend"}.issubset(caps))
+        with open(os.path.join(ROOT_DIR, "proactive_service.py"), "r", encoding="utf-8") as psf:
+            self.assertNotIn("aiplatform.googleapis.com", psf.read())
+        self.assertTrue(callable(prs.run_proactive_broadcast))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

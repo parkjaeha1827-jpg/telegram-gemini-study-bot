@@ -1018,16 +1018,25 @@ def generate_caring_proactive_message_with_meta(
     api_key: Optional[str] = None,
     polish_with_ai: bool = True,
     force_ai: bool = False,
+    day_status: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, str]:
     """
     Produces `(message_text, source)` where `source` is `"ai"` or `"fallback"`.
-    Uses shared `gemini_key_manager` (supports `AQ.` Vertex Express & `AIza` rotation/cooldown)
-    and `model_config` (never sends `thinkingConfig` to `*-lite` models).
+    Uses shared `gemini_key_manager` (Google AI Studio `generativelanguage.googleapis.com` ONLY,
+    ZERO `aiplatform`) and `model_config` (never sends `thinkingConfig` to `*-lite` models).
+    When `slot == "morning"` and `day_status` is provided, adapts the tone to holiday/weekend vs workday.
     Always applies `unicodedata.normalize("NFC", ...)` and enforces pure Khmer in `"km"` mode.
     """
     resolved = determine_proactive_slot(slot)
     lang = language if language in PROACTIVE_MESSAGES_BY_LANG else "km"
-    base_msg = unicodedata.normalize("NFC", PROACTIVE_MESSAGES_BY_LANG[lang][resolved])
+    if resolved == "morning" and isinstance(day_status, dict):
+        try:
+            import cambodia_calendar as _khcal
+            base_msg = unicodedata.normalize("NFC", _khcal.build_morning_greeting_base(day_status, language=lang))
+        except Exception:
+            base_msg = unicodedata.normalize("NFC", PROACTIVE_MESSAGES_BY_LANG[lang][resolved])
+    else:
+        base_msg = unicodedata.normalize("NFC", PROACTIVE_MESSAGES_BY_LANG[lang][resolved])
 
     if not polish_with_ai:
         return base_msg, "fallback"
@@ -1063,15 +1072,41 @@ def generate_caring_proactive_message_with_meta(
         supports_thinking = lambda m: "lite" not in str(m or "").lower()
 
     if lang == "en":
+        day_note_en = ""
+        if resolved == "morning" and isinstance(day_status, dict):
+            dk = str(day_status.get("kind") or "workday")
+            if dk == "holiday":
+                day_note_en = f"Today is an official public holiday ({day_status.get('holiday_name') or 'holiday'}) — playfully invite them to sleep in a bit longer!\n"
+            elif dk == "weekend":
+                day_note_en = "Today is a weekend day off — playfully invite them to sleep in and relax!\n"
+            else:
+                day_note_en = "Today is a regular workday — gently wake them up to get ready for work!\n"
         prompt = (
             f"You are an affectionate, deeply caring, slightly playful romantic partner checking in ({resolved} time).\n"
+            f"{day_note_en}"
             f"Polish this message slightly so it sounds warm, lively, and human while keeping ALL core questions and emoji spirit:\n"
             f"\"{base_msg}\"\n\n"
             "Keep it short (1-3 sentences), in natural English ONLY, and output ONLY the final message text."
         )
     else:
+        morning_hint = "ម៉ោង ០៧:០០ ព្រឹក (អរុណសួស្ដី ដាស់ក្រោកពីគេង)"
+        if resolved == "morning" and isinstance(day_status, dict):
+            dk = str(day_status.get("kind") or "workday")
+            if dk == "holiday":
+                h_n = str(day_status.get("holiday_name") or "").strip()
+                morning_hint = (
+                    f"ម៉ោង ០៧:០០ ព្រឹក ថ្ងៃឈប់សម្រាកផ្លូវការ ({h_n}) — "
+                    "អរុណសួស្ដីបែបឌឺលេងគួរឱ្យស្រឡាញ់ថាថ្ងៃនេះឈប់សម្រាក ដេកលេងបន្តិចទៀតក៏បានដែរ"
+                )
+            elif dk == "weekend":
+                morning_hint = (
+                    "ម៉ោង ០៧:០០ ព្រឹក ថ្ងៃឈប់សម្រាកចុងសប្ដាហ៍ — "
+                    "អរុណសួស្ដីបែបឌឺលេងគួរឱ្យស្រឡាញ់ថាថ្ងៃនេះឈប់សម្រាកចុងសប្ដាហ៍ ដេកលេងបន្តិចទៀតក៏បានដែរ"
+                )
+            else:
+                morning_hint = "ម៉ោង ០៧:០០ ព្រឹក ថ្ងៃធ្វើការធម្មតា (អរុណសួស្ដី ដាស់ឱ្យងើបទៅធ្វើការ)"
         slot_time_hint = {
-            "morning": "ម៉ោង ០៧:០០ ព្រឹក (អរុណសួស្ដី ដាស់ក្រោកពីគេង)",
+            "morning": morning_hint,
             "lunch": "ម៉ោង ១១:០០ ព្រឹក (សួស្ដីថ្ងៃត្រង់ សួររឿងហូបបាយ ការងារ/រៀនសូត្រ និងការធ្វើដំណើរ)",
             "night": "ម៉ោង ១០:០០ យប់ (រាត្រីសួស្ដី ជូនពរគេងលក់ស្រួល ហាមនៅយប់ជ្រៅ)",
         }[resolved]
@@ -1092,8 +1127,6 @@ def generate_caring_proactive_message_with_meta(
         for key in keys[:3]:
             clean_k = key.strip()
             urls = [f"https://generativelanguage.googleapis.com/v1beta/models/{clean_m}:generateContent?key={clean_k}"]
-            if clean_k.startswith("AQ."):
-                urls.append(f"https://aiplatform.googleapis.com/v1/publishers/google/models/{clean_m}:generateContent?key={clean_k}")
             for url in urls:
                 try:
                     resp = requests.post(
@@ -1177,18 +1210,22 @@ def run_proactive_broadcast(
     memory: Optional[Any] = None,
     polish_with_ai: bool = True,
     batch_size: int = DEFAULT_BATCH_SIZE,
-    batch_delay_sec: float = DEFAULT_BATCH_DELAY_SEC
+    batch_delay_sec: float = DEFAULT_BATCH_DELAY_SEC,
+    now_dt: Optional[datetime.datetime] = None,
 ) -> Dict[str, Any]:
     """
     Safely broadcasts daily caring check-ins to ALL active users in batches of 20:
-    - Generates 1 message per `(slot, language)` once (fast + saves Gemini quota).
+    - Generates 1 message per `(slot, language[, day_kind])` once (fast + saves Gemini quota).
+    - On the `morning` (7:00 AM ICT) slot, enriches the greeting tone for holidays/weekends vs workdays
+      and appends the Cambodia Calendar & Public Holiday Briefing (`📅 ប្រតិទិនថ្ងៃនេះ`) per user's weekend setting.
     - Sends 20 users concurrently per batch (`ThreadPoolExecutor` / Promise.allSettled style)
       with 1000ms sleep between batches to avoid Telegram 429 limits.
     - Auto-disables `proactive_enabled = False` if Telegram returns 403 Forbidden or 400 chat not found.
     - Saves each sent message into the recipient's `ChatMemory` (`chat_history`).
     """
     resolved_slot = determine_proactive_slot(slot)
-    today_ict = _get_cambodia_now().strftime("%Y-%m-%d")
+    current_ict = now_dt if now_dt is not None else _get_cambodia_now()
+    today_ict = current_ict.strftime("%Y-%m-%d")
 
     token = (bot_token or os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
     if not token:
@@ -1268,24 +1305,78 @@ def run_proactive_broadcast(
             u_copy["resolved_language"] = resolve_user_greeting_language(cid, u)
             to_send.append(u_copy)
 
-    # Generate ONE caring partner message per language needed (saves AI calls & latency!)
+    # Cambodia Calendar & Public Holiday Briefing enrichment for the 7:00 AM `morning` slot
+    morning_cal_by_mode: Dict[str, Tuple[Dict[str, Any], str]] = {}
+    if resolved_slot == "morning":
+        try:
+            import cambodia_calendar as _khcal
+            modes_needed = ["sun"]
+            for u in to_send:
+                wk_m = _khcal.get_user_weekend_mode(u["chat_id_int"])
+                u["weekend_mode"] = wk_m
+                if wk_m not in modes_needed:
+                    modes_needed.append(wk_m)
+            # Fetch year holidays once and share across all users in this broadcast
+            hmap_today = _khcal.get_cambodia_holidays_for_year(_khcal.get_cambodia_now(current_ict).year)
+            for wk_m in modes_needed:
+                st_m = _khcal.get_day_calendar_status(dt=current_ict, weekend_days=wk_m, holidays_map=hmap_today)
+                blk_m = _khcal.format_khmer_calendar_briefing(dt=current_ict, weekend_days=wk_m, holidays_map=hmap_today)
+                morning_cal_by_mode[wk_m] = (st_m, blk_m)
+        except Exception as exc:
+            print(f"[Proactive CambodiaCalendar Warning] {type(exc).__name__}: {exc}")
+            morning_cal_by_mode = {}
+
+    # Generate ONE caring partner message per `(language, day_kind)` needed (saves AI calls & latency!)
     messages_by_lang: Dict[str, str] = {}
-    sources_by_lang: Dict[str, str] = {}
+    messages_by_key: Dict[Tuple[str, str], str] = {}
+    sources_by_key: Dict[Tuple[str, str], str] = {}
     if not to_send:
-        messages_by_lang["km"] = PROACTIVE_MESSAGES[resolved_slot]
-        sources_by_lang["km"] = "fallback"
+        if resolved_slot == "morning" and "sun" in morning_cal_by_mode:
+            st0, blk0 = morning_cal_by_mode["sun"]
+            g0, s0 = generate_caring_proactive_message_with_meta(
+                resolved_slot, language="km", polish_with_ai=False, day_status=st0
+            )
+            messages_by_lang["km"] = f"{g0}\n\n{blk0}"
+            messages_by_key[("km", st0.get("kind") or "workday")] = g0
+            sources_by_key[("km", st0.get("kind") or "workday")] = s0
+        else:
+            messages_by_lang["km"] = PROACTIVE_MESSAGES[resolved_slot]
+            messages_by_key[("km", "default")] = PROACTIVE_MESSAGES[resolved_slot]
+            sources_by_key[("km", "default")] = "fallback"
     else:
-        unique_langs = list(dict.fromkeys((u.get("resolved_language") or "km") for u in to_send))
-        for lang in unique_langs:
-            norm_lang = lang if lang in PROACTIVE_MESSAGES_BY_LANG else "km"
-            if norm_lang not in messages_by_lang:
-                txt_out, src_tag = generate_caring_proactive_message_with_meta(
-                    resolved_slot,
-                    language=norm_lang,
-                    polish_with_ai=polish_with_ai,
-                )
-                messages_by_lang[norm_lang] = txt_out
-                sources_by_lang[norm_lang] = src_tag
+        for u in to_send:
+            raw_lang = u.get("resolved_language") or "km"
+            norm_lang = raw_lang if raw_lang in PROACTIVE_MESSAGES_BY_LANG else "km"
+            if resolved_slot == "morning" and morning_cal_by_mode:
+                wk_m = u.get("weekend_mode") or "sun"
+                st_u, blk_u = morning_cal_by_mode.get(wk_m) or morning_cal_by_mode.get("sun") or ({}, "")
+                day_kind = str(st_u.get("kind") or "workday")
+                k_pair = (norm_lang, day_kind)
+                if k_pair not in messages_by_key:
+                    txt_out, src_tag = generate_caring_proactive_message_with_meta(
+                        resolved_slot,
+                        language=norm_lang,
+                        polish_with_ai=polish_with_ai,
+                        day_status=st_u,
+                    )
+                    messages_by_key[k_pair] = txt_out
+                    sources_by_key[k_pair] = src_tag
+                if norm_lang not in messages_by_lang:
+                    messages_by_lang[norm_lang] = (
+                        f"{messages_by_key[k_pair]}\n\n{blk_u}" if blk_u else messages_by_key[k_pair]
+                    )
+            else:
+                k_pair = (norm_lang, "default")
+                if k_pair not in messages_by_key:
+                    txt_out, src_tag = generate_caring_proactive_message_with_meta(
+                        resolved_slot,
+                        language=norm_lang,
+                        polish_with_ai=polish_with_ai,
+                    )
+                    messages_by_key[k_pair] = txt_out
+                    sources_by_key[k_pair] = src_tag
+                if norm_lang not in messages_by_lang:
+                    messages_by_lang[norm_lang] = messages_by_key[k_pair]
 
     send_url = f"{TELEGRAM_API_BASE}/bot{token}/sendMessage"
     sent_ids: List[int] = []
@@ -1294,11 +1385,19 @@ def run_proactive_broadcast(
 
     def _deliver_one(user: Dict[str, Any]) -> Tuple[str, int, str, Optional[str]]:
         cid = int(user["chat_id_int"])
-        u_lang = user.get("resolved_language") if user.get("resolved_language") in messages_by_lang else "km"
-        if u_lang not in messages_by_lang:
-            u_lang = next(iter(messages_by_lang))
-        msg_text = messages_by_lang[u_lang]
-        msg_src = sources_by_lang.get(u_lang, "fallback")
+        u_lang = user.get("resolved_language") if user.get("resolved_language") in PROACTIVE_MESSAGES_BY_LANG else "km"
+        if resolved_slot == "morning" and morning_cal_by_mode:
+            wk_m = user.get("weekend_mode") or "sun"
+            st_u, blk_u = morning_cal_by_mode.get(wk_m) or morning_cal_by_mode.get("sun") or ({}, "")
+            day_kind = str(st_u.get("kind") or "workday")
+            k_pair = (u_lang, day_kind)
+            base_greet = messages_by_key.get(k_pair) or next(iter(messages_by_key.values()))
+            msg_src = sources_by_key.get(k_pair, "fallback")
+            msg_text = f"{base_greet}\n\n{blk_u}" if blk_u else base_greet
+        else:
+            k_pair = (u_lang, "default")
+            msg_text = messages_by_key.get(k_pair) or next(iter(messages_by_key.values()))
+            msg_src = sources_by_key.get(k_pair, "fallback")
         print(
             f"[GreetingJob] slot={resolved_slot} lang={u_lang} source={msg_src} target_is_owner={'true' if _is_owner_id(cid) else 'false'}",
             flush=True,
