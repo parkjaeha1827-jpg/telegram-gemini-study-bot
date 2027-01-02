@@ -121,14 +121,17 @@ class TestKhmerPdfConverter(unittest.TestCase):
         self.assertTrue(docx_bytes.startswith(b"PK"))
 
         doc = Document(io.BytesIO(docx_bytes))
-        # Compact A4 margins (<= 1.6cm L/R, <= 1.3cm T/B)
+        # Tight A4 margins (<= 1.4cm L/R, <= 1.25cm T/B) & Modern Word compatibilityMode=15
         sec = doc.sections[0]
         self.assertAlmostEqual(sec.page_width.cm, 21.0, places=1)
         self.assertAlmostEqual(sec.page_height.cm, 29.7, places=1)
-        self.assertLessEqual(sec.top_margin.cm, 1.35)
-        self.assertLessEqual(sec.bottom_margin.cm, 1.35)
-        self.assertLessEqual(sec.left_margin.cm, 1.6)
-        self.assertLessEqual(sec.right_margin.cm, 1.6)
+        self.assertLessEqual(sec.top_margin.cm, 1.25)
+        self.assertLessEqual(sec.bottom_margin.cm, 1.25)
+        self.assertLessEqual(sec.left_margin.cm, 1.4)
+        self.assertLessEqual(sec.right_margin.cm, 1.4)
+        settings_xml = doc.settings.element.xml
+        self.assertIn('w:name="compatibilityMode"', settings_xml)
+        self.assertIn('w:val="15"', settings_xml)
 
         all_para_text = "\n".join(p.text for p in doc.paragraphs)
         for must_have in ("ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង", "ស្ថិត", "(ស្លាប់)", "ភូមិសាស្ត្រ", "តេជោ", "បាន្លួង", "សង្ខេប", "ខ. 16"):
@@ -153,9 +156,9 @@ class TestKhmerPdfConverter(unittest.TestCase):
         self.assertIn('w:cs="Khmer OS Battambang"', body_xml)
         self.assertIn('w:fill="EEF2F7"', body_xml)
         self.assertIn("w:tblBorders", body_xml)
-        # Compact cell vertical padding <= 60 dxa (35 dxa) & ZERO forced page break between normal pages!
-        self.assertIn('w:top w:w="35"', body_xml)
-        self.assertIn('w:bottom w:w="35"', body_xml)
+        # Tight cell vertical padding <= 35 dxa (28 dxa) & ZERO forced page break between normal pages!
+        self.assertIn('w:top w:w="28"', body_xml)
+        self.assertIn('w:bottom w:w="28"', body_xml)
         self.assertNotIn('w:type="page"', body_xml, "Normal pages MUST flow naturally without forced page break overflow!")
         # Header row has <w:tblHeader/> and EVERY row has <w:cantSplit/>!
         self.assertIn("w:tblHeader", tbl.rows[0]._tr.xml)
@@ -234,8 +237,8 @@ class TestKhmerPdfConverter(unittest.TestCase):
         self.assertEqual(pc.MAX_AI_EDITABLE_PAGES, 6)
         self.assertEqual(pc.PDF_PARALLEL_WORKERS, 3)
         self.assertEqual(pc.PDF_TOTAL_DEADLINE_SEC, 45.0)
-        self.assertLessEqual(pc.PDF_GEMINI_PAGE_TIMEOUT_SEC, 15.0)
-        self.assertEqual(pc.PDF_GEMINI_MAX_OUTPUT_TOKENS, 4096)
+        self.assertLessEqual(pc.PDF_GEMINI_PAGE_TIMEOUT_SEC, 18.0)
+        self.assertEqual(pc.PDF_GEMINI_MAX_OUTPUT_TOKENS, 6144)
         self.assertEqual(pc.PDF_VISION_MODELS[0], "gemini-3.5-flash")
         self.assertIn("gemini-3.5-flash-lite", pc.PDF_VISION_MODELS)
 
@@ -322,8 +325,8 @@ class TestKhmerPdfConverter(unittest.TestCase):
         u0, body0, to0 = seen_posts[0]
         self.assertEqual(u0, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent")
         self.assertNotIn("aiplatform.googleapis.com", u0)
-        self.assertLessEqual(to0[1], 15.0)
-        self.assertEqual(body0["generationConfig"]["maxOutputTokens"], 4096)
+        self.assertLessEqual(to0[1], 18.0)
+        self.assertEqual(body0["generationConfig"]["maxOutputTokens"], 6144)
         self.assertEqual(body0["generationConfig"]["temperature"], 0.0)
         self.assertEqual(body0["generationConfig"].get("thinkingConfig"), {"thinkingBudget": 0})
 
@@ -377,7 +380,7 @@ class TestKhmerPdfConverter(unittest.TestCase):
             seen_prompts.append(prompt)
             self.assertEqual(media_mime, "image/jpeg")
             self.assertTrue(jpeg_bytes.startswith(b"\xff\xd8\xff"))
-            self.assertLessEqual(max_output_tokens, 4096)
+            self.assertLessEqual(max_output_tokens, 6144)
             self.assertGreaterEqual(max_output_tokens, 2000)
             m = re.search(r"page_number=(\d+)", prompt)
             pn = int(m.group(1))
@@ -427,10 +430,12 @@ class TestKhmerPdfConverter(unittest.TestCase):
         self.assertLess(dt, 1.5, f"Deadline MUST cut off slow workers without blocking! took={dt:.2f}s")
         self.assertEqual(len(pages_dl), 3)
         self.assertTrue(meta_dl["deadline_hit"])
-        # Timed-out pages get crisp JPEG fallback so Word output still contains all 3 pages!
+        # Timed-out pages use editable-only fallback — NEVER embed page screenshots in editable Word!
         docx_b = pc.build_docx_from_pages(pages_dl)
         doc_dl = Document(io.BytesIO(docx_b))
-        self.assertGreaterEqual(len(doc_dl.inline_shapes), 1)
+        self.assertEqual(len(doc_dl.inline_shapes), 0, "Editable Word MUST NEVER embed page screenshots on timeout!")
+        all_dl_txt = "\n".join(p.text for p in doc_dl.paragraphs)
+        self.assertNotIn("រូបភាពទំព័រទី", all_dl_txt)
 
     def test_06_webhook_6page_cap_1tap_next_button_and_error_recovery(self):
         import bot_core
@@ -958,6 +963,96 @@ class TestKhmerPdfConverter(unittest.TestCase):
         self.assertIn("📄 ឯកសារដើម៖ ប្រវត្តិវត្តតេជោ", vis_docs[0]["caption"])
         self.assertNotIn("<code>", vis_docs[0]["caption"])
         self.assertEqual(vis_deleted, [(777001, 701)], "deleteMessage MUST delete progress_msg_id=701!")
+
+    def test_11_compact_table_palette_json_repair_zero_image_fallback_and_compat_mode(self):
+        from docx import Document
+
+        # 1) `repair_truncated_json` rescues truncated mid-table JSON (`MAX_TOKENS` cutoff) cleanly!
+        truncated_raw = (
+            '```json\n'
+            '{"page_number": 2, "blocks": ['
+            '{"type": "h", "level": 1, "align": "center", "color": "#1B365D", "text": "បញ្ជីឈ្មោះគណៈកម្មការវត្ត"},'
+            '{"type": "table", "header_bg": "#1B365D", "header_fg": "#FFFFFF", "zebra_bg": "#F1F5F9", '
+            '"col_widths_pct": [12, 46, 42], "col_aligns": ["center", "left", "left"], '
+            '"headers": ["ល.រ", "គោត្តនាម និងនាម", "តួនាទី / កំណត់សម្គាល់"], '
+            '"rows": [["ទី១", "លោកតា ចាន់ ស៊ី", "ប្រធាន"], ["ទី២", "លោកតា ជុន លាប", "អនុប្រធាន"], ["ទី៣", "លោកតា សោម'
+        )
+        repaired = pc.repair_truncated_json(truncated_raw)
+        self.assertIsNotNone(repaired, "repair_truncated_json MUST rescue truncated mid-table JSON!")
+        self.assertEqual(len(repaired.get("blocks") or []), 2)
+        tbl_blk = repaired["blocks"][1]
+        self.assertGreaterEqual(len(tbl_blk["rows"]), 2)
+
+        # 2) Compact table schema renders exact navy `#1B365D` header, `#FFFFFF` bold white text,
+        # `#F1F5F9` zebra striping, <w:cantSplit/>, <w:tblHeader/>, w:cs Khmer fonts, tight <=35 dxa padding,
+        # margins <= 1.4cm, and compatibilityMode="15" (NO [Compatibility Mode]!)
+        dense_rows = [[f"ទី{i}", f"លោកតា ឧទាហរណ៍ {i}", "សមាជិក"] for i in range(1, 22)]
+        norm_p2 = pc._normalize_extracted_page(
+            {
+                "page_number": 2,
+                "blocks": [
+                    {"type": "h", "level": 1, "align": "center", "color": "#1B365D", "text": "តារាងបញ្ជីគណៈកម្មការ"},
+                    {
+                        "type": "table",
+                        "header_bg": "#1B365D",
+                        "header_fg": "#FFFFFF",
+                        "zebra_bg": "#F1F5F9",
+                        "col_widths_pct": [12, 46, 42],
+                        "col_aligns": ["center", "left", "left"],
+                        "headers": ["ល.រ", "គោត្តនាម និងនាម", "តួនាទី / កំណត់សម្គាល់"],
+                        "rows": dense_rows,
+                    },
+                ],
+            },
+            expected_page_num=2,
+        )
+        docx_b = pc.build_docx_from_pages([norm_p2], document_title="តារាងបញ្ជី")
+        doc = Document(io.BytesIO(docx_b))
+        self.assertEqual(len(doc.inline_shapes), 0, "Editable Word MUST NEVER embed page screenshots!")
+        self.assertEqual(len(doc.tables), 1)
+        tbl = doc.tables[0]
+        self.assertEqual(len(tbl.rows), 22)
+        self.assertIn('w:fill="1B365D"', tbl.rows[0]._tr.xml)
+        self.assertIn('w:val="FFFFFF"', tbl.rows[0]._tr.xml)
+        self.assertIn("w:tblHeader", tbl.rows[0]._tr.xml)
+        # Alternating zebra striping on odd data row (table row index 2 == data row index 1)!
+        self.assertIn('w:fill="F1F5F9"', tbl.rows[2]._tr.xml)
+        self.assertNotIn('w:fill="F1F5F9"', tbl.rows[1]._tr.xml)
+        # > 18 rows auto-scales table font size to 9.5pt
+        self.assertEqual(tbl.rows[1].cells[0].paragraphs[0].runs[0].font.size.pt, 9.5)
+        for row in tbl.rows:
+            self.assertIn("w:cantSplit", row._tr.xml)
+        self.assertIn('w:cs="Khmer OS Battambang"', tbl._tbl.xml)
+        self.assertIn('w:top w:w="28"', tbl._tbl.xml)
+        self.assertIn('w:bottom w:w="28"', tbl._tbl.xml)
+        # Tight A4 margins <= 1.4cm & Modern Word compatibilityMode="15"
+        sec = doc.sections[0]
+        self.assertLessEqual(sec.top_margin.cm, 1.25)
+        self.assertLessEqual(sec.bottom_margin.cm, 1.25)
+        self.assertLessEqual(sec.left_margin.cm, 1.4)
+        self.assertLessEqual(sec.right_margin.cm, 1.4)
+        settings_xml = doc.settings.element.xml
+        self.assertIn('w:name="compatibilityMode"', settings_xml)
+        self.assertIn('w:val="15"', settings_xml)
+
+        # 3) Even if Gemini returns completely malformed garbage JSON, `pdfconv:docx` NEVER embeds a screenshot!
+        pdf_1 = _make_sample_pdf_bytes(num_pages=1)
+        def _broken_gemini(_jb, _p, _s, **kw):
+            return {"ok": True, "text": "NOT JSON AT ALL <<<broken>>>", "finish_reason": "STOP", "model_used": "gemini-3.5-flash", "error": ""}
+        pages_fb, _, _, _meta_fb = pc.extract_pdf_pages_hd_vision(
+            pdf_1, start_page=1, end_page=1, deadline_sec=45.0, gemini_fn=_broken_gemini
+        )
+        self.assertFalse(pages_fb[0].get("image_fallback"), "Editable Word fallback MUST NOT set image_fallback=True!")
+        docx_fb = pc.build_docx_from_pages(pages_fb, pdf_bytes=pdf_1)
+        doc_fb = Document(io.BytesIO(docx_fb))
+        self.assertEqual(len(doc_fb.inline_shapes), 0, "Malformed Gemini output MUST NEVER embed page screenshot into editable Word!")
+        self.assertNotIn("រូបភាពទំព័រទី", "\n".join(p.text for p in doc_fb.paragraphs))
+
+        # 4) Honest editable caption shows `អត្ថបទកែបាន 100%` and ZERO `<code>`
+        cap_ok = pc.build_pdf_result_caption("docx", "ប្រវត្តិវត្តតេជោ.pdf", 1, 6, 6, 9.2, 6, 58, 4)
+        self.assertIn("អត្ថបទកែបាន 100%", cap_ok)
+        self.assertNotIn("ទំព័ររូបភាព", cap_ok)
+        self.assertNotIn("<code>", cap_ok)
 
 
 if __name__ == "__main__":

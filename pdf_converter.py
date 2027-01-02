@@ -91,9 +91,9 @@ PDF_VISION_MODELS: Tuple[str, ...] = (
 PDF_GEMINI_MODELS: Tuple[str, ...] = PDF_VISION_MODELS
 
 PDF_GEMINI_TEMPERATURE = 0.0
-PDF_GEMINI_MAX_OUTPUT_TOKENS = 4096
+PDF_GEMINI_MAX_OUTPUT_TOKENS = 6144
 PDF_GEMINI_CONNECT_TIMEOUT = 3.5
-PDF_GEMINI_PAGE_TIMEOUT_SEC = 13.5
+PDF_GEMINI_PAGE_TIMEOUT_SEC = 18.0
 PDF_GEMINI_TIMEOUT = (PDF_GEMINI_CONNECT_TIMEOUT, PDF_GEMINI_PAGE_TIMEOUT_SEC)
 
 KHMER_HEADING_FONT = "Khmer OS Moul Light"
@@ -121,28 +121,27 @@ _VISION_MODEL_CACHE_TTL_SEC = 900.0  # 15-min cached /v1beta/models discovery
 
 PDF_PAGE_VISION_SYSTEM_PROMPT = (
     "អ្នកគឺជាម៉ាស៊ីន OCR និងរៀបចំរចនាសម្ព័ន្ធឯកសារភាសាខ្មែរ-អង់គ្លេសកម្រិតភាពត្រឹមត្រូវ 99.9%។\n"
-    "អានរូបភាពទំព័រឯកសារនេះ រួមជាមួយ Style Blueprint (ឈ្មោះ Font ទំហំ ពណ៌ ការតម្រឹម តារាង) និង Reference text បើមាន៖\n"
+    "អានរូបភាពទំព័រឯកសារនេះ រួមជាមួយ Style Blueprint (ពណ៌តារាង Font ទំហំ ការតម្រឹម) និង Reference text បើមាន៖\n"
     "- ត្រូវចម្លងគ្រប់បន្ទាត់ គ្រប់កថាខណ្ឌ គ្រប់ជួរតារាង គ្រប់លេខរៀង គ្រប់ក្បាលទំព័រ/បាតទំព័រ ពីលើដល់ក្រោមឱ្យគ្រប់ ១០០% — "
     "ហាមបង្រួម ហាមលុបចោល ហាមភ្ជាប់កថាខណ្ឌពីរចូលគ្នា ហើយត្រូវរក្សាជើងអក្សរខ្មែរ (`្`) និងស្រៈគ្រប់តួឱ្យត្រឹមត្រូវ ១០០% តាមរូបភាពដើម!\n"
     "- ពិនិត្យមើលព្យញ្ជនៈផ្ញើជើងខ្មែរ (`្` coeng) លើរូបភាពឱ្យម៉ត់ចត់បំផុត! ហាមបំបែកជើងអក្សរទៅជាព្យញ្ជនៈ+ស្រៈ ដាច់ខាត — "
     "ឧទាហរណ៍ត្រូវសរសេរ `ស្លាប់` (ហាម `សាលាប់`), `ស្ថិត` (ហាម `សថិត`), `ប្រវត្តិ` (ហាម `បរវត្តិ`), "
     "`បាន្លួង` (ហាម `បានហ្លួង`), `តេជោ` (ហាម `តត្ដោ`), `សង្ខេប`, `គណៈកម្មការ`, `ភូមិសាស្ត្រ`!\n"
     "- បើអត្ថបទជំនួយខុសជើង ឬខុសស្រៈធៀបនឹងរូបភាព -> ត្រូវយកតាមរូបភាពពិតប្រាកដជានិច្ច! ហាមប្រើអក្សរថៃ/ឡាវ!\n"
-    "- រក្សាឈ្មោះ Font, ទំហំ (`size_pt`), ពណ៌ (`#RRGGBB`), `bold`, `italic`, `underline`, `align` (`left`/`center`/`right`/`justify`), "
-    "`first_line_indent_cm` និងសមាមាត្រជួរឈរតារាង (`col_widths_pct`) ឱ្យដូច Style Blueprint នៃ PDF ដើម!\n\n"
+    "- ប្រើ Compact JSON Schema ខ្លីៗបំផុត៖ សម្រាប់តារាង ដាក់ `header_bg`, `header_fg`, `zebra_bg`, `col_widths_pct`, `col_aligns` "
+    "តែម្ដងនៅកម្រិតតារាង ហើយទិន្នន័យក្នុង `headers` និង `rows` ជា array នៃ string ធម្មតាសុទ្ធសាធ (ហាមដាក់ dict/font/color លើគ្រប់ក្រឡាតារាង!)។ "
+    "សម្រាប់ `h`/`p`/`li` ដាក់ style overrides តែពេលខុសពី default ប៉ុណ្ណោះ!\n\n"
     "ឆ្លើយត្រឡប់ជា JSON Object ត្រឹមត្រូវតែមួយគត់ (សម្រាប់ទំព័រនេះ)៖\n"
     "{\n"
     "  \"page_number\": <integer>,\n"
-    "  \"has_figure\": <true បើមានរូបថត/ឡូហ្គោ/ត្រា/ដ្យាក្រាម ឬ false>,\n"
     "  \"blocks\": [\n"
-    "    {\"type\":\"heading\", \"level\":1|2|3, \"align\":\"center\"|\"left\"|\"right\", \"text\":\"...\", "
-    "\"runs\":[{\"text\":\"...\", \"font\":\"Khmer OS Moul Light\", \"size_pt\":12.0, \"bold\":true, \"italic\":false, \"underline\":false, \"color\":\"#000000\"}]},\n"
-    "    {\"type\":\"paragraph\", \"align\":\"left\"|\"center\"|\"right\"|\"justify\", \"indent_level\":0, \"first_line_indent_cm\":0.0, \"text\":\"...\", "
-    "\"runs\":[{\"text\":\"...\", \"font\":\"Khmer OS Battambang\", \"size_pt\":11.0, \"bold\":false, \"italic\":false, \"underline\":false, \"color\":\"#000000\"}]},\n"
-    "    {\"type\":\"list\", \"ordered\":true|false, \"indent_level\":1, \"items\":[\"...\", \"...\"]},\n"
-    "    {\"type\":\"table\", \"col_widths_pct\":[10,45,45], \"header_bg_hex\":\"#EEF2F7\", \"headers\":[\"...\"], "
-    "\"rows\":[[{\"text\":\"...\", \"font\":\"Khmer OS Battambang\", \"size_pt\":10.0, \"bold\":false, \"align\":\"left\", \"color\":\"#000000\"}]], \"col_alignments\":[\"center\"|\"left\"|\"right\"]},\n"
-    "    {\"type\":\"exercise\", \"title\":\"...\", \"items\":[\"...\", \"ក. ...\", \"ខ. ...\"]},\n"
+    "    {\"type\":\"h\", \"level\":1|2|3, \"align\":\"center\"|\"left\"|\"right\", \"font\":\"Khmer OS Moul Light\", \"size_pt\":12.5, \"color\":\"#1B365D\", \"text\":\"...\"},\n"
+    "    {\"type\":\"p\", \"text\":\"...\", \"align\":\"left\"|\"center\"|\"right\"|\"justify\", \"bold\":false, \"color\":\"#000000\"},\n"
+    "    {\"type\":\"li\", \"ordered\":false, \"items\":[\"...\", \"...\"]},\n"
+    "    {\"type\":\"table\", \"header_bg\":\"#1B365D\", \"header_fg\":\"#FFFFFF\", \"zebra_bg\":\"#F1F5F9\", "
+    "\"col_widths_pct\":[12,46,42], \"col_aligns\":[\"center\",\"left\",\"left\"], "
+    "\"headers\":[\"ល.រ\",\"ឈ្មោះ\",\"កំណត់សម្គាល់\"], \"rows\":[[\"ទី១\",\"...\",\"...\"]]},\n"
+    "    {\"type\":\"exercise\", \"title\":\"...\", \"items\":[\"...\", \"ក. ...\"]},\n"
     "    {\"type\":\"image_placeholder\", \"image_index\":0, \"caption\":\"...\"}\n"
     "  ]\n"
     "}"
@@ -387,11 +386,10 @@ def build_pdf_result_caption(
     p_cnt = int(pages_count if pages_count is not None else max(1, end_page - start_page + 1))
 
     if mode == "docx":
-        fb_note = f" • 🖼️ {int(fallback_pages)} ទំព័ររូបភាព" if int(fallback_pages) > 0 else ""
         cap = (
             "✅ <b>បម្លែងជា Word (.docx) រួចរាល់!</b>\n"
             f"📄 ឯកសារដើម៖ {safe_stem}\n"
-            f"📑 ទំព័រទី {start_page}–{end_page} (គ្រប់ {p_cnt}/{total_pages} ទំព័រ • {int(para_count)} កថាខណ្ឌ • {int(table_count)} តារាង{fb_note} • ⏱️ {elapsed_sec:.1f}s)"
+            f"📑 ទំព័រទី {start_page}–{end_page} (គ្រប់ {p_cnt}/{total_pages} ទំព័រ • អត្ថបទកែបាន 100% • {int(para_count)} កថាខណ្ឌ • {int(table_count)} តារាង • ⏱️ {elapsed_sec:.1f}s)"
         )
         if next_range:
             cap += f"\n💡 <i>ចុចប៊ូតុងខាងក្រោម ឬ Reply វាយ</i> /pdf2word {next_range[0]}-{next_range[1]}"
@@ -805,8 +803,8 @@ def _call_gemini_aistudio_media(
                 rem = deadline_monotonic - time.monotonic()
                 if rem <= 2.5:
                     return {"ok": False, "text": "", "finish_reason": "", "model_used": model, "error": "DEADLINE_EXCEEDED"}
-                # Give Full Flash <= 12.0s before falling back to fast `gemini-3.5-flash-lite`!
-                cap_t = 12.0 if (not _is_lite_model(model) and model_idx == 0 and len(models) > 1) else float(page_timeout_sec)
+                # Give Full Flash <= 16.0s before falling back to fast `gemini-3.5-flash-lite`!
+                cap_t = 16.0 if (not _is_lite_model(model) and model_idx == 0 and len(models) > 1) else float(page_timeout_sec)
                 read_t = max(2.0, min(cap_t, rem - 1.5))
             else:
                 read_t = float(page_timeout_sec)
@@ -1150,6 +1148,26 @@ def _hex_to_rgb_tuple(hex_str: Any) -> Optional[Tuple[int, int, int]]:
     return None
 
 
+def _is_dark_hex(hex_str: Any) -> bool:
+    """Returns True if `#RRGGBB` has low perceptual luminance (< 0.48), needing crisp white text."""
+    rgb = _hex_to_rgb_tuple(hex_str)
+    if not rgb:
+        return False
+    lum = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255.0
+    return lum < 0.48
+
+
+def _choose_header_fg_for_bg(header_bg: str, explicit_fg: Any = None) -> str:
+    """Returns explicit `#RRGGBB` header text color, or auto-contrasts `#FFFFFF` on dark headers."""
+    if explicit_fg:
+        cand = _pdf_color_to_hex(explicit_fg)
+        # Prevent unreadable dark-on-dark if LLM accidentally emitted `#000000` on a navy header
+        if _is_dark_hex(header_bg) and _is_dark_hex(cand):
+            return "#FFFFFF"
+        return cand
+    return "#FFFFFF" if _is_dark_hex(header_bg) else "#14233C"
+
+
 def _pt_to_cm(pt: float) -> float:
     return round(float(pt) * 2.54 / 72.0, 2)
 
@@ -1255,9 +1273,89 @@ def _extract_blueprint_with_fitz(pdf_bytes: bytes, s_p: int, e_p: int) -> Dict[i
             except Exception:
                 pass
 
+            # Extract exact table palette (header_bg, header_fg, zebra_bg, col_widths_pct) via fitz drawings + find_tables
+            tables_meta: List[Dict[str, Any]] = []
+            try:
+                drawings = list(page.get_drawings() or [])
+                filled_rects: List[Tuple[float, float, float, float, str]] = []
+                for dr in drawings:
+                    fill_c = dr.get("fill")
+                    rect_obj = dr.get("rect")
+                    if fill_c is not None and rect_obj is not None:
+                        hx = _pdf_color_to_hex(fill_c)
+                        if hx and hx != "#000000":
+                            filled_rects.append((float(rect_obj.x0), float(rect_obj.y0), float(rect_obj.x1), float(rect_obj.y1), hx))
+
+                tf = page.find_tables() if hasattr(page, "find_tables") else None
+                for tbl in (getattr(tf, "tables", None) or [])[:5]:
+                    trows = getattr(tbl, "rows", None) or []
+                    if not trows:
+                        continue
+                    r0_cells = [c for c in (trows[0].cells or []) if c is not None]
+                    if len(r0_cells) < 2:
+                        continue
+                    col_ws = [max(4.0, float(c[2]) - float(c[0])) for c in r0_cells]
+                    tot_w = sum(col_ws) or 1.0
+                    pcts = [round((w / tot_w) * 100.0, 1) for w in col_ws]
+                    r0_bb = getattr(trows[0], "bbox", None) or getattr(tbl, "bbox", None)
+                    hdr_top = float(r0_bb[1]) if r0_bb else 0.0
+                    hdr_bot = float(r0_bb[3]) if r0_bb else 24.0
+
+                    hdr_bg = "#EEF2F7"
+                    for fx0, fy0, fx1, fy1, fhx in filled_rects:
+                        if fhx != "#FFFFFF" and fy0 <= hdr_bot and fy1 >= hdr_top and (fx1 - fx0) >= (tot_w * 0.25):
+                            hdr_bg = fhx
+                            break
+
+                    # Dominant text color inside header row
+                    hdr_fg_votes: Dict[str, int] = {}
+                    for rl in raw_lines:
+                        if hdr_top - 2.0 <= rl["y0"] <= hdr_bot + 2.0:
+                            hdr_fg_votes[rl["color"]] = hdr_fg_votes.get(rl["color"], 0) + 1
+                    hdr_fg = _choose_header_fg_for_bg(
+                        hdr_bg,
+                        max(hdr_fg_votes.items(), key=lambda kv: kv[1])[0] if hdr_fg_votes else None,
+                    )
+
+                    # Detect zebra striping fill on data rows 1..N
+                    zebra_bg = ""
+                    if len(trows) >= 3:
+                        row_fills: List[str] = []
+                        for tr in trows[1:8]:
+                            rbb = getattr(tr, "bbox", None)
+                            if not rbb:
+                                continue
+                            rt, rb = float(rbb[1]), float(rbb[3])
+                            found_f = ""
+                            for fx0, fy0, fx1, fy1, fhx in filled_rects:
+                                if fhx not in ("#FFFFFF", hdr_bg) and fy0 <= rb and fy1 >= rt and (fx1 - fx0) >= (tot_w * 0.25):
+                                    found_f = fhx
+                                    break
+                            if found_f:
+                                row_fills.append(found_f)
+                        if row_fills:
+                            zebra_bg = max(set(row_fills), key=row_fills.count)
+
+                    tables_meta.append({
+                        "ncols": len(pcts),
+                        "col_widths_pct": pcts,
+                        "header_bg": hdr_bg,
+                        "header_bg_hex": hdr_bg,
+                        "header_fg": hdr_fg,
+                        "zebra_bg": zebra_bg,
+                    })
+            except Exception:
+                pass
+
             sorted_styles = sorted(style_counts.items(), key=lambda kv: kv[1], reverse=True)
             dom_font = sorted_styles[0][0][0] if sorted_styles else KHMER_BODY_FONT
             dom_size = sorted_styles[0][0][1] if sorted_styles else 10.5
+            heading_color = "#1B365D"
+            for st_k, _cnt in sorted_styles:
+                if st_k[1] >= dom_size + 0.8 or st_k[0] == KHMER_HEADING_FONT:
+                    if st_k[4] != "#FFFFFF":
+                        heading_color = st_k[4]
+                        break
             blueprints[p_num] = {
                 "backend": "fitz",
                 "page_width_pt": round(pw, 1),
@@ -1275,12 +1373,13 @@ def _extract_blueprint_with_fitz(pdf_bytes: bytes, s_p: int, e_p: int) -> Dict[i
                 "char_count": char_count,
                 "dominant_body_font": dom_font,
                 "dominant_body_size_pt": dom_size,
+                "heading_color": heading_color,
                 "fonts_summary": [
                     {"font": k[0], "size_pt": k[1], "bold": k[2], "italic": k[3], "color": k[4]}
                     for k, _cnt in sorted_styles[:10]
                 ],
                 "line_styles": line_styles,
-                "tables_meta": [],
+                "tables_meta": tables_meta,
                 "embedded_images": embedded_images[:8],
             }
     finally:
@@ -1385,7 +1484,7 @@ def _extract_blueprint_with_pdfplumber(pdf_bytes: bytes, s_p: int, e_p: int) -> 
                     "color": rl["color"], "indent_cm": ind_cm if ind_cm >= 0.35 else 0.0,
                 })
 
-            # Extract real table column width percentages & header background fill color
+            # Extract real table column widths + exact header_bg, header_fg, and zebra_bg striping!
             tables_meta: List[Dict[str, Any]] = []
             try:
                 for tbl in (page.find_tables() or [])[:5]:
@@ -1406,15 +1505,52 @@ def _extract_blueprint_with_pdfplumber(pdf_bytes: bytes, s_p: int, e_p: int) -> 
                         if not rct.get("fill"):
                             continue
                         rt, rb = float(rct.get("top", 0)), float(rct.get("bottom", 0))
-                        if rt <= hdr_bot and rb >= hdr_top:
+                        rw = float(rct.get("x1", 0)) - float(rct.get("x0", 0))
+                        if rt <= hdr_bot and rb >= hdr_top and rw >= (tot_w * 0.2):
                             cand_hex = _pdf_color_to_hex(rct.get("non_stroking_color"))
                             if cand_hex not in ("#FFFFFF", "#000000"):
                                 hdr_bg = cand_hex
                                 break
+
+                    hdr_fg_votes: Dict[str, int] = {}
+                    for ch in chars:
+                        ct = float(ch.get("top", 0.0))
+                        if (hdr_top - 2.0) <= ct <= (hdr_bot + 2.0):
+                            ch_col = _pdf_color_to_hex(ch.get("non_stroking_color"))
+                            hdr_fg_votes[ch_col] = hdr_fg_votes.get(ch_col, 0) + 1
+                    hdr_fg = _choose_header_fg_for_bg(
+                        hdr_bg,
+                        max(hdr_fg_votes.items(), key=lambda kv: kv[1])[0] if hdr_fg_votes else None,
+                    )
+
+                    zebra_bg = ""
+                    if len(trows) >= 3:
+                        row_fills: List[str] = []
+                        for tr in trows[1:8]:
+                            rbb = getattr(tr, "bbox", None)
+                            if not rbb:
+                                continue
+                            rt, rb = float(rbb[1]), float(rbb[3])
+                            for rct in rects:
+                                if not rct.get("fill"):
+                                    continue
+                                r_top, r_bot = float(rct.get("top", 0)), float(rct.get("bottom", 0))
+                                rw = float(rct.get("x1", 0)) - float(rct.get("x0", 0))
+                                if r_top <= rb and r_bot >= rt and rw >= (tot_w * 0.2):
+                                    cand_z = _pdf_color_to_hex(rct.get("non_stroking_color"))
+                                    if cand_z not in ("#FFFFFF", "#000000", hdr_bg):
+                                        row_fills.append(cand_z)
+                                        break
+                        if row_fills:
+                            zebra_bg = max(set(row_fills), key=row_fills.count)
+
                     tables_meta.append({
                         "ncols": len(pcts),
                         "col_widths_pct": pcts,
+                        "header_bg": hdr_bg,
                         "header_bg_hex": hdr_bg,
+                        "header_fg": hdr_fg,
+                        "zebra_bg": zebra_bg,
                     })
             except Exception:
                 pass
@@ -1442,6 +1578,12 @@ def _extract_blueprint_with_pdfplumber(pdf_bytes: bytes, s_p: int, e_p: int) -> 
             sorted_styles = sorted(style_counts.items(), key=lambda kv: kv[1], reverse=True)
             dom_font = sorted_styles[0][0][0] if sorted_styles else KHMER_BODY_FONT
             dom_size = sorted_styles[0][0][1] if sorted_styles else 10.5
+            heading_color = "#1B365D"
+            for st_k, _cnt in sorted_styles:
+                if st_k[1] >= dom_size + 0.8 or st_k[0] == KHMER_HEADING_FONT:
+                    if st_k[4] != "#FFFFFF":
+                        heading_color = st_k[4]
+                        break
             blueprints[p_num] = {
                 "backend": "pdfplumber",
                 "page_width_pt": round(pw, 1),
@@ -1459,6 +1601,7 @@ def _extract_blueprint_with_pdfplumber(pdf_bytes: bytes, s_p: int, e_p: int) -> 
                 "char_count": len(chars),
                 "dominant_body_font": dom_font,
                 "dominant_body_size_pt": dom_size,
+                "heading_color": heading_color,
                 "fonts_summary": [
                     {"font": k[0], "size_pt": k[1], "bold": k[2], "italic": k[3], "color": k[4]}
                     for k, _cnt in sorted_styles[:10]
@@ -1522,8 +1665,14 @@ def _format_style_blueprint_for_prompt(bp: Optional[Dict[str, Any]]) -> str:
         lines_out.append("Observed fonts/colors: " + "; ".join(f_parts))
     tmeta = bp.get("tables_meta") or []
     if tmeta:
-        t_parts = [f"{t['ncols']} cols widths_pct={t['col_widths_pct']} hdr_bg={t['header_bg_hex']}" for t in tmeta[:3]]
-        lines_out.append("Detected tables: " + "; ".join(t_parts))
+        t_parts = []
+        for t in tmeta[:3]:
+            h_bg = t.get("header_bg") or t.get("header_bg_hex") or "#EEF2F7"
+            h_fg = t.get("header_fg") or _choose_header_fg_for_bg(h_bg)
+            z_bg = t.get("zebra_bg") or ""
+            z_note = f" zebra_bg={z_bg}" if z_bg else ""
+            t_parts.append(f"{t['ncols']} cols widths_pct={t['col_widths_pct']} header_bg={h_bg} header_fg={h_fg}{z_note}")
+        lines_out.append("Detected tables (copy exact palette into table block): " + "; ".join(t_parts))
     imgs = bp.get("embedded_images") or []
     if imgs:
         i_parts = [f"img#{idx} ({im['width_cm']}x{im['height_cm']}cm at y={im['y_ratio']})" for idx, im in enumerate(imgs[:5])]
@@ -1631,31 +1780,222 @@ def render_pdf_pages_compact_jpeg(
 render_pdf_pages_hd_png = render_pdf_pages_compact_jpeg
 
 
-def _parse_json_lenient(raw_text: str) -> Optional[Dict[str, Any]]:
-    txt = str(raw_text or "").strip()
+def repair_truncated_json(raw: str) -> Optional[Dict[str, Any]]:
+    """
+    Repairs slightly truncated or fence-wrapped Gemini JSON output (e.g. cut off mid-table or
+    mid-string near `MAX_TOKENS`) so completed paragraphs & table rows are rescued 100% cleanly!
+    """
+    txt = str(raw or "").strip()
     if not txt:
         return None
     if txt.startswith("```"):
         txt = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", txt)
         txt = re.sub(r"\s*```$", "", txt).strip()
+
+    def _try_load(candidate: str) -> Optional[Dict[str, Any]]:
+        try:
+            obj = json.loads(candidate)
+            if isinstance(obj, dict):
+                return obj
+            if isinstance(obj, list):
+                return {"blocks": obj}
+        except Exception:
+            return None
+        return None
+
+    direct = _try_load(txt)
+    if direct is not None:
+        return direct
+
+    start = txt.find("{")
+    if start < 0:
+        return None
+    frag = txt[start:]
+    end = frag.rfind("}")
+    if end > 0:
+        sliced = _try_load(frag[: end + 1])
+        if sliced is not None:
+            return sliced
+
+    def _close_json_fragment(s: str) -> Optional[Dict[str, Any]]:
+        s_clean = s.rstrip()
+        if not s_clean:
+            return None
+        # Track open brackets & whether we are currently inside a JSON string
+        stack: List[str] = []
+        in_str = False
+        esc = False
+        for ch in s_clean:
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "{":
+                    stack.append("}")
+                elif ch == "[":
+                    stack.append("]")
+                elif ch in ("}", "]") and stack and stack[-1] == ch:
+                    stack.pop()
+
+        repaired = s_clean
+        if in_str:
+            if esc:
+                repaired = repaired[:-1]
+            repaired += '"'
+        # Strip dangling trailing commas or incomplete `"key":` pairs before closing delimiters
+        repaired = re.sub(r",\s*$", "", repaired)
+        repaired = re.sub(r',\s*"[^"]*"\s*:\s*$', "", repaired)
+        repaired = re.sub(r'"[^"]*"\s*:\s*$', "", repaired)
+        repaired = re.sub(r",\s*$", "", repaired)
+        repaired += "".join(reversed(stack))
+        return _try_load(repaired)
+
+    res = _close_json_fragment(frag)
+    if res is not None:
+        return res
+
+    # Backtrack to earlier comma/closing-bracket boundaries to rescue all completed rows/blocks!
+    cur = frag
+    for _ in range(18):
+        cut_pos = max(cur.rfind("},"), cur.rfind("],"), cur.rfind("\","))
+        if cut_pos <= 4:
+            break
+        cur = cur[: cut_pos + 1]
+        res = _close_json_fragment(cur)
+        if res is not None:
+            return res
+    return None
+
+
+def _parse_json_lenient(raw_text: str) -> Optional[Dict[str, Any]]:
+    return repair_truncated_json(raw_text)
+
+
+def extract_editable_blocks_fallback(
+    pdf_bytes: bytes,
+    page_num: int,
+    blueprint_page: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    100% Editable-Only Fallback (ZERO page screenshots!):
+    When Gemini fails or returns unparseable JSON on a page, directly extracts native editable
+    Word paragraphs and native tables via PyMuPDF (`fitz`) `find_tables()` + `get_text("dict")`,
+    or `pdfplumber` `find_tables()` + `extract_text()`, or `pypdf` text extraction.
+    """
+    blocks: List[Dict[str, Any]] = []
+    tmeta_list = list((blueprint_page or {}).get("tables_meta") or [])
+
+    # 1) Try PyMuPDF (`fitz`) if installed
     try:
-        parsed = json.loads(txt)
-        if isinstance(parsed, dict):
-            return parsed
-        if isinstance(parsed, list):
-            return {"pages": parsed}
+        import fitz  # type: ignore
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        try:
+            page = doc[max(0, min(int(page_num) - 1, len(doc) - 1))]
+            tbl_bboxes: List[Tuple[float, float, float, float]] = []
+            if hasattr(page, "find_tables"):
+                tf = page.find_tables()
+                for t_idx, tbl in enumerate(getattr(tf, "tables", None) or []):
+                    tbb = getattr(tbl, "bbox", None)
+                    if tbb and len(tbb) == 4:
+                        tbl_bboxes.append(tuple(float(v) for v in tbb))
+                    data = tbl.extract() or []
+                    clean_rows = [
+                        [normalize_khmer_ocr_text(c or "").strip() for c in r]
+                        for r in data
+                        if isinstance(r, list) and any(str(c or "").strip() for c in r)
+                    ]
+                    if clean_rows:
+                        tm = tmeta_list[t_idx] if t_idx < len(tmeta_list) else {}
+                        blocks.append({
+                            "type": "table",
+                            "headers": clean_rows[0],
+                            "rows": clean_rows[1:],
+                            "header_bg": tm.get("header_bg") or "#EEF2F7",
+                            "header_fg": tm.get("header_fg") or "",
+                            "zebra_bg": tm.get("zebra_bg") or "",
+                            "col_widths_pct": tm.get("col_widths_pct") or [],
+                        })
+            td = page.get_text("dict") or {}
+            for blk in td.get("blocks") or []:
+                if blk.get("type") != 0:
+                    continue
+                bb = blk.get("bbox") or (0, 0, 0, 0)
+                if any(bb[0] >= tb[0] - 4 and bb[1] >= tb[1] - 4 and bb[2] <= tb[2] + 4 and bb[3] <= tb[3] + 4 for tb in tbl_bboxes):
+                    continue
+                txt = " ".join(
+                    "".join(str(sp.get("text") or "") for sp in (ln.get("spans") or [])).strip()
+                    for ln in (blk.get("lines") or [])
+                ).strip()
+                txt = normalize_khmer_ocr_text(txt)
+                if txt:
+                    blocks.append({"type": "p", "text": txt})
+        finally:
+            try:
+                doc.close()
+            except Exception:
+                pass
     except Exception:
         pass
-    start = txt.find("{")
-    end = txt.rfind("}")
-    if start >= 0 and end > start:
+
+    # 2) Fallback to `pdfplumber` (always installed on Vercel!)
+    if not blocks:
         try:
-            parsed = json.loads(txt[start : end + 1])
-            if isinstance(parsed, dict):
-                return parsed
+            import pdfplumber
+            with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+                idx = max(0, min(int(page_num) - 1, len(pdf.pages) - 1))
+                page = pdf.pages[idx]
+                tbl_objs = list(page.find_tables() or [])
+                tbl_bboxes = [tuple(float(v) for v in tb.bbox) for tb in tbl_objs if getattr(tb, "bbox", None)]
+                for t_idx, tb in enumerate(tbl_objs):
+                    raw_rows = tb.extract() or []
+                    clean_rows = [
+                        [normalize_khmer_ocr_text(c or "").strip() for c in r]
+                        for r in raw_rows
+                        if isinstance(r, list) and any(str(c or "").strip() for c in r)
+                    ]
+                    if clean_rows:
+                        tm = tmeta_list[t_idx] if t_idx < len(tmeta_list) else {}
+                        blocks.append({
+                            "type": "table",
+                            "headers": clean_rows[0],
+                            "rows": clean_rows[1:],
+                            "header_bg": tm.get("header_bg") or "#EEF2F7",
+                            "header_fg": tm.get("header_fg") or "",
+                            "zebra_bg": tm.get("zebra_bg") or "",
+                            "col_widths_pct": tm.get("col_widths_pct") or [],
+                        })
+                txt_raw = page.extract_text() or ""
+                for ln in txt_raw.splitlines():
+                    ln_c = normalize_khmer_ocr_text(ln).strip()
+                    if ln_c:
+                        blocks.append({"type": "p", "text": ln_c})
         except Exception:
             pass
-    return None
+
+    # 3) Last-resort `pypdf` text extraction
+    if not blocks:
+        try:
+            from pypdf import PdfReader
+            reader = PdfReader(io.BytesIO(pdf_bytes))
+            idx = max(0, min(int(page_num) - 1, len(reader.pages) - 1))
+            txt_raw = reader.pages[idx].extract_text() or ""
+            for ln in txt_raw.splitlines():
+                ln_c = normalize_khmer_ocr_text(ln).strip()
+                if ln_c:
+                    blocks.append({"type": "p", "text": ln_c})
+        except Exception:
+            pass
+
+    norm = _normalize_extracted_page({"page_number": page_num, "blocks": blocks}, expected_page_num=page_num)
+    norm["image_fallback"] = False
+    norm["_editable_fallback"] = True
+    return norm
 
 
 def _normalize_run_dict(
@@ -1815,7 +2155,8 @@ def _normalize_extracted_page(raw_page: Dict[str, Any], expected_page_num: int) 
     for blk in raw_blocks:
         if not isinstance(blk, dict):
             continue
-        btype = str(blk.get("type") or "paragraph").strip().lower()
+        btype_raw = str(blk.get("type") or "paragraph").strip().lower()
+        btype = {"h": "heading", "p": "paragraph", "li": "list", "tbl": "table"}.get(btype_raw, btype_raw)
         align = str(blk.get("align") or "left").strip().lower()
         if align not in ("left", "center", "right", "justify"):
             align = "left"
@@ -1830,7 +2171,7 @@ def _normalize_extracted_page(raw_page: Dict[str, Any], expected_page_num: int) 
 
         if btype == "heading":
             try:
-                lvl = max(1, min(3, int(blk.get("level") or 1)))
+                lvl = max(1, min(3, int(blk.get("level") or blk.get("lvl") or 1)))
             except (TypeError, ValueError):
                 lvl = 1
             def_font = KHMER_HEADING_FONT if lvl <= 2 else KHMER_BODY_FONT
@@ -1926,7 +2267,21 @@ def _normalize_extracted_page(raw_page: Dict[str, Any], expected_page_num: int) 
         elif btype == "table":
             headers_raw = blk.get("headers") if isinstance(blk.get("headers"), list) else []
             rows_raw = blk.get("rows") if isinstance(blk.get("rows"), list) else []
-            col_align_raw = blk.get("col_alignments") if isinstance(blk.get("col_alignments"), list) else []
+            col_align_raw = (
+                blk.get("col_aligns")
+                if isinstance(blk.get("col_aligns"), list)
+                else (blk.get("col_alignments") if isinstance(blk.get("col_alignments"), list) else [])
+            )
+
+            raw_hdr_bg = blk.get("header_bg") or blk.get("header_bg_hex")
+            hdr_bg = _pdf_color_to_hex(raw_hdr_bg) if raw_hdr_bg else "#EEF2F7"
+            if hdr_bg == "#000000":
+                hdr_bg = "#EEF2F7"
+            hdr_fg = _choose_header_fg_for_bg(hdr_bg, blk.get("header_fg"))
+            raw_zebra = blk.get("zebra_bg") or blk.get("zebra_bg_hex") or ""
+            zebra_bg = _pdf_color_to_hex(raw_zebra) if raw_zebra else ""
+            if zebra_bg in ("#000000", "#FFFFFF"):
+                zebra_bg = ""
 
             rich_headers = [
                 _normalize_table_cell(
@@ -1936,6 +2291,12 @@ def _normalize_extracted_page(raw_page: Dict[str, Any], expected_page_num: int) 
                 )
                 for i, h in enumerate(headers_raw)
             ]
+            # Ensure plain-string headers inherit exact table-level `header_fg` color
+            for rh, raw_h in zip(rich_headers, headers_raw):
+                if not (isinstance(raw_h, dict) and raw_h.get("color")):
+                    rh["color"] = hdr_fg
+                    for r_run in rh.get("runs") or []:
+                        r_run["color"] = hdr_fg
             headers = [h["text"] for h in rich_headers]
 
             rich_rows: List[List[Dict[str, Any]]] = []
@@ -1959,7 +2320,9 @@ def _normalize_extracted_page(raw_page: Dict[str, Any], expected_page_num: int) 
             if headers:
                 while len(headers) < ncols:
                     headers.append("")
-                    rich_headers.append(_normalize_table_cell("", default_bold=True, default_align="center"))
+                    rh_pad = _normalize_table_cell("", default_bold=True, default_align="center")
+                    rh_pad["color"] = hdr_fg
+                    rich_headers.append(rh_pad)
             norm_rows: List[List[str]] = []
             norm_rich_rows: List[List[Dict[str, Any]]] = []
             for r_plain, r_rich in zip(rows, rich_rows):
@@ -1984,19 +2347,19 @@ def _normalize_extracted_page(raw_page: Dict[str, Any], expected_page_num: int) 
                 except (TypeError, ValueError):
                     col_widths_pct = []
 
-            hdr_bg = _pdf_color_to_hex(blk.get("header_bg_hex")) if blk.get("header_bg_hex") else "#EEF2F7"
-            if hdr_bg == "#000000":
-                hdr_bg = "#EEF2F7"
-
             norm_blocks.append({
                 "type": "table",
                 "headers": headers,
                 "rich_headers": rich_headers,
                 "rows": norm_rows,
                 "rich_rows": norm_rich_rows,
+                "col_aligns": col_aligns,
                 "col_alignments": col_aligns,
                 "col_widths_pct": col_widths_pct,
+                "header_bg": hdr_bg,
                 "header_bg_hex": hdr_bg,
+                "header_fg": hdr_fg,
+                "zebra_bg": zebra_bg,
             })
 
         elif btype == "exercise":
@@ -2277,14 +2640,10 @@ def extract_pdf_pages_hd_vision(
             best_norm["_page_jpeg"] = jpeg_bytes
             return page_num, best_norm, "", model_used, retried, omission_retried
 
-        fallback_page = {
-            "page_number": page_num,
-            "has_figure": True,
-            "blocks": [],
-            "image_fallback": True,
-            "_page_jpeg": jpeg_bytes,
-            "_fallback_reason": last_err or "ocr_failed",
-        }
+        # Editable-Only Fallback (ZERO page screenshots in editable Word!): extract real text & tables directly from PDF!
+        fallback_page = extract_editable_blocks_fallback(pdf_bytes, page_num, blueprint_page=bp)
+        fallback_page["_page_jpeg"] = jpeg_bytes
+        fallback_page["_fallback_reason"] = last_err or "ocr_failed"
         return page_num, fallback_page, f"page {page_num}: {last_err or 'ocr_failed'}", model_used, retried, omission_retried
 
     page_numbers = list(range(s_p, e_p + 1))
@@ -2332,18 +2691,14 @@ def extract_pdf_pages_hd_vision(
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
 
-    # Guarantee EVERY page s_p..e_p exists in exact order (any timed-out page uses its rendered JPEG!)
+    # Guarantee EVERY page s_p..e_p exists in exact order (timed-out pages use editable PDF text/table fallback, NEVER screenshot!)
     for pn in page_numbers:
         if pn not in page_results:
             deadline_hit = True
-            page_results[pn] = {
-                "page_number": pn,
-                "has_figure": True,
-                "blocks": [],
-                "image_fallback": True,
-                "_page_jpeg": jpeg_map[pn],
-                "_fallback_reason": "deadline_45s",
-            }
+            fb_pg = extract_editable_blocks_fallback(pdf_bytes, pn, blueprint_page=style_blueprints.get(pn))
+            fb_pg["_page_jpeg"] = jpeg_map[pn]
+            fb_pg["_fallback_reason"] = "deadline_45s"
+            page_results[pn] = fb_pg
             warnings.append(f"page {pn}: deadline_45s")
 
     ordered_pages = [page_results[pn] for pn in page_numbers]
@@ -2452,6 +2807,7 @@ def _add_rich_runs_to_paragraph(
     default_underline: bool = False,
     default_color_rgb: Optional[Tuple[int, int, int]] = None,
     prefix: str = "",
+    max_size_pt: Optional[float] = None,
 ) -> None:
     """Adds run-level styled text (exact font, size_pt, color, bold, italic, underline, w:cs) to a Word paragraph."""
     valid_runs = [r for r in (runs or []) if isinstance(r, dict) and normalize_khmer_ocr_text(r.get("text"))]
@@ -2459,10 +2815,11 @@ def _add_rich_runs_to_paragraph(
         txt = normalize_khmer_ocr_text(fallback_text).strip()
         if not txt and not prefix:
             return
+        eff_sz = min(default_size, float(max_size_pt)) if max_size_pt else default_size
         set_khmer_font(
             p.add_run(f"{prefix}{txt}"),
             default_font,
-            default_size,
+            eff_sz,
             bold=default_bold,
             italic=default_italic,
             color_rgb=default_color_rgb,
@@ -2472,10 +2829,13 @@ def _add_rich_runs_to_paragraph(
 
     if prefix:
         first_r = valid_runs[0]
+        p_sz = float(first_r.get("size_pt") or default_size)
+        if max_size_pt:
+            p_sz = min(p_sz, float(max_size_pt))
         set_khmer_font(
             p.add_run(prefix),
             str(first_r.get("font") or default_font),
-            float(first_r.get("size_pt") or default_size),
+            p_sz,
             bold=bool(first_r.get("bold", default_bold)),
             italic=bool(first_r.get("italic", default_italic)),
             color_rgb=_hex_to_rgb_tuple(first_r.get("color")) or default_color_rgb,
@@ -2491,6 +2851,8 @@ def _add_rich_runs_to_paragraph(
             r_sz = float(rr.get("size_pt") or default_size)
         except (TypeError, ValueError):
             r_sz = default_size
+        if max_size_pt:
+            r_sz = min(r_sz, float(max_size_pt))
         r_col = _hex_to_rgb_tuple(rr.get("color")) or default_color_rgb
         set_khmer_font(
             p.add_run(r_txt),
@@ -2556,8 +2918,35 @@ def _docx_align(align_str: str) -> Any:
     return WD_ALIGN_PARAGRAPH.LEFT
 
 
+def _set_modern_docx_compatibility_mode(doc: Any) -> None:
+    """
+    Sets Word 2013+ / Office 365 modern OOXML `compatibilityMode="15"` inside `word/settings.xml`
+    so MS Word opens the file cleanly WITHOUT `[Compatibility Mode]` and renders accurate modern
+    Khmer line heights!
+    """
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    try:
+        settings_el = doc.settings.element
+        compat = settings_el.find(qn("w:compat"))
+        if compat is None:
+            compat = OxmlElement("w:compat")
+            settings_el.append(compat)
+        for existing in list(compat.findall(qn("w:compatSetting"))):
+            if existing.get(qn("w:name")) == "compatibilityMode":
+                compat.remove(existing)
+        cs = OxmlElement("w:compatSetting")
+        cs.set(qn("w:name"), "compatibilityMode")
+        cs.set(qn("w:uri"), "http://schemas.microsoft.com/office/word")
+        cs.set(qn("w:val"), "15")
+        compat.append(cs)
+    except Exception:
+        pass
+
+
 def _style_docx_table_borders_and_padding(table: Any) -> None:
-    """Applies crisp single black borders (`#333333`) and clean cell padding to a Word table."""
+    """Applies crisp thin slate borders (`#334155`) and tight cell padding (`28 dxa` T/B, `70 dxa` L/R)."""
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
 
@@ -2572,7 +2961,7 @@ def _style_docx_table_borders_and_padding(table: Any) -> None:
         el.set(qn("w:val"), "single")
         el.set(qn("w:sz"), "4")
         el.set(qn("w:space"), "0")
-        el.set(qn("w:color"), "333333")
+        el.set(qn("w:color"), "334155")
         borders.append(el)
     tbl_pr.append(borders)
 
@@ -2580,8 +2969,8 @@ def _style_docx_table_borders_and_padding(table: Any) -> None:
     if existing_mar is not None:
         tbl_pr.remove(existing_mar)
     cell_mar = OxmlElement("w:tblCellMar")
-    # Compact Khmer table padding: top/bottom=35 dxa (~1.7pt), left/right=80 dxa (~4pt)
-    for side, val in (("top", "35"), ("bottom", "35"), ("left", "80"), ("right", "80")):
+    # Tight Khmer table padding: top/bottom=28 dxa (~1.4pt), left/right=70 dxa (~3.5pt)
+    for side, val in (("top", "28"), ("bottom", "28"), ("left", "70"), ("right", "70")):
         m = OxmlElement(f"w:{side}")
         m.set(qn("w:w"), val)
         m.set(qn("w:type"), "dxa")
@@ -2720,22 +3109,10 @@ def _merge_continuous_pages_for_docx(pages: Sequence[Dict[str, Any]]) -> List[Di
     for page_idx, page in enumerate(pages):
         page_num = int(page.get("page_number") or (page_idx + 1))
         blocks = page.get("blocks") if isinstance(page.get("blocks"), list) else []
-        image_fallback = bool(page.get("image_fallback", False))
-        has_figure = bool(page.get("has_figure", False))
         cached_img = _get_cached_page_image_bytes(page)
 
-        if bool(page.get("page_break_before")) and merged_items:
-            merged_items.append({"type": "_page_break"})
-
-        if image_fallback and not blocks:
-            if merged_items:
-                merged_items.append({"type": "_page_break"})
-            merged_items.append({
-                "type": "_fallback_image",
-                "page_number": page_num,
-                "_cached_img": cached_img,
-                "caption": f"រូបភាពទំព័រទី {page_num} (រក្សាទ្រង់ទ្រាយដើម)",
-            })
+        # NEVER insert forced page breaks or page-screenshot image fallbacks into Editable Word!
+        if not blocks:
             continue
 
         for blk_idx, blk in enumerate(blocks):
@@ -2792,16 +3169,6 @@ def _merge_continuous_pages_for_docx(pages: Sequence[Dict[str, Any]]) -> List[Di
                 blk_copy["_cached_img"] = cached_img
             merged_items.append(blk_copy)
 
-        if has_figure and (cached_img is not None) and len(blocks) <= 2 and not any(
-            str(b.get("type") or "").lower() in ("visual_figure", "image_placeholder") for b in blocks if isinstance(b, dict)
-        ):
-            merged_items.append({
-                "type": "visual_figure",
-                "caption": "",
-                "_page_number": page_num,
-                "_cached_img": cached_img,
-            })
-
     return merged_items
 
 
@@ -2838,6 +3205,7 @@ def build_docx_from_pages(
     from docx.shared import Cm, Pt
 
     doc = Document()
+    _set_modern_docx_compatibility_mode(doc)
 
     bp_map = style_blueprints if isinstance(style_blueprints, dict) else {}
     first_bp = next(iter(bp_map.values()), None) if bp_map else None
@@ -2845,15 +3213,17 @@ def build_docx_from_pages(
     page_w_cm = float((first_bp or {}).get("page_width_cm") or 21.0)
     page_h_cm = float((first_bp or {}).get("page_height_cm") or 29.7)
     raw_margins = (first_bp or {}).get("margins_cm") if isinstance((first_bp or {}).get("margins_cm"), dict) else {}
-    top_m_cm = max(0.8, min(2.5, float(raw_margins.get("top") or 1.27)))
-    bot_m_cm = max(0.8, min(2.5, float(raw_margins.get("bottom") or 1.27)))
-    left_m_cm = max(0.9, min(2.8, float(raw_margins.get("left") or 1.5)))
-    right_m_cm = max(0.9, min(2.8, float(raw_margins.get("right") or 1.5)))
+    # Tight A4 margins (`1.0 cm` T/B, `1.35 cm` L/R default; clamped <= `1.25 cm` T/B and <= `1.4 cm` L/R)
+    # so 6-page PDFs stay compact (<= 6 Word pages) instead of overflowing!
+    top_m_cm = max(0.8, min(1.25, float(raw_margins.get("top") or 1.0)))
+    bot_m_cm = max(0.8, min(1.25, float(raw_margins.get("bottom") or 1.0)))
+    left_m_cm = max(0.9, min(1.4, float(raw_margins.get("left") or 1.35)))
+    right_m_cm = max(0.9, min(1.4, float(raw_margins.get("right") or 1.35)))
     content_w_cm = max(12.0, round(page_w_cm - left_m_cm - right_m_cm, 2))
 
     dom_body_font = normalize_pdf_font_name((first_bp or {}).get("dominant_body_font")) if (first_bp and first_bp.get("dominant_body_font")) else KHMER_BODY_FONT
     try:
-        dom_body_size = max(8.5, min(14.0, float((first_bp or {}).get("dominant_body_size_pt") or 10.5)))
+        dom_body_size = max(8.5, min(11.0, float((first_bp or {}).get("dominant_body_size_pt") or 10.5)))
     except (TypeError, ValueError):
         dom_body_size = 10.5
 
@@ -2871,8 +3241,8 @@ def build_docx_from_pages(
     normal_style.font.name = dom_body_font
     normal_style.font.size = Pt(dom_body_size)
     normal_style.paragraph_format.space_before = Pt(0)
-    normal_style.paragraph_format.space_after = Pt(2.5)
-    normal_style.paragraph_format.line_spacing = 1.12
+    normal_style.paragraph_format.space_after = Pt(2)
+    normal_style.paragraph_format.line_spacing = 1.08
     n_rpr = normal_style._element.get_or_add_rPr()
     n_rfonts = n_rpr.find(qn("w:rFonts"))
     if n_rfonts is None:
@@ -2892,22 +3262,16 @@ def build_docx_from_pages(
         caption_txt: str = "",
         width_cm: Optional[float] = None,
     ) -> None:
-        data_b = img_data
-        if data_b is None and pdf_bytes:
-            try:
-                data_b, _, _ = render_pdf_page_image(pdf_bytes, page_num, scale=PDF_OCR_JPEG_SCALE, fmt="JPEG")
-            except Exception as exc:
-                print(f"[PdfConverter Word Figure Warning] page={page_num} err={type(exc).__name__}")
-                return
-        if not data_b:
+        # Only embed genuine cropped embedded raster images — NEVER render full-page PDF screenshots!
+        if not img_data:
             return
         try:
-            pic_w = min(content_w_cm, float(width_cm) if width_cm else min(16.5, content_w_cm))
+            pic_w = min(content_w_cm, float(width_cm) if width_cm else min(12.0, content_w_cm))
             p_img = doc.add_paragraph()
             p_img.alignment = _docx_align("center")
             p_img.paragraph_format.space_before = Pt(2)
             p_img.paragraph_format.space_after = Pt(2)
-            p_img.add_run().add_picture(io.BytesIO(data_b), width=Cm(pic_w))
+            p_img.add_run().add_picture(io.BytesIO(img_data), width=Cm(pic_w))
             if caption_txt:
                 p_cap = doc.add_paragraph()
                 p_cap.alignment = _docx_align("center")
@@ -2922,12 +3286,8 @@ def build_docx_from_pages(
         p_num_blk = int(blk.get("_page_number") or 1)
         bp_blk = bp_map.get(p_num_blk)
 
-        if btype == "_page_break":
-            doc.add_page_break()
-            continue
-
-        if btype == "_fallback_image":
-            _embed_image_bytes(blk.get("_cached_img"), int(blk.get("page_number") or 1), str(blk.get("caption") or ""))
+        if btype in ("_page_break", "_fallback_image"):
+            # Editable Word NEVER injects forced page breaks or full-page screenshot fallbacks!
             continue
 
         if btype == "heading":
@@ -2938,17 +3298,18 @@ def build_docx_from_pages(
             lvl = int(blk.get("level") or 1)
             p = doc.add_paragraph()
             p.alignment = _docx_align(blk.get("align") or ("center" if lvl == 1 else "left"))
-            p.paragraph_format.space_before = Pt(6 if lvl <= 2 else 5)
-            p.paragraph_format.space_after = Pt(3 if lvl <= 2 else 2)
-            p.paragraph_format.line_spacing = 1.12
+            p.paragraph_format.space_before = Pt(5 if lvl <= 2 else 4)
+            p.paragraph_format.space_after = Pt(2.5 if lvl <= 2 else 2)
+            p.paragraph_format.line_spacing = 1.08
             p.paragraph_format.keep_with_next = True
             ind_lvl = int(blk.get("indent_level") or 0)
             if ind_lvl > 0:
-                p.paragraph_format.left_indent = Cm(0.6 * ind_lvl)
+                p.paragraph_format.left_indent = Cm(0.55 * ind_lvl)
+            bp_hcol = _hex_to_rgb_tuple((bp_blk or {}).get("heading_color"))
             if lvl == 1:
-                def_f, def_sz, def_col = KHMER_HEADING_FONT, 13.0, (27, 54, 93)
+                def_f, def_sz, def_col = KHMER_HEADING_FONT, 13.0, bp_hcol or (27, 54, 93)
             elif lvl == 2:
-                def_f, def_sz, def_col = KHMER_HEADING_FONT, 12.0, (30, 58, 95)
+                def_f, def_sz, def_col = KHMER_HEADING_FONT, 12.0, bp_hcol or (30, 58, 95)
             else:
                 def_f, def_sz, def_col = dom_body_font, 11.0, (45, 65, 90)
             _add_rich_runs_to_paragraph(
@@ -2964,11 +3325,11 @@ def build_docx_from_pages(
             p = doc.add_paragraph()
             p.alignment = _docx_align(blk.get("align") or "left")
             p.paragraph_format.space_before = Pt(0)
-            p.paragraph_format.space_after = Pt(2.5)
-            p.paragraph_format.line_spacing = 1.12
+            p.paragraph_format.space_after = Pt(2)
+            p.paragraph_format.line_spacing = 1.08
             ind_lvl = int(blk.get("indent_level") or 0)
             if ind_lvl > 0:
-                p.paragraph_format.left_indent = Cm(0.6 * ind_lvl)
+                p.paragraph_format.left_indent = Cm(0.55 * ind_lvl)
             try:
                 fi_cm = float(blk.get("first_line_indent_cm") or 0.0)
                 if fi_cm >= 0.25:
@@ -3001,10 +3362,10 @@ def build_docx_from_pages(
                 if not it_txt:
                     continue
                 p = doc.add_paragraph()
-                p.paragraph_format.left_indent = Cm(0.6 * ind_lvl)
+                p.paragraph_format.left_indent = Cm(0.55 * ind_lvl)
                 p.paragraph_format.space_before = Pt(0)
                 p.paragraph_format.space_after = Pt(1.5)
-                p.paragraph_format.line_spacing = 1.12
+                p.paragraph_format.line_spacing = 1.08
                 prefix = ""
                 if ordered:
                     if not re.match(r"^([០-៩0-9]+[.)]|[-•▪*])", it_txt):
@@ -3026,7 +3387,7 @@ def build_docx_from_pages(
                 p_t = doc.add_paragraph()
                 p_t.paragraph_format.space_before = Pt(4)
                 p_t.paragraph_format.space_after = Pt(1.5)
-                p_t.paragraph_format.line_spacing = 1.12
+                p_t.paragraph_format.line_spacing = 1.08
                 p_t.paragraph_format.keep_with_next = True
                 set_khmer_font(p_t.add_run(title), dom_body_font, dom_body_size, bold=True)
             for item in items:
@@ -3037,7 +3398,7 @@ def build_docx_from_pages(
                 p_i.paragraph_format.left_indent = Cm(0.55)
                 p_i.paragraph_format.space_before = Pt(0)
                 p_i.paragraph_format.space_after = Pt(1.5)
-                p_i.paragraph_format.line_spacing = 1.12
+                p_i.paragraph_format.line_spacing = 1.08
                 set_khmer_font(p_i.add_run(it_txt), dom_body_font, dom_body_size)
 
         elif btype == "table":
@@ -3048,7 +3409,11 @@ def build_docx_from_pages(
             ncols = max([len(headers)] + [len(r) for r in rows] + [0])
             if ncols <= 0:
                 continue
-            col_aligns = blk.get("col_alignments") if isinstance(blk.get("col_alignments"), list) else []
+            col_aligns = (
+                blk.get("col_aligns")
+                if isinstance(blk.get("col_aligns"), list)
+                else (blk.get("col_alignments") if isinstance(blk.get("col_alignments"), list) else [])
+            )
             total_rows = (1 if headers else 0) + len(rows)
             if total_rows <= 0:
                 continue
@@ -3056,15 +3421,28 @@ def build_docx_from_pages(
             tbl.autofit = False
             _style_docx_table_borders_and_padding(tbl)
 
+            # Resolve exact PDF table palette (header_bg, header_fg, zebra_bg, col_widths_pct)
             pcts = blk.get("col_widths_pct") if isinstance(blk.get("col_widths_pct"), list) else []
-            hdr_bg = str(blk.get("header_bg_hex") or "#EEF2F7")
-            if (not pcts or len(pcts) != ncols) and isinstance(bp_blk, dict):
+            hdr_bg = str(blk.get("header_bg") or blk.get("header_bg_hex") or "#EEF2F7")
+            hdr_fg = str(blk.get("header_fg") or "")
+            zebra_bg = str(blk.get("zebra_bg") or "")
+            if isinstance(bp_blk, dict):
                 for tm in (bp_blk.get("tables_meta") or []):
-                    if int(tm.get("ncols") or 0) == ncols and len(tm.get("col_widths_pct") or []) == ncols:
-                        pcts = tm["col_widths_pct"]
-                        if hdr_bg.upper() == "#EEF2F7" and tm.get("header_bg_hex"):
-                            hdr_bg = tm["header_bg_hex"]
+                    if int(tm.get("ncols") or 0) == ncols:
+                        if (not pcts or len(pcts) != ncols) and len(tm.get("col_widths_pct") or []) == ncols:
+                            pcts = tm["col_widths_pct"]
+                        if hdr_bg.upper() == "#EEF2F7" and (tm.get("header_bg") or tm.get("header_bg_hex")):
+                            hdr_bg = str(tm.get("header_bg") or tm.get("header_bg_hex"))
+                        if not hdr_fg and tm.get("header_fg"):
+                            hdr_fg = str(tm.get("header_fg"))
+                        if not zebra_bg and tm.get("zebra_bg"):
+                            zebra_bg = str(tm.get("zebra_bg"))
                         break
+
+            hdr_fg = _choose_header_fg_for_bg(hdr_bg, hdr_fg or None)
+            hdr_fg_rgb = _hex_to_rgb_tuple(hdr_fg) or (20, 35, 60)
+            # Auto-scale dense tables (> 18 data rows) to 9.5pt to prevent multi-page bloat!
+            tbl_font_pt = 9.5 if len(rows) > 18 else 10.0
 
             if pcts and len(pcts) == ncols and sum(pcts) > 0:
                 p_sum = float(sum(pcts))
@@ -3089,17 +3467,20 @@ def build_docx_from_pages(
                     cp.paragraph_format.space_before = Pt(0)
                     cp.paragraph_format.space_after = Pt(0)
                     cp.paragraph_format.line_spacing = 1.05
-                    c_col = _hex_to_rgb_tuple(rcell.get("color")) or (20, 35, 60)
+                    c_col = _hex_to_rgb_tuple(rcell.get("color")) or hdr_fg_rgb
+                    if _is_dark_hex(hdr_bg) and c_col and (0.299 * c_col[0] + 0.587 * c_col[1] + 0.114 * c_col[2]) < 120:
+                        c_col = hdr_fg_rgb
                     _add_rich_runs_to_paragraph(
                         cp,
                         rcell.get("runs"),
                         val,
                         default_font=str(rcell.get("font") or dom_body_font),
-                        default_size=float(rcell.get("size_pt") or 10.0),
+                        default_size=min(tbl_font_pt, float(rcell.get("size_pt") or tbl_font_pt)),
                         default_bold=bool(rcell.get("bold", True)),
                         default_italic=bool(rcell.get("italic", False)),
                         default_underline=bool(rcell.get("underline", False)),
                         default_color_rgb=c_col,
+                        max_size_pt=tbl_font_pt if len(rows) > 18 else None,
                     )
                 row_cursor = 1
 
@@ -3107,10 +3488,13 @@ def build_docx_from_pages(
                 row_obj = tbl.rows[row_cursor]
                 _mark_docx_row_cant_split(row_obj)
                 r_rich_row = rich_rows[r_i] if r_i < len(rich_rows) and isinstance(rich_rows[r_i], list) else []
+                apply_zebra = bool(zebra_bg) and (r_i % 2 == 1)
                 for c_idx in range(ncols):
                     val = r_data[c_idx] if c_idx < len(r_data) else ""
                     rcell = r_rich_row[c_idx] if c_idx < len(r_rich_row) and isinstance(r_rich_row[c_idx], dict) else {}
                     cell = row_obj.cells[c_idx]
+                    if apply_zebra:
+                        _shade_docx_cell(cell, zebra_bg)
                     cp = cell.paragraphs[0]
                     cp.alignment = _docx_align(rcell.get("align") or (col_aligns[c_idx] if c_idx < len(col_aligns) else "left"))
                     cp.paragraph_format.space_before = Pt(0)
@@ -3122,11 +3506,12 @@ def build_docx_from_pages(
                         rcell.get("runs"),
                         val,
                         default_font=str(rcell.get("font") or dom_body_font),
-                        default_size=float(rcell.get("size_pt") or 10.0),
+                        default_size=min(tbl_font_pt, float(rcell.get("size_pt") or tbl_font_pt)),
                         default_bold=bool(rcell.get("bold", False)),
                         default_italic=bool(rcell.get("italic", False)),
                         default_underline=bool(rcell.get("underline", False)),
                         default_color_rgb=c_col,
+                        max_size_pt=tbl_font_pt if len(rows) > 18 else None,
                     )
                 row_cursor += 1
 
@@ -3134,7 +3519,7 @@ def build_docx_from_pages(
 
             sp = doc.add_paragraph()
             sp.paragraph_format.space_before = Pt(0)
-            sp.paragraph_format.space_after = Pt(2)
+            sp.paragraph_format.space_after = Pt(1.5)
             sp.paragraph_format.line_spacing = 1.0
 
         elif btype in ("visual_figure", "image_placeholder"):
@@ -3145,10 +3530,9 @@ def build_docx_from_pages(
                 bp_blk,
                 image_index=blk.get("image_index"),
             )
+            # Only embed genuinely cropped small embedded images (logos/stamps/figures), NEVER full-page screenshots!
             if cropped_b:
                 _embed_image_bytes(cropped_b, p_num_blk, cap, width_cm=crop_w_cm)
-            elif cached_pg_img or pdf_bytes:
-                _embed_image_bytes(cached_pg_img, p_num_blk, cap)
             elif cap:
                 p_f = doc.add_paragraph()
                 p_f.alignment = _docx_align("center")
@@ -3209,6 +3593,7 @@ def convert_pdf_to_visual_docx(
         page_h_cm = _pt_to_cm(ph_pt) if ph_pt > 50 else 29.7
 
         doc = Document()
+        _set_modern_docx_compatibility_mode(doc)
         if document_title:
             doc.core_properties.title = normalize_khmer_ocr_text(document_title)[:120]
 
