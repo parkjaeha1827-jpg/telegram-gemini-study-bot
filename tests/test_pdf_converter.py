@@ -78,7 +78,7 @@ class TestKhmerPdfConverter(unittest.TestCase):
                     {"type": "heading", "level": 1, "align": "center", "text": "ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង"},
                     {
                         "type": "paragraph",
-                        "text": "វត្តនេះស្ថិតនៅក្នុងភូមិសាស្ត្រខេត្តរតនគិរី និងមានរបាយការណ៍សង្ខេបយ៉ាងច្បាស់លាស់។",
+                        "text": "វត្តនេះសថិតនៅក្នុងភូមិសាស្ត្រខេត្តរតនគិរី លោកតា (សាលាប់) និងមានរបាយការណ៍សង្ខេបយ៉ាងច្បាស់លាស់។",
                         "bold": False,
                         "italic": False,
                         "align": "left",
@@ -88,14 +88,9 @@ class TestKhmerPdfConverter(unittest.TestCase):
                         "headers": ["ល.រ", "ទិសភូមិសាស្ត្រ", "ព្រំប្រទល់"],
                         "rows": [
                             ["១", "ខាងជើង", "ស្ថិតជាប់ផ្លូវជាតិលេខ៧៨"],
-                            ["២", "ខាងត្បូង", "ជាប់ដីប្រជាពលរដ្ឋបាន្លួង"],
+                            ["២", "ខាងត្បូង", "ជាប់ដីប្រជាពលរដ្ឋបាន្លួង (សាលាប់)"],
                         ],
                         "col_alignments": ["center", "left", "left"],
-                    },
-                    {
-                        "type": "exercise",
-                        "title": "លំហាត់ទី ១៖ គណនាតម្លៃនៃកន្សោម x² + 2x + 1 ពេល x = 3",
-                        "items": ["ក. 12", "ខ. 16", "គ. 20", "ឃ. 25"],
                     },
                 ],
             },
@@ -103,8 +98,21 @@ class TestKhmerPdfConverter(unittest.TestCase):
                 "page_number": 2,
                 "has_figure": False,
                 "blocks": [
+                    # Continuation table across page boundary -> MUST merge into Page 1's table with 0 forced page break!
+                    {
+                        "type": "table",
+                        "headers": ["ល.រ", "ទិសភូមិសាស្ត្រ", "ព្រំប្រទល់"],
+                        "rows": [
+                            ["៣", "ខាងលិច", "ជាប់អូរធម្មជាតិ"],
+                        ],
+                    },
                     {"type": "heading", "level": 2, "align": "left", "text": "ផ្នែកទី ២៖ សំណួរត្រិះរិះ"},
                     {"type": "list", "ordered": True, "items": ["ពន្យល់ពីប្រព័ន្ធសមីការ", "ស្រាយបញ្ជាក់លក្ខណៈសមាមាត្រ"]},
+                    {
+                        "type": "exercise",
+                        "title": "លំហាត់ទី ១៖ គណនាតម្លៃនៃកន្សោម x² + 2x + 1 ពេល x = 3",
+                        "items": ["ក. 12", "ខ. 16", "គ. 20", "ឃ. 25"],
+                    },
                 ],
             },
         ]
@@ -113,22 +121,46 @@ class TestKhmerPdfConverter(unittest.TestCase):
         self.assertTrue(docx_bytes.startswith(b"PK"))
 
         doc = Document(io.BytesIO(docx_bytes))
-        all_para_text = "\n".join(p.text for p in doc.paragraphs)
-        for must_have in ("ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង", "ស្ថិត", "ភូមិសាស្ត្រ", "តេជោ", "បាន្លួង", "សង្ខេប", "ខ. 16"):
-            self.assertIn(must_have, all_para_text)
+        # Compact A4 margins (<= 1.6cm L/R, <= 1.3cm T/B)
+        sec = doc.sections[0]
+        self.assertAlmostEqual(sec.page_width.cm, 21.0, places=1)
+        self.assertAlmostEqual(sec.page_height.cm, 29.7, places=1)
+        self.assertLessEqual(sec.top_margin.cm, 1.35)
+        self.assertLessEqual(sec.bottom_margin.cm, 1.35)
+        self.assertLessEqual(sec.left_margin.cm, 1.6)
+        self.assertLessEqual(sec.right_margin.cm, 1.6)
 
-        self.assertEqual(len(doc.tables), 1)
+        all_para_text = "\n".join(p.text for p in doc.paragraphs)
+        for must_have in ("ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង", "ស្ថិត", "(ស្លាប់)", "ភូមិសាស្ត្រ", "តេជោ", "បាន្លួង", "សង្ខេប", "ខ. 16"):
+            self.assertIn(must_have, all_para_text)
+        self.assertNotIn("សាលាប់", all_para_text)
+        self.assertNotIn("សថិត", all_para_text)
+
+        # Continuous Page 1 + Page 2 tables merged into 1 single table (4 rows x 3 cols: 1 header + 3 data rows)!
+        self.assertEqual(len(doc.tables), 1, "Continuation table on Page 2 MUST merge into Page 1 table!")
         tbl = doc.tables[0]
-        self.assertEqual(len(tbl.rows), 3)
+        self.assertEqual(len(tbl.rows), 4)
         self.assertEqual(len(tbl.columns), 3)
         self.assertIn("ស្ថិតជាប់ផ្លូវជាតិ", tbl.cell(1, 2).text)
+        self.assertIn("(ស្លាប់)", tbl.cell(2, 2).text)
+        self.assertIn("ជាប់អូរធម្មជាតិ", tbl.cell(3, 2).text)
+
+        # Proportional column widths: narrow `ល.រ` col 0 strictly smaller than wide col 2!
+        self.assertLess(tbl.columns[0].width.cm, tbl.columns[2].width.cm)
 
         body_xml = doc.element.body.xml
         self.assertIn('w:cs="Khmer OS Moul Light"', body_xml)
         self.assertIn('w:cs="Khmer OS Battambang"', body_xml)
         self.assertIn('w:fill="EEF2F7"', body_xml)
         self.assertIn("w:tblBorders", body_xml)
-        self.assertIn('w:type="page"', body_xml)
+        # Compact cell vertical padding <= 60 dxa (35 dxa) & ZERO forced page break between normal pages!
+        self.assertIn('w:top w:w="35"', body_xml)
+        self.assertIn('w:bottom w:w="35"', body_xml)
+        self.assertNotIn('w:type="page"', body_xml, "Normal pages MUST flow naturally without forced page break overflow!")
+        # Header row has <w:tblHeader/> and EVERY row has <w:cantSplit/>!
+        self.assertIn("w:tblHeader", tbl.rows[0]._tr.xml)
+        for row in tbl.rows:
+            self.assertIn("w:cantSplit", row._tr.xml)
 
         for p in doc.paragraphs:
             for r in p.runs:
@@ -227,11 +259,34 @@ class TestKhmerPdfConverter(unittest.TestCase):
         p_no_hint = pc._build_page_ocr_prompt(1, khmer_ref_hint="")
         self.assertNotIn("Reference text from PDF", p_no_hint)
 
-        # 3) Khmer UTF-8 filename preservation & mangled recovery
+        # 3) Khmer UTF-8 filename preservation (`safe_khmer_filename`) + end-to-end RFC 5987 sendDocument payload!
+        import urllib.parse
+        import bot_core
+
         raw_kh = "ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង_និង_របាយការណ៍សង្ខេប.pdf"
-        self.assertEqual(pc.sanitize_filename(raw_kh, ".docx"), "ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង_និង_របាយការណ៍សង្ខេប.docx")
-        self.assertEqual(pc.sanitize_filename("../../ប្រវត្តិ*<វត្ត>?.pdf", ".docx"), "ប្រវត្តិវត្ត.docx")
+        out_kh = pc.safe_khmer_filename(raw_kh, ".docx")
+        self.assertEqual(out_kh, "ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង_និង_របាយការណ៍សង្ខេប.docx")
+        for mark in ("\u17D2", "ិ", "េ", "ោ", "ា", "ួ", "៍"):
+            self.assertIn(mark, out_kh)
+        self.assertEqual(pc.safe_khmer_filename("../../ប្រវត្តិ*<វត្ត>?.pdf", ".docx"), "ប្រវត្តិវត្ត.docx")
         self.assertTrue(pc.is_mangled_khmer_filename("បរវតតវតតតជសទធរម.pdf"))
+
+        # Verify Telegram sendDocument multipart body carries BOTH UTF-8 `filename="..."` AND RFC 5987 `filename*=UTF-8''...`!
+        mp_bytes, mp_ct = bot_core.TelegramBot._build_utf8_multipart_document(
+            data={"chat_id": 777001},
+            filename=out_kh,
+            file_bytes=b"PK\x03\x04",
+            mime_type=pc.DOCX_MIME,
+        )
+        mp_txt = mp_bytes.decode("utf-8", errors="strict")
+        self.assertIn("multipart/form-data; boundary=", mp_ct)
+        self.assertIn(f'filename="{out_kh}"', mp_txt)
+        m_rfc = re.search(r"filename\*=UTF-8''([^\r\n;]+)", mp_txt)
+        self.assertIsNotNone(m_rfc)
+        self.assertEqual(urllib.parse.unquote(m_rfc.group(1)), out_kh)
+
+        # Safe Khmer OCR typo normalizer fixes `(សាលាប់)` -> `(ស្លាប់)` & `សថិត` -> `ស្ថិត`
+        self.assertEqual(pc.normalize_khmer_ocr_text("លោកតា (សាលាប់) សថិតនៅវត្តតត្ដោ បានហ្លួង បរវត្តិ គណកម្មការ"), "លោកតា (ស្លាប់) ស្ថិតនៅវត្តតេជោ បាន្លួង ប្រវត្តិ គណៈកម្មការ")
 
         # 4) Direct `gemini-3.5-flash-lite` call: 0 GET /v1beta/models probing, timeout <= 15s, 0 thinkingConfig on lite, 0 aiplatform!
         seen_posts = []

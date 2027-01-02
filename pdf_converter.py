@@ -115,10 +115,13 @@ _NO_THINKING_MODELS: set = set()
 PDF_PAGE_VISION_SYSTEM_PROMPT = (
     "អ្នកគឺជាម៉ាស៊ីន OCR និងរៀបចំរចនាសម្ព័ន្ធឯកសារភាសាខ្មែរ-អង់គ្លេសកម្រិតភាពត្រឹមត្រូវ 99.9%។\n"
     "អានរូបភាពទំព័រឯកសារនេះ (និងផ្ទៀងផ្ទាត់ជាមួយ Reference text បើមាន) ហើយចម្លងអក្សរខ្មែរ Unicode គ្រប់តួអក្សរ "
-    "គ្រប់ព្យញ្ជនៈផ្ញើជើង (`្` ឧ. ស្ថិត, ប្រវត្តិ, តេជោ, បាន្លួង, សង្ខេប, ភូមិសាស្ត្រ, ស្រុក, ខេត្ត, វត្ត), "
+    "គ្រប់ព្យញ្ជនៈផ្ញើជើង (`្` ឧ. ស្លាប់, ស្ថិត, ប្រវត្តិ, តេជោ, បាន្លួង, សង្ខេប, ភូមិសាស្ត្រ, គណៈកម្មការ, ស្រុក, ខេត្ត, វត្ត), "
     "ស្រៈ (`ា ិ ី ឹ ឺ ុ ូ ួ ើ ឿ ៀ េ ែ ៃ ោ ៅ`), វណ្ណយុត្តិ, លេខខ្មែរ/អារ៉ាប់, តារាង, សមីការ និងប៊ូលីត (`*`, `-`, `•`) "
     "ឱ្យត្រឹមត្រូវ ១០០% តាមរូបភាពដើម!\n"
-    "- ដាច់ខាតហាមលុបជើងអក្សរ `្` (កុំសរសេរ `សថិត` ជំនួស `ស្ថិត`, កុំសរសេរ `តត្ដោ` ជំនួស `តេជោ`)! ហាមប្រើអក្សរថៃ/ឡាវ!\n"
+    "- ពិនិត្យមើលព្យញ្ជនៈផ្ញើជើងខ្មែរ (`្` coeng) លើរូបភាពឱ្យម៉ត់ចត់បំផុត! ហាមបំបែកជើងអក្សរទៅជាព្យញ្ជនៈ+ស្រៈ ដាច់ខាត — "
+    "ឧទាហរណ៍ត្រូវសរសេរ `ស្លាប់` (ហាម `សាលាប់`), `ស្ថិត` (ហាម `សថិត`), `ប្រវត្តិ` (ហាម `បរវត្តិ`), "
+    "`បាន្លួង` (ហាម `បានហ្លួង`), `តេជោ` (ហាម `តត្ដោ`), `សង្ខេប`, `គណៈកម្មការ`!\n"
+    "- បើអត្ថបទជំនួយពី `pypdf` ខុសជើង ឬខុសស្រៈធៀបនឹងរូបភាព -> ត្រូវយកតាមរូបភាពពិតប្រាកដជានិច្ច! ហាមប្រើអក្សរថៃ/ឡាវ!\n"
     "- ត្រូវចម្លងគ្រប់ជួរ គ្រប់កថាខណ្ឌ គ្រប់ចំណុច (ខាងជើង/ខាងត្បូង/ខាងលិច/ខាងកើត) គ្រប់ជួរតារាង និងបាតទំព័រ ពីលើដល់ក្រោម ១០០% "
     "— ហាមសង្ខេប ហាមកាត់ខ្លី ហាមរំលងបន្ទាត់!\n\n"
     "ឆ្លើយត្រឡប់ជា JSON Object ត្រឹមត្រូវតែមួយគត់ (សម្រាប់ទំព័រនេះ)៖\n"
@@ -142,8 +145,34 @@ PDF_STRUCTURE_SYSTEM_PROMPT = PDF_PAGE_VISION_SYSTEM_PROMPT
 # Validation, Khmer-Safe Blacklist Filename Sanitization & Page-Range Parsing
 # ---------------------------------------------------------------------------
 
+# Safe 100%-unambiguous Khmer OCR coeng-splitting typo fixes (never alters valid words!)
+_KHMER_SAFE_OCR_FIXES: Tuple[Tuple[str, str], ...] = (
+    ("សាលាប់", "ស្លាប់"),
+    ("សថិត", "ស្ថិត"),
+    ("បរវត្តិ", "ប្រវត្តិ"),
+    ("តត្ដោ", "តេជោ"),
+    ("តត្ដៅ", "តេជោ"),
+    ("បានហ្លួង", "បាន្លួង"),
+    ("គណកម្មការ", "គណៈកម្មការ"),
+)
+
+
 def _nfc(text: Any) -> str:
     return unicodedata.normalize("NFC", str(text or ""))
+
+
+def normalize_khmer_ocr_text(text: Any) -> str:
+    """
+    Applies Unicode NFC normalization and fixes ONLY 100%-unambiguous Khmer OCR Coeng-splitting
+    mistakes (e.g. `(សាលាប់)` -> `(ស្លាប់)`, `សថិត` -> `ស្ថិត`, `តត្ដោ` -> `តេជោ`).
+    """
+    out = _nfc(text)
+    if not out:
+        return ""
+    for wrong, right in _KHMER_SAFE_OCR_FIXES:
+        if wrong in out:
+            out = out.replace(wrong, right)
+    return out
 
 
 def is_pdf_document(document: Optional[Dict[str, Any]]) -> bool:
@@ -193,18 +222,19 @@ def is_mangled_khmer_filename(raw_name: str) -> bool:
     return len(marks) == 0
 
 
-def sanitize_filename(raw_name: str, new_ext: str = ".docx") -> str:
+def safe_khmer_filename(original_name: str, new_ext: str = ".docx") -> str:
     """
-    Sanitizes a filename using ONLY a strict OS-forbidden character blacklist
-    (`r'[\\\\/:*?"<>|\\x00-\\x1f\\x7f]+'`). NEVER uses `[^\\w\\s-]` and NEVER strips Unicode
-    combining marks (`Mn`/`Mc`), preserving 100% of Khmer consonants, vowels, Coeng (`្`),
-    and diacritics (`\\u1780-\\u17FF`) with NFC normalization.
+    Single unified Khmer-safe filename sanitizer using ONLY a strict OS-forbidden blacklist
+    (`r'[\\\\/:*?"<>|\\x00-\\x1f\\x7f]+'`). NEVER uses `[^\\w\\s-]` or `.isalnum()` and NEVER
+    strips Unicode `Mn`/`Mc` combining marks, preserving 100% of Khmer consonants, vowels,
+    Coeng (`្`), and diacritics (`\\u1780-\\u17FF`) in NFC form (<= 120 chars, never slicing
+    mid-Coeng cluster).
     """
     ext = (new_ext or ".docx").strip().lower()
     if not ext.startswith("."):
         ext = f".{ext}"
 
-    name = _nfc(raw_name or "").strip()
+    name = _nfc(original_name or "").strip()
     name = name.replace("\\", "/").split("/")[-1]
     name = re.sub(r"\.\.+", ".", name)
 
@@ -219,17 +249,23 @@ def sanitize_filename(raw_name: str, new_ext: str = ".docx") -> str:
     name = re.sub(r"\s+", " ", name).strip(" .")
     if not name:
         name = "converted_document"
-    if len(name) > 110:
-        cut = name[:110]
+    max_stem = max(16, 120 - len(ext))
+    if len(name) > max_stem:
+        cut = name[:max_stem]
         while cut and (cut[-1] == "\u17D2" or unicodedata.category(cut[-1]) in ("Mn", "Mc")):
             cut = cut[:-1]
         name = cut.rstrip(" ._-") or "converted_document"
     return f"{name}{ext}"
 
 
+def sanitize_filename(raw_name: str, new_ext: str = ".docx") -> str:
+    """Alias delegating to `safe_khmer_filename`."""
+    return safe_khmer_filename(raw_name, new_ext=new_ext)
+
+
 def sanitize_output_filename(raw_name: str, new_ext: str = ".docx") -> str:
-    """Backward-compatible alias for `sanitize_filename`."""
-    return sanitize_filename(raw_name, new_ext=new_ext)
+    """Backward-compatible alias delegating to `safe_khmer_filename`."""
+    return safe_khmer_filename(raw_name, new_ext=new_ext)
 
 
 def _choose_best_output_filename(
@@ -238,19 +274,21 @@ def _choose_best_output_filename(
     pages: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> str:
     """
-    Uses `sanitize_filename(orig_name, new_ext)` normally, and if Telegram's client stripped
-    Khmer vowels/Coengs from `orig_name` (`បរវតតវតតតជ.pdf`), recovers Page 1's clean Khmer heading.
+    Uses `safe_khmer_filename(orig_name, new_ext)` normally, and if an external client stripped
+    Khmer vowels/Coengs from `orig_name` (`បរវតតវតតតជ.pdf`), recovers Page 1's clean Khmer
+    heading (or first substantial Khmer paragraph) as the document filename.
     """
     if pages and is_mangled_khmer_filename(orig_name):
-        for pg in pages[:2]:
-            for blk in (pg.get("blocks") or []):
-                if isinstance(blk, dict) and str(blk.get("type") or "").lower() == "heading":
-                    h_txt = _nfc(blk.get("text") or "").strip()
-                    if len(h_txt) >= 4:
-                        recovered = sanitize_filename(h_txt[:90], new_ext)
-                        if not is_mangled_khmer_filename(recovered):
-                            return recovered
-    return sanitize_filename(orig_name, new_ext)
+        for target_type in ("heading", "paragraph"):
+            for pg in pages[:2]:
+                for blk in (pg.get("blocks") or []):
+                    if isinstance(blk, dict) and str(blk.get("type") or "").lower() == target_type:
+                        h_txt = normalize_khmer_ocr_text(blk.get("text") or "").strip()
+                        if len(h_txt) >= 4:
+                            recovered = safe_khmer_filename(h_txt[:95], new_ext)
+                            if not is_mangled_khmer_filename(recovered):
+                                return recovered
+    return safe_khmer_filename(orig_name, new_ext)
 
 
 def parse_page_range(
@@ -913,7 +951,7 @@ def _normalize_extracted_page(raw_page: Dict[str, Any], expected_page_num: int) 
             align = "left"
 
         if btype == "heading":
-            txt = _nfc(blk.get("text")).strip()
+            txt = normalize_khmer_ocr_text(blk.get("text")).strip()
             if not txt:
                 continue
             try:
@@ -923,7 +961,7 @@ def _normalize_extracted_page(raw_page: Dict[str, Any], expected_page_num: int) 
             norm_blocks.append({"type": "heading", "level": lvl, "align": align, "text": txt})
 
         elif btype == "paragraph":
-            txt = _nfc(blk.get("text")).strip()
+            txt = normalize_khmer_ocr_text(blk.get("text")).strip()
             if not txt:
                 continue
             norm_blocks.append({
@@ -936,7 +974,7 @@ def _normalize_extracted_page(raw_page: Dict[str, Any], expected_page_num: int) 
 
         elif btype == "list":
             items_raw = blk.get("items") if isinstance(blk.get("items"), list) else []
-            items = [_nfc(it).strip() for it in items_raw if _nfc(it).strip()]
+            items = [normalize_khmer_ocr_text(it).strip() for it in items_raw if normalize_khmer_ocr_text(it).strip()]
             if not items:
                 continue
             norm_blocks.append({
@@ -948,11 +986,11 @@ def _normalize_extracted_page(raw_page: Dict[str, Any], expected_page_num: int) 
         elif btype == "table":
             headers_raw = blk.get("headers") if isinstance(blk.get("headers"), list) else []
             rows_raw = blk.get("rows") if isinstance(blk.get("rows"), list) else []
-            headers = [_nfc(h).strip() for h in headers_raw]
+            headers = [normalize_khmer_ocr_text(h).strip() for h in headers_raw]
             rows: List[List[str]] = []
             for r in rows_raw:
                 if isinstance(r, list):
-                    rows.append([_nfc(c).strip() for c in r])
+                    rows.append([normalize_khmer_ocr_text(c).strip() for c in r])
             if not headers and not rows:
                 continue
             ncols = max([len(headers)] + [len(r) for r in rows] + [1])
@@ -972,9 +1010,9 @@ def _normalize_extracted_page(raw_page: Dict[str, Any], expected_page_num: int) 
             })
 
         elif btype == "exercise":
-            title = _nfc(blk.get("title") or blk.get("text") or "").strip()
+            title = normalize_khmer_ocr_text(blk.get("title") or blk.get("text") or "").strip()
             items_raw = blk.get("items") if isinstance(blk.get("items"), list) else []
-            items = [_nfc(it).strip() for it in items_raw if _nfc(it).strip()]
+            items = [normalize_khmer_ocr_text(it).strip() for it in items_raw if normalize_khmer_ocr_text(it).strip()]
             if not title and not items:
                 continue
             norm_blocks.append({
@@ -985,14 +1023,14 @@ def _normalize_extracted_page(raw_page: Dict[str, Any], expected_page_num: int) 
 
         elif btype == "visual_figure":
             has_figure = True
-            caption = _nfc(blk.get("caption") or blk.get("text") or "").strip()
+            caption = normalize_khmer_ocr_text(blk.get("caption") or blk.get("text") or "").strip()
             norm_blocks.append({
                 "type": "visual_figure",
                 "caption": caption,
             })
 
         else:
-            txt = _nfc(blk.get("text") or "").strip()
+            txt = normalize_khmer_ocr_text(blk.get("text") or "").strip()
             if txt:
                 norm_blocks.append({
                     "type": "paragraph",
@@ -1331,7 +1369,8 @@ def _style_docx_table_borders_and_padding(table: Any) -> None:
     if existing_mar is not None:
         tbl_pr.remove(existing_mar)
     cell_mar = OxmlElement("w:tblCellMar")
-    for side, val in (("top", "60"), ("bottom", "60"), ("left", "100"), ("right", "100")):
+    # Compact Khmer table padding: top/bottom=35 dxa (~1.7pt), left/right=80 dxa (~4pt)
+    for side, val in (("top", "35"), ("bottom", "35"), ("left", "80"), ("right", "80")):
         m = OxmlElement(f"w:{side}")
         m.set(qn("w:w"), val)
         m.set(qn("w:type"), "dxa")
@@ -1363,6 +1402,187 @@ def _mark_docx_header_row(row: Any) -> None:
         tr_pr.append(OxmlElement("w:tblHeader"))
 
 
+def _mark_docx_row_cant_split(row: Any) -> None:
+    """Adds `<w:cantSplit/>` to `<w:trPr>` so MS Word NEVER splits a table row across pages."""
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    tr_pr = row._tr.get_or_add_trPr()
+    if tr_pr.find(qn("w:cantSplit")) is None:
+        tr_pr.append(OxmlElement("w:cantSplit"))
+
+
+def _compute_table_col_widths_cm(
+    headers: Sequence[str],
+    rows: Sequence[Sequence[str]],
+    ncols: int,
+    total_width_cm: float = 18.0,
+) -> List[float]:
+    """
+    Computes proportional column widths (summing to `total_width_cm` = 18.0 cm on compact A4)
+    so short index columns (`ល.រ`, `ទី១`) stay narrow (~1.6 cm) while text-rich columns expand
+    cleanly without forcing unnecessary multi-line wrapping.
+    """
+    if ncols <= 1:
+        return [total_width_cm]
+
+    weights: List[float] = []
+    for c_i in range(ncols):
+        samples: List[str] = []
+        if c_i < len(headers) and headers[c_i]:
+            samples.append(headers[c_i])
+        for r in rows[:40]:
+            if c_i < len(r) and r[c_i]:
+                samples.append(r[c_i])
+        max_len = max((len(s) for s in samples), default=4)
+        hdr_txt = headers[c_i] if c_i < len(headers) else ""
+        # Narrow index/number columns (`ល.រ`, `No`, `ទី`, etc.) get a compact weight
+        if max_len <= 6 and (any(k in hdr_txt for k in ("ល.រ", "លេខ", "No", "#", "ទី")) or max_len <= 4):
+            weights.append(1.6)
+        else:
+            # Square-root damping prevents one huge paragraph from starving sibling columns
+            weights.append(max(2.5, min(28.0, float(max_len) ** 0.78)))
+
+    w_sum = sum(weights) or 1.0
+    min_col = min(1.5, total_width_cm / float(ncols))
+    widths = [max(min_col, total_width_cm * (w / w_sum)) for w in weights]
+    scale = total_width_cm / sum(widths)
+    return [round(w * scale, 2) for w in widths]
+
+
+def _apply_docx_table_col_widths(table: Any, widths_cm: Sequence[float]) -> None:
+    """Applies exact proportional column widths (`w:tblW`, `w:tblLayout=fixed`, `w:tcW`)."""
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from docx.shared import Cm
+
+    tbl_pr = table._tbl.tblPr
+    total_dxa = int(round(sum(widths_cm) * 566.929))
+
+    existing_w = tbl_pr.find(qn("w:tblW"))
+    if existing_w is not None:
+        tbl_pr.remove(existing_w)
+    tbl_w = OxmlElement("w:tblW")
+    tbl_w.set(qn("w:w"), str(total_dxa))
+    tbl_w.set(qn("w:type"), "dxa")
+    tbl_pr.append(tbl_w)
+
+    existing_lay = tbl_pr.find(qn("w:tblLayout"))
+    if existing_lay is not None:
+        tbl_pr.remove(existing_lay)
+    lay = OxmlElement("w:tblLayout")
+    lay.set(qn("w:type"), "fixed")
+    tbl_pr.append(lay)
+
+    for c_idx, w_cm in enumerate(widths_cm):
+        dxa = int(round(w_cm * 566.929))
+        if c_idx < len(table.columns):
+            table.columns[c_idx].width = Cm(w_cm)
+        for row in table.rows:
+            if c_idx < len(row.cells):
+                cell = row.cells[c_idx]
+                cell.width = Cm(w_cm)
+                tc_pr = cell._tc.get_or_add_tcPr()
+                old_tcw = tc_pr.find(qn("w:tcW"))
+                if old_tcw is not None:
+                    tc_pr.remove(old_tcw)
+                tcw = OxmlElement("w:tcW")
+                tcw.set(qn("w:w"), str(dxa))
+                tcw.set(qn("w:type"), "dxa")
+                tc_pr.append(tcw)
+
+
+def _merge_continuous_pages_for_docx(pages: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Flattens multi-page extracted blocks into a continuous flow WITHOUT forced page breaks
+    between normal pages (preventing 6 PDF pages from bloating to 8 Word pages!).
+    Automatically merges a continuation table at the start of page `k+1` into the trailing
+    table of page `k` when column counts match (deduplicating repeated headers seamlessly).
+    """
+    merged_items: List[Dict[str, Any]] = []
+
+    def _table_ncols(tbl_blk: Dict[str, Any]) -> int:
+        hdrs = tbl_blk.get("headers") or []
+        rws = tbl_blk.get("rows") or []
+        return max([len(hdrs)] + [len(r) for r in rws if isinstance(r, list)] + [0])
+
+    for page_idx, page in enumerate(pages):
+        page_num = int(page.get("page_number") or (page_idx + 1))
+        blocks = page.get("blocks") if isinstance(page.get("blocks"), list) else []
+        image_fallback = bool(page.get("image_fallback", False))
+        has_figure = bool(page.get("has_figure", False))
+        cached_img = _get_cached_page_image_bytes(page)
+
+        if bool(page.get("page_break_before")) and merged_items:
+            merged_items.append({"type": "_page_break"})
+
+        if image_fallback and not blocks:
+            if merged_items:
+                merged_items.append({"type": "_page_break"})
+            merged_items.append({
+                "type": "_fallback_image",
+                "page_number": page_num,
+                "_cached_img": cached_img,
+                "caption": f"រូបភាពទំព័រទី {page_num} (រក្សាទ្រង់ទ្រាយដើម)",
+            })
+            continue
+
+        for blk_idx, blk in enumerate(blocks):
+            if not isinstance(blk, dict):
+                continue
+            bt = str(blk.get("type") or "paragraph").lower()
+
+            # Merge continuous table across page boundary if page starts with a same-column table!
+            if (
+                blk_idx == 0
+                and bt == "table"
+                and merged_items
+                and str(merged_items[-1].get("type") or "").lower() == "table"
+            ):
+                prev_tbl = merged_items[-1]
+                prev_cols = _table_ncols(prev_tbl)
+                cur_cols = _table_ncols(blk)
+                if prev_cols > 0 and prev_cols == cur_cols:
+                    prev_hdr = [normalize_khmer_ocr_text(h).strip() for h in (prev_tbl.get("headers") or [])]
+                    cur_hdr = [normalize_khmer_ocr_text(h).strip() for h in (blk.get("headers") or [])]
+                    cur_rows = [
+                        [normalize_khmer_ocr_text(c).strip() for c in r]
+                        for r in (blk.get("rows") or [])
+                        if isinstance(r, list)
+                    ]
+                    # If the continuation page's `headers` is NOT a duplicate of prev_hdr (i.e. it's actual data row 1),
+                    # keep it as a data row instead of dropping it!
+                    if cur_hdr and any(cur_hdr) and cur_hdr != prev_hdr:
+                        prev_tbl["rows"].append(cur_hdr)
+                    prev_tbl["rows"].extend(cur_rows)
+                    continue
+
+            blk_copy = dict(blk)
+            if bt == "table":
+                blk_copy["headers"] = [normalize_khmer_ocr_text(h).strip() for h in (blk.get("headers") or [])]
+                blk_copy["rows"] = [
+                    [normalize_khmer_ocr_text(c).strip() for c in r]
+                    for r in (blk.get("rows") or [])
+                    if isinstance(r, list)
+                ]
+            elif bt == "visual_figure":
+                blk_copy["_page_number"] = page_num
+                blk_copy["_cached_img"] = cached_img
+            merged_items.append(blk_copy)
+
+        if has_figure and (cached_img is not None) and len(blocks) <= 2 and not any(
+            str(b.get("type") or "").lower() == "visual_figure" for b in blocks if isinstance(b, dict)
+        ):
+            merged_items.append({
+                "type": "visual_figure",
+                "caption": "",
+                "_page_number": page_num,
+                "_cached_img": cached_img,
+            })
+
+    return merged_items
+
+
 def _get_cached_page_image_bytes(page: Dict[str, Any]) -> Optional[bytes]:
     for key in ("_page_jpeg", "_page_png"):
         val = page.get(key)
@@ -1377,29 +1597,39 @@ def build_docx_from_pages(
     document_title: str = "",
 ) -> bytes:
     """
-    Constructs a clean, MS-Word-compatible Khmer `.docx` file from extracted page JSON blocks.
-    Uses `Khmer OS Moul Light` for level-1 headings, `Khmer OS Battambang` for body/tables/exercises
-    (with full `w:cs` XML attributes on EVERY run), NFC normalization, native bordered tables,
-    page breaks matching the PDF, and guaranteed JPEG/PNG fallback for any failed/timed-out page.
+    Constructs a compact, publication-grade Khmer A4 `.docx` (`21.0 x 29.7 cm`, margins
+    `1.27cm` top/bottom & `1.5cm` left/right):
+    - Natural flow across pages (NO forced `add_page_break()` overflow!) + automatic merging of
+      continuous tables across PDF page boundaries.
+    - Compact typography (`Khmer OS Moul Light` 12–13pt headings with `keep_with_next=True`,
+      `Khmer OS Battambang` 10.5pt body with `line_spacing=1.12`, `space_after=2.5pt`) with
+      explicit `w:cs`, `w:ascii`, `w:hAnsi`, `w:eastAsia` XML on EVERY run.
+    - Native bordered tables with proportional widths across `18.0cm`, compact cell padding
+      (`35 dxa` top/bottom, `80 dxa` left/right), `10pt` cell text (`0pt` para spacing),
+      `<w:cantSplit/>` on EVERY row, and `<w:tblHeader/>` on the header row.
     """
     from docx import Document
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
-    from docx.shared import Inches, Pt
+    from docx.shared import Cm, Inches, Pt
 
     doc = Document()
 
+    # Compact Khmer A4 geometry (21.0 x 29.7 cm; margins 1.27cm T/B, 1.5cm L/R -> 18.0cm content width)
     for sec in doc.sections:
-        sec.page_width = Inches(8.27)
-        sec.page_height = Inches(11.69)
-        sec.top_margin = Inches(0.75)
-        sec.bottom_margin = Inches(0.75)
-        sec.left_margin = Inches(0.75)
-        sec.right_margin = Inches(0.75)
+        sec.page_width = Cm(21.0)
+        sec.page_height = Cm(29.7)
+        sec.top_margin = Cm(1.27)
+        sec.bottom_margin = Cm(1.27)
+        sec.left_margin = Cm(1.5)
+        sec.right_margin = Cm(1.5)
 
     normal_style = doc.styles["Normal"]
     normal_style.font.name = KHMER_BODY_FONT
-    normal_style.font.size = Pt(11)
+    normal_style.font.size = Pt(10.5)
+    normal_style.paragraph_format.space_before = Pt(0)
+    normal_style.paragraph_format.space_after = Pt(2.5)
+    normal_style.paragraph_format.line_spacing = 1.12
     n_rpr = normal_style._element.get_or_add_rPr()
     n_rfonts = n_rpr.find(qn("w:rFonts"))
     if n_rfonts is None:
@@ -1409,180 +1639,188 @@ def build_docx_from_pages(
         n_rfonts.set(qn(attr), KHMER_BODY_FONT)
 
     if document_title:
-        doc.core_properties.title = _nfc(document_title)[:120]
+        doc.core_properties.title = normalize_khmer_ocr_text(document_title)[:120]
 
-    for page_idx, page in enumerate(pages):
-        if page_idx > 0:
-            doc.add_page_break()
+    flow_items = _merge_continuous_pages_for_docx(pages)
 
-        page_num = int(page.get("page_number") or (page_idx + 1))
-        blocks = page.get("blocks") if isinstance(page.get("blocks"), list) else []
-        image_fallback = bool(page.get("image_fallback", False))
-        has_figure = bool(page.get("has_figure", False))
-        cached_img = _get_cached_page_image_bytes(page)
-
-        figure_embedded = False
-
-        def _embed_page_image(caption_txt: str = "") -> None:
-            nonlocal figure_embedded
-            if figure_embedded:
-                return
-            img_data = cached_img
-            if img_data is None and pdf_bytes:
-                try:
-                    img_data, _, _ = render_pdf_page_image(pdf_bytes, page_num, scale=PDF_OCR_JPEG_SCALE, fmt="JPEG")
-                except Exception as exc:
-                    print(f"[PdfConverter Word Figure Warning] page={page_num} err={type(exc).__name__}")
-                    return
-            if not img_data:
-                return
+    def _embed_image_bytes(img_data: Optional[bytes], page_num: int, caption_txt: str = "") -> None:
+        data_b = img_data
+        if data_b is None and pdf_bytes:
             try:
-                p_img = doc.add_paragraph()
-                p_img.alignment = _docx_align("center")
-                p_img.add_run().add_picture(io.BytesIO(img_data), width=Inches(6.5))
-                figure_embedded = True
-                if caption_txt:
-                    p_cap = doc.add_paragraph()
-                    p_cap.alignment = _docx_align("center")
-                    set_khmer_font(p_cap.add_run(_nfc(caption_txt)), KHMER_BODY_FONT, 9.5, italic=True, color_rgb=(90, 100, 115))
+                data_b, _, _ = render_pdf_page_image(pdf_bytes, page_num, scale=PDF_OCR_JPEG_SCALE, fmt="JPEG")
             except Exception as exc:
-                print(f"[PdfConverter Word Embed Warning] page={page_num} err={type(exc).__name__}")
+                print(f"[PdfConverter Word Figure Warning] page={page_num} err={type(exc).__name__}")
+                return
+        if not data_b:
+            return
+        try:
+            p_img = doc.add_paragraph()
+            p_img.alignment = _docx_align("center")
+            p_img.paragraph_format.space_before = Pt(2)
+            p_img.paragraph_format.space_after = Pt(2)
+            p_img.add_run().add_picture(io.BytesIO(data_b), width=Cm(16.5))
+            if caption_txt:
+                p_cap = doc.add_paragraph()
+                p_cap.alignment = _docx_align("center")
+                p_cap.paragraph_format.space_before = Pt(0)
+                p_cap.paragraph_format.space_after = Pt(2)
+                set_khmer_font(p_cap.add_run(normalize_khmer_ocr_text(caption_txt)), KHMER_BODY_FONT, 9.5, italic=True, color_rgb=(90, 100, 115))
+        except Exception as exc:
+            print(f"[PdfConverter Word Embed Warning] page={page_num} err={type(exc).__name__}")
 
-        if image_fallback and not blocks:
-            _embed_page_image(f"រូបភាពទំព័រទី {page_num} (រក្សាទ្រង់ទ្រាយដើម)")
+    for blk in flow_items:
+        btype = str(blk.get("type") or "paragraph").lower()
+
+        if btype == "_page_break":
+            doc.add_page_break()
             continue
 
-        for blk in blocks:
-            if not isinstance(blk, dict):
+        if btype == "_fallback_image":
+            _embed_image_bytes(blk.get("_cached_img"), int(blk.get("page_number") or 1), str(blk.get("caption") or ""))
+            continue
+
+        if btype == "heading":
+            txt = normalize_khmer_ocr_text(blk.get("text")).strip()
+            if not txt:
                 continue
-            btype = str(blk.get("type") or "paragraph").lower()
+            lvl = int(blk.get("level") or 1)
+            p = doc.add_paragraph()
+            p.alignment = _docx_align(blk.get("align") or ("center" if lvl == 1 else "left"))
+            p.paragraph_format.space_before = Pt(6 if lvl <= 2 else 5)
+            p.paragraph_format.space_after = Pt(3 if lvl <= 2 else 2)
+            p.paragraph_format.line_spacing = 1.12
+            p.paragraph_format.keep_with_next = True
+            if lvl == 1:
+                set_khmer_font(p.add_run(txt), KHMER_HEADING_FONT, 13.0, bold=True, color_rgb=(27, 54, 93))
+            elif lvl == 2:
+                set_khmer_font(p.add_run(txt), KHMER_HEADING_FONT, 12.0, bold=True, color_rgb=(30, 58, 95))
+            else:
+                set_khmer_font(p.add_run(txt), KHMER_BODY_FONT, 11.0, bold=True, color_rgb=(45, 65, 90))
 
-            if btype == "heading":
-                txt = _nfc(blk.get("text")).strip()
-                if not txt:
+        elif btype == "paragraph":
+            txt = normalize_khmer_ocr_text(blk.get("text")).strip()
+            if not txt:
+                continue
+            p = doc.add_paragraph()
+            p.alignment = _docx_align(blk.get("align") or "left")
+            p.paragraph_format.space_before = Pt(0)
+            p.paragraph_format.space_after = Pt(2.5)
+            p.paragraph_format.line_spacing = 1.12
+            set_khmer_font(
+                p.add_run(txt),
+                KHMER_BODY_FONT,
+                10.5,
+                bold=bool(blk.get("bold", False)),
+                italic=bool(blk.get("italic", False)),
+            )
+
+        elif btype == "list":
+            items = blk.get("items") if isinstance(blk.get("items"), list) else []
+            ordered = bool(blk.get("ordered", False))
+            for i_idx, item in enumerate(items, start=1):
+                it_txt = normalize_khmer_ocr_text(item).strip()
+                if not it_txt:
                     continue
-                lvl = int(blk.get("level") or 1)
                 p = doc.add_paragraph()
-                p.alignment = _docx_align(blk.get("align") or ("center" if lvl == 1 else "left"))
-                p.paragraph_format.space_before = Pt(8 if lvl == 1 else 6)
-                p.paragraph_format.space_after = Pt(4)
-                if lvl == 1:
-                    set_khmer_font(p.add_run(txt), KHMER_HEADING_FONT, 13.5, bold=True, color_rgb=(27, 54, 93))
-                elif lvl == 2:
-                    set_khmer_font(p.add_run(txt), KHMER_BODY_FONT, 12.0, bold=True, color_rgb=(30, 58, 95))
+                p.paragraph_format.left_indent = Cm(0.6)
+                p.paragraph_format.space_before = Pt(0)
+                p.paragraph_format.space_after = Pt(1.5)
+                p.paragraph_format.line_spacing = 1.12
+                prefix = ""
+                if ordered:
+                    if not re.match(r"^([០-៩0-9]+[.)]|[-•▪*])", it_txt):
+                        prefix = f"{i_idx}. "
                 else:
-                    set_khmer_font(p.add_run(txt), KHMER_BODY_FONT, 11.5, bold=True, color_rgb=(45, 65, 90))
+                    if not re.match(r"^[•▪▸\-–—*]", it_txt):
+                        prefix = "• "
+                set_khmer_font(p.add_run(f"{prefix}{it_txt}"), KHMER_BODY_FONT, 10.5)
 
-            elif btype == "paragraph":
-                txt = _nfc(blk.get("text")).strip()
-                if not txt:
+        elif btype == "exercise":
+            title = normalize_khmer_ocr_text(blk.get("title") or "").strip()
+            items = blk.get("items") if isinstance(blk.get("items"), list) else []
+            if title:
+                p_t = doc.add_paragraph()
+                p_t.paragraph_format.space_before = Pt(4)
+                p_t.paragraph_format.space_after = Pt(1.5)
+                p_t.paragraph_format.line_spacing = 1.12
+                p_t.paragraph_format.keep_with_next = True
+                set_khmer_font(p_t.add_run(title), KHMER_BODY_FONT, 10.5, bold=True)
+            for item in items:
+                it_txt = normalize_khmer_ocr_text(item).strip()
+                if not it_txt:
                     continue
-                p = doc.add_paragraph()
-                p.alignment = _docx_align(blk.get("align") or "left")
-                p.paragraph_format.space_after = Pt(4)
-                p.paragraph_format.line_spacing = 1.25
-                set_khmer_font(
-                    p.add_run(txt),
-                    KHMER_BODY_FONT,
-                    11.0,
-                    bold=bool(blk.get("bold", False)),
-                    italic=bool(blk.get("italic", False)),
-                )
+                p_i = doc.add_paragraph()
+                p_i.paragraph_format.left_indent = Cm(0.55)
+                p_i.paragraph_format.space_before = Pt(0)
+                p_i.paragraph_format.space_after = Pt(1.5)
+                p_i.paragraph_format.line_spacing = 1.12
+                set_khmer_font(p_i.add_run(it_txt), KHMER_BODY_FONT, 10.5)
 
-            elif btype == "list":
-                items = blk.get("items") if isinstance(blk.get("items"), list) else []
-                ordered = bool(blk.get("ordered", False))
-                for i_idx, item in enumerate(items, start=1):
-                    it_txt = _nfc(item).strip()
-                    if not it_txt:
-                        continue
-                    p = doc.add_paragraph()
-                    p.paragraph_format.left_indent = Inches(0.28)
-                    p.paragraph_format.space_after = Pt(3)
-                    p.paragraph_format.line_spacing = 1.2
-                    prefix = ""
-                    if ordered:
-                        if not re.match(r"^([០-៩0-9]+[.)]|[-•▪*])", it_txt):
-                            prefix = f"{i_idx}. "
-                    else:
-                        if not re.match(r"^[•▪▸\-–—*]", it_txt):
-                            prefix = "• "
-                    set_khmer_font(p.add_run(f"{prefix}{it_txt}"), KHMER_BODY_FONT, 11.0)
+        elif btype == "table":
+            headers = [normalize_khmer_ocr_text(h).strip() for h in (blk.get("headers") or [])]
+            rows = [[normalize_khmer_ocr_text(c).strip() for c in r] for r in (blk.get("rows") or []) if isinstance(r, list)]
+            ncols = max([len(headers)] + [len(r) for r in rows] + [0])
+            if ncols <= 0:
+                continue
+            col_aligns = blk.get("col_alignments") if isinstance(blk.get("col_alignments"), list) else []
+            total_rows = (1 if headers else 0) + len(rows)
+            if total_rows <= 0:
+                continue
+            tbl = doc.add_table(rows=total_rows, cols=ncols)
+            tbl.autofit = False
+            _style_docx_table_borders_and_padding(tbl)
 
-            elif btype == "exercise":
-                title = _nfc(blk.get("title") or "").strip()
-                items = blk.get("items") if isinstance(blk.get("items"), list) else []
-                if title:
-                    p_t = doc.add_paragraph()
-                    p_t.paragraph_format.space_before = Pt(5)
-                    p_t.paragraph_format.space_after = Pt(2)
-                    set_khmer_font(p_t.add_run(title), KHMER_BODY_FONT, 11.0, bold=True)
-                for item in items:
-                    it_txt = _nfc(item).strip()
-                    if not it_txt:
-                        continue
-                    p_i = doc.add_paragraph()
-                    p_i.paragraph_format.left_indent = Inches(0.22)
-                    p_i.paragraph_format.space_after = Pt(2.5)
-                    p_i.paragraph_format.line_spacing = 1.2
-                    set_khmer_font(p_i.add_run(it_txt), KHMER_BODY_FONT, 11.0)
+            widths_cm = _compute_table_col_widths_cm(headers, rows, ncols, total_width_cm=18.0)
 
-            elif btype == "table":
-                headers = [_nfc(h).strip() for h in (blk.get("headers") or [])]
-                rows = [[_nfc(c).strip() for c in r] for r in (blk.get("rows") or []) if isinstance(r, list)]
-                ncols = max([len(headers)] + [len(r) for r in rows] + [0])
-                if ncols <= 0:
-                    continue
-                col_aligns = blk.get("col_alignments") if isinstance(blk.get("col_alignments"), list) else []
-                total_rows = (1 if headers else 0) + len(rows)
-                if total_rows <= 0:
-                    continue
-                tbl = doc.add_table(rows=total_rows, cols=ncols)
-                tbl.autofit = True
-                _style_docx_table_borders_and_padding(tbl)
+            row_cursor = 0
+            if headers:
+                hdr_row = tbl.rows[0]
+                _mark_docx_header_row(hdr_row)
+                _mark_docx_row_cant_split(hdr_row)
+                for c_idx in range(ncols):
+                    val = headers[c_idx] if c_idx < len(headers) else ""
+                    cell = hdr_row.cells[c_idx]
+                    _shade_docx_cell(cell, "EEF2F7")
+                    cp = cell.paragraphs[0]
+                    cp.alignment = _docx_align(col_aligns[c_idx] if c_idx < len(col_aligns) else "center")
+                    cp.paragraph_format.space_before = Pt(0)
+                    cp.paragraph_format.space_after = Pt(0)
+                    cp.paragraph_format.line_spacing = 1.05
+                    set_khmer_font(cp.add_run(val), KHMER_BODY_FONT, 10.0, bold=True, color_rgb=(20, 35, 60))
+                row_cursor = 1
 
-                row_cursor = 0
-                if headers:
-                    hdr_row = tbl.rows[0]
-                    _mark_docx_header_row(hdr_row)
-                    for c_idx in range(ncols):
-                        val = headers[c_idx] if c_idx < len(headers) else ""
-                        cell = hdr_row.cells[c_idx]
-                        _shade_docx_cell(cell, "EEF2F7")
-                        cp = cell.paragraphs[0]
-                        cp.alignment = _docx_align(col_aligns[c_idx] if c_idx < len(col_aligns) else "center")
-                        cp.paragraph_format.space_before = Pt(2)
-                        cp.paragraph_format.space_after = Pt(2)
-                        set_khmer_font(cp.add_run(val), KHMER_BODY_FONT, 10.5, bold=True, color_rgb=(20, 35, 60))
-                    row_cursor = 1
+            for r_data in rows:
+                row_obj = tbl.rows[row_cursor]
+                _mark_docx_row_cant_split(row_obj)
+                for c_idx in range(ncols):
+                    val = r_data[c_idx] if c_idx < len(r_data) else ""
+                    cell = row_obj.cells[c_idx]
+                    cp = cell.paragraphs[0]
+                    cp.alignment = _docx_align(col_aligns[c_idx] if c_idx < len(col_aligns) else "left")
+                    cp.paragraph_format.space_before = Pt(0)
+                    cp.paragraph_format.space_after = Pt(0)
+                    cp.paragraph_format.line_spacing = 1.05
+                    set_khmer_font(cp.add_run(val), KHMER_BODY_FONT, 10.0, bold=False)
+                row_cursor += 1
 
-                for r_data in rows:
-                    row_obj = tbl.rows[row_cursor]
-                    for c_idx in range(ncols):
-                        val = r_data[c_idx] if c_idx < len(r_data) else ""
-                        cell = row_obj.cells[c_idx]
-                        cp = cell.paragraphs[0]
-                        cp.alignment = _docx_align(col_aligns[c_idx] if c_idx < len(col_aligns) else "left")
-                        cp.paragraph_format.space_before = Pt(2)
-                        cp.paragraph_format.space_after = Pt(2)
-                        set_khmer_font(cp.add_run(val), KHMER_BODY_FONT, 10.5, bold=False)
-                    row_cursor += 1
+            _apply_docx_table_col_widths(tbl, widths_cm)
 
-                sp = doc.add_paragraph()
-                sp.paragraph_format.space_before = Pt(0)
-                sp.paragraph_format.space_after = Pt(3)
+            # Minimal trailing gap after table (keeps compact A4 flow without blank page push)
+            sp = doc.add_paragraph()
+            sp.paragraph_format.space_before = Pt(0)
+            sp.paragraph_format.space_after = Pt(2)
+            sp.paragraph_format.line_spacing = 1.0
 
-            elif btype == "visual_figure":
-                cap = _nfc(blk.get("caption") or "").strip()
-                if (cached_img or pdf_bytes) and not figure_embedded:
-                    _embed_page_image(cap)
-                elif cap:
-                    p_f = doc.add_paragraph()
-                    p_f.alignment = _docx_align("center")
-                    set_khmer_font(p_f.add_run(f"[រូបភាព៖ {cap}]"), KHMER_BODY_FONT, 10.0, italic=True, color_rgb=(90, 100, 115))
-
-        if has_figure and not figure_embedded and (cached_img or pdf_bytes) and len(blocks) <= 2:
-            _embed_page_image("")
+        elif btype == "visual_figure":
+            cap = normalize_khmer_ocr_text(blk.get("caption") or "").strip()
+            if blk.get("_cached_img") or pdf_bytes:
+                _embed_image_bytes(blk.get("_cached_img"), int(blk.get("_page_number") or 1), cap)
+            elif cap:
+                p_f = doc.add_paragraph()
+                p_f.alignment = _docx_align("center")
+                p_f.paragraph_format.space_before = Pt(1)
+                p_f.paragraph_format.space_after = Pt(2)
+                set_khmer_font(p_f.add_run(f"[រូបភាព៖ {cap}]"), KHMER_BODY_FONT, 9.5, italic=True, color_rgb=(90, 100, 115))
 
     out = io.BytesIO()
     doc.save(out)

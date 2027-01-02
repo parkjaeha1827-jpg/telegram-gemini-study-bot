@@ -9536,8 +9536,16 @@ class TestZeroRegressionAll(unittest.TestCase):
         docx_b = pc.build_docx_from_pages(pages)
         d_obj = docx.Document(io.BytesIO(docx_b))
         self.assertEqual(len(d_obj.tables), 1)
+        self.assertLessEqual(d_obj.sections[0].left_margin.cm, 1.6)
+        self.assertIn("w:cantSplit", d_obj.tables[0].rows[0]._tr.xml)
+        self.assertIn("w:tblHeader", d_obj.tables[0].rows[0]._tr.xml)
         self.assertIn('w:cs="Khmer OS Moul Light"', d_obj.element.body.xml)
         self.assertIn('w:cs="Khmer OS Battambang"', d_obj.element.body.xml)
+        self.assertEqual(pc.normalize_khmer_ocr_text("(សាលាប់)"), "(ស្លាប់)")
+        self.assertEqual(
+            pc.safe_khmer_filename("ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង_និង_របាយការណ៍សង្ខេប.pdf", ".docx"),
+            "ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង_និង_របាយការណ៍សង្ខេប.docx",
+        )
 
         pptx_edit_b = pc.build_pptx_editable(pages)
         p_edit = pptx.Presentation(io.BytesIO(pptx_edit_b))

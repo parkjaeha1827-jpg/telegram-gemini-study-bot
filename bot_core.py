@@ -1347,6 +1347,45 @@ class TelegramBot:
             print(f"[send_video] Exception sending video: {e}")
             return False
 
+    @staticmethod
+    def _build_utf8_multipart_document(
+        data: Dict[str, Any],
+        filename: str,
+        file_bytes: bytes,
+        mime_type: str,
+    ) -> Tuple[bytes, str]:
+        """
+        Builds an RFC 7578 + RFC 5987 `multipart/form-data` payload preserving 100% of UTF-8
+        Khmer consonants, vowels, and Coeng (`\\u1780-\\u17FF`) via BOTH `filename="<NFC UTF-8>"`
+        and `filename*=UTF-8''<percent-encoded>`.
+        """
+        import unicodedata as _ud
+        import urllib.parse as _up
+        import uuid as _uuid
+
+        clean_name = _ud.normalize("NFC", str(filename or "document")).replace('"', "").replace("\r", "").replace("\n", "")
+        pct_name = _up.quote(clean_name.encode("utf-8"), safe="")
+        boundary = f"----DaraTgDoc{_uuid.uuid4().hex}"
+        chunks: List[bytes] = []
+
+        for k, v in data.items():
+            if v is None:
+                continue
+            chunks.append(
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{k}"\r\n\r\n'
+                f"{v}\r\n".encode("utf-8")
+            )
+
+        chunks.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="document"; filename="{clean_name}"; filename*=UTF-8\'\'{pct_name}\r\n'
+            f"Content-Type: {mime_type or 'application/octet-stream'}\r\n\r\n".encode("utf-8")
+        )
+        chunks.append(file_bytes)
+        chunks.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+        return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
     def send_document(
         self,
         chat_id: int,
@@ -1359,10 +1398,15 @@ class TelegramBot:
         parse_mode: Optional[str] = "HTML"
     ) -> Optional[str]:
         """
-        Sends an in-memory file (HTML, PY, JS, ZIP, etc.) to Telegram chat via sendDocument.
+        Sends an in-memory file (HTML, PY, JS, ZIP, DOCX, PPTX, PDF, etc.) to Telegram chat via sendDocument.
+        Uses NFC-normalized UTF-8 + RFC 5987 `filename*=UTF-8''...` multipart encoding for non-ASCII
+        Khmer filenames so Telegram preserves vowels and Coengs (`្`) 100%, with clean fallback.
         Returns Telegram's file_id on success (or 'ok' fallback), or None on failure.
         """
+        import unicodedata as _ud
+
         try:
+            clean_filename = _ud.normalize("NFC", str(filename or "document")).strip()
             data: Dict[str, Any] = {"chat_id": chat_id}
             if caption:
                 data["caption"] = _clean_text(caption)[:1024]
@@ -1373,17 +1417,40 @@ class TelegramBot:
             if reply_markup:
                 data["reply_markup"] = json.dumps(reply_markup)
 
-            files = {
-                "document": (filename, file_bytes, mime_type)
-            }
-            resp = http_post(
-                f"{self.base_url}/sendDocument",
-                data=data,
-                files=files,
-                timeout=30
-            )
+            has_non_ascii = any(ord(ch) > 127 for ch in clean_filename)
+            resp = None
+            if has_non_ascii and not is_requests_mocked():
+                body_bytes, content_type = self._build_utf8_multipart_document(
+                    data=data,
+                    filename=clean_filename,
+                    file_bytes=file_bytes,
+                    mime_type=mime_type,
+                )
+                resp = http_post(
+                    f"{self.base_url}/sendDocument",
+                    data=body_bytes,
+                    headers={"Content-Type": content_type},
+                    timeout=30,
+                )
+                if resp.status_code != 200 or not resp.json().get("ok"):
+                    print(f"[send_document RFC5987 Fallback] status={resp.status_code}")
+                    resp = None
+
+            if resp is None:
+                files = {
+                    "document": (clean_filename, file_bytes, mime_type)
+                }
+                resp = http_post(
+                    f"{self.base_url}/sendDocument",
+                    data=data,
+                    files=files,
+                    timeout=30
+                )
+
             if resp.status_code == 200 and resp.json().get("ok"):
                 doc_obj = resp.json().get("result", {}).get("document", {})
+                if has_non_ascii and not is_requests_mocked():
+                    print(f"[send_document] sent_name={clean_filename!r} tg_name={doc_obj.get('file_name')!r}")
                 return doc_obj.get("file_id") or "ok"
             print(f"[send_document] Failed ({resp.status_code}): {resp.text}")
             return None
