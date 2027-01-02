@@ -228,18 +228,16 @@ class TestKhmerPdfConverter(unittest.TestCase):
         self.assertLess(prs.slide_width, prs.slide_height)
 
     def test_04_compact_jpeg_direct_lite_hybrid_khmer_hint_and_sanitize_filename(self):
-        # 1) Fast config bounds
-        self.assertGreaterEqual(pc.PDF_OCR_JPEG_SCALE, 1.6)
-        self.assertLessEqual(pc.PDF_OCR_JPEG_SCALE, 2.0)
-        self.assertEqual(pc.PDF_OCR_JPEG_SCALE, 1.8)
-        self.assertEqual(pc.PDF_OCR_JPEG_QUALITY, 85)
+        # 1) High-clarity Style + HD Vision config bounds (`scale=2.2`, `quality=90`, `maxOutputTokens=4096`, `45s` budget)
+        self.assertEqual(pc.PDF_OCR_JPEG_SCALE, 2.2)
+        self.assertEqual(pc.PDF_OCR_JPEG_QUALITY, 90)
         self.assertEqual(pc.MAX_AI_EDITABLE_PAGES, 6)
         self.assertEqual(pc.PDF_PARALLEL_WORKERS, 3)
-        self.assertEqual(pc.PDF_TOTAL_DEADLINE_SEC, 40.0)
+        self.assertEqual(pc.PDF_TOTAL_DEADLINE_SEC, 45.0)
         self.assertLessEqual(pc.PDF_GEMINI_PAGE_TIMEOUT_SEC, 15.0)
-        self.assertGreaterEqual(pc.PDF_GEMINI_MAX_OUTPUT_TOKENS, 2000)
-        self.assertLessEqual(pc.PDF_GEMINI_MAX_OUTPUT_TOKENS, 3500)
-        self.assertEqual(pc.PDF_VISION_MODELS[0], "gemini-3.5-flash-lite")
+        self.assertEqual(pc.PDF_GEMINI_MAX_OUTPUT_TOKENS, 4096)
+        self.assertEqual(pc.PDF_VISION_MODELS[0], "gemini-3.5-flash")
+        self.assertIn("gemini-3.5-flash-lite", pc.PDF_VISION_MODELS)
 
         # Compact JPEG bytes (magic \xff\xd8\xff, NOT massive PNG)
         pdf_1 = _make_sample_pdf_bytes(num_pages=1)
@@ -288,8 +286,16 @@ class TestKhmerPdfConverter(unittest.TestCase):
         # Safe Khmer OCR typo normalizer fixes `(សាលាប់)` -> `(ស្លាប់)` & `សថិត` -> `ស្ថិត`
         self.assertEqual(pc.normalize_khmer_ocr_text("លោកតា (សាលាប់) សថិតនៅវត្តតត្ដោ បានហ្លួង បរវត្តិ គណកម្មការ"), "លោកតា (ស្លាប់) ស្ថិតនៅវត្តតេជោ បាន្លួង ប្រវត្តិ គណៈកម្មការ")
 
-        # 4) Direct `gemini-3.5-flash-lite` call: 0 GET /v1beta/models probing, timeout <= 15s, 0 thinkingConfig on lite, 0 aiplatform!
+        # 4) Full Flash priority via `/v1beta/models` cached discovery (`thinkingBudget: 0` on non-lite, NEVER on *-lite, 0 aiplatform!)
         seen_posts = []
+
+        def _fake_models_get(url, headers=None, timeout=None):
+            return _FakeHttpResp(200, {
+                "models": [
+                    {"name": "models/gemini-3.5-flash", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-3.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+                ]
+            })
 
         def _fake_direct_post(url, headers=None, json=None, timeout=None):
             seen_posts.append((url, json, timeout))
@@ -301,25 +307,59 @@ class TestKhmerPdfConverter(unittest.TestCase):
             })
 
         with patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaDirectFastKey_11111111"]), \
-             patch("http_client.http_get", side_effect=AssertionError("Must NOT probe /v1beta/models!")), \
+             patch("http_client.http_get", side_effect=_fake_models_get), \
              patch("http_client.http_post", side_effect=_fake_direct_post):
             res = pc._call_gemini_aistudio_media(
                 media_bytes=jpeg_map[1],
                 media_mime="image/jpeg",
                 user_prompt="test",
                 system_prompt="sys",
-                deadline_monotonic=time.monotonic() + 40.0,
+                deadline_monotonic=time.monotonic() + 45.0,
             )
         self.assertTrue(res["ok"], res)
-        self.assertEqual(res["model_used"], "gemini-3.5-flash-lite")
+        self.assertEqual(res["model_used"], "gemini-3.5-flash")
         self.assertEqual(len(seen_posts), 1)
         u0, body0, to0 = seen_posts[0]
-        self.assertEqual(u0, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent")
+        self.assertEqual(u0, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent")
         self.assertNotIn("aiplatform.googleapis.com", u0)
         self.assertLessEqual(to0[1], 15.0)
-        self.assertEqual(body0["generationConfig"]["maxOutputTokens"], 2800)
+        self.assertEqual(body0["generationConfig"]["maxOutputTokens"], 4096)
         self.assertEqual(body0["generationConfig"]["temperature"], 0.0)
-        self.assertNotIn("thinkingConfig", body0["generationConfig"])
+        self.assertEqual(body0["generationConfig"].get("thinkingConfig"), {"thinkingBudget": 0})
+
+        # Fallback to `gemini-3.5-flash-lite` NEVER sends `thinkingConfig` (per AGENTS.md!)
+        pc.reset_pdf_converter_state()
+        seen_lite = []
+
+        def _fake_lite_only_get(url, headers=None, timeout=None):
+            return _FakeHttpResp(200, {
+                "models": [
+                    {"name": "models/gemini-3.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+                ]
+            })
+
+        def _fake_lite_post(url, headers=None, json=None, timeout=None):
+            seen_lite.append((url, json))
+            return _FakeHttpResp(200, {
+                "candidates": [{
+                    "finishReason": "STOP",
+                    "content": {"parts": [{"text": '{"page_number": 1, "blocks": [{"type": "paragraph", "text": "តេជោ"}]}'}]},
+                }]
+            })
+
+        with patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaLiteFallbackKey_222222"]), \
+             patch("http_client.http_get", side_effect=_fake_lite_only_get), \
+             patch("http_client.http_post", side_effect=_fake_lite_post):
+            res_l = pc._call_gemini_aistudio_media(
+                media_bytes=jpeg_map[1],
+                media_mime="image/jpeg",
+                user_prompt="test",
+                system_prompt="sys",
+                deadline_monotonic=time.monotonic() + 45.0,
+            )
+        self.assertTrue(res_l["ok"])
+        self.assertEqual(res_l["model_used"], "gemini-3.5-flash-lite")
+        self.assertNotIn("thinkingConfig", seen_lite[0][1]["generationConfig"])
 
     def test_05_6page_hybrid_jpeg_and_hard_40s_deadline_never_hangs(self):
         from docx import Document
@@ -337,7 +377,7 @@ class TestKhmerPdfConverter(unittest.TestCase):
             seen_prompts.append(prompt)
             self.assertEqual(media_mime, "image/jpeg")
             self.assertTrue(jpeg_bytes.startswith(b"\xff\xd8\xff"))
-            self.assertLessEqual(max_output_tokens, 3500)
+            self.assertLessEqual(max_output_tokens, 4096)
             self.assertGreaterEqual(max_output_tokens, 2000)
             m = re.search(r"page_number=(\d+)", prompt)
             pn = int(m.group(1))
@@ -400,9 +440,11 @@ class TestKhmerPdfConverter(unittest.TestCase):
         sent_msgs = []
         sent_docs = []
         edited_msgs = []
+        deleted_msgs = []
         answered_cqs = []
         redis_store = {}
         vision_calls = []
+        next_sent_mid = [900]
 
         def _fake_post(url, headers=None, json=None, data=None, timeout=None, **kwargs):
             if url.endswith("/pipeline") and isinstance(json, list):
@@ -446,8 +488,16 @@ class TestKhmerPdfConverter(unittest.TestCase):
         bot.send_message = lambda chat_id, text, reply_to_message_id=None, reply_markup=None, parse_mode=None: (
             sent_msgs.append({"chat_id": chat_id, "text": text, "reply_to": reply_to_message_id, "markup": reply_markup})
         )
+        def _fake_send_with_id(chat_id, text, reply_to_message_id=None, parse_mode=None):
+            next_sent_mid[0] += 1
+            sent_msgs.append({"chat_id": chat_id, "text": text, "reply_to": reply_to_message_id, "mid": next_sent_mid[0]})
+            return next_sent_mid[0]
+        bot.send_message_with_id = _fake_send_with_id
         bot.edit_message_text = lambda chat_id, message_id, text, reply_markup=None, parse_mode=None: (
             edited_msgs.append({"chat_id": chat_id, "message_id": message_id, "text": text}) or True
+        )
+        bot.delete_message = lambda chat_id, message_id: (
+            deleted_msgs.append({"chat_id": chat_id, "message_id": message_id}) or True
         )
         bot.answer_callback_query = lambda cq_id, text="", show_alert=False: (
             answered_cqs.append({"id": cq_id, "text": text}) or True
@@ -492,7 +542,7 @@ class TestKhmerPdfConverter(unittest.TestCase):
             })
             self.assertEqual(len(vision_calls), 6, "8-page PDF batch #1 MUST convert exactly 6 pages!")
             self.assertTrue(all(m == "image/jpeg" for _, m, _ in vision_calls))
-            self.assertTrue(all("gemini-3.5-flash-lite:generateContent" in u for u, _, _ in vision_calls))
+            self.assertTrue(all("generativelanguage.googleapis.com/v1beta/models/" in u for u, _, _ in vision_calls))
             self.assertEqual(len(sent_docs), 1)
             self.assertRegex(sent_docs[0]["filename"], r"^Khmer_Word_\d{8}_\d{4}\.docx$")
             self.assertNotIn("បរវតត", sent_docs[0]["filename"])
@@ -501,13 +551,16 @@ class TestKhmerPdfConverter(unittest.TestCase):
             self.assertNotIn("<pre>", sent_docs[0]["caption"])
             self.assertNotIn("`", sent_docs[0]["caption"])
             self.assertIn("ទំព័រទី 1–6", sent_docs[0]["caption"])
+            # Successful conversion MUST auto-delete progress message_id=602 immediately after sendDocument!
+            self.assertIn({"chat_id": 777001, "message_id": 602}, deleted_msgs)
             next_btn = sent_docs[0]["markup"]["inline_keyboard"][0][0]
             self.assertEqual(next_btn["callback_data"], "pdfconv:docx:7-8")
             self.assertIn("7–8", next_btn["text"])
 
-            # 2) Clicking 1-tap continuation button `pdfconv:docx:7-8` converts pages 7-8 via Redis cache!
+            # 2) Clicking 1-tap continuation button `pdfconv:docx:7-8` converts pages 7-8 via Redis cache & auto-deletes new progress msg!
             vision_calls.clear()
             sent_docs.clear()
+            deleted_msgs.clear()
             bot.handle_update({
                 "update_id": 9102,
                 "callback_query": {
@@ -524,9 +577,11 @@ class TestKhmerPdfConverter(unittest.TestCase):
             self.assertEqual(len(sent_docs), 1)
             self.assertIn("ទំព័រទី 7–8", sent_docs[0]["caption"])
             self.assertIsNone(sent_docs[0]["markup"], "Final batch has no further continuation button")
+            self.assertEqual(len(deleted_msgs), 1, "Continuation progress bubble MUST also be deleted via deleteMessage!")
 
-            # 3) Unexpected error inside conversion ALWAYS edits `⏳` bubble cleanly (ZERO silent hang!)
+            # 3) Unexpected error inside conversion ALWAYS edits `⏳` bubble cleanly (NEVER deletes error message!)
             edited_msgs.clear()
+            deleted_msgs.clear()
             with patch.object(pc, "extract_pdf_pages_hd_vision", side_effect=RuntimeError("simulated_crash")):
                 bot.handle_update({
                     "update_id": 9103,
@@ -541,6 +596,7 @@ class TestKhmerPdfConverter(unittest.TestCase):
                     },
                 })
             self.assertTrue(any("RuntimeError" in e["text"] and "AIza" not in e["text"] for e in edited_msgs))
+            self.assertEqual(deleted_msgs, [], "Failed conversion MUST edit progress msg with error, NOT delete it!")
 
     def test_07_vercel_max_duration_60_requirements_bundle_and_route_integrity(self):
         import feature_router
@@ -705,6 +761,203 @@ class TestKhmerPdfConverter(unittest.TestCase):
         self.assertIn("ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង_និង_របាយការណ៍សង្ខេប.pdf", menu_msgs[0])
         self.assertNotIn("<code>", menu_msgs[0])
         self.assertNotIn("`", menu_msgs[0])
+
+    def test_10_style_blueprint_font_mapping_rich_runs_anti_omission_and_visual_docx(self):
+        from docx import Document
+        from docx.enum.text import WD_ALIGN_PARAGRAPH
+        import bot_core
+
+        # 1) PDF subset font normalization
+        self.assertEqual(pc.normalize_pdf_font_name("ABCDEF+KhmerOSMuolLight"), "Khmer OS Moul Light")
+        self.assertEqual(pc.normalize_pdf_font_name("XYZABC+KhmerOSBattambang"), "Khmer OS Battambang")
+        self.assertEqual(pc.normalize_pdf_font_name("KhmerOSBokor"), "Khmer OS Bokor")
+        self.assertEqual(pc.normalize_pdf_font_name("LMNOPQ+KhmerOSSiemreap-Bold"), "Khmer OS Siemreap")
+        self.assertEqual(pc.normalize_pdf_font_name("QRSTUV+KhmerOSContent"), "Khmer OS Content")
+        self.assertEqual(pc.normalize_pdf_font_name("TimesNewRomanPS-BoldMT"), "Times New Roman")
+        self.assertEqual(pc.normalize_pdf_font_name("Arial-ItalicMT"), "Arial")
+        self.assertEqual(pc._pdf_color_to_hex((0.1, 0.2, 0.6)), "#1A3399")
+        self.assertEqual(pc._pdf_color_to_hex(0x1B365D), "#1B365D")
+
+        # 2) Run-level styles (font, size_pt, color, bold, italic, underline, align, first_line_indent_cm, col_widths_pct, w:cs)
+        styled_pages = [
+            {
+                "page_number": 1,
+                "blocks": [
+                    {
+                        "type": "heading",
+                        "level": 1,
+                        "align": "center",
+                        "runs": [
+                            {
+                                "text": "ព្រះរាជាណាចក្រកម្ពុជា",
+                                "font": "ABCDEF+KhmerOSMuolLight",
+                                "size_pt": 14.0,
+                                "bold": True,
+                                "italic": False,
+                                "color": "#1B365D",
+                            }
+                        ],
+                    },
+                    {
+                        "type": "paragraph",
+                        "align": "justify",
+                        "first_line_indent_cm": 1.25,
+                        "runs": [
+                            {
+                                "text": "ប្រវត្តិសង្ខេប៖ ",
+                                "font": "XYZ+KhmerOSBattambang",
+                                "size_pt": 11.5,
+                                "bold": True,
+                                "italic": False,
+                                "underline": True,
+                                "color": "#B91C1C",
+                            },
+                            {
+                                "text": "វត្តតេជោសិទ្ធារាមបាន្លួង ស្ថិតនៅខេត្តរតនគិរី។",
+                                "font": "KhmerOSBokor",
+                                "size_pt": 11.0,
+                                "bold": False,
+                                "italic": True,
+                                "color": "#111827",
+                            },
+                        ],
+                    },
+                    {
+                        "type": "table",
+                        "col_widths_pct": [15, 35, 50],
+                        "header_bg_hex": "#DCE6F1",
+                        "headers": ["ល.រ", "ឈ្មោះ", "តួនាទី"],
+                        "rows": [
+                            [
+                                {"text": "១", "align": "center", "bold": True, "size_pt": 10.5, "color": "#1E3A8A"},
+                                {"text": "លោកតា សោម លឿន", "font": "XYZ+KhmerOSBattambang", "size_pt": 10.5},
+                                {"text": "គណៈកម្មការវត្ត", "align": "right", "italic": True},
+                            ]
+                        ],
+                    },
+                ],
+            }
+        ]
+        docx_styled = pc.build_docx_from_pages(styled_pages, document_title="ប្រវត្តិសង្ខេប")
+        doc_s = Document(io.BytesIO(docx_styled))
+        p0, p1 = doc_s.paragraphs[0], doc_s.paragraphs[1]
+        self.assertEqual(p0.alignment, WD_ALIGN_PARAGRAPH.CENTER)
+        self.assertEqual(p1.alignment, WD_ALIGN_PARAGRAPH.JUSTIFY)
+        self.assertAlmostEqual(p1.paragraph_format.first_line_indent.cm, 1.25, places=1)
+        self.assertEqual(len(p1.runs), 2)
+        self.assertTrue(p1.runs[0].bold)
+        self.assertTrue(p1.runs[0].underline)
+        self.assertEqual(str(p1.runs[0].font.color.rgb), "B91C1C")
+        self.assertEqual(p1.runs[0].font.size.pt, 11.5)
+        self.assertTrue(p1.runs[1].italic)
+        self.assertEqual(str(p1.runs[1].font.color.rgb), "111827")
+        xml_s = doc_s.element.body.xml
+        self.assertIn('w:cs="Khmer OS Moul Light"', xml_s)
+        self.assertIn('w:cs="Khmer OS Battambang"', xml_s)
+        self.assertIn('w:cs="Khmer OS Bokor"', xml_s)
+        self.assertIn('w:fill="DCE6F1"', xml_s)
+        self.assertEqual(len(doc_s.tables), 1)
+        self.assertLess(doc_s.tables[0].columns[0].width.cm, doc_s.tables[0].columns[2].width.cm)
+
+        # 3) Strict 60% Anti-Omission Guard detects truncated output & triggers automatic retry!
+        short_page = {"page_number": 1, "blocks": [{"type": "paragraph", "text": "បន្ទាត់តែ ១"}]}
+        is_trunc, cov, ext_l, exp_l = pc.check_page_omission(short_page, {"line_count": 20})
+        self.assertTrue(is_trunc)
+        self.assertLess(cov, 0.60)
+        self.assertEqual((ext_l, exp_l), (1, 20))
+
+        pdf_1 = _make_sample_pdf_bytes(num_pages=1)
+        attempts = [0]
+
+        def _omission_retry_mock(jpeg_bytes, prompt, system_prompt, **kw):
+            attempts[0] += 1
+            if attempts[0] == 1:
+                # Truncated first attempt: only 2 lines out of 20 expected (< 60%)!
+                return {
+                    "ok": True,
+                    "text": json.dumps({
+                        "page_number": 1,
+                        "blocks": [{"type": "paragraph", "text": "កថាខណ្ឌខ្លី ១"}, {"type": "paragraph", "text": "កថាខណ្ឌខ្លី ២"}],
+                    }, ensure_ascii=False),
+                    "finish_reason": "STOP",
+                    "model_used": "gemini-3.5-flash",
+                    "error": "",
+                }
+            # Full second attempt after anti-omission retry!
+            self.assertIn("ANTI-OMISSION", prompt)
+            return {
+                "ok": True,
+                "text": json.dumps({
+                    "page_number": 1,
+                    "blocks": [{"type": "paragraph", "text": f"កថាខណ្ឌពេញលេញទី {i}"} for i in range(1, 19)],
+                }, ensure_ascii=False),
+                "finish_reason": "STOP",
+                "model_used": "gemini-3.5-flash",
+                "error": "",
+            }
+
+        fake_bp = {1: {"backend": "pdfplumber", "line_count": 20, "page_width_cm": 21.0, "page_height_cm": 29.7, "margins_cm": {"top": 1.27, "bottom": 1.27, "left": 1.5, "right": 1.5}}}
+        with patch.object(pc, "extract_pdf_style_blueprint", return_value=fake_bp):
+            pages_om, _, _, meta_om = pc.extract_pdf_pages_hd_vision(
+                pdf_1, start_page=1, end_page=1, deadline_sec=45.0, gemini_fn=_omission_retry_mock
+            )
+        self.assertEqual(attempts[0], 2, "Anti-omission guard MUST trigger retry when coverage < 60%!")
+        self.assertEqual(meta_om["omission_retried_pages"], [1])
+        self.assertEqual(len(pages_om[0]["blocks"]), 18)
+
+        # 4) 100%-Fidelity Visual Word (`pdfconv:docx_visual` / `convert_pdf_to_visual_docx`): 1:1 page count & 0cm margins!
+        pdf_3 = _make_sample_pdf_bytes(num_pages=3)
+        vis_docx_b, s_p, e_p, tot_p = pc.convert_pdf_to_visual_docx(pdf_3, scale=1.5, document_title="ឯកសារដើម")
+        self.assertEqual((s_p, e_p, tot_p), (1, 3, 3))
+        doc_v = Document(io.BytesIO(vis_docx_b))
+        self.assertEqual(len(doc_v.inline_shapes), 3, "3-page PDF MUST produce exactly 3 full-page images in visual .docx!")
+        sec_v = doc_v.sections[0]
+        self.assertAlmostEqual(sec_v.top_margin.cm, 0.0, places=2)
+        self.assertAlmostEqual(sec_v.bottom_margin.cm, 0.0, places=2)
+        self.assertAlmostEqual(sec_v.left_margin.cm, 0.0, places=2)
+        self.assertAlmostEqual(sec_v.right_margin.cm, 0.0, places=2)
+
+        # End-to-end callback `pdfconv:docx_visual` sends document & calls `deleteMessage` on progress bubble!
+        vis_docs = []
+        vis_deleted = []
+        bot_v = bot_core.TelegramBot("123456:TEST_VIS_DOCX")
+        bot_v.edit_message_text = lambda chat_id, message_id, text, reply_markup=None, parse_mode=None: True
+        bot_v.answer_callback_query = lambda cq_id, text="", show_alert=False: True
+        bot_v.send_chat_action = lambda chat_id, action="typing": True
+        bot_v.get_file_bytes = lambda fid: pdf_3
+        bot_v.send_document = lambda chat_id, file_bytes, filename, mime_type="text/plain", caption=None, reply_to_message_id=None, reply_markup=None, parse_mode=None: (
+            vis_docs.append({"filename": filename, "caption": caption, "bytes": file_bytes}) or "vis_doc_ok"
+        )
+        bot_v.delete_message = lambda chat_id, message_id: (vis_deleted.append((chat_id, message_id)) or True)
+
+        with patch.dict(os.environ, {"BOT_ACCESS_LOCK_ENABLED": "false"}):
+            bot_v.handle_update({
+                "update_id": 9201,
+                "callback_query": {
+                    "id": "cq_vis_docx",
+                    "from": {"id": 777001, "first_name": "Dara"},
+                    "data": "pdfconv:docx_visual",
+                    "message": {
+                        "message_id": 701,
+                        "chat": {"id": 777001, "type": "private"},
+                        "reply_to_message": {
+                            "message_id": 700,
+                            "document": {
+                                "file_id": "TG_PDF_VIS_3P",
+                                "file_name": "ប្រវត្តិវត្តតេជោ.pdf",
+                                "mime_type": "application/pdf",
+                                "file_size": len(pdf_3),
+                            },
+                        },
+                    },
+                },
+            })
+        self.assertEqual(len(vis_docs), 1)
+        self.assertRegex(vis_docs[0]["filename"], r"^Khmer_Word_\d{8}_\d{4}\.docx$")
+        self.assertIn("Word រក្សាទ្រង់ទ្រាយ ១០០%", vis_docs[0]["caption"])
+        self.assertIn("📄 ឯកសារដើម៖ ប្រវត្តិវត្តតេជោ", vis_docs[0]["caption"])
+        self.assertNotIn("<code>", vis_docs[0]["caption"])
+        self.assertEqual(vis_deleted, [(777001, 701)], "deleteMessage MUST delete progress_msg_id=701!")
 
 
 if __name__ == "__main__":

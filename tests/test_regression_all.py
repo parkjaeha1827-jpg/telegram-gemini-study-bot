@@ -9561,13 +9561,20 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertEqual((s_p, e_p, tot_p), (1, 2, 2))
         self.assertEqual(len(pptx.Presentation(io.BytesIO(pptx_vis_b)).slides), 2)
 
-        # 3) Fast Hybrid JPEG OCR config + 40s deadline + 6-page cap + Khmer filename + 1-tap next button
-        self.assertEqual(pc.PDF_OCR_JPEG_SCALE, 1.8)
-        self.assertEqual(pc.PDF_OCR_JPEG_QUALITY, 85)
+        # 3) Style Blueprint + HD JPEG OCR config + 45s deadline + 6-page cap + Visual Word + Khmer filename + 1-tap next button
+        self.assertEqual(pc.PDF_OCR_JPEG_SCALE, 2.2)
+        self.assertEqual(pc.PDF_OCR_JPEG_QUALITY, 90)
         self.assertEqual(pc.MAX_AI_EDITABLE_PAGES, 6)
-        self.assertEqual(pc.PDF_TOTAL_DEADLINE_SEC, 40.0)
+        self.assertEqual(pc.PDF_TOTAL_DEADLINE_SEC, 45.0)
         self.assertLessEqual(pc.PDF_GEMINI_PAGE_TIMEOUT_SEC, 15.0)
-        self.assertEqual(pc.PDF_VISION_MODELS[0], "gemini-3.5-flash-lite")
+        self.assertEqual(pc.PDF_VISION_MODELS[0], "gemini-3.5-flash")
+        self.assertIn("gemini-3.5-flash-lite", pc.PDF_VISION_MODELS)
+        self.assertEqual(pc.normalize_pdf_font_name("ABCDEF+KhmerOSMuolLight"), "Khmer OS Moul Light")
+        self.assertEqual(pc.normalize_pdf_font_name("XYZ+KhmerOSBattambang"), "Khmer OS Battambang")
+        self.assertTrue(pc.check_page_omission({"blocks": [{"type": "paragraph", "text": "x"}]}, {"line_count": 15})[0])
+        vis_docx_b, ds_p, de_p, dtot_p = pc.convert_pdf_to_visual_docx(pdf_buf.getvalue(), scale=1.2)
+        self.assertEqual((ds_p, de_p, dtot_p), (1, 2, 2))
+        self.assertEqual(len(docx.Document(io.BytesIO(vis_docx_b)).inline_shapes), 2)
         self.assertTrue(pc.is_valid_khmer_unicode_hint("ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង ស្ថិតនៅភូមិសាស្ត្រ"))
         self.assertFalse(pc.is_valid_khmer_unicode_hint("English scanned empty"))
         self.assertEqual(
@@ -9578,7 +9585,7 @@ class TestZeroRegressionAll(unittest.TestCase):
         self.assertEqual(pc.build_next_range_keyboard("docx", 7, 12)["inline_keyboard"][0][0]["callback_data"], "pdfconv:docx:7-12")
         self.assertFalse(pc.validate_pdf_document({"file_id": "x", "file_name": "a.pdf", "mime_type": "application/pdf", "file_size": 16 * 1024 * 1024})[0])
         cb_ids = [b["callback_data"] for r in pc.build_pdf_action_keyboard()["inline_keyboard"] for b in r]
-        self.assertEqual(cb_ids, ["pdfconv:docx", "pdfconv:pptx_edit", "pdfconv:pptx_visual", "pdfconv:ask"])
+        self.assertEqual(cb_ids, ["pdfconv:docx", "pdfconv:docx_visual", "pdfconv:pptx_edit", "pdfconv:pptx_visual", "pdfconv:ask"])
 
 
 if __name__ == "__main__":

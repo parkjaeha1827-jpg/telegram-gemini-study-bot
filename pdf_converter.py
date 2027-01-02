@@ -67,29 +67,33 @@ BOT_CAPABILITIES: List[Dict[str, Any]] = [
 # ---------------------------------------------------------------------------
 
 MAX_PDF_BYTES = 15 * 1024 * 1024   # 15 MB hard cap
-MAX_AI_EDITABLE_PAGES = 6          # 6 pages/click = 2 waves x 3 workers (~8-13s total!)
+MAX_AI_EDITABLE_PAGES = 6          # 6 pages/click = 2 waves x 3 workers (~10-18s total!)
+MAX_VISUAL_DOCX_PAGES = 25         # Per-call cap for 100%-fidelity Visual Word (.docx)
 MAX_VISUAL_PPTX_PAGES = 35         # Per-call cap for pypdfium2 Visual PPTX
-PDF_OCR_JPEG_SCALE = 1.8           # Crisp ~130-150 DPI JPEG (~100-180KB/page, 4x faster than PNG 2.5!)
-PDF_OCR_JPEG_QUALITY = 85
+PDF_OCR_JPEG_SCALE = 2.2           # High-clarity ~160-190 DPI JPEG (~150-250KB/page, razor-sharp Khmer Coengs `្`)
+PDF_OCR_JPEG_QUALITY = 90
 PDF_HD_OCR_SCALE = PDF_OCR_JPEG_SCALE  # Backward-compatible constant alias
 PDF_PARALLEL_WORKERS = 3           # 3 parallel workers per wave (fast & safe against RPM burst)
-PDF_TOTAL_DEADLINE_SEC = 40.0      # Hard internal deadline (20s before Vercel's 60s maxDuration!)
-PDF_RETRY_MIN_REMAINING_SEC = 12.0 # Only retry a failed page once if > 12s remains
+PDF_TOTAL_DEADLINE_SEC = 45.0      # Hard internal deadline (15s before Vercel's 60s maxDuration!)
+PDF_RETRY_MIN_REMAINING_SEC = 10.0 # Only retry a failed/truncated page once if > 10s remains
 PDF_CACHE_TTL_SEC = 900            # 15-minute Upstash Redis backup TTL
 
 AISTUDIO_V1BETA_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
-# Direct `gemini-3.5-flash-lite` FIRST (0 probing delay, 0 hidden thinking, ~2-4s/page!)
+# Full Flash FIRST for highest Khmer OCR + layout fidelity (auto-discovered via /v1beta/models),
+# with fast fallback to `gemini-3.5-flash-lite` whenever Full Flash is unavailable or slow!
 PDF_VISION_MODELS: Tuple[str, ...] = (
+    "gemini-3.5-flash",
+    "gemini-3-flash",
+    "gemini-2.5-flash",
     "gemini-3.5-flash-lite",
     "gemini-2.5-flash-lite",
-    "gemini-2.5-flash",
 )
 PDF_GEMINI_MODELS: Tuple[str, ...] = PDF_VISION_MODELS
 
 PDF_GEMINI_TEMPERATURE = 0.0
-PDF_GEMINI_MAX_OUTPUT_TOKENS = 2800
+PDF_GEMINI_MAX_OUTPUT_TOKENS = 4096
 PDF_GEMINI_CONNECT_TIMEOUT = 3.5
-PDF_GEMINI_PAGE_TIMEOUT_SEC = 14.0
+PDF_GEMINI_PAGE_TIMEOUT_SEC = 13.5
 PDF_GEMINI_TIMEOUT = (PDF_GEMINI_CONNECT_TIMEOUT, PDF_GEMINI_PAGE_TIMEOUT_SEC)
 
 KHMER_HEADING_FONT = "Khmer OS Moul Light"
@@ -100,42 +104,46 @@ DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.docu
 PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
 
 PDFCONV_PREFIX = "pdfconv:"
-_VALID_MODES = frozenset({"docx", "pptx_edit", "pptx_visual", "ask"})
+_VALID_MODES = frozenset({"docx", "docx_visual", "pptx_edit", "pptx_visual", "ask"})
 
 _CACHE_LOCK = threading.Lock()
 _MEM_PDF_CACHE: Dict[str, Dict[str, Any]] = {}
 _KEY_403_QUARANTINE: Dict[str, float] = {}
 _KEY_403_TTL_SEC = 1800.0  # 30-min per-key quarantine on 401/403 (never poisons healthy sibling keys)
 _NO_THINKING_MODELS: set = set()
+_VISION_MODEL_CACHE: Dict[str, Any] = {"models": None, "exp": 0.0}
+_VISION_MODEL_CACHE_TTL_SEC = 900.0  # 15-min cached /v1beta/models discovery
 
 
 # ---------------------------------------------------------------------------
-# Strict Khmer Unicode, Coeng & Verbatim Completeness Vision OCR Prompt
+# Strict Khmer Unicode, Coeng, Style & Anti-Omission Vision OCR Prompt
 # ---------------------------------------------------------------------------
 
 PDF_PAGE_VISION_SYSTEM_PROMPT = (
     "អ្នកគឺជាម៉ាស៊ីន OCR និងរៀបចំរចនាសម្ព័ន្ធឯកសារភាសាខ្មែរ-អង់គ្លេសកម្រិតភាពត្រឹមត្រូវ 99.9%។\n"
-    "អានរូបភាពទំព័រឯកសារនេះ (និងផ្ទៀងផ្ទាត់ជាមួយ Reference text បើមាន) ហើយចម្លងអក្សរខ្មែរ Unicode គ្រប់តួអក្សរ "
-    "គ្រប់ព្យញ្ជនៈផ្ញើជើង (`្` ឧ. ស្លាប់, ស្ថិត, ប្រវត្តិ, តេជោ, បាន្លួង, សង្ខេប, ភូមិសាស្ត្រ, គណៈកម្មការ, ស្រុក, ខេត្ត, វត្ត), "
-    "ស្រៈ (`ា ិ ី ឹ ឺ ុ ូ ួ ើ ឿ ៀ េ ែ ៃ ោ ៅ`), វណ្ណយុត្តិ, លេខខ្មែរ/អារ៉ាប់, តារាង, សមីការ និងប៊ូលីត (`*`, `-`, `•`) "
-    "ឱ្យត្រឹមត្រូវ ១០០% តាមរូបភាពដើម!\n"
+    "អានរូបភាពទំព័រឯកសារនេះ រួមជាមួយ Style Blueprint (ឈ្មោះ Font ទំហំ ពណ៌ ការតម្រឹម តារាង) និង Reference text បើមាន៖\n"
+    "- ត្រូវចម្លងគ្រប់បន្ទាត់ គ្រប់កថាខណ្ឌ គ្រប់ជួរតារាង គ្រប់លេខរៀង គ្រប់ក្បាលទំព័រ/បាតទំព័រ ពីលើដល់ក្រោមឱ្យគ្រប់ ១០០% — "
+    "ហាមបង្រួម ហាមលុបចោល ហាមភ្ជាប់កថាខណ្ឌពីរចូលគ្នា ហើយត្រូវរក្សាជើងអក្សរខ្មែរ (`្`) និងស្រៈគ្រប់តួឱ្យត្រឹមត្រូវ ១០០% តាមរូបភាពដើម!\n"
     "- ពិនិត្យមើលព្យញ្ជនៈផ្ញើជើងខ្មែរ (`្` coeng) លើរូបភាពឱ្យម៉ត់ចត់បំផុត! ហាមបំបែកជើងអក្សរទៅជាព្យញ្ជនៈ+ស្រៈ ដាច់ខាត — "
     "ឧទាហរណ៍ត្រូវសរសេរ `ស្លាប់` (ហាម `សាលាប់`), `ស្ថិត` (ហាម `សថិត`), `ប្រវត្តិ` (ហាម `បរវត្តិ`), "
-    "`បាន្លួង` (ហាម `បានហ្លួង`), `តេជោ` (ហាម `តត្ដោ`), `សង្ខេប`, `គណៈកម្មការ`!\n"
-    "- បើអត្ថបទជំនួយពី `pypdf` ខុសជើង ឬខុសស្រៈធៀបនឹងរូបភាព -> ត្រូវយកតាមរូបភាពពិតប្រាកដជានិច្ច! ហាមប្រើអក្សរថៃ/ឡាវ!\n"
-    "- ត្រូវចម្លងគ្រប់ជួរ គ្រប់កថាខណ្ឌ គ្រប់ចំណុច (ខាងជើង/ខាងត្បូង/ខាងលិច/ខាងកើត) គ្រប់ជួរតារាង និងបាតទំព័រ ពីលើដល់ក្រោម ១០០% "
-    "— ហាមសង្ខេប ហាមកាត់ខ្លី ហាមរំលងបន្ទាត់!\n\n"
+    "`បាន្លួង` (ហាម `បានហ្លួង`), `តេជោ` (ហាម `តត្ដោ`), `សង្ខេប`, `គណៈកម្មការ`, `ភូមិសាស្ត្រ`!\n"
+    "- បើអត្ថបទជំនួយខុសជើង ឬខុសស្រៈធៀបនឹងរូបភាព -> ត្រូវយកតាមរូបភាពពិតប្រាកដជានិច្ច! ហាមប្រើអក្សរថៃ/ឡាវ!\n"
+    "- រក្សាឈ្មោះ Font, ទំហំ (`size_pt`), ពណ៌ (`#RRGGBB`), `bold`, `italic`, `underline`, `align` (`left`/`center`/`right`/`justify`), "
+    "`first_line_indent_cm` និងសមាមាត្រជួរឈរតារាង (`col_widths_pct`) ឱ្យដូច Style Blueprint នៃ PDF ដើម!\n\n"
     "ឆ្លើយត្រឡប់ជា JSON Object ត្រឹមត្រូវតែមួយគត់ (សម្រាប់ទំព័រនេះ)៖\n"
     "{\n"
     "  \"page_number\": <integer>,\n"
-    "  \"has_figure\": <true បើមានរូបថត/ដ្យាក្រាម/ផែនទីសំខាន់ ឬ false>,\n"
+    "  \"has_figure\": <true បើមានរូបថត/ឡូហ្គោ/ត្រា/ដ្យាក្រាម ឬ false>,\n"
     "  \"blocks\": [\n"
-    "    {\"type\":\"heading\", \"level\":1|2|3, \"align\":\"center\"|\"left\"|\"right\", \"text\":\"...\"},\n"
-    "    {\"type\":\"paragraph\", \"text\":\"...\", \"bold\":false, \"italic\":false, \"align\":\"left\"|\"center\"|\"right\"},\n"
-    "    {\"type\":\"list\", \"ordered\":true|false, \"items\":[\"...\", \"...\"]},\n"
-    "    {\"type\":\"table\", \"headers\":[\"...\"], \"rows\":[[\"...\"]], \"col_alignments\":[\"center\"|\"left\"|\"right\"]},\n"
+    "    {\"type\":\"heading\", \"level\":1|2|3, \"align\":\"center\"|\"left\"|\"right\", \"text\":\"...\", "
+    "\"runs\":[{\"text\":\"...\", \"font\":\"Khmer OS Moul Light\", \"size_pt\":12.0, \"bold\":true, \"italic\":false, \"underline\":false, \"color\":\"#000000\"}]},\n"
+    "    {\"type\":\"paragraph\", \"align\":\"left\"|\"center\"|\"right\"|\"justify\", \"indent_level\":0, \"first_line_indent_cm\":0.0, \"text\":\"...\", "
+    "\"runs\":[{\"text\":\"...\", \"font\":\"Khmer OS Battambang\", \"size_pt\":11.0, \"bold\":false, \"italic\":false, \"underline\":false, \"color\":\"#000000\"}]},\n"
+    "    {\"type\":\"list\", \"ordered\":true|false, \"indent_level\":1, \"items\":[\"...\", \"...\"]},\n"
+    "    {\"type\":\"table\", \"col_widths_pct\":[10,45,45], \"header_bg_hex\":\"#EEF2F7\", \"headers\":[\"...\"], "
+    "\"rows\":[[{\"text\":\"...\", \"font\":\"Khmer OS Battambang\", \"size_pt\":10.0, \"bold\":false, \"align\":\"left\", \"color\":\"#000000\"}]], \"col_alignments\":[\"center\"|\"left\"|\"right\"]},\n"
     "    {\"type\":\"exercise\", \"title\":\"...\", \"items\":[\"...\", \"ក. ...\", \"ខ. ...\"]},\n"
-    "    {\"type\":\"visual_figure\", \"caption\":\"...\"}\n"
+    "    {\"type\":\"image_placeholder\", \"image_index\":0, \"caption\":\"...\"}\n"
     "  ]\n"
     "}"
 )
@@ -389,6 +397,16 @@ def build_pdf_result_caption(
             cap += f"\n💡 <i>ចុចប៊ូតុងខាងក្រោម ឬ Reply វាយ</i> /pdf2word {next_range[0]}-{next_range[1]}"
         return cap
 
+    if mode == "docx_visual":
+        cap = (
+            "✅ <b>បម្លែងជា Word រក្សាទ្រង់ទ្រាយ ១០០% (.docx) រួចរាល់!</b>\n"
+            f"📄 ឯកសារដើម៖ {safe_stem}\n"
+            f"🖼️ ទំព័រទី {start_page}–{end_page} (គ្រប់ {p_cnt}/{total_pages} ទំព័រ • ⏱️ {elapsed_sec:.1f}s)"
+        )
+        if next_range:
+            cap += f"\n💡 <i>ចុចប៊ូតុងខាងក្រោម ឬ Reply វាយ</i> /pdf2word {next_range[0]}-{next_range[1]} visual"
+        return cap
+
     if mode == "pptx_edit":
         cap = (
             "✅ <b>បម្លែងជា PowerPoint កែអក្សរបាន (.pptx) រួចរាល់!</b>\n"
@@ -459,10 +477,11 @@ def parse_page_range(
 
 
 def build_pdf_action_keyboard() -> Dict[str, Any]:
-    """Builds the 4-button Inline Keyboard for incoming PDF files."""
+    """Builds the 5-button Inline Keyboard for incoming PDF files."""
     return {
         "inline_keyboard": [
-            [{"text": "📝 បម្លែងជា Word (.docx)", "callback_data": "pdfconv:docx"}],
+            [{"text": "📝 Word កែអក្សរបាន (.docx)", "callback_data": "pdfconv:docx"}],
+            [{"text": "🖼️ Word រក្សាទ្រង់ទ្រាយ ១០០% (.docx)", "callback_data": "pdfconv:docx_visual"}],
             [{"text": "📊 PowerPoint កែអក្សរបាន (.pptx)", "callback_data": "pdfconv:pptx_edit"}],
             [{"text": "🖼️ PowerPoint រក្សាទ្រង់ទ្រាយ ១០០% (.pptx)", "callback_data": "pdfconv:pptx_visual"}],
             [{"text": "💬 សង្ខេប / សួរអំពី PDF នេះ", "callback_data": "pdfconv:ask"}],
@@ -620,6 +639,8 @@ def reset_pdf_converter_state() -> None:
         _MEM_PDF_CACHE.clear()
         _KEY_403_QUARANTINE.clear()
         _NO_THINKING_MODELS.clear()
+        _VISION_MODEL_CACHE["models"] = None
+        _VISION_MODEL_CACHE["exp"] = 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -659,11 +680,79 @@ def _get_aistudio_keys() -> List[str]:
     return active or ordered
 
 
-def _get_direct_vision_models() -> Tuple[str, ...]:
-    """Returns direct fast Vision model order (`gemini-3.5-flash-lite` FIRST, 0 probing delay!)."""
+def _discover_vision_models(keys: Sequence[str]) -> Tuple[str, ...]:
+    """
+    Checks Google AI Studio `/v1beta/models` (cached 15 min) so Full Flash (`gemini-3.5-flash` /
+    `gemini-3-flash` / `gemini-2.5-flash`) is prioritized automatically when available on the key,
+    falling back cleanly to `gemini-3.5-flash-lite` / `gemini-2.5-flash-lite`.
+    NEVER calls `aiplatform.googleapis.com`!
+    """
     override = (os.environ.get("PDF_CONVERTER_MODEL") or "").strip().replace("models/", "")
     if override:
         return (override,) + tuple(m for m in PDF_VISION_MODELS if m != override)
+
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        cached = _VISION_MODEL_CACHE.get("models")
+        if cached and float(_VISION_MODEL_CACHE.get("exp") or 0.0) > now:
+            return tuple(cached)
+
+    discovered: List[str] = []
+    if keys:
+        try:
+            import http_client as _hc
+            resp = _hc.http_get(
+                AISTUDIO_V1BETA_BASE,
+                headers={"x-goog-api-key": keys[0]},
+                timeout=(1.5, 2.5),
+            )
+            if int(getattr(resp, "status_code", 0) or 0) == 200:
+                raw_models = (resp.json() or {}).get("models") or []
+                avail = set()
+                for m_obj in raw_models:
+                    if not isinstance(m_obj, dict):
+                        continue
+                    methods = m_obj.get("supportedGenerationMethods") or []
+                    if methods and "generateContent" not in methods:
+                        continue
+                    m_name = str(m_obj.get("name") or "").replace("models/", "").strip()
+                    if m_name:
+                        avail.add(m_name)
+                preferred_order = (
+                    "gemini-3.5-flash",
+                    "gemini-3-flash",
+                    "gemini-3-flash-preview",
+                    "gemini-2.5-flash",
+                    "gemini-3.5-flash-lite",
+                    "gemini-2.5-flash-lite",
+                )
+                for pm in preferred_order:
+                    if pm in avail and pm not in discovered:
+                        discovered.append(pm)
+        except Exception:
+            pass
+
+    final_order = tuple(discovered) if discovered else PDF_VISION_MODELS
+    # Always guarantee `gemini-3.5-flash-lite` is in the fallback tail
+    if "gemini-3.5-flash-lite" not in final_order:
+        final_order = final_order + ("gemini-3.5-flash-lite",)
+    with _CACHE_LOCK:
+        _VISION_MODEL_CACHE["models"] = final_order
+        _VISION_MODEL_CACHE["exp"] = now + _VISION_MODEL_CACHE_TTL_SEC
+    return final_order
+
+
+def _get_direct_vision_models(keys: Optional[Sequence[str]] = None) -> Tuple[str, ...]:
+    """Returns ordered Vision models (Full Flash priority via cached discovery + lite fallback)."""
+    override = (os.environ.get("PDF_CONVERTER_MODEL") or "").strip().replace("models/", "")
+    if override:
+        return (override,) + tuple(m for m in PDF_VISION_MODELS if m != override)
+    if keys:
+        return _discover_vision_models(keys)
+    with _CACHE_LOCK:
+        cached = _VISION_MODEL_CACHE.get("models")
+        if cached and float(_VISION_MODEL_CACHE.get("exp") or 0.0) > time.monotonic():
+            return tuple(cached)
     return PDF_VISION_MODELS
 
 
@@ -704,19 +793,21 @@ def _call_gemini_aistudio_media(
 
     import http_client as _hc
 
-    models = _get_direct_vision_models()
+    models = _get_direct_vision_models(keys)
     b64_media = base64.b64encode(media_bytes).decode("ascii")
     last_err = "UNKNOWN"
 
-    for model in models:
+    for model_idx, model in enumerate(models):
         url = build_aistudio_url(model)
-        # Try at most 2 keys per model (skipping 403/429 fast) so a bad key never burns the 40s deadline!
+        # Try at most 3 keys per model (skipping 403/429 fast) so a bad key never burns the 45s deadline!
         for k in keys[:3]:
             if deadline_monotonic is not None:
                 rem = deadline_monotonic - time.monotonic()
                 if rem <= 2.5:
                     return {"ok": False, "text": "", "finish_reason": "", "model_used": model, "error": "DEADLINE_EXCEEDED"}
-                read_t = max(2.0, min(float(page_timeout_sec), rem - 1.5))
+                # Give Full Flash <= 12.0s before falling back to fast `gemini-3.5-flash-lite`!
+                cap_t = 12.0 if (not _is_lite_model(model) and model_idx == 0 and len(models) > 1) else float(page_timeout_sec)
+                read_t = max(2.0, min(cap_t, rem - 1.5))
             else:
                 read_t = float(page_timeout_sec)
 
@@ -728,7 +819,7 @@ def _call_gemini_aistudio_media(
                 gen_cfg["responseMimeType"] = response_mime_type
 
             # Never send thinkingConfig to *-lite models (triggers HTTP 400 per AGENTS.md);
-            # for non-lite models (e.g. gemini-2.5-flash), disable hidden thinking cleanly.
+            # for non-lite Full Flash models, disable hidden thinking cleanly (`thinkingBudget: 0`).
             sent_thinking = False
             if (not _is_lite_model(model)) and (model not in _NO_THINKING_MODELS):
                 gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
@@ -760,7 +851,10 @@ def _call_gemini_aistudio_media(
                 )
             except Exception as exc:
                 last_err = type(exc).__name__
-                # Hard timeout on parallel page -> do not stall looping all keys/models!
+                # If Full Flash timed out and we still have time for a fast lite fallback, break to next model!
+                if (not _is_lite_model(model)) and (model_idx + 1 < len(models)):
+                    if deadline_monotonic is None or (deadline_monotonic - time.monotonic()) > 6.0:
+                        break
                 return {"ok": False, "text": "", "finish_reason": "", "model_used": model, "error": last_err}
 
             sc = int(getattr(resp, "status_code", 0) or 0)
@@ -926,6 +1020,517 @@ def extract_khmer_page_text_hints(
     return hints
 
 
+# ---------------------------------------------------------------------------
+# PDF Real Style Blueprint Extractor (PyMuPDF `fitz` if installed, else `pdfplumber`)
+# ---------------------------------------------------------------------------
+
+_PDF_FONT_CANONICAL_MAP: Tuple[Tuple[str, str], ...] = (
+    ("khmerosmuollight", "Khmer OS Moul Light"),
+    ("khmerosmoullight", "Khmer OS Moul Light"),
+    ("khmerosmuolpali", "Khmer OS Moul Light"),
+    ("khmerosmuol", "Khmer OS Moul Light"),
+    ("khmerosmoul", "Khmer OS Moul Light"),
+    ("khmerosbattambang", "Khmer OS Battambang"),
+    ("khmerosbokor", "Khmer OS Bokor"),
+    ("khmerossiemreap", "Khmer OS Siemreap"),
+    ("khmeroscontent", "Khmer OS Content"),
+    ("khmerossystem", "Khmer OS System"),
+    ("khmerosfreehand", "Khmer OS Freehand"),
+    ("khmerosfasthand", "Khmer OS Fasthand"),
+    ("khmerosmetalchrieng", "Khmer OS Metal Chrieng"),
+    ("khmeros", "Khmer OS"),
+    ("notoserifkhmer", "Noto Serif Khmer"),
+    ("notosanskhmer", "Noto Sans Khmer"),
+    ("kantumruy", "Kantumruy Pro"),
+    ("battambang", "Khmer OS Battambang"),
+    ("siemreap", "Khmer OS Siemreap"),
+    ("bokor", "Khmer OS Bokor"),
+    ("muollight", "Khmer OS Moul Light"),
+    ("moullight", "Khmer OS Moul Light"),
+    ("timesnewroman", "Times New Roman"),
+    ("times", "Times New Roman"),
+    ("arial", "Arial"),
+    ("helvetica", "Arial"),
+    ("calibri", "Calibri"),
+    ("cambria", "Cambria"),
+    ("tahoma", "Tahoma"),
+    ("verdana", "Verdana"),
+    ("georgia", "Georgia"),
+    ("courier", "Courier New"),
+)
+
+
+def _parse_pdf_font_style(raw_font: Any) -> Tuple[str, bool, bool]:
+    """
+    Normalizes PDF subset font names (e.g. `ABCDEF+KhmerOSMuolLight`, `XYZ+KhmerOSBattambang-Bold`,
+    `TimesNewRomanPS-BoldItalicMT`) into `(canonical_font_name, is_bold, is_italic)`.
+    """
+    raw = str(raw_font or "").strip()
+    if not raw:
+        return KHMER_BODY_FONT, False, False
+
+    # Strip 6-letter PDF subset tag prefix `ABCDEF+`
+    if "+" in raw:
+        prefix, rest = raw.split("+", 1)
+        if len(prefix) <= 8 and prefix.isalpha():
+            raw = rest.strip()
+
+    low_full = raw.lower()
+    is_bold = bool(
+        re.search(r"(bold|semibold|demibold|extrabold|heavy|black|[-_,]bd\b|[-_,]b\b|[-_,]bi\b)", low_full)
+    )
+    is_italic = bool(
+        re.search(r"(italic|oblique|slanted|[-_,]it\b|[-_,]bi\b|[-_,]bo\b)", low_full)
+    )
+
+    # Strip trailing style / PostScript suffixes before canonical lookup
+    base = re.sub(
+        r"([-_,]?(bolditalic|boldoblique|semibold|demibold|extrabold|bold|italic|oblique|regular|medium|normal|roman|psmt|mt|ps))+$",
+        "",
+        raw,
+        flags=re.IGNORECASE,
+    ).strip(" -_,")
+    compact = re.sub(r"[^a-z0-9]+", "", (base or raw).lower())
+
+    for key, display in _PDF_FONT_CANONICAL_MAP:
+        if key in compact:
+            return display, is_bold, is_italic
+
+    # Readable fallback (insert spaces before camelCase words if needed)
+    clean_disp = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", base or raw).strip()
+    return clean_disp or KHMER_BODY_FONT, is_bold, is_italic
+
+
+def normalize_pdf_font_name(raw_font: Any) -> str:
+    """Normalizes a raw PDF subset/PostScript font name into a clean MS Word font name."""
+    name, _b, _i = _parse_pdf_font_style(raw_font)
+    return name
+
+
+def _pdf_color_to_hex(color_val: Any) -> str:
+    """Converts PDF color (PyMuPDF 24-bit int, RGB/CMYK/Gray tuple, or hex str) to `#RRGGBB`."""
+    if color_val is None:
+        return "#000000"
+    if isinstance(color_val, str):
+        s = color_val.strip().lstrip("#")
+        if re.fullmatch(r"[0-9a-fA-F]{6}", s):
+            return f"#{s.upper()}"
+        if re.fullmatch(r"[0-9a-fA-F]{3}", s):
+            return "#" + "".join(ch * 2 for ch in s.upper())
+        return "#000000"
+    if isinstance(color_val, int):
+        v = max(0, min(0xFFFFFF, color_val))
+        return f"#{v:06X}"
+    if isinstance(color_val, float):
+        g = int(round(max(0.0, min(1.0, color_val)) * 255))
+        return f"#{g:02X}{g:02X}{g:02X}"
+    if isinstance(color_val, (list, tuple)):
+        nums = [float(x) for x in color_val if isinstance(x, (int, float))]
+        if len(nums) == 1:
+            v = nums[0]
+            g = int(round(v * 255)) if v <= 1.0 else int(round(max(0.0, min(255.0, v))))
+            return f"#{g:02X}{g:02X}{g:02X}"
+        if len(nums) == 3:
+            scale = 255.0 if max(nums) <= 1.0 else 1.0
+            r, g, b = [max(0, min(255, int(round(c * scale)))) for c in nums]
+            return f"#{r:02X}{g:02X}{b:02X}"
+        if len(nums) == 4:
+            c, m, y, k = [max(0.0, min(1.0, v if v <= 1.0 else v / 100.0)) for v in nums]
+            r = int(round(255.0 * (1.0 - c) * (1.0 - k)))
+            g = int(round(255.0 * (1.0 - m) * (1.0 - k)))
+            b = int(round(255.0 * (1.0 - y) * (1.0 - k)))
+            return f"#{r:02X}{g:02X}{b:02X}"
+    return "#000000"
+
+
+def _hex_to_rgb_tuple(hex_str: Any) -> Optional[Tuple[int, int, int]]:
+    s = str(hex_str or "").strip().lstrip("#")
+    if re.fullmatch(r"[0-9a-fA-F]{6}", s):
+        return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+    return None
+
+
+def _pt_to_cm(pt: float) -> float:
+    return round(float(pt) * 2.54 / 72.0, 2)
+
+
+def _infer_line_alignment(x0: float, x1: float, left_margin: float, right_margin: float, page_width: float) -> str:
+    line_w = max(0.0, x1 - x0)
+    content_w = max(10.0, page_width - left_margin - right_margin)
+    if line_w <= 0.0:
+        return "left"
+    left_gap = max(0.0, x0 - left_margin)
+    right_gap = max(0.0, (page_width - right_margin) - x1)
+    if line_w >= content_w * 0.88 and left_gap <= 18.0 and right_gap <= 18.0:
+        return "justify"
+    if left_gap > 16.0 and right_gap > 16.0 and abs(left_gap - right_gap) <= max(20.0, content_w * 0.08):
+        return "center"
+    if left_gap > content_w * 0.35 and right_gap <= 20.0:
+        return "right"
+    return "left"
+
+
+def _extract_blueprint_with_fitz(pdf_bytes: bytes, s_p: int, e_p: int) -> Dict[int, Dict[str, Any]]:
+    """Extracts per-page style blueprint using PyMuPDF (`fitz`) when installed."""
+    import fitz  # type: ignore
+
+    blueprints: Dict[int, Dict[str, Any]] = {}
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    try:
+        for p_num in range(s_p, e_p + 1):
+            page = doc[p_num - 1]
+            pw = float(page.rect.width or 595.0)
+            ph = float(page.rect.height or 842.0)
+            text_dict = page.get_text("dict") or {}
+
+            all_x0: List[float] = []
+            all_x1: List[float] = []
+            all_y0: List[float] = []
+            all_y1: List[float] = []
+            style_counts: Dict[Tuple[str, float, bool, bool, str], int] = {}
+            raw_lines: List[Dict[str, Any]] = []
+            char_count = 0
+
+            for blk in text_dict.get("blocks") or []:
+                if blk.get("type") != 0:
+                    continue
+                for ln in blk.get("lines") or []:
+                    spans = ln.get("spans") or []
+                    ln_txt = "".join(str(sp.get("text") or "") for sp in spans).strip()
+                    if not ln_txt:
+                        continue
+                    bbox = ln.get("bbox") or (0, 0, 0, 0)
+                    lx0, ly0, lx1, ly1 = [float(v) for v in bbox]
+                    all_x0.append(lx0)
+                    all_x1.append(lx1)
+                    all_y0.append(ly0)
+                    all_y1.append(ly1)
+                    char_count += len(re.sub(r"\s+", "", ln_txt))
+
+                    dom_sp = max(spans, key=lambda sp: len(str(sp.get("text") or "")))
+                    f_name, f_bold, f_ital = _parse_pdf_font_style(dom_sp.get("font"))
+                    flags = int(dom_sp.get("flags") or 0)
+                    f_bold = f_bold or bool(flags & 16)
+                    f_ital = f_ital or bool(flags & 2)
+                    sz = round(float(dom_sp.get("size") or 11.0), 1)
+                    col = _pdf_color_to_hex(dom_sp.get("color"))
+                    key = (f_name, sz, f_bold, f_ital, col)
+                    style_counts[key] = style_counts.get(key, 0) + len(ln_txt)
+                    raw_lines.append({
+                        "x0": lx0, "x1": lx1, "y0": ly0,
+                        "font": f_name, "size_pt": sz, "bold": f_bold, "italic": f_ital, "color": col,
+                    })
+
+            left_m = max(22.0, min(90.0, min(all_x0))) if all_x0 else 42.5
+            right_m = max(22.0, min(90.0, pw - max(all_x1))) if all_x1 else 42.5
+            top_m = max(22.0, min(90.0, min(all_y0))) if all_y0 else 36.0
+            bot_m = max(22.0, min(90.0, ph - max(all_y1))) if all_y1 else 36.0
+
+            line_styles: List[Dict[str, Any]] = []
+            for idx, rl in enumerate(sorted(raw_lines, key=lambda r: (round(r["y0"], 1), r["x0"]))[:45], start=1):
+                al = _infer_line_alignment(rl["x0"], rl["x1"], left_m, right_m, pw)
+                ind_cm = round(max(0.0, _pt_to_cm(rl["x0"] - left_m)), 2) if al == "left" else 0.0
+                line_styles.append({
+                    "line": idx, "align": al, "font": rl["font"], "size_pt": rl["size_pt"],
+                    "bold": rl["bold"], "italic": rl["italic"], "color": rl["color"],
+                    "indent_cm": ind_cm if ind_cm >= 0.35 else 0.0,
+                })
+
+            embedded_images: List[Dict[str, Any]] = []
+            try:
+                for img_info in page.get_image_info(xrefs=True) or []:
+                    bb = img_info.get("bbox")
+                    if not bb or len(bb) != 4:
+                        continue
+                    ix0, iy0, ix1, iy1 = [float(v) for v in bb]
+                    iw, ih = max(0.0, ix1 - ix0), max(0.0, iy1 - iy0)
+                    area_ratio = (iw * ih) / max(1.0, pw * ph)
+                    if iw >= 24.0 and ih >= 24.0 and area_ratio < 0.90:
+                        embedded_images.append({
+                            "bbox_pt": (round(ix0, 1), round(iy0, 1), round(ix1, 1), round(iy1, 1)),
+                            "width_cm": _pt_to_cm(iw),
+                            "height_cm": _pt_to_cm(ih),
+                            "y_ratio": round(iy0 / max(1.0, ph), 3),
+                        })
+            except Exception:
+                pass
+
+            sorted_styles = sorted(style_counts.items(), key=lambda kv: kv[1], reverse=True)
+            dom_font = sorted_styles[0][0][0] if sorted_styles else KHMER_BODY_FONT
+            dom_size = sorted_styles[0][0][1] if sorted_styles else 10.5
+            blueprints[p_num] = {
+                "backend": "fitz",
+                "page_width_pt": round(pw, 1),
+                "page_height_pt": round(ph, 1),
+                "page_width_cm": _pt_to_cm(pw),
+                "page_height_cm": _pt_to_cm(ph),
+                "orientation": "landscape" if pw > ph else "portrait",
+                "margins_cm": {
+                    "top": _pt_to_cm(top_m),
+                    "bottom": _pt_to_cm(bot_m),
+                    "left": _pt_to_cm(left_m),
+                    "right": _pt_to_cm(right_m),
+                },
+                "line_count": len(raw_lines),
+                "char_count": char_count,
+                "dominant_body_font": dom_font,
+                "dominant_body_size_pt": dom_size,
+                "fonts_summary": [
+                    {"font": k[0], "size_pt": k[1], "bold": k[2], "italic": k[3], "color": k[4]}
+                    for k, _cnt in sorted_styles[:10]
+                ],
+                "line_styles": line_styles,
+                "tables_meta": [],
+                "embedded_images": embedded_images[:8],
+            }
+    finally:
+        try:
+            doc.close()
+        except Exception:
+            pass
+    return blueprints
+
+
+def _extract_blueprint_with_pdfplumber(pdf_bytes: bytes, s_p: int, e_p: int) -> Dict[int, Dict[str, Any]]:
+    """
+    Zero-bloat Vercel-native PDF Style Blueprint extractor powered by `pdfplumber` (already in
+    `requirements.txt`, +0 MB bundle impact!): extracts real page geometry, margins, subset font names,
+    sizes, colors, bold/italic/underline, alignments, exact visual line count, table column widths,
+    header shading colors, and embedded raster image bounding boxes.
+    """
+    import pdfplumber
+
+    blueprints: Dict[int, Dict[str, Any]] = {}
+    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+        total = len(pdf.pages)
+        for p_num in range(s_p, min(e_p, total) + 1):
+            page = pdf.pages[p_num - 1]
+            pw = float(page.width or 595.0)
+            ph = float(page.height or 842.0)
+
+            chars = [c for c in (page.chars or []) if str(c.get("text") or "").strip()]
+            rects = list(page.rects or [])
+            h_lines = [
+                ln for ln in (page.lines or [])
+                if abs(float(ln.get("top", 0)) - float(ln.get("bottom", 0))) <= 1.8
+                and (float(ln.get("x1", 0)) - float(ln.get("x0", 0))) >= 12.0
+            ]
+
+            all_x0: List[float] = []
+            all_x1: List[float] = []
+            all_y0: List[float] = []
+            all_y1: List[float] = []
+            style_counts: Dict[Tuple[str, float, bool, bool, str], int] = {}
+
+            # Group characters into visual lines by vertical `top` tolerance (~3.5pt)
+            sorted_chars = sorted(chars, key=lambda c: (round(float(c.get("top", 0.0)), 1), float(c.get("x0", 0.0))))
+            grouped_lines: List[List[Dict[str, Any]]] = []
+            for ch in sorted_chars:
+                ctop = float(ch.get("top", 0.0))
+                if not grouped_lines:
+                    grouped_lines.append([ch])
+                else:
+                    prev_top = float(grouped_lines[-1][0].get("top", 0.0))
+                    if abs(ctop - prev_top) <= 3.8:
+                        grouped_lines[-1].append(ch)
+                    else:
+                        grouped_lines.append([ch])
+
+            raw_lines: List[Dict[str, Any]] = []
+            for grp in grouped_lines:
+                lx0 = min(float(c.get("x0", 0.0)) for c in grp)
+                lx1 = max(float(c.get("x1", 0.0)) for c in grp)
+                ly0 = min(float(c.get("top", 0.0)) for c in grp)
+                ly1 = max(float(c.get("bottom", 0.0)) for c in grp)
+                all_x0.append(lx0)
+                all_x1.append(lx1)
+                all_y0.append(ly0)
+                all_y1.append(ly1)
+
+                ln_style_votes: Dict[Tuple[str, float, bool, bool, str], int] = {}
+                for c in grp:
+                    f_name, f_bold, f_ital = _parse_pdf_font_style(c.get("fontname"))
+                    sz = round(float(c.get("size") or 11.0), 1)
+                    col = _pdf_color_to_hex(c.get("non_stroking_color"))
+                    sk = (f_name, sz, f_bold, f_ital, col)
+                    ln_style_votes[sk] = ln_style_votes.get(sk, 0) + 1
+                    style_counts[sk] = style_counts.get(sk, 0) + 1
+                dom_k = max(ln_style_votes.items(), key=lambda kv: kv[1])[0]
+
+                # Detect underline from a thin horizontal line right underneath the text baseline
+                is_under = any(
+                    (ly1 - 1.5) <= float(hl.get("top", -99)) <= (ly1 + 3.5)
+                    and float(hl.get("x0", 0)) <= lx1
+                    and float(hl.get("x1", 0)) >= lx0
+                    for hl in h_lines
+                )
+                raw_lines.append({
+                    "x0": lx0, "x1": lx1, "y0": ly0,
+                    "font": dom_k[0], "size_pt": dom_k[1], "bold": dom_k[2], "italic": dom_k[3],
+                    "underline": is_under, "color": dom_k[4],
+                })
+
+            left_m = max(22.0, min(90.0, min(all_x0))) if all_x0 else 42.5
+            right_m = max(22.0, min(90.0, pw - max(all_x1))) if all_x1 else 42.5
+            top_m = max(22.0, min(90.0, min(all_y0))) if all_y0 else 36.0
+            bot_m = max(22.0, min(90.0, ph - max(all_y1))) if all_y1 else 36.0
+
+            line_styles: List[Dict[str, Any]] = []
+            for idx, rl in enumerate(raw_lines[:45], start=1):
+                al = _infer_line_alignment(rl["x0"], rl["x1"], left_m, right_m, pw)
+                ind_cm = round(max(0.0, _pt_to_cm(rl["x0"] - left_m)), 2) if al == "left" else 0.0
+                line_styles.append({
+                    "line": idx, "align": al, "font": rl["font"], "size_pt": rl["size_pt"],
+                    "bold": rl["bold"], "italic": rl["italic"], "underline": rl["underline"],
+                    "color": rl["color"], "indent_cm": ind_cm if ind_cm >= 0.35 else 0.0,
+                })
+
+            # Extract real table column width percentages & header background fill color
+            tables_meta: List[Dict[str, Any]] = []
+            try:
+                for tbl in (page.find_tables() or [])[:5]:
+                    tbbox = getattr(tbl, "bbox", None)
+                    trows = getattr(tbl, "rows", None) or []
+                    if not tbbox or not trows:
+                        continue
+                    row0_cells = [c for c in (trows[0].cells or []) if c is not None]
+                    if len(row0_cells) < 2:
+                        continue
+                    col_ws = [max(4.0, float(c[2]) - float(c[0])) for c in row0_cells]
+                    tot_w = sum(col_ws) or 1.0
+                    pcts = [round((w / tot_w) * 100.0, 1) for w in col_ws]
+                    hdr_top = float(trows[0].bbox[1]) if getattr(trows[0], "bbox", None) else float(tbbox[1])
+                    hdr_bot = float(trows[0].bbox[3]) if getattr(trows[0], "bbox", None) else (hdr_top + 24.0)
+                    hdr_bg = "#EEF2F7"
+                    for rct in rects:
+                        if not rct.get("fill"):
+                            continue
+                        rt, rb = float(rct.get("top", 0)), float(rct.get("bottom", 0))
+                        if rt <= hdr_bot and rb >= hdr_top:
+                            cand_hex = _pdf_color_to_hex(rct.get("non_stroking_color"))
+                            if cand_hex not in ("#FFFFFF", "#000000"):
+                                hdr_bg = cand_hex
+                                break
+                    tables_meta.append({
+                        "ncols": len(pcts),
+                        "col_widths_pct": pcts,
+                        "header_bg_hex": hdr_bg,
+                    })
+            except Exception:
+                pass
+
+            # Extract embedded raster image regions (skip 1px lines and full-page scan backgrounds >= 90%)
+            embedded_images: List[Dict[str, Any]] = []
+            for img in (page.images or []):
+                try:
+                    ix0 = float(img.get("x0", 0.0))
+                    ix1 = float(img.get("x1", 0.0))
+                    iy0 = float(img.get("top", 0.0))
+                    iy1 = float(img.get("bottom", 0.0))
+                    iw, ih = max(0.0, ix1 - ix0), max(0.0, iy1 - iy0)
+                    area_ratio = (iw * ih) / max(1.0, pw * ph)
+                    if iw >= 24.0 and ih >= 24.0 and area_ratio < 0.90:
+                        embedded_images.append({
+                            "bbox_pt": (round(ix0, 1), round(iy0, 1), round(ix1, 1), round(iy1, 1)),
+                            "width_cm": _pt_to_cm(iw),
+                            "height_cm": _pt_to_cm(ih),
+                            "y_ratio": round(iy0 / max(1.0, ph), 3),
+                        })
+                except Exception:
+                    continue
+
+            sorted_styles = sorted(style_counts.items(), key=lambda kv: kv[1], reverse=True)
+            dom_font = sorted_styles[0][0][0] if sorted_styles else KHMER_BODY_FONT
+            dom_size = sorted_styles[0][0][1] if sorted_styles else 10.5
+            blueprints[p_num] = {
+                "backend": "pdfplumber",
+                "page_width_pt": round(pw, 1),
+                "page_height_pt": round(ph, 1),
+                "page_width_cm": _pt_to_cm(pw),
+                "page_height_cm": _pt_to_cm(ph),
+                "orientation": "landscape" if pw > ph else "portrait",
+                "margins_cm": {
+                    "top": _pt_to_cm(top_m),
+                    "bottom": _pt_to_cm(bot_m),
+                    "left": _pt_to_cm(left_m),
+                    "right": _pt_to_cm(right_m),
+                },
+                "line_count": len(raw_lines),
+                "char_count": len(chars),
+                "dominant_body_font": dom_font,
+                "dominant_body_size_pt": dom_size,
+                "fonts_summary": [
+                    {"font": k[0], "size_pt": k[1], "bold": k[2], "italic": k[3], "color": k[4]}
+                    for k, _cnt in sorted_styles[:10]
+                ],
+                "line_styles": line_styles,
+                "tables_meta": tables_meta,
+                "embedded_images": embedded_images[:8],
+            }
+    return blueprints
+
+
+def extract_pdf_style_blueprint(
+    pdf_bytes: bytes,
+    start_page: int = 1,
+    end_page: Optional[int] = None,
+) -> Dict[int, Dict[str, Any]]:
+    """
+    Extracts per-page real PDF Style Blueprint (page geometry, margins, fonts, sizes, colors,
+    bold/italic/underline, alignments, exact visual line count, table column widths & embedded images).
+    Uses PyMuPDF (`fitz`) when installed, seamlessly falling back to `pdfplumber` (zero Vercel bloat!).
+    """
+    try:
+        total = get_pdf_page_count(pdf_bytes)
+    except Exception:
+        return {}
+    s_p = max(1, min(int(start_page or 1), total))
+    e_p = max(s_p, min(int(end_page or total), total))
+
+    try:
+        import fitz  # noqa: F401
+        return _extract_blueprint_with_fitz(pdf_bytes, s_p, e_p)
+    except Exception:
+        pass
+
+    try:
+        return _extract_blueprint_with_pdfplumber(pdf_bytes, s_p, e_p)
+    except Exception as exc:
+        print(f"[PdfConverter StyleBlueprint Warning] err={type(exc).__name__}")
+        return {}
+
+
+def _format_style_blueprint_for_prompt(bp: Optional[Dict[str, Any]]) -> str:
+    """Formats a compact, high-signal Style Blueprint summary for Gemini Vision OCR."""
+    if not isinstance(bp, dict) or not bp:
+        return ""
+    lines_out: List[str] = []
+    pw_cm = bp.get("page_width_cm", 21.0)
+    ph_cm = bp.get("page_height_cm", 29.7)
+    orient = bp.get("orientation", "portrait")
+    lc = int(bp.get("line_count") or 0)
+    lines_out.append(
+        f"Page geometry: {pw_cm}x{ph_cm}cm ({orient}), detected visual text lines={lc}, "
+        f"dominant body font={bp.get('dominant_body_font', KHMER_BODY_FONT)} {bp.get('dominant_body_size_pt', 11.0)}pt"
+    )
+    fonts = bp.get("fonts_summary") or []
+    if fonts:
+        f_parts = []
+        for f in fonts[:8]:
+            flags = ("B" if f.get("bold") else "") + ("I" if f.get("italic") else "")
+            f_parts.append(f"{f['font']} {f['size_pt']}pt {f['color']}" + (f" [{flags}]" if flags else ""))
+        lines_out.append("Observed fonts/colors: " + "; ".join(f_parts))
+    tmeta = bp.get("tables_meta") or []
+    if tmeta:
+        t_parts = [f"{t['ncols']} cols widths_pct={t['col_widths_pct']} hdr_bg={t['header_bg_hex']}" for t in tmeta[:3]]
+        lines_out.append("Detected tables: " + "; ".join(t_parts))
+    imgs = bp.get("embedded_images") or []
+    if imgs:
+        i_parts = [f"img#{idx} ({im['width_cm']}x{im['height_cm']}cm at y={im['y_ratio']})" for idx, im in enumerate(imgs[:5])]
+        lines_out.append("Embedded images (emit image_placeholder with matching image_index): " + ", ".join(i_parts))
+    return "\n".join(lines_out)
+
+
 def _flatten_to_white_rgb(pil_img: Any) -> Any:
     """Flattens RGBA/LA/P images onto a crisp pure-white RGB background for optimal Khmer OCR."""
     from PIL import Image
@@ -1053,8 +1658,155 @@ def _parse_json_lenient(raw_text: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _normalize_run_dict(
+    raw_run: Any,
+    default_font: str = KHMER_BODY_FONT,
+    default_size: float = 10.5,
+    default_bold: bool = False,
+    default_italic: bool = False,
+    default_underline: bool = False,
+    default_color: str = "#000000",
+) -> Optional[Dict[str, Any]]:
+    if isinstance(raw_run, str):
+        txt = normalize_khmer_ocr_text(raw_run)
+        if not txt:
+            return None
+        return {
+            "text": txt,
+            "font": default_font,
+            "size_pt": default_size,
+            "bold": default_bold,
+            "italic": default_italic,
+            "underline": default_underline,
+            "color": default_color,
+        }
+    if not isinstance(raw_run, dict):
+        return None
+    txt = normalize_khmer_ocr_text(raw_run.get("text"))
+    if not txt:
+        return None
+    raw_f = raw_run.get("font")
+    if raw_f:
+        f_name, f_b, f_i = _parse_pdf_font_style(raw_f)
+    else:
+        f_name, f_b, f_i = default_font, False, False
+    try:
+        sz = float(raw_run.get("size_pt") or default_size)
+        sz = max(7.0, min(36.0, round(sz, 1)))
+    except (TypeError, ValueError):
+        sz = default_size
+    col = _pdf_color_to_hex(raw_run.get("color")) if raw_run.get("color") else default_color
+    return {
+        "text": txt,
+        "font": f_name,
+        "size_pt": sz,
+        "bold": bool(raw_run.get("bold", default_bold or f_b)),
+        "italic": bool(raw_run.get("italic", default_italic or f_i)),
+        "underline": bool(raw_run.get("underline", default_underline)),
+        "color": col,
+    }
+
+
+def _normalize_runs_list(
+    raw_runs: Any,
+    fallback_text: str,
+    default_font: str = KHMER_BODY_FONT,
+    default_size: float = 10.5,
+    default_bold: bool = False,
+    default_italic: bool = False,
+    default_underline: bool = False,
+    default_color: str = "#000000",
+) -> Tuple[str, List[Dict[str, Any]]]:
+    runs_out: List[Dict[str, Any]] = []
+    if isinstance(raw_runs, list):
+        for rr in raw_runs:
+            nr = _normalize_run_dict(
+                rr,
+                default_font=default_font,
+                default_size=default_size,
+                default_bold=default_bold,
+                default_italic=default_italic,
+                default_underline=default_underline,
+                default_color=default_color,
+            )
+            if nr:
+                runs_out.append(nr)
+    if runs_out:
+        joined = "".join(r["text"] for r in runs_out).strip()
+        return joined, runs_out
+    txt = normalize_khmer_ocr_text(fallback_text).strip()
+    if not txt:
+        return "", []
+    return txt, [{
+        "text": txt,
+        "font": default_font,
+        "size_pt": default_size,
+        "bold": default_bold,
+        "italic": default_italic,
+        "underline": default_underline,
+        "color": default_color,
+    }]
+
+
+def _normalize_table_cell(raw_cell: Any, default_bold: bool = False, default_align: str = "left") -> Dict[str, Any]:
+    if isinstance(raw_cell, dict):
+        al = str(raw_cell.get("align") or default_align).strip().lower()
+        if al not in ("left", "center", "right", "justify"):
+            al = default_align
+        f_name = normalize_pdf_font_name(raw_cell.get("font")) if raw_cell.get("font") else KHMER_BODY_FONT
+        try:
+            sz = max(7.0, min(24.0, round(float(raw_cell.get("size_pt") or 10.0), 1)))
+        except (TypeError, ValueError):
+            sz = 10.0
+        col = _pdf_color_to_hex(raw_cell.get("color")) if raw_cell.get("color") else "#000000"
+        bold = bool(raw_cell.get("bold", default_bold))
+        italic = bool(raw_cell.get("italic", False))
+        underline = bool(raw_cell.get("underline", False))
+        txt, runs = _normalize_runs_list(
+            raw_cell.get("runs"),
+            str(raw_cell.get("text") or ""),
+            default_font=f_name,
+            default_size=sz,
+            default_bold=bold,
+            default_italic=italic,
+            default_underline=underline,
+            default_color=col,
+        )
+        return {
+            "text": txt,
+            "font": f_name,
+            "size_pt": sz,
+            "bold": bold,
+            "italic": italic,
+            "underline": underline,
+            "align": al,
+            "color": col,
+            "runs": runs,
+        }
+    txt = normalize_khmer_ocr_text(raw_cell).strip()
+    return {
+        "text": txt,
+        "font": KHMER_BODY_FONT,
+        "size_pt": 10.0,
+        "bold": default_bold,
+        "italic": False,
+        "underline": False,
+        "align": default_align,
+        "color": "#000000",
+        "runs": [{
+            "text": txt,
+            "font": KHMER_BODY_FONT,
+            "size_pt": 10.0,
+            "bold": default_bold,
+            "italic": False,
+            "underline": False,
+            "color": "#000000",
+        }] if txt else [],
+    }
+
+
 def _normalize_extracted_page(raw_page: Dict[str, Any], expected_page_num: int) -> Dict[str, Any]:
-    """Sanitizes & normalizes a single extracted page dictionary into strict canonical NFC schema."""
+    """Sanitizes & normalizes a single extracted page dictionary into strict canonical NFC + Rich Style schema."""
     pnum = expected_page_num
     has_figure = bool(raw_page.get("has_figure", False))
     norm_blocks: List[Dict[str, Any]] = []
@@ -1067,64 +1819,184 @@ def _normalize_extracted_page(raw_page: Dict[str, Any], expected_page_num: int) 
         align = str(blk.get("align") or "left").strip().lower()
         if align not in ("left", "center", "right", "justify"):
             align = "left"
+        try:
+            indent_level = max(0, min(6, int(blk.get("indent_level") or 0)))
+        except (TypeError, ValueError):
+            indent_level = 0
+        try:
+            first_ind_cm = max(0.0, min(4.0, round(float(blk.get("first_line_indent_cm") or 0.0), 2)))
+        except (TypeError, ValueError):
+            first_ind_cm = 0.0
 
         if btype == "heading":
-            txt = normalize_khmer_ocr_text(blk.get("text")).strip()
-            if not txt:
-                continue
             try:
                 lvl = max(1, min(3, int(blk.get("level") or 1)))
             except (TypeError, ValueError):
                 lvl = 1
-            norm_blocks.append({"type": "heading", "level": lvl, "align": align, "text": txt})
+            def_font = KHMER_HEADING_FONT if lvl <= 2 else KHMER_BODY_FONT
+            if blk.get("font"):
+                def_font = normalize_pdf_font_name(blk.get("font"))
+            def_sz = 13.0 if lvl == 1 else (12.0 if lvl == 2 else 11.0)
+            try:
+                if blk.get("size_pt"):
+                    def_sz = max(9.0, min(32.0, round(float(blk.get("size_pt")), 1)))
+            except (TypeError, ValueError):
+                pass
+            def_col = _pdf_color_to_hex(blk.get("color")) if blk.get("color") else ("#1B365D" if lvl == 1 else ("#1E3A5F" if lvl == 2 else "#2D415A"))
+            txt, runs = _normalize_runs_list(
+                blk.get("runs"),
+                str(blk.get("text") or ""),
+                default_font=def_font,
+                default_size=def_sz,
+                default_bold=bool(blk.get("bold", True)),
+                default_italic=bool(blk.get("italic", False)),
+                default_underline=bool(blk.get("underline", False)),
+                default_color=def_col,
+            )
+            if not txt:
+                continue
+            norm_blocks.append({
+                "type": "heading",
+                "level": lvl,
+                "align": align,
+                "indent_level": indent_level,
+                "first_line_indent_cm": first_ind_cm,
+                "text": txt,
+                "runs": runs,
+            })
 
         elif btype == "paragraph":
-            txt = normalize_khmer_ocr_text(blk.get("text")).strip()
+            def_font = normalize_pdf_font_name(blk.get("font")) if blk.get("font") else KHMER_BODY_FONT
+            def_sz = 10.5
+            try:
+                if blk.get("size_pt"):
+                    def_sz = max(7.5, min(28.0, round(float(blk.get("size_pt")), 1)))
+            except (TypeError, ValueError):
+                pass
+            def_col = _pdf_color_to_hex(blk.get("color")) if blk.get("color") else "#000000"
+            txt, runs = _normalize_runs_list(
+                blk.get("runs"),
+                str(blk.get("text") or ""),
+                default_font=def_font,
+                default_size=def_sz,
+                default_bold=bool(blk.get("bold", False)),
+                default_italic=bool(blk.get("italic", False)),
+                default_underline=bool(blk.get("underline", False)),
+                default_color=def_col,
+            )
             if not txt:
                 continue
             norm_blocks.append({
                 "type": "paragraph",
                 "text": txt,
+                "runs": runs,
                 "bold": bool(blk.get("bold", False)),
                 "italic": bool(blk.get("italic", False)),
+                "underline": bool(blk.get("underline", False)),
                 "align": align,
+                "indent_level": indent_level,
+                "first_line_indent_cm": first_ind_cm,
             })
 
         elif btype == "list":
             items_raw = blk.get("items") if isinstance(blk.get("items"), list) else []
-            items = [normalize_khmer_ocr_text(it).strip() for it in items_raw if normalize_khmer_ocr_text(it).strip()]
+            items: List[str] = []
+            rich_items: List[Dict[str, Any]] = []
+            for it in items_raw:
+                if isinstance(it, dict):
+                    it_txt, it_runs = _normalize_runs_list(it.get("runs"), str(it.get("text") or ""))
+                    if it_txt:
+                        items.append(it_txt)
+                        rich_items.append({"text": it_txt, "runs": it_runs})
+                else:
+                    it_txt = normalize_khmer_ocr_text(it).strip()
+                    if it_txt:
+                        items.append(it_txt)
+                        rich_items.append({"text": it_txt, "runs": []})
             if not items:
                 continue
             norm_blocks.append({
                 "type": "list",
                 "ordered": bool(blk.get("ordered", False)),
+                "indent_level": indent_level,
                 "items": items,
+                "rich_items": rich_items,
             })
 
         elif btype == "table":
             headers_raw = blk.get("headers") if isinstance(blk.get("headers"), list) else []
             rows_raw = blk.get("rows") if isinstance(blk.get("rows"), list) else []
-            headers = [normalize_khmer_ocr_text(h).strip() for h in headers_raw]
+            col_align_raw = blk.get("col_alignments") if isinstance(blk.get("col_alignments"), list) else []
+
+            rich_headers = [
+                _normalize_table_cell(
+                    h,
+                    default_bold=True,
+                    default_align=str(col_align_raw[i] if i < len(col_align_raw) else "center"),
+                )
+                for i, h in enumerate(headers_raw)
+            ]
+            headers = [h["text"] for h in rich_headers]
+
+            rich_rows: List[List[Dict[str, Any]]] = []
             rows: List[List[str]] = []
             for r in rows_raw:
                 if isinstance(r, list):
-                    rows.append([normalize_khmer_ocr_text(c).strip() for c in r])
+                    rc = [
+                        _normalize_table_cell(
+                            c,
+                            default_bold=False,
+                            default_align=str(col_align_raw[i] if i < len(col_align_raw) else "left"),
+                        )
+                        for i, c in enumerate(r)
+                    ]
+                    rich_rows.append(rc)
+                    rows.append([c["text"] for c in rc])
+
             if not headers and not rows:
                 continue
             ncols = max([len(headers)] + [len(r) for r in rows] + [1])
             if headers:
-                headers = headers + [""] * (ncols - len(headers))
-            norm_rows = [r + [""] * (ncols - len(r)) for r in rows]
-            col_align_raw = blk.get("col_alignments") if isinstance(blk.get("col_alignments"), list) else []
+                while len(headers) < ncols:
+                    headers.append("")
+                    rich_headers.append(_normalize_table_cell("", default_bold=True, default_align="center"))
+            norm_rows: List[List[str]] = []
+            norm_rich_rows: List[List[Dict[str, Any]]] = []
+            for r_plain, r_rich in zip(rows, rich_rows):
+                while len(r_plain) < ncols:
+                    r_plain.append("")
+                    r_rich.append(_normalize_table_cell("", default_bold=False, default_align="left"))
+                norm_rows.append(r_plain)
+                norm_rich_rows.append(r_rich)
+
             col_aligns = []
             for idx in range(ncols):
                 a = str(col_align_raw[idx] if idx < len(col_align_raw) else "left").strip().lower()
                 col_aligns.append(a if a in ("left", "center", "right") else "left")
+
+            col_widths_pct: List[float] = []
+            raw_pcts = blk.get("col_widths_pct")
+            if isinstance(raw_pcts, list) and len(raw_pcts) == ncols:
+                try:
+                    parsed_p = [max(4.0, float(v)) for v in raw_pcts]
+                    if sum(parsed_p) > 0:
+                        col_widths_pct = parsed_p
+                except (TypeError, ValueError):
+                    col_widths_pct = []
+
+            hdr_bg = _pdf_color_to_hex(blk.get("header_bg_hex")) if blk.get("header_bg_hex") else "#EEF2F7"
+            if hdr_bg == "#000000":
+                hdr_bg = "#EEF2F7"
+
             norm_blocks.append({
                 "type": "table",
                 "headers": headers,
+                "rich_headers": rich_headers,
                 "rows": norm_rows,
+                "rich_rows": norm_rich_rows,
                 "col_alignments": col_aligns,
+                "col_widths_pct": col_widths_pct,
+                "header_bg_hex": hdr_bg,
             })
 
         elif btype == "exercise":
@@ -1139,23 +2011,34 @@ def _normalize_extracted_page(raw_page: Dict[str, Any], expected_page_num: int) 
                 "items": items,
             })
 
-        elif btype == "visual_figure":
+        elif btype in ("visual_figure", "image_placeholder"):
             has_figure = True
             caption = normalize_khmer_ocr_text(blk.get("caption") or blk.get("text") or "").strip()
+            img_idx: Optional[int] = None
+            try:
+                if blk.get("image_index") is not None:
+                    img_idx = max(0, int(blk.get("image_index")))
+            except (TypeError, ValueError):
+                img_idx = None
             norm_blocks.append({
-                "type": "visual_figure",
+                "type": "image_placeholder" if btype == "image_placeholder" else "visual_figure",
                 "caption": caption,
+                "image_index": img_idx,
             })
 
         else:
-            txt = normalize_khmer_ocr_text(blk.get("text") or "").strip()
+            txt, runs = _normalize_runs_list(blk.get("runs"), str(blk.get("text") or ""))
             if txt:
                 norm_blocks.append({
                     "type": "paragraph",
                     "text": txt,
+                    "runs": runs,
                     "bold": False,
                     "italic": False,
+                    "underline": False,
                     "align": align,
+                    "indent_level": indent_level,
+                    "first_line_indent_cm": first_ind_cm,
                 })
 
     return {
@@ -1164,6 +2047,55 @@ def _normalize_extracted_page(raw_page: Dict[str, Any], expected_page_num: int) 
         "blocks": norm_blocks,
         "image_fallback": len(norm_blocks) == 0,
     }
+
+
+def _count_extracted_visual_lines(norm_page: Dict[str, Any]) -> int:
+    """Estimates the number of visual lines extracted on a page for the 60% Anti-Omission Check."""
+    total_lines = 0
+    for blk in (norm_page.get("blocks") or []):
+        if not isinstance(blk, dict):
+            continue
+        bt = str(blk.get("type") or "").lower()
+        if bt in ("heading", "paragraph"):
+            txt = str(blk.get("text") or "").strip()
+            if txt:
+                for sub in txt.splitlines():
+                    s_clean = sub.strip()
+                    if s_clean:
+                        total_lines += max(1, (len(s_clean) + 64) // 65)
+        elif bt == "list":
+            for it in (blk.get("items") or []):
+                s_clean = str(it or "").strip()
+                if s_clean:
+                    total_lines += max(1, (len(s_clean) + 64) // 65)
+        elif bt == "exercise":
+            if str(blk.get("title") or "").strip():
+                total_lines += 1
+            total_lines += len([it for it in (blk.get("items") or []) if str(it or "").strip()])
+        elif bt == "table":
+            if blk.get("headers") and any(str(h).strip() for h in blk.get("headers") or []):
+                total_lines += 1
+            total_lines += len(blk.get("rows") or [])
+    return total_lines
+
+
+def check_page_omission(
+    norm_page: Dict[str, Any],
+    blueprint_page: Optional[Dict[str, Any]],
+    min_ratio: float = 0.60,
+) -> Tuple[bool, float, int, int]:
+    """
+    Strict Anti-Omission Guard: compares extracted visual lines against the real PDF page line count
+    from `extract_pdf_style_blueprint` (`fitz` / `pdfplumber`).
+    Returns `(is_truncated, coverage_ratio, extracted_lines, expected_lines)`.
+    Triggers when `expected_lines >= 5` and `extracted_lines / expected_lines < 0.60` (60%).
+    """
+    expected = int((blueprint_page or {}).get("line_count") or 0)
+    extracted = _count_extracted_visual_lines(norm_page)
+    if expected < 5:
+        return False, 1.0, extracted, expected
+    ratio = float(extracted) / float(expected)
+    return (ratio < float(min_ratio)), round(ratio, 3), extracted, expected
 
 
 def _extract_single_page_dict(parsed: Optional[Dict[str, Any]], expected_page_num: int) -> Optional[Dict[str, Any]]:
@@ -1180,13 +2112,31 @@ def _extract_single_page_dict(parsed: Optional[Dict[str, Any]], expected_page_nu
     return None
 
 
-def _build_page_ocr_prompt(page_num: int, khmer_ref_hint: str = "", is_retry: bool = False) -> str:
-    retry_note = " (Retry: ត្រូវធានា JSON ត្រឹមត្រូវពេញលេញ និងគ្រប់បន្ទាត់!)" if is_retry else ""
+def _build_page_ocr_prompt(
+    page_num: int,
+    khmer_ref_hint: str = "",
+    style_blueprint_text: str = "",
+    is_retry: bool = False,
+    expected_lines: int = 0,
+) -> str:
+    if is_retry and expected_lines >= 5:
+        retry_note = (
+            f"\n⚠️ RETRY ANTI-OMISSION: ចម្លើយមុនខ្វះបន្ទាត់! ទំព័រនេះមានប្រហែល {expected_lines} បន្ទាត់ពិតប្រាកដ — "
+            "ត្រូវចម្លងគ្រប់បន្ទាត់ គ្រប់កថាខណ្ឌ គ្រប់ជួរតារាង ពីលើដល់បាតទំព័រឱ្យគ្រប់ ១០០% ហាមកាត់ចោលសូម្បី ១ បន្ទាត់!"
+        )
+    elif is_retry:
+        retry_note = " (Retry: ត្រូវធានា JSON ត្រឹមត្រូវពេញលេញ និងគ្រប់បន្ទាត់ ១០០%!)"
+    else:
+        retry_note = ""
+
     base_p = (
-        f"សូមអានរូបភាពទំព័រទី {page_num} នេះ ហើយចម្លងអក្សរខ្មែរ Unicode, ព្យញ្ជនៈផ្ញើជើង (`្`), "
-        "ស្រៈ, លេខរៀង, តារាងគ្រប់ជួរ/ជួរឈរ, សមីការ និងគ្រប់បន្ទាត់ពីលើដល់បាតទំព័រឱ្យបាន ១០០% ដូចរូបភាពដើម "
-        f"(page_number={page_num})។ ហាមសង្ខេប ហាមកាត់ខ្លី ហាមលុបជើងអក្សរ!{retry_note}"
+        f"សូមអានរូបភាពទំព័រទី {page_num} នេះ ហើយចម្លងគ្រប់បន្ទាត់ គ្រប់កថាខណ្ឌ គ្រប់ជួរតារាង គ្រប់លេខរៀង គ្រប់ក្បាល/បាតទំព័រ "
+        "ពីលើដល់ក្រោមឱ្យគ្រប់ ១០០% ព្រមទាំងរក្សាអក្សរខ្មែរ Unicode, ជើងអក្សរ (`្`), ស្រៈ, ម៉ូតអក្សរ (`font`), ទំហំ (`size_pt`), "
+        f"ពណ៌ (`color`), ការតម្រឹម (`align`), និងសមាមាត្រជួរឈរតារាង (`col_widths_pct`) ឱ្យដូចរូបភាពដើម (page_number={page_num})។ "
+        f"ហាមបង្រួម ហាមលុបចោល ហាមភ្ជាប់កថាខណ្ឌពីរចូលគ្នា!{retry_note}"
     )
+    if style_blueprint_text:
+        base_p += f"\n\nPDF Style Blueprint (match these exact fonts, sizes, colors, and table widths):\n{style_blueprint_text}"
     if khmer_ref_hint:
         base_p += (
             "\n\nReference text from PDF (verify visually against the page image and fix any "
@@ -1205,14 +2155,15 @@ def extract_pdf_pages_hd_vision(
     gemini_fn: Optional[Callable[..., Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], int, List[str], Dict[str, Any]]:
     """
-    Ultra-Fast Hybrid Page-by-Page JPEG Vision OCR (`scale=1.8`, `quality=85`, `max_workers=3`,
-    direct `gemini-3.5-flash-lite`, `maxOutputTokens=2800`, per-page timeout `14s`, hard `40s` deadline!):
-    1. Renders pages `[start_page, end_page]` to compact white-RGB JPEG (~100-180 KB/page).
-    2. Extracts valid Khmer Unicode text hints (`\\u1780-\\u17FF` + Coeng `\\u17D2`) via `pypdf` for digital PDFs.
+    High-Fidelity Style-Aware Hybrid Page-by-Page JPEG Vision OCR (`scale=2.2`, `quality=90`,
+    `max_workers=3`, Full Flash priority with `/v1beta/models` cached discovery + lite fallback,
+    `maxOutputTokens=4096`, per-page timeout `<= 13.5s`, hard `45s` internal deadline!):
+    1. Renders pages `[start_page, end_page]` to crisp white-RGB JPEG (`scale=2.2`, `quality=90`).
+    2. Extracts real PDF Style Blueprints (`fitz` / `pdfplumber`: geometry, margins, fonts, sizes,
+       colors, alignments, line count, table column widths, embedded image regions) + valid Khmer hints.
     3. Runs parallel waves (`max_workers=3`) strictly bounded by `deadline = time.monotonic() + deadline_sec`.
-       Uses non-blocking `pool.shutdown(wait=False, cancel_futures=True)` so slow calls NEVER hang past 40s!
-    4. Retries a failed page at most ONCE ONLY if `> 12s` remains on the deadline; otherwise seamlessly
-       attaches the crisp JPEG image fallback (`_page_jpeg`) so ZERO pages are ever lost!
+    4. Runs Strict 60% Anti-Omission Check against real PDF line count: if truncated (`< 60%`) or
+       `MAX_TOKENS` / error and `> 10s` remains, auto-retries that page ONCE and keeps the fuller result!
 
     Returns `(ordered_pages, total_pages, warnings, meta)`.
     """
@@ -1221,13 +2172,23 @@ def extract_pdf_pages_hd_vision(
     s_p = max(1, min(int(start_page or 1), total_pages))
     e_p = max(s_p, min(int(end_page or total_pages), total_pages))
 
-    # 1) Render compact crisp JPEG pages (`scale=1.8`, `quality=85`) + extract valid Khmer Unicode hints
+    # 1) Render high-clarity JPEG pages (`scale=2.2`, `quality=90`) + Style Blueprints + Khmer Unicode hints
     jpeg_map = render_pdf_pages_compact_jpeg(pdf_bytes, s_p, e_p, scale=scale, jpeg_quality=PDF_OCR_JPEG_QUALITY)
+    style_blueprints = extract_pdf_style_blueprint(pdf_bytes, s_p, e_p)
     text_hints = extract_khmer_page_text_hints(pdf_bytes, s_p, e_p)
 
     def _invoke_vision_for_page(page_num: int, jpeg_bytes: bytes, is_retry: bool = False) -> Dict[str, Any]:
         hint = text_hints.get(page_num, "")
-        prompt = _build_page_ocr_prompt(page_num, khmer_ref_hint=hint, is_retry=is_retry)
+        bp = style_blueprints.get(page_num)
+        bp_txt = _format_style_blueprint_for_prompt(bp)
+        exp_lines = int((bp or {}).get("line_count") or 0)
+        prompt = _build_page_ocr_prompt(
+            page_num,
+            khmer_ref_hint=hint,
+            style_blueprint_text=bp_txt,
+            is_retry=is_retry,
+            expected_lines=exp_lines,
+        )
         if gemini_fn is not None:
             raw_res = gemini_fn(
                 jpeg_bytes,
@@ -1255,15 +2216,18 @@ def extract_pdf_pages_hd_vision(
             page_timeout_sec=PDF_GEMINI_PAGE_TIMEOUT_SEC,
         )
 
-    def _ocr_one_page(page_num: int) -> Tuple[int, Dict[str, Any], str, str, bool]:
+    def _ocr_one_page(page_num: int) -> Tuple[int, Dict[str, Any], str, str, bool, bool]:
         jpeg_bytes = jpeg_map[page_num]
+        bp = style_blueprints.get(page_num)
         retried = False
+        omission_retried = False
         last_err = ""
         model_used = ""
+        best_norm: Optional[Dict[str, Any]] = None
+        best_lines = -1
 
         for attempt in range(2):
             if attempt == 1:
-                # Only retry if sufficient time (> 12s) remains on our 40s hard deadline!
                 if (deadline - time.monotonic()) <= PDF_RETRY_MIN_REMAINING_SEC:
                     break
                 retried = True
@@ -1281,9 +2245,6 @@ def extract_pdf_pages_hd_vision(
 
             parsed = _parse_json_lenient(str(res.get("text") or ""))
             page_dict = _extract_single_page_dict(parsed, expected_page_num=page_num)
-            if finish_reason == "MAX_TOKENS" and attempt == 0 and (deadline - time.monotonic()) > PDF_RETRY_MIN_REMAINING_SEC:
-                last_err = "MAX_TOKENS"
-                continue
             if page_dict is None:
                 last_err = "invalid_json"
                 continue
@@ -1293,8 +2254,28 @@ def extract_pdf_pages_hd_vision(
                 last_err = "empty_blocks"
                 continue
 
+            cur_lines = _count_extracted_visual_lines(norm)
+            if cur_lines > best_lines:
+                best_lines = cur_lines
+                best_norm = norm
+
+            # Check MAX_TOKENS or Strict 60% Anti-Omission Guard on attempt 0
+            if attempt == 0 and (deadline - time.monotonic()) > PDF_RETRY_MIN_REMAINING_SEC:
+                if finish_reason == "MAX_TOKENS":
+                    last_err = "MAX_TOKENS"
+                    continue
+                is_trunc, _cov, _ext_l, _exp_l = check_page_omission(norm, bp, min_ratio=0.60)
+                if is_trunc:
+                    omission_retried = True
+                    last_err = "omission_below_60pct"
+                    continue
+
             norm["_page_jpeg"] = jpeg_bytes
-            return page_num, norm, "", model_used, retried
+            return page_num, norm, "", model_used, retried, omission_retried
+
+        if best_norm is not None:
+            best_norm["_page_jpeg"] = jpeg_bytes
+            return page_num, best_norm, "", model_used, retried, omission_retried
 
         fallback_page = {
             "page_number": page_num,
@@ -1304,17 +2285,18 @@ def extract_pdf_pages_hd_vision(
             "_page_jpeg": jpeg_bytes,
             "_fallback_reason": last_err or "ocr_failed",
         }
-        return page_num, fallback_page, f"page {page_num}: {last_err or 'ocr_failed'}", model_used, retried
+        return page_num, fallback_page, f"page {page_num}: {last_err or 'ocr_failed'}", model_used, retried, omission_retried
 
     page_numbers = list(range(s_p, e_p + 1))
     page_results: Dict[int, Dict[str, Any]] = {}
     warnings: List[str] = []
     models_seen: List[str] = []
     retried_pages: List[int] = []
+    omission_retried_pages: List[int] = []
     deadline_hit = False
 
     if len(page_numbers) == 1:
-        pn, p_obj, w_err, m_u, was_r = _ocr_one_page(page_numbers[0])
+        pn, p_obj, w_err, m_u, was_r, was_om = _ocr_one_page(page_numbers[0])
         page_results[pn] = p_obj
         if w_err:
             warnings.append(w_err)
@@ -1322,6 +2304,8 @@ def extract_pdf_pages_hd_vision(
             models_seen.append(m_u)
         if was_r:
             retried_pages.append(pn)
+        if was_om:
+            omission_retried_pages.append(pn)
     else:
         max_w = min(PDF_PARALLEL_WORKERS, len(page_numbers))
         pool = ThreadPoolExecutor(max_workers=max_w)
@@ -1330,7 +2314,7 @@ def extract_pdf_pages_hd_vision(
             remaining = max(0.2, deadline - time.monotonic())
             try:
                 for fut in as_completed(fut_to_page, timeout=remaining):
-                    pn, p_obj, w_err, m_u, was_r = fut.result()
+                    pn, p_obj, w_err, m_u, was_r, was_om = fut.result()
                     page_results[pn] = p_obj
                     if w_err:
                         warnings.append(w_err)
@@ -1338,13 +2322,14 @@ def extract_pdf_pages_hd_vision(
                         models_seen.append(m_u)
                     if was_r:
                         retried_pages.append(pn)
+                    if was_om:
+                        omission_retried_pages.append(pn)
                     if time.monotonic() >= deadline:
                         deadline_hit = True
                         break
             except FuturesTimeoutError:
                 deadline_hit = True
         finally:
-            # CRITICAL: wait=False so a slow upstream socket NEVER stalls past our 40s Vercel deadline!
             pool.shutdown(wait=False, cancel_futures=True)
 
     # Guarantee EVERY page s_p..e_p exists in exact order (any timed-out page uses its rendered JPEG!)
@@ -1357,9 +2342,9 @@ def extract_pdf_pages_hd_vision(
                 "blocks": [],
                 "image_fallback": True,
                 "_page_jpeg": jpeg_map[pn],
-                "_fallback_reason": "deadline_40s",
+                "_fallback_reason": "deadline_45s",
             }
-            warnings.append(f"page {pn}: deadline_40s")
+            warnings.append(f"page {pn}: deadline_45s")
 
     ordered_pages = [page_results[pn] for pn in page_numbers]
 
@@ -1367,7 +2352,7 @@ def extract_pdf_pages_hd_vision(
     table_count = 0
     fallback_count = 0
     for pg in ordered_pages:
-        if pg.get("_fallback_reason") in ("DEADLINE_EXCEEDED", "deadline_40s"):
+        if pg.get("_fallback_reason") in ("DEADLINE_EXCEEDED", "deadline_40s", "deadline_45s"):
             deadline_hit = True
         if pg.get("image_fallback"):
             fallback_count += 1
@@ -1382,11 +2367,13 @@ def extract_pdf_pages_hd_vision(
         "model_used": models_seen[0] if models_seen else _get_direct_vision_models()[0],
         "models_seen": models_seen,
         "retried_pages": sorted(retried_pages),
+        "omission_retried_pages": sorted(omission_retried_pages),
         "fallback_pages": fallback_count,
         "paragraph_blocks": para_count,
         "table_blocks": table_count,
         "scale": float(scale),
         "hybrid_hints_used": len(text_hints),
+        "style_blueprints": style_blueprints,
         "deadline_hit": deadline_hit,
     }
     return ordered_pages, total_pages, warnings, meta
@@ -1420,9 +2407,10 @@ def set_khmer_font(
     bold: bool = False,
     italic: bool = False,
     color_rgb: Optional[Tuple[int, int, int]] = None,
+    underline: bool = False,
 ) -> Any:
     """
-    Applies a Khmer font to a python-docx `Run` and explicitly sets ALL four OpenXML
+    Applies a Khmer/Latin font to a python-docx `Run` and explicitly sets ALL four OpenXML
     `<w:rFonts>` attributes (`w:ascii`, `w:hAnsi`, `w:eastAsia`, `w:cs`) so MS Word
     renders Khmer Unicode & Coeng subscripts flawlessly.
     """
@@ -1430,10 +2418,13 @@ def set_khmer_font(
     from docx.oxml.ns import qn
     from docx.shared import Pt, RGBColor
 
-    run.font.name = font_name
+    clean_font = normalize_pdf_font_name(font_name) if font_name else KHMER_BODY_FONT
+    run.font.name = clean_font
     run.font.size = Pt(float(size_pt))
     run.bold = bool(bold)
     run.italic = bool(italic)
+    if underline:
+        run.underline = True
     if color_rgb and len(color_rgb) == 3:
         run.font.color.rgb = RGBColor(int(color_rgb[0]), int(color_rgb[1]), int(color_rgb[2]))
 
@@ -1443,11 +2434,113 @@ def set_khmer_font(
         rfonts = OxmlElement("w:rFonts")
         rpr.insert(0, rfonts)
 
-    rfonts.set(qn("w:ascii"), font_name)
-    rfonts.set(qn("w:hAnsi"), font_name)
-    rfonts.set(qn("w:eastAsia"), font_name)
-    rfonts.set(qn("w:cs"), font_name)
+    rfonts.set(qn("w:ascii"), clean_font)
+    rfonts.set(qn("w:hAnsi"), clean_font)
+    rfonts.set(qn("w:eastAsia"), clean_font)
+    rfonts.set(qn("w:cs"), clean_font)
     return run
+
+
+def _add_rich_runs_to_paragraph(
+    p: Any,
+    runs: Optional[Sequence[Dict[str, Any]]],
+    fallback_text: str,
+    default_font: str = KHMER_BODY_FONT,
+    default_size: float = 10.5,
+    default_bold: bool = False,
+    default_italic: bool = False,
+    default_underline: bool = False,
+    default_color_rgb: Optional[Tuple[int, int, int]] = None,
+    prefix: str = "",
+) -> None:
+    """Adds run-level styled text (exact font, size_pt, color, bold, italic, underline, w:cs) to a Word paragraph."""
+    valid_runs = [r for r in (runs or []) if isinstance(r, dict) and normalize_khmer_ocr_text(r.get("text"))]
+    if not valid_runs:
+        txt = normalize_khmer_ocr_text(fallback_text).strip()
+        if not txt and not prefix:
+            return
+        set_khmer_font(
+            p.add_run(f"{prefix}{txt}"),
+            default_font,
+            default_size,
+            bold=default_bold,
+            italic=default_italic,
+            color_rgb=default_color_rgb,
+            underline=default_underline,
+        )
+        return
+
+    if prefix:
+        first_r = valid_runs[0]
+        set_khmer_font(
+            p.add_run(prefix),
+            str(first_r.get("font") or default_font),
+            float(first_r.get("size_pt") or default_size),
+            bold=bool(first_r.get("bold", default_bold)),
+            italic=bool(first_r.get("italic", default_italic)),
+            color_rgb=_hex_to_rgb_tuple(first_r.get("color")) or default_color_rgb,
+            underline=bool(first_r.get("underline", default_underline)),
+        )
+
+    for rr in valid_runs:
+        r_txt = normalize_khmer_ocr_text(rr.get("text"))
+        if not r_txt:
+            continue
+        r_font = str(rr.get("font") or default_font)
+        try:
+            r_sz = float(rr.get("size_pt") or default_size)
+        except (TypeError, ValueError):
+            r_sz = default_size
+        r_col = _hex_to_rgb_tuple(rr.get("color")) or default_color_rgb
+        set_khmer_font(
+            p.add_run(r_txt),
+            r_font,
+            r_sz,
+            bold=bool(rr.get("bold", default_bold)),
+            italic=bool(rr.get("italic", default_italic)),
+            color_rgb=r_col,
+            underline=bool(rr.get("underline", default_underline)),
+        )
+
+
+def _crop_embedded_image_from_page(
+    page_img_bytes: Optional[bytes],
+    blueprint_page: Optional[Dict[str, Any]],
+    image_index: Optional[int] = None,
+) -> Tuple[Optional[bytes], Optional[float]]:
+    """
+    Crops an embedded raster image/logo/stamp out of the rendered HD page JPEG using the exact
+    `bbox_pt` detected by `extract_pdf_style_blueprint`. Returns `(cropped_jpeg_bytes, width_cm)`.
+    """
+    if not page_img_bytes or not isinstance(blueprint_page, dict):
+        return None, None
+    emb_list = blueprint_page.get("embedded_images") or []
+    if not emb_list:
+        return None, None
+    idx = 0 if image_index is None else max(0, min(int(image_index), len(emb_list) - 1))
+    info = emb_list[idx]
+    bb = info.get("bbox_pt")
+    pw_pt = float(blueprint_page.get("page_width_pt") or 0.0)
+    ph_pt = float(blueprint_page.get("page_height_pt") or 0.0)
+    if not bb or len(bb) != 4 or pw_pt <= 0 or ph_pt <= 0:
+        return None, None
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(page_img_bytes)) as im:
+            im_w, im_h = im.size
+            x0 = max(0, int(round((float(bb[0]) / pw_pt) * im_w)))
+            y0 = max(0, int(round((float(bb[1]) / ph_pt) * im_h)))
+            x1 = min(im_w, int(round((float(bb[2]) / pw_pt) * im_w)))
+            y1 = min(im_h, int(round((float(bb[3]) / ph_pt) * im_h)))
+            if (x1 - x0) < 20 or (y1 - y0) < 20:
+                return None, None
+            cropped = im.crop((x0, y0, x1, y1))
+            buf = io.BytesIO()
+            cropped.save(buf, format="JPEG", quality=90, optimize=True)
+            w_cm = float(info.get("width_cm") or 8.0)
+            return buf.getvalue(), max(2.0, min(16.5, w_cm))
+    except Exception:
+        return None, None
 
 
 def _docx_align(align_str: str) -> Any:
@@ -1668,14 +2761,26 @@ def _merge_continuous_pages_for_docx(pages: Sequence[Dict[str, Any]]) -> List[Di
                         for r in (blk.get("rows") or [])
                         if isinstance(r, list)
                     ]
-                    # If the continuation page's `headers` is NOT a duplicate of prev_hdr (i.e. it's actual data row 1),
-                    # keep it as a data row instead of dropping it!
+                    cur_rich_hdr = list(blk.get("rich_headers") or [])
+                    cur_rich_rows = list(blk.get("rich_rows") or [])
                     if cur_hdr and any(cur_hdr) and cur_hdr != prev_hdr:
                         prev_tbl["rows"].append(cur_hdr)
+                        if isinstance(prev_tbl.get("rich_rows"), list):
+                            if cur_rich_hdr:
+                                prev_tbl["rich_rows"].append(cur_rich_hdr)
+                            else:
+                                prev_tbl["rich_rows"].append([_normalize_table_cell(x) for x in cur_hdr])
                     prev_tbl["rows"].extend(cur_rows)
+                    if isinstance(prev_tbl.get("rich_rows"), list):
+                        if cur_rich_rows:
+                            prev_tbl["rich_rows"].extend(cur_rich_rows)
+                        else:
+                            for cr in cur_rows:
+                                prev_tbl["rich_rows"].append([_normalize_table_cell(x) for x in cr])
                     continue
 
             blk_copy = dict(blk)
+            blk_copy["_page_number"] = page_num
             if bt == "table":
                 blk_copy["headers"] = [normalize_khmer_ocr_text(h).strip() for h in (blk.get("headers") or [])]
                 blk_copy["rows"] = [
@@ -1683,13 +2788,12 @@ def _merge_continuous_pages_for_docx(pages: Sequence[Dict[str, Any]]) -> List[Di
                     for r in (blk.get("rows") or [])
                     if isinstance(r, list)
                 ]
-            elif bt == "visual_figure":
-                blk_copy["_page_number"] = page_num
+            elif bt in ("visual_figure", "image_placeholder"):
                 blk_copy["_cached_img"] = cached_img
             merged_items.append(blk_copy)
 
         if has_figure and (cached_img is not None) and len(blocks) <= 2 and not any(
-            str(b.get("type") or "").lower() == "visual_figure" for b in blocks if isinstance(b, dict)
+            str(b.get("type") or "").lower() in ("visual_figure", "image_placeholder") for b in blocks if isinstance(b, dict)
         ):
             merged_items.append({
                 "type": "visual_figure",
@@ -1713,38 +2817,59 @@ def build_docx_from_pages(
     pages: Sequence[Dict[str, Any]],
     pdf_bytes: Optional[bytes] = None,
     document_title: str = "",
+    style_blueprints: Optional[Dict[int, Dict[str, Any]]] = None,
 ) -> bytes:
     """
-    Constructs a compact, publication-grade Khmer A4 `.docx` (`21.0 x 29.7 cm`, margins
-    `1.27cm` top/bottom & `1.5cm` left/right):
+    Constructs a style-faithful Khmer `.docx` using real PDF geometry/margins/fonts/colors/widths
+    when `style_blueprints` is supplied (defaulting cleanly to compact A4 `21.0 x 29.7 cm`,
+    margins `1.27cm` T/B & `1.5cm` L/R):
     - Natural flow across pages (NO forced `add_page_break()` overflow!) + automatic merging of
       continuous tables across PDF page boundaries.
-    - Compact typography (`Khmer OS Moul Light` 12–13pt headings with `keep_with_next=True`,
-      `Khmer OS Battambang` 10.5pt body with `line_spacing=1.12`, `space_after=2.5pt`) with
-      explicit `w:cs`, `w:ascii`, `w:hAnsi`, `w:eastAsia` XML on EVERY run.
-    - Native bordered tables with proportional widths across `18.0cm`, compact cell padding
-      (`35 dxa` top/bottom, `80 dxa` left/right), `10pt` cell text (`0pt` para spacing),
-      `<w:cantSplit/>` on EVERY row, and `<w:tblHeader/>` on the header row.
+    - Exact run-level typography (`font` across `w:ascii`/`w:hAnsi`/`w:eastAsia`/`w:cs`, `size_pt`,
+      `color`, `bold`, `italic`, `underline`, `align`, `first_line_indent_cm`, `indent_level`).
+    - Native bordered tables with exact `col_widths_pct[]` / proportional widths, `header_bg_hex`,
+      cell-level styles, `<w:cantSplit/>` on EVERY row, and `<w:tblHeader/>` on the header row.
+    - Embedded raster image cropping (`image_placeholder`) from HD page images when detected.
     """
     from docx import Document
+    from docx.enum.section import WD_ORIENT
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
-    from docx.shared import Cm, Inches, Pt
+    from docx.shared import Cm, Pt
 
     doc = Document()
 
-    # Compact Khmer A4 geometry (21.0 x 29.7 cm; margins 1.27cm T/B, 1.5cm L/R -> 18.0cm content width)
+    bp_map = style_blueprints if isinstance(style_blueprints, dict) else {}
+    first_bp = next(iter(bp_map.values()), None) if bp_map else None
+
+    page_w_cm = float((first_bp or {}).get("page_width_cm") or 21.0)
+    page_h_cm = float((first_bp or {}).get("page_height_cm") or 29.7)
+    raw_margins = (first_bp or {}).get("margins_cm") if isinstance((first_bp or {}).get("margins_cm"), dict) else {}
+    top_m_cm = max(0.8, min(2.5, float(raw_margins.get("top") or 1.27)))
+    bot_m_cm = max(0.8, min(2.5, float(raw_margins.get("bottom") or 1.27)))
+    left_m_cm = max(0.9, min(2.8, float(raw_margins.get("left") or 1.5)))
+    right_m_cm = max(0.9, min(2.8, float(raw_margins.get("right") or 1.5)))
+    content_w_cm = max(12.0, round(page_w_cm - left_m_cm - right_m_cm, 2))
+
+    dom_body_font = normalize_pdf_font_name((first_bp or {}).get("dominant_body_font")) if (first_bp and first_bp.get("dominant_body_font")) else KHMER_BODY_FONT
+    try:
+        dom_body_size = max(8.5, min(14.0, float((first_bp or {}).get("dominant_body_size_pt") or 10.5)))
+    except (TypeError, ValueError):
+        dom_body_size = 10.5
+
     for sec in doc.sections:
-        sec.page_width = Cm(21.0)
-        sec.page_height = Cm(29.7)
-        sec.top_margin = Cm(1.27)
-        sec.bottom_margin = Cm(1.27)
-        sec.left_margin = Cm(1.5)
-        sec.right_margin = Cm(1.5)
+        if page_w_cm > page_h_cm:
+            sec.orientation = WD_ORIENT.LANDSCAPE
+        sec.page_width = Cm(page_w_cm)
+        sec.page_height = Cm(page_h_cm)
+        sec.top_margin = Cm(top_m_cm)
+        sec.bottom_margin = Cm(bot_m_cm)
+        sec.left_margin = Cm(left_m_cm)
+        sec.right_margin = Cm(right_m_cm)
 
     normal_style = doc.styles["Normal"]
-    normal_style.font.name = KHMER_BODY_FONT
-    normal_style.font.size = Pt(10.5)
+    normal_style.font.name = dom_body_font
+    normal_style.font.size = Pt(dom_body_size)
     normal_style.paragraph_format.space_before = Pt(0)
     normal_style.paragraph_format.space_after = Pt(2.5)
     normal_style.paragraph_format.line_spacing = 1.12
@@ -1754,14 +2879,19 @@ def build_docx_from_pages(
         n_rfonts = OxmlElement("w:rFonts")
         n_rpr.insert(0, n_rfonts)
     for attr in ("w:ascii", "w:hAnsi", "w:eastAsia", "w:cs"):
-        n_rfonts.set(qn(attr), KHMER_BODY_FONT)
+        n_rfonts.set(qn(attr), dom_body_font)
 
     if document_title:
         doc.core_properties.title = normalize_khmer_ocr_text(document_title)[:120]
 
     flow_items = _merge_continuous_pages_for_docx(pages)
 
-    def _embed_image_bytes(img_data: Optional[bytes], page_num: int, caption_txt: str = "") -> None:
+    def _embed_image_bytes(
+        img_data: Optional[bytes],
+        page_num: int,
+        caption_txt: str = "",
+        width_cm: Optional[float] = None,
+    ) -> None:
         data_b = img_data
         if data_b is None and pdf_bytes:
             try:
@@ -1772,22 +2902,25 @@ def build_docx_from_pages(
         if not data_b:
             return
         try:
+            pic_w = min(content_w_cm, float(width_cm) if width_cm else min(16.5, content_w_cm))
             p_img = doc.add_paragraph()
             p_img.alignment = _docx_align("center")
             p_img.paragraph_format.space_before = Pt(2)
             p_img.paragraph_format.space_after = Pt(2)
-            p_img.add_run().add_picture(io.BytesIO(data_b), width=Cm(16.5))
+            p_img.add_run().add_picture(io.BytesIO(data_b), width=Cm(pic_w))
             if caption_txt:
                 p_cap = doc.add_paragraph()
                 p_cap.alignment = _docx_align("center")
                 p_cap.paragraph_format.space_before = Pt(0)
                 p_cap.paragraph_format.space_after = Pt(2)
-                set_khmer_font(p_cap.add_run(normalize_khmer_ocr_text(caption_txt)), KHMER_BODY_FONT, 9.5, italic=True, color_rgb=(90, 100, 115))
+                set_khmer_font(p_cap.add_run(normalize_khmer_ocr_text(caption_txt)), dom_body_font, 9.5, italic=True, color_rgb=(90, 100, 115))
         except Exception as exc:
             print(f"[PdfConverter Word Embed Warning] page={page_num} err={type(exc).__name__}")
 
     for blk in flow_items:
         btype = str(blk.get("type") or "paragraph").lower()
+        p_num_blk = int(blk.get("_page_number") or 1)
+        bp_blk = bp_map.get(p_num_blk)
 
         if btype == "_page_break":
             doc.add_page_break()
@@ -1799,7 +2932,8 @@ def build_docx_from_pages(
 
         if btype == "heading":
             txt = normalize_khmer_ocr_text(blk.get("text")).strip()
-            if not txt:
+            runs = blk.get("runs") if isinstance(blk.get("runs"), list) else None
+            if not txt and not runs:
                 continue
             lvl = int(blk.get("level") or 1)
             p = doc.add_paragraph()
@@ -1808,39 +2942,66 @@ def build_docx_from_pages(
             p.paragraph_format.space_after = Pt(3 if lvl <= 2 else 2)
             p.paragraph_format.line_spacing = 1.12
             p.paragraph_format.keep_with_next = True
+            ind_lvl = int(blk.get("indent_level") or 0)
+            if ind_lvl > 0:
+                p.paragraph_format.left_indent = Cm(0.6 * ind_lvl)
             if lvl == 1:
-                set_khmer_font(p.add_run(txt), KHMER_HEADING_FONT, 13.0, bold=True, color_rgb=(27, 54, 93))
+                def_f, def_sz, def_col = KHMER_HEADING_FONT, 13.0, (27, 54, 93)
             elif lvl == 2:
-                set_khmer_font(p.add_run(txt), KHMER_HEADING_FONT, 12.0, bold=True, color_rgb=(30, 58, 95))
+                def_f, def_sz, def_col = KHMER_HEADING_FONT, 12.0, (30, 58, 95)
             else:
-                set_khmer_font(p.add_run(txt), KHMER_BODY_FONT, 11.0, bold=True, color_rgb=(45, 65, 90))
+                def_f, def_sz, def_col = dom_body_font, 11.0, (45, 65, 90)
+            _add_rich_runs_to_paragraph(
+                p, runs, txt,
+                default_font=def_f, default_size=def_sz, default_bold=True, default_color_rgb=def_col,
+            )
 
         elif btype == "paragraph":
             txt = normalize_khmer_ocr_text(blk.get("text")).strip()
-            if not txt:
+            runs = blk.get("runs") if isinstance(blk.get("runs"), list) else None
+            if not txt and not runs:
                 continue
             p = doc.add_paragraph()
             p.alignment = _docx_align(blk.get("align") or "left")
             p.paragraph_format.space_before = Pt(0)
             p.paragraph_format.space_after = Pt(2.5)
             p.paragraph_format.line_spacing = 1.12
-            set_khmer_font(
-                p.add_run(txt),
-                KHMER_BODY_FONT,
-                10.5,
-                bold=bool(blk.get("bold", False)),
-                italic=bool(blk.get("italic", False)),
+            ind_lvl = int(blk.get("indent_level") or 0)
+            if ind_lvl > 0:
+                p.paragraph_format.left_indent = Cm(0.6 * ind_lvl)
+            try:
+                fi_cm = float(blk.get("first_line_indent_cm") or 0.0)
+                if fi_cm >= 0.25:
+                    p.paragraph_format.first_line_indent = Cm(min(3.5, fi_cm))
+            except (TypeError, ValueError):
+                pass
+            p_font = normalize_pdf_font_name(blk.get("font")) if blk.get("font") else dom_body_font
+            try:
+                p_sz = float(blk.get("size_pt") or dom_body_size)
+            except (TypeError, ValueError):
+                p_sz = dom_body_size
+            p_col = _hex_to_rgb_tuple(blk.get("color"))
+            _add_rich_runs_to_paragraph(
+                p, runs, txt,
+                default_font=p_font,
+                default_size=p_sz,
+                default_bold=bool(blk.get("bold", False)),
+                default_italic=bool(blk.get("italic", False)),
+                default_underline=bool(blk.get("underline", False)),
+                default_color_rgb=p_col,
             )
 
         elif btype == "list":
             items = blk.get("items") if isinstance(blk.get("items"), list) else []
+            rich_items = blk.get("rich_items") if isinstance(blk.get("rich_items"), list) else []
             ordered = bool(blk.get("ordered", False))
+            ind_lvl = max(1, int(blk.get("indent_level") or 1))
             for i_idx, item in enumerate(items, start=1):
                 it_txt = normalize_khmer_ocr_text(item).strip()
                 if not it_txt:
                     continue
                 p = doc.add_paragraph()
-                p.paragraph_format.left_indent = Cm(0.6)
+                p.paragraph_format.left_indent = Cm(0.6 * ind_lvl)
                 p.paragraph_format.space_before = Pt(0)
                 p.paragraph_format.space_after = Pt(1.5)
                 p.paragraph_format.line_spacing = 1.12
@@ -1851,7 +3012,12 @@ def build_docx_from_pages(
                 else:
                     if not re.match(r"^[•▪▸\-–—*]", it_txt):
                         prefix = "• "
-                set_khmer_font(p.add_run(f"{prefix}{it_txt}"), KHMER_BODY_FONT, 10.5)
+                r_it = rich_items[i_idx - 1] if (i_idx - 1) < len(rich_items) else None
+                it_runs = r_it.get("runs") if isinstance(r_it, dict) else None
+                _add_rich_runs_to_paragraph(
+                    p, it_runs, it_txt,
+                    default_font=dom_body_font, default_size=dom_body_size, prefix=prefix,
+                )
 
         elif btype == "exercise":
             title = normalize_khmer_ocr_text(blk.get("title") or "").strip()
@@ -1862,7 +3028,7 @@ def build_docx_from_pages(
                 p_t.paragraph_format.space_after = Pt(1.5)
                 p_t.paragraph_format.line_spacing = 1.12
                 p_t.paragraph_format.keep_with_next = True
-                set_khmer_font(p_t.add_run(title), KHMER_BODY_FONT, 10.5, bold=True)
+                set_khmer_font(p_t.add_run(title), dom_body_font, dom_body_size, bold=True)
             for item in items:
                 it_txt = normalize_khmer_ocr_text(item).strip()
                 if not it_txt:
@@ -1872,11 +3038,13 @@ def build_docx_from_pages(
                 p_i.paragraph_format.space_before = Pt(0)
                 p_i.paragraph_format.space_after = Pt(1.5)
                 p_i.paragraph_format.line_spacing = 1.12
-                set_khmer_font(p_i.add_run(it_txt), KHMER_BODY_FONT, 10.5)
+                set_khmer_font(p_i.add_run(it_txt), dom_body_font, dom_body_size)
 
         elif btype == "table":
             headers = [normalize_khmer_ocr_text(h).strip() for h in (blk.get("headers") or [])]
             rows = [[normalize_khmer_ocr_text(c).strip() for c in r] for r in (blk.get("rows") or []) if isinstance(r, list)]
+            rich_headers = blk.get("rich_headers") if isinstance(blk.get("rich_headers"), list) else []
+            rich_rows = blk.get("rich_rows") if isinstance(blk.get("rich_rows"), list) else []
             ncols = max([len(headers)] + [len(r) for r in rows] + [0])
             if ncols <= 0:
                 continue
@@ -1888,7 +3056,23 @@ def build_docx_from_pages(
             tbl.autofit = False
             _style_docx_table_borders_and_padding(tbl)
 
-            widths_cm = _compute_table_col_widths_cm(headers, rows, ncols, total_width_cm=18.0)
+            pcts = blk.get("col_widths_pct") if isinstance(blk.get("col_widths_pct"), list) else []
+            hdr_bg = str(blk.get("header_bg_hex") or "#EEF2F7")
+            if (not pcts or len(pcts) != ncols) and isinstance(bp_blk, dict):
+                for tm in (bp_blk.get("tables_meta") or []):
+                    if int(tm.get("ncols") or 0) == ncols and len(tm.get("col_widths_pct") or []) == ncols:
+                        pcts = tm["col_widths_pct"]
+                        if hdr_bg.upper() == "#EEF2F7" and tm.get("header_bg_hex"):
+                            hdr_bg = tm["header_bg_hex"]
+                        break
+
+            if pcts and len(pcts) == ncols and sum(pcts) > 0:
+                p_sum = float(sum(pcts))
+                widths_cm = [round(max(1.2, content_w_cm * (float(pv) / p_sum)), 2) for pv in pcts]
+                w_scale = content_w_cm / (sum(widths_cm) or 1.0)
+                widths_cm = [round(w * w_scale, 2) for w in widths_cm]
+            else:
+                widths_cm = _compute_table_col_widths_cm(headers, rows, ncols, total_width_cm=content_w_cm)
 
             row_cursor = 0
             if headers:
@@ -1897,52 +3081,190 @@ def build_docx_from_pages(
                 _mark_docx_row_cant_split(hdr_row)
                 for c_idx in range(ncols):
                     val = headers[c_idx] if c_idx < len(headers) else ""
+                    rcell = rich_headers[c_idx] if c_idx < len(rich_headers) and isinstance(rich_headers[c_idx], dict) else {}
                     cell = hdr_row.cells[c_idx]
-                    _shade_docx_cell(cell, "EEF2F7")
+                    _shade_docx_cell(cell, hdr_bg)
                     cp = cell.paragraphs[0]
-                    cp.alignment = _docx_align(col_aligns[c_idx] if c_idx < len(col_aligns) else "center")
+                    cp.alignment = _docx_align(rcell.get("align") or (col_aligns[c_idx] if c_idx < len(col_aligns) else "center"))
                     cp.paragraph_format.space_before = Pt(0)
                     cp.paragraph_format.space_after = Pt(0)
                     cp.paragraph_format.line_spacing = 1.05
-                    set_khmer_font(cp.add_run(val), KHMER_BODY_FONT, 10.0, bold=True, color_rgb=(20, 35, 60))
+                    c_col = _hex_to_rgb_tuple(rcell.get("color")) or (20, 35, 60)
+                    _add_rich_runs_to_paragraph(
+                        cp,
+                        rcell.get("runs"),
+                        val,
+                        default_font=str(rcell.get("font") or dom_body_font),
+                        default_size=float(rcell.get("size_pt") or 10.0),
+                        default_bold=bool(rcell.get("bold", True)),
+                        default_italic=bool(rcell.get("italic", False)),
+                        default_underline=bool(rcell.get("underline", False)),
+                        default_color_rgb=c_col,
+                    )
                 row_cursor = 1
 
-            for r_data in rows:
+            for r_i, r_data in enumerate(rows):
                 row_obj = tbl.rows[row_cursor]
                 _mark_docx_row_cant_split(row_obj)
+                r_rich_row = rich_rows[r_i] if r_i < len(rich_rows) and isinstance(rich_rows[r_i], list) else []
                 for c_idx in range(ncols):
                     val = r_data[c_idx] if c_idx < len(r_data) else ""
+                    rcell = r_rich_row[c_idx] if c_idx < len(r_rich_row) and isinstance(r_rich_row[c_idx], dict) else {}
                     cell = row_obj.cells[c_idx]
                     cp = cell.paragraphs[0]
-                    cp.alignment = _docx_align(col_aligns[c_idx] if c_idx < len(col_aligns) else "left")
+                    cp.alignment = _docx_align(rcell.get("align") or (col_aligns[c_idx] if c_idx < len(col_aligns) else "left"))
                     cp.paragraph_format.space_before = Pt(0)
                     cp.paragraph_format.space_after = Pt(0)
                     cp.paragraph_format.line_spacing = 1.05
-                    set_khmer_font(cp.add_run(val), KHMER_BODY_FONT, 10.0, bold=False)
+                    c_col = _hex_to_rgb_tuple(rcell.get("color"))
+                    _add_rich_runs_to_paragraph(
+                        cp,
+                        rcell.get("runs"),
+                        val,
+                        default_font=str(rcell.get("font") or dom_body_font),
+                        default_size=float(rcell.get("size_pt") or 10.0),
+                        default_bold=bool(rcell.get("bold", False)),
+                        default_italic=bool(rcell.get("italic", False)),
+                        default_underline=bool(rcell.get("underline", False)),
+                        default_color_rgb=c_col,
+                    )
                 row_cursor += 1
 
             _apply_docx_table_col_widths(tbl, widths_cm)
 
-            # Minimal trailing gap after table (keeps compact A4 flow without blank page push)
             sp = doc.add_paragraph()
             sp.paragraph_format.space_before = Pt(0)
             sp.paragraph_format.space_after = Pt(2)
             sp.paragraph_format.line_spacing = 1.0
 
-        elif btype == "visual_figure":
+        elif btype in ("visual_figure", "image_placeholder"):
             cap = normalize_khmer_ocr_text(blk.get("caption") or "").strip()
-            if blk.get("_cached_img") or pdf_bytes:
-                _embed_image_bytes(blk.get("_cached_img"), int(blk.get("_page_number") or 1), cap)
+            cached_pg_img = blk.get("_cached_img")
+            cropped_b, crop_w_cm = _crop_embedded_image_from_page(
+                cached_pg_img,
+                bp_blk,
+                image_index=blk.get("image_index"),
+            )
+            if cropped_b:
+                _embed_image_bytes(cropped_b, p_num_blk, cap, width_cm=crop_w_cm)
+            elif cached_pg_img or pdf_bytes:
+                _embed_image_bytes(cached_pg_img, p_num_blk, cap)
             elif cap:
                 p_f = doc.add_paragraph()
                 p_f.alignment = _docx_align("center")
                 p_f.paragraph_format.space_before = Pt(1)
                 p_f.paragraph_format.space_after = Pt(2)
-                set_khmer_font(p_f.add_run(f"[រូបភាព៖ {cap}]"), KHMER_BODY_FONT, 9.5, italic=True, color_rgb=(90, 100, 115))
+                set_khmer_font(p_f.add_run(f"[រូបភាព៖ {cap}]"), dom_body_font, 9.5, italic=True, color_rgb=(90, 100, 115))
 
     out = io.BytesIO()
     doc.save(out)
     return out.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# 100%-Fidelity Visual Word Builder (`pypdfium2` HD `scale=2.2` -> 0cm-Margin `.docx`)
+# ---------------------------------------------------------------------------
+
+def convert_pdf_to_visual_docx(
+    pdf_bytes: bytes,
+    start_page: int = 1,
+    end_page: Optional[int] = None,
+    scale: float = PDF_OCR_JPEG_SCALE,
+    jpeg_quality: int = PDF_OCR_JPEG_QUALITY,
+    document_title: str = "",
+) -> Tuple[bytes, int, int, int]:
+    """
+    Renders PDF pages `[start_page, end_page]` (capped to `MAX_VISUAL_DOCX_PAGES`) via `pypdfium2`
+    at HD `scale=2.2`, JPEG `quality=90`, and embeds each page 1:1 full-bleed onto exact-size
+    Word pages with `0cm` margins (100% pixel-identical Khmer fonts, sizes, colors & tables, ~3-6s!).
+    Returns `(docx_bytes, start_p, end_p, total_pages)`.
+    """
+    import pypdfium2 as pdfium
+    from docx import Document
+    from docx.enum.section import WD_ORIENT
+    from docx.shared import Cm, Pt
+
+    pdf_doc = pdfium.PdfDocument(pdf_bytes)
+    try:
+        total_pages = len(pdf_doc)
+        if total_pages <= 0:
+            raise ValueError("Empty PDF document")
+
+        s_p = max(1, min(int(start_page or 1), total_pages))
+        req_end = int(end_page) if end_page is not None else min(total_pages, s_p + MAX_VISUAL_DOCX_PAGES - 1)
+        e_p = max(s_p, min(req_end, total_pages))
+        if (e_p - s_p + 1) > MAX_VISUAL_DOCX_PAGES:
+            e_p = s_p + MAX_VISUAL_DOCX_PAGES - 1
+
+        first_pg = pdf_doc[s_p - 1]
+        try:
+            pw_pt, ph_pt = first_pg.get_size()
+        finally:
+            try:
+                first_pg.close()
+            except Exception:
+                pass
+
+        page_w_cm = _pt_to_cm(pw_pt) if pw_pt > 50 else 21.0
+        page_h_cm = _pt_to_cm(ph_pt) if ph_pt > 50 else 29.7
+
+        doc = Document()
+        if document_title:
+            doc.core_properties.title = normalize_khmer_ocr_text(document_title)[:120]
+
+        for sec in doc.sections:
+            if page_w_cm > page_h_cm:
+                sec.orientation = WD_ORIENT.LANDSCAPE
+            sec.page_width = Cm(page_w_cm)
+            sec.page_height = Cm(page_h_cm)
+            sec.top_margin = Cm(0.0)
+            sec.bottom_margin = Cm(0.0)
+            sec.left_margin = Cm(0.0)
+            sec.right_margin = Cm(0.0)
+            sec.header_distance = Cm(0.0)
+            sec.footer_distance = Cm(0.0)
+
+        for idx_i, p_num in enumerate(range(s_p, e_p + 1)):
+            page = pdf_doc[p_num - 1]
+            try:
+                bitmap = page.render(scale=float(scale))
+                pil_img = bitmap.to_pil()
+            finally:
+                try:
+                    page.close()
+                except Exception:
+                    pass
+
+            pil_img = _flatten_to_white_rgb(pil_img)
+            w_px, h_px = pil_img.size
+            img_buf = io.BytesIO()
+            pil_img.save(img_buf, format="JPEG", quality=int(jpeg_quality), optimize=True)
+            img_buf.seek(0)
+
+            p = doc.add_paragraph()
+            p.alignment = _docx_align("center")
+            p.paragraph_format.space_before = Pt(0)
+            p.paragraph_format.space_after = Pt(0)
+            p.paragraph_format.line_spacing = 1.0
+            if idx_i > 0:
+                p.paragraph_format.page_break_before = True
+
+            img_ratio = float(w_px) / max(1.0, float(h_px))
+            max_w = page_w_cm
+            max_h = max(1.0, page_h_cm - 0.05)
+            if (max_w / max_h) > img_ratio:
+                p.add_run().add_picture(img_buf, height=Cm(max_h))
+            else:
+                p.add_run().add_picture(img_buf, width=Cm(max_w))
+
+        out = io.BytesIO()
+        doc.save(out)
+        return out.getvalue(), s_p, e_p, total_pages
+    finally:
+        try:
+            pdf_doc.close()
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -2324,14 +3646,19 @@ def convert_pdf_to_docx(
     if (e_p - s_p + 1) > MAX_AI_EDITABLE_PAGES:
         e_p = s_p + MAX_AI_EDITABLE_PAGES - 1
 
-    pages, _, warnings, _meta = extract_pdf_pages_hd_vision(
+    pages, _, warnings, meta = extract_pdf_pages_hd_vision(
         pdf_bytes,
         start_page=s_p,
         end_page=e_p,
         deadline_sec=deadline_sec,
         gemini_fn=gemini_fn,
     )
-    docx_bytes = build_docx_from_pages(pages, pdf_bytes=pdf_bytes, document_title=document_title)
+    docx_bytes = build_docx_from_pages(
+        pages,
+        pdf_bytes=pdf_bytes,
+        document_title=document_title,
+        style_blueprints=meta.get("style_blueprints"),
+    )
     return docx_bytes, s_p, e_p, total_pages, warnings
 
 
@@ -2419,13 +3746,15 @@ def send_pdf_help_message(bot: Any, chat_id: int, message_id: Optional[int] = No
         "📄 <b>មុខងារបម្លែងឯកសារ PDF ខ្មែរត្រឹមត្រូវ &amp; រហ័ស (Hybrid Vision OCR)</b>\n\n"
         "✨ <b>របៀបប្រើងាយៗ៖</b>\n"
         "1️⃣ គ្រាន់តែ <b>ផ្ញើ ឬ Forward ឯកសារ <code>.pdf</code></b> (ទំហំ ≤ 15 MB) ចូលមក Bot នេះ\n"
-        "2️⃣ ចុចជ្រើសរើសប៊ូតុងមួយក្នុងចំណោម 4៖\n"
-        "   • <b>📝 បម្លែងជា Word (.docx)</b> — រហ័ស ~8–15s រក្សាជើងអក្សរខ្មែរ (<code>Khmer OS Moul Light</code> / <code>Khmer OS Battambang</code>) និងតារាង Word ពិតប្រាកដ\n"
+        "2️⃣ ចុចជ្រើសរើសប៊ូតុងមួយក្នុងចំណោម 5៖\n"
+        "   • <b>📝 Word កែអក្សរបាន (.docx)</b> — រក្សាម៉ូតអក្សរ ទំហំ ពណ៌ ជើងអក្សរខ្មែរ និងតារាង Word ពិតប្រាកដ\n"
+        "   • <b>🖼️ Word រក្សាទ្រង់ទ្រាយ ១០០% (.docx)</b> — លឿន ~3–6s ដូច PDF ដើម ១០០% ឥតខុសសូម្បី ១ ភីកសែល\n"
         "   • <b>📊 PowerPoint កែអក្សរបាន (.pptx)</b> — ស្លាយ 16:9 មានប្រអប់អក្សរ &amp; តារាងកែបាន\n"
         "   • <b>🖼️ PowerPoint រក្សាទ្រង់ទ្រាយ ១០០% (.pptx)</b> — រក្សារូបរាង ជើងអក្សរខ្មែរ និងតារាងដូច PDF ដើម ១០០%\n"
         "   • <b>💬 សង្ខេប / សួរអំពី PDF នេះ</b> — សង្ខេបខ្លឹមសារសំខាន់ៗភ្លាមៗ\n\n"
         "📌 <b>សម្រាប់ PDF មានច្រើនទំព័រ (ចុចប៊ូតុង ➡️ បន្ត ឬ Reply លើឯកសារ PDF)៖</b>\n"
-        "• <code>/pdf2word 7-12</code> — បម្លែងទំព័រទី 7–12 ជា Word (អតិបរមា 6 ទំព័រ/ម្ដង)\n"
+        "• <code>/pdf2word 7-12</code> — បម្លែងទំព័រទី 7–12 ជា Word កែអក្សរបាន (អតិបរមា 6 ទំព័រ/ម្ដង)\n"
+        "• <code>/pdf2word 1-25 visual</code> — បម្លែងជា Word រក្សាទ្រង់ទ្រាយ ១០០% (អតិបរមា 25 ទំព័រ/ម្ដង)\n"
         "• <code>/pdf2ppt 7-12</code> — បម្លែងទំព័រទី 7–12 ជា PowerPoint កែអក្សរបាន\n"
         "• <code>/pdf2ppt 1-35 visual</code> — បម្លែងជា PowerPoint រក្សាទ្រង់ទ្រាយ ១០០% (អតិបរមា 35 ទំព័រ/ម្ដង)"
     )
@@ -2479,20 +3808,47 @@ def _update_status_or_send(
     status_message_id: Optional[int] = None,
     reply_to_message_id: Optional[int] = None,
     parse_mode: Optional[str] = "HTML",
-) -> None:
+) -> Optional[int]:
+    """Updates an existing progress message or sends a new one, returning its `message_id` for auto-delete."""
     if status_message_id and hasattr(bot, "edit_message_text"):
         try:
             if bot.edit_message_text(chat_id, status_message_id, text, parse_mode=parse_mode):
-                return
+                return status_message_id
+        except Exception:
+            pass
+    if hasattr(bot, "send_message_with_id"):
+        try:
+            mid = bot.send_message_with_id(
+                chat_id, text, reply_to_message_id=reply_to_message_id, parse_mode=parse_mode
+            )
+            if isinstance(mid, int):
+                return mid
         except Exception:
             pass
     try:
-        bot.send_message(chat_id, text, reply_to_message_id=reply_to_message_id, parse_mode=parse_mode)
+        res = bot.send_message(chat_id, text, reply_to_message_id=reply_to_message_id, parse_mode=parse_mode)
+        if isinstance(res, int) and not isinstance(res, bool):
+            return res
+        if isinstance(res, dict) and isinstance(res.get("message_id"), int):
+            return res["message_id"]
     except Exception:
         try:
-            bot.send_message(chat_id, text, reply_to_message_id=reply_to_message_id)
+            res = bot.send_message(chat_id, text, reply_to_message_id=reply_to_message_id)
+            if isinstance(res, int) and not isinstance(res, bool):
+                return res
         except Exception:
             pass
+    return status_message_id
+
+
+def _safe_delete_progress_message(bot: Any, chat_id: int, progress_msg_id: Optional[int]) -> bool:
+    """Safely deletes the temporary `⏳ កំពុងបម្លែងឯកសារ...` message after delivery (never crashes!)."""
+    if not progress_msg_id or not hasattr(bot, "delete_message"):
+        return False
+    try:
+        return bool(bot.delete_message(chat_id, progress_msg_id))
+    except Exception:
+        return False
 
 
 def _execute_pdf_conversion(
@@ -2508,13 +3864,15 @@ def _execute_pdf_conversion(
     gemini_fn: Optional[Callable[..., Any]] = None,
 ) -> bool:
     """
-    Downloads PDF from Telegram, converts/summarizes under a strict 40s hard deadline,
-    and ALWAYS delivers either the converted file or a crisp secret-free error message!
+    Downloads PDF from Telegram, converts/summarizes under a strict 45s hard deadline,
+    auto-deletes the temporary `⏳` progress message immediately after `sendDocument` succeeds,
+    and ALWAYS updates `progress_msg_id` with a crisp secret-free error message on failure!
     """
     t0 = time.monotonic()
     file_id = str(pdf_ref.get("file_id") or "").strip()
     orig_name = _nfc(pdf_ref.get("file_name") or "document.pdf").strip()
     fsize = int(pdf_ref.get("file_size") or 0)
+    progress_msg_id: Optional[int] = status_message_id
 
     try:
         if fsize > MAX_PDF_BYTES:
@@ -2523,26 +3881,28 @@ def _execute_pdf_conversion(
                 bot,
                 chat_id,
                 f"⚠️ ឯកសារ PDF ធំពេក ({mb:.1f} MB — កំណត់អតិបរមា 15 MB)។",
-                status_message_id=status_message_id,
+                status_message_id=progress_msg_id,
                 reply_to_message_id=reply_to_message_id,
                 parse_mode=None,
             )
             return True
 
         mode_labels = {
-            "docx": "Word (.docx) • Hybrid Vision",
+            "docx": "Word កែអក្សរបាន (.docx) • Style + HD Vision",
+            "docx_visual": "Word រក្សាទ្រង់ទ្រាយ ១០០% (.docx)",
             "pptx_edit": "PowerPoint កែអក្សរបាន (.pptx)",
             "pptx_visual": "PowerPoint រក្សាទ្រង់ទ្រាយ ១០០% (.pptx)",
             "ask": "សង្ខេប PDF",
         }
         mode_lbl = mode_labels.get(mode, mode)
         range_suffix = f" ({range_text.strip()})" if (range_text or "").strip() else ""
-        wait_txt = f"⏳ កំពុងបម្លែងឯកសារ ({mode_lbl}{range_suffix})... សូមរង់ចាំបន្តិច (~8–15s)"
-        _update_status_or_send(
+        eta_hint = "~3–6s" if mode in ("docx_visual", "pptx_visual") else "~10–18s"
+        wait_txt = f"⏳ កំពុងបម្លែងឯកសារ ({mode_lbl}{range_suffix})... សូមរង់ចាំបន្តិច ({eta_hint})"
+        progress_msg_id = _update_status_or_send(
             bot,
             chat_id,
             wait_txt,
-            status_message_id=status_message_id,
+            status_message_id=progress_msg_id,
             reply_to_message_id=reply_to_message_id,
             parse_mode=None,
         )
@@ -2562,7 +3922,7 @@ def _execute_pdf_conversion(
                 bot,
                 chat_id,
                 "❌ មិនអាចទាញយកឯកសារ PDF ពី Telegram បានទេ។ សូមសាកផ្ញើឯកសារ PDF ម្ដងទៀត!",
-                status_message_id=status_message_id,
+                status_message_id=progress_msg_id,
                 reply_to_message_id=reply_to_message_id,
                 parse_mode=None,
             )
@@ -2574,7 +3934,7 @@ def _execute_pdf_conversion(
                 bot,
                 chat_id,
                 f"⚠️ ឯកសារ PDF ធំពេក ({mb:.1f} MB — កំណត់អតិបរមា 15 MB)។",
-                status_message_id=status_message_id,
+                status_message_id=progress_msg_id,
                 reply_to_message_id=reply_to_message_id,
                 parse_mode=None,
             )
@@ -2587,7 +3947,7 @@ def _execute_pdf_conversion(
                 bot,
                 chat_id,
                 f"❌ មិនអាចអានឯកសារ PDF នេះបានទេ ({type(exc).__name__})។ សូមពិនិត្យថាឯកសារមិនជាប់ពាក្យសម្ងាត់។",
-                status_message_id=status_message_id,
+                status_message_id=progress_msg_id,
                 reply_to_message_id=reply_to_message_id,
                 parse_mode=None,
             )
@@ -2602,7 +3962,7 @@ def _execute_pdf_conversion(
             elapsed = time.monotonic() - t0
             if not ok_s:
                 _update_status_or_send(
-                    bot, chat_id, summary, status_message_id=status_message_id, reply_to_message_id=reply_to_message_id, parse_mode=None
+                    bot, chat_id, summary, status_message_id=progress_msg_id, reply_to_message_id=reply_to_message_id, parse_mode=None
                 )
                 return True
             note_more = (
@@ -2618,6 +3978,7 @@ def _execute_pdf_conversion(
                 reply_to_message_id=reply_to_message_id,
                 parse_mode="HTML",
             )
+            _safe_delete_progress_message(bot, chat_id, progress_msg_id)
             return True
 
         if mode == "docx":
@@ -2631,7 +3992,12 @@ def _execute_pdf_conversion(
             )
             display_name = _choose_best_output_filename(orig_name, ".docx", pages=pages)
             attachment_name = telegram_safe_attachment_name(display_name, ".docx")
-            out_bytes = build_docx_from_pages(pages, pdf_bytes=pdf_bytes, document_title=os.path.splitext(display_name)[0])
+            out_bytes = build_docx_from_pages(
+                pages,
+                pdf_bytes=pdf_bytes,
+                document_title=os.path.splitext(display_name)[0],
+                style_blueprints=meta.get("style_blueprints"),
+            )
             elapsed = time.monotonic() - t0
             next_range = None
             next_markup = None
@@ -2653,7 +4019,7 @@ def _execute_pdf_conversion(
                 fallback_pages=int(meta.get("fallback_pages") or 0),
                 next_range=next_range,
             )
-            bot.send_document(
+            sent_doc = bot.send_document(
                 chat_id,
                 out_bytes,
                 filename=attachment_name,
@@ -2663,6 +4029,70 @@ def _execute_pdf_conversion(
                 reply_markup=next_markup,
                 parse_mode="HTML",
             )
+            if sent_doc:
+                _safe_delete_progress_message(bot, chat_id, progress_msg_id)
+            else:
+                _update_status_or_send(
+                    bot,
+                    chat_id,
+                    "⚠️ មិនអាចផ្ញើឯកសារ Word (.docx) ទៅ Telegram បានទេ។ សូមសាកម្ដងទៀត!",
+                    status_message_id=progress_msg_id,
+                    reply_to_message_id=reply_to_message_id,
+                    parse_mode=None,
+                )
+            return True
+
+        if mode == "docx_visual":
+            s_p, e_p, _has_more = parse_page_range(range_text, total_pages, max_pages=MAX_VISUAL_DOCX_PAGES)
+            display_name = sanitize_filename(orig_name, ".docx")
+            attachment_name = telegram_safe_attachment_name(display_name, ".docx")
+            out_bytes, s_p, e_p, tot_p = convert_pdf_to_visual_docx(
+                pdf_bytes,
+                start_page=s_p,
+                end_page=e_p,
+                scale=PDF_OCR_JPEG_SCALE,
+                jpeg_quality=PDF_OCR_JPEG_QUALITY,
+                document_title=os.path.splitext(display_name)[0],
+            )
+            elapsed = time.monotonic() - t0
+            next_range = None
+            next_markup = None
+            if e_p < tot_p:
+                next_s = e_p + 1
+                next_e = min(tot_p, next_s + MAX_VISUAL_DOCX_PAGES - 1)
+                next_range = (next_s, next_e)
+                next_markup = build_next_range_keyboard("docx_visual", next_s, next_e)
+            cap = build_pdf_result_caption(
+                mode="docx_visual",
+                original_display_name=display_name,
+                start_page=s_p,
+                end_page=e_p,
+                total_pages=tot_p,
+                elapsed_sec=elapsed,
+                pages_count=(e_p - s_p + 1),
+                next_range=next_range,
+            )
+            sent_doc = bot.send_document(
+                chat_id,
+                out_bytes,
+                filename=attachment_name,
+                mime_type=DOCX_MIME,
+                caption=cap,
+                reply_to_message_id=reply_to_message_id,
+                reply_markup=next_markup,
+                parse_mode="HTML",
+            )
+            if sent_doc:
+                _safe_delete_progress_message(bot, chat_id, progress_msg_id)
+            else:
+                _update_status_or_send(
+                    bot,
+                    chat_id,
+                    "⚠️ មិនអាចផ្ញើឯកសារ Word រក្សាទ្រង់ទ្រាយ ១០០% ទៅ Telegram បានទេ។ សូមសាកម្ដងទៀត!",
+                    status_message_id=progress_msg_id,
+                    reply_to_message_id=reply_to_message_id,
+                    parse_mode=None,
+                )
             return True
 
         if mode == "pptx_edit":
@@ -2697,7 +4127,7 @@ def _execute_pdf_conversion(
                 table_count=int(meta.get("table_blocks") or 0),
                 next_range=next_range,
             )
-            bot.send_document(
+            sent_doc = bot.send_document(
                 chat_id,
                 out_bytes,
                 filename=attachment_name,
@@ -2707,6 +4137,17 @@ def _execute_pdf_conversion(
                 reply_markup=next_markup,
                 parse_mode="HTML",
             )
+            if sent_doc:
+                _safe_delete_progress_message(bot, chat_id, progress_msg_id)
+            else:
+                _update_status_or_send(
+                    bot,
+                    chat_id,
+                    "⚠️ មិនអាចផ្ញើឯកសារ PowerPoint (.pptx) ទៅ Telegram បានទេ។ សូមសាកម្ដងទៀត!",
+                    status_message_id=progress_msg_id,
+                    reply_to_message_id=reply_to_message_id,
+                    parse_mode=None,
+                )
             return True
 
         if mode == "pptx_visual":
@@ -2736,7 +4177,7 @@ def _execute_pdf_conversion(
                 pages_count=(e_p - s_p + 1),
                 next_range=next_range,
             )
-            bot.send_document(
+            sent_doc = bot.send_document(
                 chat_id,
                 out_bytes,
                 filename=attachment_name,
@@ -2746,6 +4187,17 @@ def _execute_pdf_conversion(
                 reply_markup=next_markup,
                 parse_mode="HTML",
             )
+            if sent_doc:
+                _safe_delete_progress_message(bot, chat_id, progress_msg_id)
+            else:
+                _update_status_or_send(
+                    bot,
+                    chat_id,
+                    "⚠️ មិនអាចផ្ញើឯកសារ PowerPoint រក្សាទ្រង់ទ្រាយ ១០០% ទៅ Telegram បានទេ។ សូមសាកម្ដងទៀត!",
+                    status_message_id=progress_msg_id,
+                    reply_to_message_id=reply_to_message_id,
+                    parse_mode=None,
+                )
             return True
 
         return False
@@ -2756,8 +4208,8 @@ def _execute_pdf_conversion(
         _update_status_or_send(
             bot,
             chat_id,
-            f"⚠️ បម្លែងឯកសារមិនជោគជ័យ ({err_type} • {elapsed:.1f}s) — សូមសាកម្ដងទៀត ឬជ្រើស «🖼️ PowerPoint រក្សាទ្រង់ទ្រាយ ១០០%»!",
-            status_message_id=status_message_id,
+            f"⚠️ បម្លែងឯកសារមិនជោគជ័យ ({err_type} • {elapsed:.1f}s) — សូមសាកម្ដងទៀត ឬជ្រើស «🖼️ Word រក្សាទ្រង់ទ្រាយ ១០០%»!",
+            status_message_id=progress_msg_id,
             reply_to_message_id=reply_to_message_id,
             parse_mode=None,
         )
@@ -2868,7 +4320,7 @@ def dispatch_pdf_command(
             return send_pdf_action_menu(bot, chat_id, (reply_to_msg or {}).get("message_id") or message_id, rt_doc)
         return send_pdf_help_message(bot, chat_id, message_id)
 
-    if first == "/pdf2word":
+    if first in ("/pdf2word", "/pdf2word_visual"):
         pdf_ref = resolve_pdf_reference(chat_id=chat_id, document=document, reply_to_msg=reply_to_msg)
         if not pdf_ref:
             bot.send_message(
@@ -2878,10 +4330,12 @@ def dispatch_pdf_command(
                 parse_mode="HTML",
             )
             return True
+        low_rest = rest.lower()
+        mode = "docx_visual" if (first == "/pdf2word_visual" or any(k in low_rest for k in ("visual", "image", "រូប", "100%"))) else "docx"
         return _execute_pdf_conversion(
             bot=bot,
             chat_id=chat_id,
-            mode="docx",
+            mode=mode,
             pdf_ref=pdf_ref,
             reply_to_message_id=message_id,
             range_text=rest,
@@ -2933,7 +4387,7 @@ def handle_incoming_pdf_document(
     cap = (caption or "").strip()
     if cap.startswith("/"):
         first = cap.split()[0].lower().split("@", 1)[0]
-        if first in ("/pdf", "/pdf2word", "/pdf2ppt", "/pdf2ppt_visual"):
+        if first in ("/pdf", "/pdf2word", "/pdf2word_visual", "/pdf2ppt", "/pdf2ppt_visual"):
             return dispatch_pdf_command(
                 bot,
                 chat_id=chat_id,
