@@ -67,33 +67,36 @@ BOT_CAPABILITIES: List[Dict[str, Any]] = [
 # ---------------------------------------------------------------------------
 
 MAX_PDF_BYTES = 15 * 1024 * 1024   # 15 MB hard cap
-MAX_AI_EDITABLE_PAGES = 6          # 6 pages/click = 1 single parallel wave (~6-14s total!)
+MAX_AI_EDITABLE_PAGES = 6          # 6 pages/click = 1 single parallel wave
 MAX_VISUAL_DOCX_PAGES = 25         # Per-call cap for 100%-fidelity Visual Word (.docx)
 MAX_VISUAL_PPTX_PAGES = 35         # Per-call cap for pypdfium2 Visual PPTX
-PDF_OCR_JPEG_SCALE = 2.0           # Crisp ~144-165 DPI JPEG (~120-200KB/page: razor-sharp Khmer Coengs `្`, fast upload!)
+PDF_OCR_PNG_SCALE = 2.4            # Lossless sharp PNG (~173-200 DPI, zero JPEG blur on Khmer Coengs `្`!)
+PDF_OCR_JPEG_SCALE = 2.0           # Visual-mode JPEG render scale
 PDF_OCR_JPEG_QUALITY = 88
-PDF_HD_OCR_SCALE = PDF_OCR_JPEG_SCALE  # Backward-compatible constant alias
-PDF_PARALLEL_WORKERS = 6           # All 6 pages run concurrently in 1 single wave (no slow 2-wave timeout!)
+PDF_HD_OCR_SCALE = PDF_OCR_PNG_SCALE  # Backward-compatible constant alias
+PDF_PARALLEL_WORKERS = 6           # All 6 pages run concurrently in 1 single wave + Round-Robin keys
 PDF_TOTAL_DEADLINE_SEC = 48.0      # Hard internal deadline (12s before Vercel's 60s maxDuration!)
 PDF_RETRY_MIN_REMAINING_SEC = 10.0 # Only retry a failed/truncated page if > 10s remains
 PDF_CACHE_TTL_SEC = 900            # 15-minute Upstash Redis backup TTL
 
 AISTUDIO_V1BETA_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
-# Fast `gemini-3.5-flash-lite` PRIMARY so all 6/6 pages finish Vision OCR cleanly in 1 single ~6-14s wave
-# (avoiding 16s/page Full-Flash timeouts that starved pages 3-6!). Full Flash kept as backup fallback!
+# Dynamic Best-OCR-Model Priority: Full Flash FIRST -> Pro -> `flash-lite` ONLY as last resort!
 PDF_VISION_MODELS: Tuple[str, ...] = (
-    "gemini-3.5-flash-lite",
-    "gemini-2.5-flash-lite",
     "gemini-3.5-flash",
     "gemini-3-flash",
     "gemini-2.5-flash",
+    "gemini-3.5-pro",
+    "gemini-2.5-pro",
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-lite",
 )
 PDF_GEMINI_MODELS: Tuple[str, ...] = PDF_VISION_MODELS
 
 PDF_GEMINI_TEMPERATURE = 0.0
+PDF_GEMINI_TOP_P = 0.1
 PDF_GEMINI_MAX_OUTPUT_TOKENS = 4096
 PDF_GEMINI_CONNECT_TIMEOUT = 3.5
-PDF_GEMINI_PAGE_TIMEOUT_SEC = 18.0
+PDF_GEMINI_PAGE_TIMEOUT_SEC = 22.0
 PDF_GEMINI_TIMEOUT = (PDF_GEMINI_CONNECT_TIMEOUT, PDF_GEMINI_PAGE_TIMEOUT_SEC)
 
 KHMER_HEADING_FONT = "Khmer OS Moul Light"
@@ -120,16 +123,18 @@ _VISION_MODEL_CACHE_TTL_SEC = 900.0  # 15-min cached /v1beta/models discovery
 # ---------------------------------------------------------------------------
 
 PDF_PAGE_VISION_SYSTEM_PROMPT = (
-    "អ្នកគឺជាម៉ាស៊ីន OCR និងរៀបចំរចនាសម្ព័ន្ធឯកសារភាសាខ្មែរ-អង់គ្លេសកម្រិតភាពត្រឹមត្រូវ 99.9%។\n"
-    "អានរូបភាពទំព័រឯកសារនេះ រួមជាមួយ Style Blueprint (ពណ៌តារាង Font ទំហំ ការតម្រឹម) និង Reference text បើមាន៖\n"
-    "- ត្រូវចម្លងគ្រប់បន្ទាត់ គ្រប់កថាខណ្ឌ គ្រប់ជួរតារាង គ្រប់លេខរៀង គ្រប់ក្បាលទំព័រ/បាតទំព័រ ពីលើដល់ក្រោមឱ្យគ្រប់ ១០០% — "
-    "ហាមបង្រួម ហាមលុបចោល ហាមភ្ជាប់កថាខណ្ឌពីរចូលគ្នា ហើយត្រូវរក្សាជើងអក្សរខ្មែរ (`្`) និងស្រៈគ្រប់តួឱ្យត្រឹមត្រូវ ១០០% តាមរូបភាពដើម!\n"
-    "- ពិនិត្យមើលព្យញ្ជនៈផ្ញើជើងខ្មែរ (`្` coeng) លើរូបភាពឱ្យម៉ត់ចត់បំផុត! ហាមបំបែកជើងអក្សរទៅជាព្យញ្ជនៈ+ស្រៈ ដាច់ខាត — "
-    "ឧទាហរណ៍ត្រូវសរសេរ `ស្លាប់` (ហាម `សាលាប់`), `ស្ថិត` (ហាម `សថិត`), `ប្រវត្តិ` (ហាម `បរវត្តិ`), "
-    "`បាន្លួង` (ហាម `បានហ្លួង`), `តេជោ` (ហាម `តត្ដោ`), `សង្ខេប`, `គណៈកម្មការ`, `ភូមិសាស្ត្រ`!\n"
-    "- បើអត្ថបទជំនួយខុសជើង ឬខុសស្រៈធៀបនឹងរូបភាព -> ត្រូវយកតាមរូបភាពពិតប្រាកដជានិច្ច! ហាមប្រើអក្សរថៃ/ឡាវ!\n"
-    "- ប្រើ Compact JSON Schema ខ្លីៗបំផុត៖ សម្រាប់តារាង ដាក់ `header_bg`, `header_fg`, `zebra_bg`, `col_widths_pct`, `col_aligns` "
-    "តែម្ដងនៅកម្រិតតារាង ហើយទិន្នន័យក្នុង `headers` និង `rows` ជា array នៃ string ធម្មតាសុទ្ធសាធ (ហាមដាក់ dict/font/color លើគ្រប់ក្រឡាតារាង!)។ "
+    "អ្នកជាអ្នកចម្លងឯកសារភាសាខ្មែរដ៏ម៉ត់ចត់បំផុត។ អ្នកទទួលបានទាំងទំព័រ PDF ដើម (`application/pdf`) "
+    "និងរូបភាព PNG ច្បាស់នៃទំព័រតែមួយ (`image/png`) រួមជាមួយ Style Blueprint។ ច្បាប់ដាច់ខាត៖\n"
+    "1. ចម្លងគ្រប់តួអក្សរខ្មែរ គ្រប់ឈ្មោះវត្ត ឈ្មោះភូមិ ឃុំ ស្រុក ខេត្ត សាលា ឈ្មោះមនុស្ស ឆ្នាំ ព.ស. និងតួលេខ "
+    "ឱ្យត្រឹមត្រូវ ១០០% ដូចឯកសារដើម!\n"
+    "2. ដាច់ខាតហាមទាយ ឬប្ដូរឈ្មោះទីកន្លែង ឬពាក្យខ្មែរទៅជាឈ្មោះផ្សេង (ឧ. ហាមប្ដូរ `ព្រៃកប្បាស` ជា `ព្រែកប្រសព្វ`, "
+    "ហាមប្ដូរ `តាកែវ` ជា `ក្រចេះ`, ហាមប្ដូរ `បាន្លួង` ជា `បានហ្លួត` ឬ `បាទ្ទត`, ហាមប្ដូរ `ស្រែសួនប្រជាជន` ជា `ស្រែសប្បាយជាជន`, "
+    "ហាមប្ដូរ `វត្តតេជោសិទ្ធារាមបាន្លួង` ជាឈ្មោះផ្សេង)!\n"
+    "3. ផ្ទៀងផ្ទាត់រូបរាងអក្សរលើ PNG ជាមួយទិន្នន័យតួអក្សរក្នុង PDF ដើម រក្សាជើងអក្សរ (`្`) និងស្រៈគ្រប់តួឱ្យត្រឹមត្រូវ "
+    "តាមអក្ខរាវិរុទ្ធខ្មែរ (`ស្លាប់`, `ស្ថិត`, `ប្រវត្តិ`, `តេជោ`, `បាន្លួង`, `សង្ខេប`, `គណៈកម្មការ`, `ភូមិសាស្ត្រ`) "
+    "— ហាមបន្ថែម ហាមកាត់បន្ថយ ហាមបង្រួម ហាមភ្ជាប់កថាខណ្ឌពីរចូលគ្នា ហាមប្រើអក្សរថៃ/ឡាវ!\n"
+    "4. ប្រើ Compact JSON Schema ខ្លីៗបំផុត៖ សម្រាប់តារាង ដាក់ `header_bg`, `header_fg`, `zebra_bg`, `col_widths_pct`, `col_aligns` "
+    "តែម្ដងនៅកម្រិតតារាង ហើយទិន្នន័យក្នុង `headers` និង `rows` ជា array នៃ string ធម្មតាសុទ្ធសាធ។ "
     "សម្រាប់ `h`/`p`/`li` ដាក់ style overrides តែពេលខុសពី default ប៉ុណ្ណោះ!\n\n"
     "ឆ្លើយត្រឡប់ជា JSON Object ត្រឹមត្រូវតែមួយគត់ (សម្រាប់ទំព័រនេះ)៖\n"
     "{\n"
@@ -149,13 +154,13 @@ PDF_PAGE_VISION_SYSTEM_PROMPT = (
 PDF_STRUCTURE_SYSTEM_PROMPT = PDF_PAGE_VISION_SYSTEM_PROMPT
 
 PDF_PAGE_VISION_MARKDOWN_PROMPT = (
-    "អ្នកគឺជាម៉ាស៊ីន Vision OCR ភាសាខ្មែរ-អង់គ្លេសកម្រិតភាពត្រឹមត្រូវ 99.9%។\n"
-    "សូមអានរូបភាពទំព័រឯកសារនេះដោយផ្ទាល់ ហើយចម្លងគ្រប់បន្ទាត់ គ្រប់កថាខណ្ឌ និងគ្រប់ជួរតារាងពីលើដល់បាតទំព័រ ១០០% "
-    "ជាអក្សរខ្មែរ Unicode ត្រឹមត្រូវ (ហាមប្រើ JSON, ហាមដាច់ជើង `្`, ហាមសង្ខេប, ហាមរំលងបន្ទាត់, ហាមប្រើអក្សរថៃ/ឡាវ)៖\n"
-    "- ចំណងជើងធំ៖ ប្រើ `# ចំណងជើង` ឬ `## ចំណងជើងរង`\n"
-    "- ចំណុចរាយ៖ ប្រើ `- ចំណុច...` ឬ `1. ចំណុច...`\n"
-    "- តារាង៖ ប្រើ Markdown table ស្អាត (`| ក្បាល១ | ក្បាល២ |` បន្ទាប់ដោយ `| --- | --- |` និងជួរទិន្នន័យគ្រប់ជួរ)\n"
-    "- កថាខណ្ឌធម្មតា៖ សរសេរជាបន្ទាត់អក្សរខ្មែរ Unicode ធម្មតាត្រឹមត្រូវ (ឧ. ឆ្នាំ ២០១៤, ដុល្លារ, ស្លាប់, ស្ថិត, ប្រវត្តិ, បាន្លួង)។\n"
+    "អ្នកជាអ្នកចម្លងឯកសារភាសាខ្មែរដ៏ម៉ត់ចត់បំផុត។ អ្នកទទួលបានទាំងទំព័រ PDF ដើម (`application/pdf`) "
+    "និងរូបភាព PNG ច្បាស់ (`image/png`)។ ចម្លងគ្រប់តួអក្សរ គ្រប់ឈ្មោះវត្ត ភូមិ ឃុំ ស្រុក ខេត្ត សាលា ឈ្មោះមនុស្ស ឆ្នាំ ព.ស. "
+    "និងតួលេខពីលើដល់បាតទំព័រ ១០០% ជាអក្សរខ្មែរ Unicode ស្អាតក្នុងទម្រង់ Markdown — ដាច់ខាតហាមទាយ ឬប្ដូរឈ្មោះទីកន្លែង "
+    "(ឧ. ហាមប្ដូរ `ព្រៃកប្បាស` ជា `ព្រែកប្រសព្វ`, `តាកែវ` ជា `ក្រចេះ`, `បាន្លួង` ជា `បានហ្លួត`/`បាទ្ទត`) ហាមសង្ខេប ហាមដាច់ជើង `្`៖\n"
+    "- ចំណងជើង៖ `# ចំណងជើង` ឬ `## ចំណងជើងរង`\n"
+    "- បញ្ជី៖ `- ចំណុច...` ឬ `1. ចំណុច...`\n"
+    "- តារាង៖ Markdown pipe table (`| ក្បាល១ | ក្បាល២ |` / `| --- | --- |` / ជួរទិន្នន័យគ្រប់ជួរ)\n"
     "ឆ្លើយត្រឡប់តែខ្លឹមសារ Markdown សុទ្ធ (កុំដាក់ពាក្យណែនាំ ឬ code fence)!"
 )
 
@@ -387,23 +392,38 @@ def build_pdf_result_caption(
     fallback_pages: int = 0,
     next_range: Optional[Tuple[int, int]] = None,
     vision_ocr_pages: Optional[int] = None,
+    model_used: str = "",
+    verbatim_pages: int = 0,
 ) -> str:
     """
     Builds a crisp, Windows- & mobile-safe Telegram HTML caption for PDF conversion results:
     - NEVER wraps Khmer filenames in `<code>`, `<pre>`, or backticks (avoids monospace dotted circles `◌`
       on Telegram Desktop Windows).
-    - Preserves full NFC Khmer Unicode in normal font and safely escapes HTML `<`, `>`, `&`.
+    - Preserves full NFC Khmer Unicode in normal font, safely escapes HTML `<`, `>`, `&`, and displays
+      exact Vision/Verbatim stats + actual `🤖 Model: <model_used>` cleanly.
     """
     safe_stem = html.escape(_clean_caption_display_stem(original_display_name), quote=False)
     p_cnt = int(pages_count if pages_count is not None else max(1, end_page - start_page + 1))
 
     if mode == "docx":
         v_cnt = int(vision_ocr_pages if vision_ocr_pages is not None else p_cnt)
+        vb_cnt = int(verbatim_pages or 0)
+        if vb_cnt > 0 and vb_cnt >= p_cnt:
+            mode_stat = f"Verbatim Unicode: {vb_cnt}/{p_cnt} ទំព័រ"
+            mdl_label = "Verbatim Unicode (0 AI OCR)"
+        elif vb_cnt > 0:
+            mode_stat = f"Verbatim: {vb_cnt} + Vision OCR: {max(0, v_cnt - vb_cnt)}/{p_cnt} ទំព័រ"
+            mdl_label = str(model_used or "").strip()
+        else:
+            mode_stat = f"Vision OCR: {v_cnt}/{p_cnt} ទំព័រ"
+            mdl_label = str(model_used or "").strip()
         cap = (
             "✅ <b>បម្លែងជា Word (.docx) រួចរាល់!</b>\n"
             f"📄 ឯកសារដើម៖ {safe_stem}\n"
-            f"📑 ទំព័រទី {start_page}–{end_page} (Vision OCR: {v_cnt}/{p_cnt} ទំព័រ • គ្រប់ {p_cnt}/{total_pages} ទំព័រ • អត្ថបទកែបាន 100% • {int(para_count)} កថាខណ្ឌ • {int(table_count)} តារាង • ⏱️ {elapsed_sec:.1f}s)"
+            f"📑 ទំព័រទី {start_page}–{end_page} ({mode_stat} • គ្រប់ {p_cnt}/{total_pages} ទំព័រ • អត្ថបទកែបាន 100% • {int(para_count)} កថាខណ្ឌ • {int(table_count)} តារាង • ⏱️ {elapsed_sec:.1f}s)"
         )
+        if mdl_label:
+            cap += f"\n🤖 Model: {html.escape(mdl_label, quote=False)}"
         if next_range:
             cap += f"\n💡 <i>ចុចប៊ូតុងខាងក្រោម ឬ Reply វាយ</i> /pdf2word {next_range[0]}-{next_range[1]}"
         return cap
@@ -709,6 +729,7 @@ def _discover_vision_models(keys: Sequence[str]) -> Tuple[str, ...]:
             return tuple(cached)
 
     discovered: List[str] = []
+    avail_sorted: List[str] = []
     if keys:
         try:
             import http_client as _hc
@@ -729,24 +750,36 @@ def _discover_vision_models(keys: Sequence[str]) -> Tuple[str, ...]:
                     m_name = str(m_obj.get("name") or "").replace("models/", "").strip()
                     if m_name:
                         avail.add(m_name)
+                avail_sorted = sorted(m for m in avail if m.startswith("gemini-") and not any(bad in m for bad in ("tts", "audio", "image", "embedding", "live", "veo")))
+                # Best-OCR-Model priority: Full Flash -> Pro -> flash-lite ONLY as last resort!
                 preferred_order = (
-                    "gemini-3.5-flash-lite",
-                    "gemini-2.5-flash-lite",
                     "gemini-3.5-flash",
                     "gemini-3-flash",
                     "gemini-3-flash-preview",
                     "gemini-2.5-flash",
+                    "gemini-3.5-pro",
+                    "gemini-3-pro",
+                    "gemini-2.5-pro",
+                    "gemini-3.5-flash-lite",
+                    "gemini-2.5-flash-lite",
                 )
                 for pm in preferred_order:
                     if pm in avail and pm not in discovered:
                         discovered.append(pm)
+                # Also pick up any newer non-lite `gemini-*-flash` ahead of `flash-lite`
+                for extra_m in avail_sorted:
+                    if "flash" in extra_m and "lite" not in extra_m and extra_m not in discovered:
+                        insert_at = next((idx for idx, dm in enumerate(discovered) if "lite" in dm), len(discovered))
+                        discovered.insert(insert_at, extra_m)
         except Exception:
             pass
 
     final_order = tuple(discovered) if discovered else PDF_VISION_MODELS
-    # Always guarantee `gemini-3.5-flash-lite` is available as fast primary/fallback
+    # Keep `gemini-3.5-flash-lite` strictly in the fallback tail (never ahead of Full Flash / Pro!)
     if "gemini-3.5-flash-lite" not in final_order:
-        final_order = ("gemini-3.5-flash-lite",) + final_order
+        final_order = final_order + ("gemini-3.5-flash-lite",)
+    if avail_sorted:
+        print(f"[PdfConverter Models] available={avail_sorted[:10]} selected={list(final_order[:5])}")
     with _CACHE_LOCK:
         _VISION_MODEL_CACHE["models"] = final_order
         _VISION_MODEL_CACHE["exp"] = now + _VISION_MODEL_CACHE_TTL_SEC
@@ -790,14 +823,19 @@ def _call_gemini_aistudio_media(
     deadline_monotonic: Optional[float] = None,
     page_timeout_sec: float = PDF_GEMINI_PAGE_TIMEOUT_SEC,
     key_offset: int = 0,
+    extra_media: Optional[Sequence[Tuple[bytes, str]]] = None,
+    top_p: Optional[float] = PDF_GEMINI_TOP_P,
 ) -> Dict[str, Any]:
     """
-    Calls `gemini-3.5-flash-lite` (primary) on Google AI Studio v1beta `generateContent`:
-    - Round-Robin active key distribution per page (`key_offset % len(keys)`) prevents 6-page 429 bursts
-    - NEVER calls `aiplatform.googleapis.com`
+    Calls the Best Available Vision Model (`gemini-3.5-flash` -> `gemini-3-flash` -> `gemini-2.5-flash`
+    -> `gemini-3.5-pro` / `gemini-2.5-pro` -> `gemini-3.5-flash-lite` last resort) on Google AI Studio
+    v1beta `generateContent`:
+    - Supports Dual-Input (`application/pdf` 1-page vector PDF + `image/png` lossless sharp PNG) in ONE request!
+    - Round-Robin active key distribution per page (`key_offset % len(keys)`) prevents 6-page 429 bursts.
+    - NEVER calls `aiplatform.googleapis.com`.
     - NEVER sends `thinkingConfig` to `*-lite` models (prevents HTTP 400 per `AGENTS.md`);
-      for non-lite fallback models sends `thinkingConfig: {"thinkingBudget": 0}` and auto-strips on 400.
-    - Respects `deadline_monotonic` and `page_timeout_sec <= 18.0s` strictly!
+      for non-lite models sends `thinkingConfig: {"thinkingBudget": 0}` and auto-strips on 400.
+    - Uses `temperature=0.0`, `topP=0.1` to eliminate Khmer proper-noun hallucination!
     """
     keys = _get_aistudio_keys()
     if not keys:
@@ -810,30 +848,42 @@ def _call_gemini_aistudio_media(
     import http_client as _hc
 
     models = _get_direct_vision_models(keys)
-    b64_media = base64.b64encode(media_bytes).decode("ascii")
+    user_parts: List[Dict[str, Any]] = [
+        {"inlineData": {"mimeType": media_mime, "data": base64.b64encode(media_bytes).decode("ascii")}},
+    ]
+    for em_bytes, em_mime in (extra_media or []):
+        if em_bytes and em_mime:
+            user_parts.append(
+                {"inlineData": {"mimeType": em_mime, "data": base64.b64encode(em_bytes).decode("ascii")}}
+            )
+    user_parts.append({"text": user_prompt})
     last_err = "UNKNOWN"
 
     for model_idx, model in enumerate(models):
         url = build_aistudio_url(model)
+        is_pro = ("-pro" in model.lower())
         # Try at most 3 rotated keys per model (skipping 403/429 fast) so a bad key never burns the 48s deadline!
         for k in keys[:3]:
             if deadline_monotonic is not None:
                 rem = deadline_monotonic - time.monotonic()
                 if rem <= 2.5:
                     return {"ok": False, "text": "", "finish_reason": "", "model_used": model, "error": "DEADLINE_EXCEEDED"}
-                read_t = max(2.0, min(float(page_timeout_sec), rem - 1.5))
+                cap_t = 20.0 if is_pro else float(page_timeout_sec)
+                read_t = max(2.0, min(cap_t, rem - 1.5))
             else:
-                read_t = float(page_timeout_sec)
+                read_t = 20.0 if is_pro else float(page_timeout_sec)
 
             gen_cfg: Dict[str, Any] = {
                 "temperature": float(temperature),
                 "maxOutputTokens": int(max_output_tokens),
             }
+            if top_p is not None:
+                gen_cfg["topP"] = float(top_p)
             if response_mime_type:
                 gen_cfg["responseMimeType"] = response_mime_type
 
             # Never send thinkingConfig to *-lite models (triggers HTTP 400 per AGENTS.md);
-            # for non-lite Full Flash models, disable hidden thinking cleanly (`thinkingBudget: 0`).
+            # for non-lite Full Flash / Pro models, disable hidden thinking cleanly (`thinkingBudget: 0`).
             sent_thinking = False
             if (not _is_lite_model(model)) and (model not in _NO_THINKING_MODELS):
                 gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
@@ -844,10 +894,7 @@ def _call_gemini_aistudio_media(
                 "contents": [
                     {
                         "role": "user",
-                        "parts": [
-                            {"inlineData": {"mimeType": media_mime, "data": b64_media}},
-                            {"text": user_prompt},
-                        ],
+                        "parts": user_parts,
                     }
                 ],
                 "generationConfig": gen_cfg,
@@ -1837,8 +1884,266 @@ def render_pdf_pages_compact_jpeg(
     return rendered
 
 
-# Backward-compatible alias
-render_pdf_pages_hd_png = render_pdf_pages_compact_jpeg
+def render_pdf_pages_sharp_png(
+    pdf_bytes: bytes,
+    start_page: int,
+    end_page: int,
+    scale: float = PDF_OCR_PNG_SCALE,
+    page_subset: Optional[Sequence[int]] = None,
+) -> Dict[int, bytes]:
+    """
+    Opens `pypdfium2.PdfDocument` ONCE and renders target pages into **Lossless Sharp PNG**
+    (`scale=2.4`, `optimize=True`, pure-white RGB background — ZERO JPEG compression blur
+    on Khmer Coengs `្` and dependent vowels!).
+    """
+    import pypdfium2 as pdfium
+
+    rendered: Dict[int, bytes] = {}
+    doc = pdfium.PdfDocument(pdf_bytes)
+    try:
+        total = len(doc)
+        if page_subset is not None:
+            targets = [max(1, min(int(p), total)) for p in page_subset]
+        else:
+            s_p = max(1, min(int(start_page), total))
+            e_p = max(s_p, min(int(end_page), total))
+            targets = list(range(s_p, e_p + 1))
+        for p_num in targets:
+            page = doc[p_num - 1]
+            try:
+                bitmap = page.render(scale=float(scale))
+                pil_img = bitmap.to_pil()
+            finally:
+                try:
+                    page.close()
+                except Exception:
+                    pass
+            pil_img = _flatten_to_white_rgb(pil_img)
+            buf = io.BytesIO()
+            pil_img.save(buf, format="PNG", optimize=True)
+            rendered[p_num] = buf.getvalue()
+    finally:
+        try:
+            doc.close()
+        except Exception:
+            pass
+    return rendered
+
+
+# Backward-compatible alias now pointing to true lossless sharp PNG renderer!
+render_pdf_pages_hd_png = render_pdf_pages_sharp_png
+
+
+def is_clean_verbatim_unicode_page(page_text: str) -> bool:
+    """
+    Strict quality gate for Path A (100% Exact Verbatim Extraction with 0 AI OCR hallucination!):
+    Returns True ONLY when the PDF text layer has >= 40 clean characters, passes
+    `not is_garbled_khmer_pdf_text(page_text)`, is NOT legacy Limon/mojibake encoding, and
+    (when Khmer script is present) contains valid Khmer Unicode + real Coengs (`\\u17D2`).
+    """
+    clean = _nfc(page_text or "").strip()
+    if len(re.sub(r"\s+", "", clean)) < 40:
+        return False
+    if is_garbled_khmer_pdf_text(clean):
+        return False
+
+    khmer_chars = re.findall(r"[\u1780-\u17FF]", clean)
+    if khmer_chars:
+        # Genuine Unicode Khmer prose/tables always contain real Coengs (`\u17D2`) and vowels (`\u17B6-\u17D1`)
+        if clean.count("\u17D2") < 2:
+            return False
+        if len(re.findall(r"[\u17B6-\u17D1]", clean)) < 4:
+            return False
+        return True
+
+    # Reject legacy Limon/ABC Khmer font-encoded ASCII (high-Latin-1 symbols like þ § ø ñ ê without Khmer Unicode)
+    limon_markers = re.findall(r"[þ§øñéêëìíîïðòóôõöùúûüýÿ¤¥¦¨©ª«¬®¯°±²³´µ¶·¸¹º»¼½¾¿]", clean)
+    if len(limon_markers) >= 3:
+        return False
+    # Clean Latin/English/Numeric digital PDF text
+    alnum = re.findall(r"[A-Za-z0-9]", clean)
+    return len(alnum) >= 30
+
+
+def extract_clean_unicode_page_verbatim(
+    pdf_bytes: bytes,
+    page_num: int,
+    blueprint_page: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Path A — Clean Unicode PDF -> 100% Exact Verbatim Extraction (ZERO AI OCR calls & ZERO hallucination!):
+    Uses PyMuPDF (`fitz`) `get_text("dict")` + `find_tables()` when installed, else `pdfplumber`
+    `extract_text()` + `find_tables()`. Returns a normalized page dict ONLY if the page passes
+    `is_clean_verbatim_unicode_page(...)`; otherwise returns `None` so Path B Dual-Input Vision runs!
+    """
+    bp = blueprint_page if isinstance(blueprint_page, dict) else {}
+    tmeta_list = list(bp.get("tables_meta") or [])
+    heading_color = str(bp.get("heading_color") or "#1B365D")
+    dom_font = str(bp.get("dominant_body_font") or KHMER_BODY_FONT)
+    dom_size = float(bp.get("dominant_body_size_pt") or 10.5)
+
+    # 1) Try PyMuPDF (`fitz`) first when installed
+    try:
+        import fitz  # type: ignore
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        try:
+            page = doc[max(0, min(int(page_num) - 1, len(doc) - 1))]
+            raw_all = page.get_text("text") or ""
+            if not is_clean_verbatim_unicode_page(raw_all):
+                return None
+
+            blocks_with_y: List[Tuple[float, Dict[str, Any]]] = []
+            tbl_bboxes: List[Tuple[float, float, float, float]] = []
+            if hasattr(page, "find_tables"):
+                tf = page.find_tables()
+                for t_idx, tbl in enumerate(getattr(tf, "tables", None) or []):
+                    tbb = getattr(tbl, "bbox", None)
+                    y_top = float(tbb[1]) if (tbb and len(tbb) == 4) else 0.0
+                    if tbb and len(tbb) == 4:
+                        tbl_bboxes.append(tuple(float(v) for v in tbb))
+                    data = tbl.extract() or []
+                    clean_rows = [
+                        [normalize_khmer_ocr_text(c or "").strip() for c in r]
+                        for r in data
+                        if isinstance(r, list) and any(str(c or "").strip() for c in r)
+                    ]
+                    if clean_rows:
+                        tm = tmeta_list[t_idx] if t_idx < len(tmeta_list) else {}
+                        h_bg = str(tm.get("header_bg") or tm.get("header_bg_hex") or "#1B365D")
+                        blocks_with_y.append((y_top, {
+                            "type": "table",
+                            "headers": clean_rows[0],
+                            "rows": clean_rows[1:],
+                            "header_bg": h_bg,
+                            "header_fg": _choose_header_fg_for_bg(h_bg, tm.get("header_fg")),
+                            "zebra_bg": str(tm.get("zebra_bg") or ""),
+                            "col_widths_pct": list(tm.get("col_widths_pct") or []),
+                        }))
+
+            td = page.get_text("dict") or {}
+            pw = float(page.rect.width or 595.0)
+            for blk in td.get("blocks") or []:
+                if blk.get("type") != 0:
+                    continue
+                bb = blk.get("bbox") or (0, 0, 0, 0)
+                if any(bb[0] >= tb[0] - 4 and bb[1] >= tb[1] - 4 and bb[2] <= tb[2] + 4 and bb[3] <= tb[3] + 4 for tb in tbl_bboxes):
+                    continue
+                lns = blk.get("lines") or []
+                txt = " ".join(
+                    "".join(str(sp.get("text") or "") for sp in (ln.get("spans") or [])).strip()
+                    for ln in lns
+                ).strip()
+                txt = normalize_khmer_ocr_text(txt)
+                if not txt:
+                    continue
+                first_sp = next((sp for ln in lns for sp in (ln.get("spans") or []) if str(sp.get("text") or "").strip()), {})
+                f_name, f_bold, f_ital = _parse_pdf_font_style(first_sp.get("font"))
+                sz = round(float(first_sp.get("size") or dom_size), 1)
+                col = _pdf_color_to_hex(first_sp.get("color"))
+                al = _infer_line_alignment(float(bb[0]), float(bb[2]), 40.0, 40.0, pw)
+                if sz >= dom_size + 1.2 or f_name == KHMER_HEADING_FONT:
+                    blocks_with_y.append((float(bb[1]), {
+                        "type": "h", "level": 1 if sz >= dom_size + 2.0 else 2,
+                        "align": al, "font": f_name, "size_pt": sz, "color": col or heading_color, "text": txt,
+                    }))
+                else:
+                    blocks_with_y.append((float(bb[1]), {
+                        "type": "p", "align": al, "font": f_name, "size_pt": sz,
+                        "bold": f_bold, "italic": f_ital, "color": col, "text": txt,
+                    }))
+
+            blocks_with_y.sort(key=lambda item: item[0])
+            ordered_blks = [b for _y, b in blocks_with_y]
+            if ordered_blks:
+                norm = _normalize_extracted_page({"page_number": page_num, "blocks": ordered_blks}, expected_page_num=page_num)
+                if norm["blocks"]:
+                    norm["_extraction_path"] = "path_a_verbatim"
+                    norm["_vision_ocr_ok"] = True
+                    norm["_vision_tier"] = 0
+                    return norm
+            return None
+        finally:
+            try:
+                doc.close()
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    # 2) Fallback to `pdfplumber` (installed natively on Vercel!)
+    try:
+        import pdfplumber
+        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+            idx = max(0, min(int(page_num) - 1, len(pdf.pages) - 1))
+            page = pdf.pages[idx]
+            raw_all = page.extract_text() or ""
+            if not is_clean_verbatim_unicode_page(raw_all):
+                return None
+
+            blocks_with_y = []
+            tbl_objs = list(page.find_tables() or [])
+            tbl_bboxes = []
+            for t_idx, tb in enumerate(tbl_objs):
+                tbb = getattr(tb, "bbox", None)
+                y_top = float(tbb[1]) if (tbb and len(tbb) == 4) else 0.0
+                if tbb and len(tbb) == 4:
+                    tbl_bboxes.append(tuple(float(v) for v in tbb))
+                raw_rows = tb.extract() or []
+                clean_rows = [
+                    [normalize_khmer_ocr_text(c or "").strip() for c in r]
+                    for r in raw_rows
+                    if isinstance(r, list) and any(str(c or "").strip() for c in r)
+                ]
+                if clean_rows:
+                    tm = tmeta_list[t_idx] if t_idx < len(tmeta_list) else {}
+                    h_bg = str(tm.get("header_bg") or tm.get("header_bg_hex") or "#1B365D")
+                    blocks_with_y.append((y_top, {
+                        "type": "table",
+                        "headers": clean_rows[0],
+                        "rows": clean_rows[1:],
+                        "header_bg": h_bg,
+                        "header_fg": _choose_header_fg_for_bg(h_bg, tm.get("header_fg")),
+                        "zebra_bg": str(tm.get("zebra_bg") or ""),
+                        "col_widths_pct": list(tm.get("col_widths_pct") or []),
+                    }))
+
+            # Extract non-table text lines cleanly via cropped/filtered page
+            non_tbl_page = page
+            if tbl_bboxes:
+                def _outside_tables(obj: Dict[str, Any]) -> bool:
+                    ox0 = float(obj.get("x0", 0))
+                    otop = float(obj.get("top", 0))
+                    for tb in tbl_bboxes:
+                        if (tb[0] - 2) <= ox0 <= (tb[2] + 2) and (tb[1] - 2) <= otop <= (tb[3] + 2):
+                            return False
+                    return True
+                try:
+                    non_tbl_page = page.filter(_outside_tables)
+                except Exception:
+                    non_tbl_page = page
+
+            txt_non_tbl = non_tbl_page.extract_text() or ""
+            for ln_idx, ln in enumerate(txt_non_tbl.splitlines()):
+                ln_c = normalize_khmer_ocr_text(ln).strip()
+                if not ln_c:
+                    continue
+                blocks_with_y.append((float(ln_idx) * 14.0 if not tbl_bboxes else (ln_idx * 10.0), {
+                    "type": "p", "font": dom_font, "size_pt": dom_size, "text": ln_c,
+                }))
+
+            blocks_with_y.sort(key=lambda item: item[0])
+            ordered_blks = [b for _y, b in blocks_with_y]
+            if ordered_blks:
+                norm = _normalize_extracted_page({"page_number": page_num, "blocks": ordered_blks}, expected_page_num=page_num)
+                if norm["blocks"]:
+                    norm["_extraction_path"] = "path_a_verbatim"
+                    norm["_vision_ocr_ok"] = True
+                    norm["_vision_tier"] = 0
+                    return norm
+    except Exception:
+        pass
+
+    return None
 
 
 def repair_truncated_json(raw: str) -> Optional[Dict[str, Any]]:
@@ -2583,6 +2888,7 @@ def _build_page_ocr_prompt(
     style_blueprint_text: str = "",
     is_retry: bool = False,
     expected_lines: int = 0,
+    original_pdf_name: str = "",
 ) -> str:
     if is_retry and expected_lines >= 5:
         retry_note = (
@@ -2595,16 +2901,19 @@ def _build_page_ocr_prompt(
         retry_note = ""
 
     base_p = (
-        f"សូមអានរូបភាពទំព័រទី {page_num} នេះ ហើយចម្លងគ្រប់បន្ទាត់ គ្រប់កថាខណ្ឌ គ្រប់ជួរតារាង គ្រប់លេខរៀង គ្រប់ក្បាល/បាតទំព័រ "
-        "ពីលើដល់ក្រោមឱ្យគ្រប់ ១០០% ព្រមទាំងរក្សាអក្សរខ្មែរ Unicode, ជើងអក្សរ (`្`), ស្រៈ, ម៉ូតអក្សរ (`font`), ទំហំ (`size_pt`), "
-        f"ពណ៌ (`color`), ការតម្រឹម (`align`), និងសមាមាត្រជួរឈរតារាង (`col_widths_pct`) ឱ្យដូចរូបភាពដើម (page_number={page_num})។ "
-        f"ហាមបង្រួម ហាមលុបចោល ហាមភ្ជាប់កថាខណ្ឌពីរចូលគ្នា!{retry_note}"
-    )
+        f"សូមផ្ទៀងផ្ទាត់ទាំងទំព័រ PDF ដើម (`application/pdf`) និងរូបភាព PNG ច្បាស់ (`image/png`) នៃទំព័រទី {page_num} នេះ "
+        "ហើយចម្លងគ្រប់តួអក្សរខ្មែរ គ្រប់ឈ្មោះវត្ត ភូមិ ឃុំ ស្រុក ខេត្ត សាលា ឈ្មោះមនុស្ស ឆ្នាំ ព.ស. តួលេខ តារាងគ្រប់ជួរ "
+        f"និងគ្រប់កថាខណ្ឌពីលើដល់បាតទំព័រ ១០០% (page_number={page_num})។ "
+        "ដាច់ខាតហាមទាយ ឬប្ដូរឈ្មោះទីកន្លែងទៅជាឈ្មោះផ្សេង! ហាមបង្រួម ហាមលុបចោល ហាមភ្ជាប់កថាខណ្ឌពីរចូលគ្នា!{retry_note}"
+    ).format(retry_note=retry_note)
+    clean_fname = _nfc(original_pdf_name or "").strip()
+    if clean_fname and not is_mangled_khmer_filename(clean_fname):
+        base_p += f"\n(ជំនួយឈ្មោះឯកសារសម្រាប់ផ្ទៀងផ្ទាត់ចំណងជើងតែប៉ុណ្ណោះ៖ {clean_fname} — ចម្លងតែអ្វីដែលមានពិតលើទំព័រនេះ!)"
     if style_blueprint_text:
         base_p += f"\n\nPDF Style Blueprint (match these exact fonts, sizes, colors, and table widths):\n{style_blueprint_text}"
     if khmer_ref_hint:
         base_p += (
-            "\n\nReference text from PDF (verify visually against the page image and fix any "
+            "\n\nReference text from PDF (verify visually against the PNG image and fix any "
             "ordering/spacing errors; preserve every Khmer coeng ្, vowel, heading, bullet, and table row 100%):\n"
             f"{khmer_ref_hint}"
         )
@@ -2615,25 +2924,22 @@ def extract_pdf_pages_hd_vision(
     pdf_bytes: bytes,
     start_page: int = 1,
     end_page: Optional[int] = None,
-    scale: float = PDF_OCR_JPEG_SCALE,
+    scale: float = PDF_OCR_PNG_SCALE,
     deadline_sec: float = PDF_TOTAL_DEADLINE_SEC,
     gemini_fn: Optional[Callable[..., Any]] = None,
+    original_pdf_name: str = "",
 ) -> Tuple[List[Dict[str, Any]], int, List[str], Dict[str, Any]]:
     """
-    Fast Single-Wave 6-Worker 2-Tier Gemini Vision-Only OCR (`scale=2.0`, `quality=88`,
-    `max_workers=6`, `gemini-3.5-flash-lite` primary, Round-Robin active key per page,
-    `maxOutputTokens=4096`, per-page timeout `18s`, hard `48s` internal deadline!):
-    1. Renders all pages `[start_page, end_page]` to crisp white-RGB JPEG (`scale=2.0`, `quality=88`).
-    2. Extracts PDF Style Blueprints (`fitz`/`pdfplumber`: colors, `#1B365D` table palette, fonts,
-       widths, line count — NEVER raw garbled Khmer text!). Rejects garbled PDF hints via
-       `is_garbled_khmer_pdf_text`.
-    3. Runs all 6 pages concurrently in 1 single wave (`ThreadPoolExecutor(max_workers=6)`) with
-       Round-Robin key selection (`key_offset = page_num - start_page`) so 6 pages finish in ~6-14s!
-    4. 2-Tier Vision-Only Recovery (ZERO raw `fitz.get_text()` Khmer dump, ZERO page screenshots!):
-       - Tier 1: Compact Style JSON Vision OCR + `repair_truncated_json()` + 60% Anti-Omission Check.
-       - Tier 2: If Tier 1 fails JSON parse or returns empty, calls Gemini Vision (`gemini-3.5-flash-lite`)
-         with clean Khmer Markdown output (no JSON schema!) and parses via `parse_vision_markdown_to_blocks`
-         applying exact PDF table palette (`#1B365D` header, zebra rows, Khmer fonts)!
+    Smart Dual-Path Verbatim Engine (`max_workers=6`, Best-OCR-Model priority `gemini-3.5-flash` ->
+    `gemini-3-flash` -> `gemini-2.5-flash` -> Pro -> `flash-lite` last, Round-Robin active keys,
+    hard `48s` internal deadline):
+    - **Path A (Clean Unicode PDF):** Extracts real Unicode text & native tables verbatim directly
+      via `fitz`/`pdfplumber` with **0 AI OCR calls & 0 hallucination** whenever `is_clean_verbatim_unicode_page` passes!
+    - **Path B (Garbled Glyph / Scanned Khmer PDF):** Sends **BOTH** a 1-page split vector PDF
+      (`application/pdf`) AND a lossless sharp PNG (`image/png`, `scale=2.4`, ZERO JPEG blur!)
+      together in ONE request (`temperature=0.0`, `topP=0.1`) with strict Anti-Hallucination proper-noun rules!
+    - **Tier 2 Recovery:** If Tier 1 JSON fails on any Path B page, retries with the SAME Dual-Input
+      (`1-page PDF` + `PNG`) as clean UTF-8 Khmer Markdown (ZERO raw garbled PDF text dump!).
 
     Returns `(ordered_pages, total_pages, warnings, meta)`.
     """
@@ -2641,15 +2947,38 @@ def extract_pdf_pages_hd_vision(
     total_pages = get_pdf_page_count(pdf_bytes)
     s_p = max(1, min(int(start_page or 1), total_pages))
     e_p = max(s_p, min(int(end_page or total_pages), total_pages))
+    page_numbers = list(range(s_p, e_p + 1))
 
-    # 1) Render crisp JPEG pages (`scale=2.0`, `quality=88`) + Style Blueprints + clean non-garbled Khmer hints
-    jpeg_map = render_pdf_pages_compact_jpeg(pdf_bytes, s_p, e_p, scale=scale, jpeg_quality=PDF_OCR_JPEG_QUALITY)
     style_blueprints = extract_pdf_style_blueprint(pdf_bytes, s_p, e_p)
     text_hints = extract_khmer_page_text_hints(pdf_bytes, s_p, e_p)
 
+    # --- Path A: Try 100% Exact Verbatim Extraction for clean ungarbled Unicode pages (0 AI OCR!) ---
+    page_results: Dict[int, Dict[str, Any]] = {}
+    path_a_pages: List[int] = []
+    path_b_pages: List[int] = []
+    for pn in page_numbers:
+        verbatim_pg = extract_clean_unicode_page_verbatim(pdf_bytes, pn, blueprint_page=style_blueprints.get(pn))
+        if verbatim_pg is not None:
+            page_results[pn] = verbatim_pg
+            path_a_pages.append(pn)
+        else:
+            path_b_pages.append(pn)
+
+    # --- Path B: Prepare 1-Page Vector PDF + Lossless Sharp PNG (`scale=2.4`) ONLY for Path B pages ---
+    png_map: Dict[int, bytes] = {}
+    single_pdf_map: Dict[int, bytes] = {}
+    if path_b_pages:
+        png_map = render_pdf_pages_sharp_png(pdf_bytes, s_p, e_p, scale=scale, page_subset=path_b_pages)
+        for pn in path_b_pages:
+            try:
+                single_pdf_map[pn] = slice_pdf_bytes(pdf_bytes, pn, pn)
+            except Exception:
+                single_pdf_map[pn] = pdf_bytes
+
     def _invoke_vision_for_page(
         page_num: int,
-        jpeg_bytes: bytes,
+        pdf_1p_bytes: bytes,
+        png_bytes: bytes,
         is_retry: bool = False,
         markdown_tier2: bool = False,
     ) -> Dict[str, Any]:
@@ -2662,9 +2991,10 @@ def extract_pdf_pages_hd_vision(
         if markdown_tier2:
             sys_p = PDF_PAGE_VISION_MARKDOWN_PROMPT
             user_p = (
-                f"សូមអានរូបភាពទំព័រទី {page_num} នេះដោយផ្ទាល់ ហើយចម្លងគ្រប់ចំណងជើង កថាខណ្ឌ បញ្ជី និងតារាង "
-                "ពីលើដល់បាតទំព័រ ១០០% ជាអក្សរខ្មែរ Unicode ស្អាតក្នុងទម្រង់ Markdown (ប្រើ | col1 | col2 | សម្រាប់តារាង) "
-                f"(page_number={page_num})។ ហាមសង្ខេប ហាមរំលងបន្ទាត់ ហាមដាច់ជើងខ្មែរ!"
+                f"សូមផ្ទៀងផ្ទាត់ទាំងទំព័រ PDF ដើម (`application/pdf`) និងរូបភាព PNG ច្បាស់ (`image/png`) នៃទំព័រទី {page_num} នេះ "
+                "ហើយចម្លងគ្រប់ចំណងជើង ឈ្មោះវត្ត ភូមិ ឃុំ ស្រុក ខេត្ត សាលា កថាខណ្ឌ បញ្ជី និងតារាង ពីលើដល់បាតទំព័រ ១០០% "
+                f"ជាអក្សរខ្មែរ Unicode ស្អាតក្នុងទម្រង់ Markdown (ប្រើ | col1 | col2 | សម្រាប់តារាង) (page_number={page_num})។ "
+                "ដាច់ខាតហាមទាយប្ដូរឈ្មោះទីកន្លែង ហាមសង្ខេប ហាមរំលងបន្ទាត់ ហាមដាច់ជើងខ្មែរ!"
             )
             resp_mime = ""
         else:
@@ -2675,39 +3005,56 @@ def extract_pdf_pages_hd_vision(
                 style_blueprint_text=bp_txt,
                 is_retry=is_retry,
                 expected_lines=exp_lines,
+                original_pdf_name=original_pdf_name,
             )
             resp_mime = "application/json"
 
         if gemini_fn is not None:
-            raw_res = gemini_fn(
-                jpeg_bytes,
-                user_p,
-                sys_p,
-                media_mime="image/jpeg",
-                response_mime_type=resp_mime,
-                max_output_tokens=PDF_GEMINI_MAX_OUTPUT_TOKENS,
-                temperature=PDF_GEMINI_TEMPERATURE,
-            )
+            try:
+                raw_res = gemini_fn(
+                    pdf_1p_bytes,
+                    user_p,
+                    sys_p,
+                    media_mime="application/pdf",
+                    extra_media=[(png_bytes, "image/png")],
+                    response_mime_type=resp_mime,
+                    max_output_tokens=PDF_GEMINI_MAX_OUTPUT_TOKENS,
+                    temperature=PDF_GEMINI_TEMPERATURE,
+                    top_p=PDF_GEMINI_TOP_P,
+                )
+            except TypeError:
+                raw_res = gemini_fn(
+                    png_bytes,
+                    user_p,
+                    sys_p,
+                    media_mime="image/png",
+                    response_mime_type=resp_mime,
+                    max_output_tokens=PDF_GEMINI_MAX_OUTPUT_TOKENS,
+                    temperature=PDF_GEMINI_TEMPERATURE,
+                )
             if isinstance(raw_res, dict):
                 return raw_res
             ok_r, txt_r, err_r = raw_res
             return {"ok": bool(ok_r), "text": str(txt_r or ""), "finish_reason": "STOP", "model_used": "custom", "error": str(err_r or "")}
 
         return _call_gemini_aistudio_media(
-            media_bytes=jpeg_bytes,
-            media_mime="image/jpeg",
+            media_bytes=pdf_1p_bytes,
+            media_mime="application/pdf",
+            extra_media=[(png_bytes, "image/png")],
             user_prompt=user_p,
             system_prompt=sys_p,
             response_mime_type=resp_mime,
             max_output_tokens=PDF_GEMINI_MAX_OUTPUT_TOKENS,
             temperature=PDF_GEMINI_TEMPERATURE,
+            top_p=PDF_GEMINI_TOP_P,
             deadline_monotonic=deadline,
             page_timeout_sec=PDF_GEMINI_PAGE_TIMEOUT_SEC,
             key_offset=key_offset,
         )
 
     def _ocr_one_page(page_num: int) -> Tuple[int, Dict[str, Any], str, str, bool, bool, int]:
-        jpeg_bytes = jpeg_map[page_num]
+        png_bytes = png_map[page_num]
+        pdf_1p_bytes = single_pdf_map[page_num]
         bp = style_blueprints.get(page_num)
         retried = False
         omission_retried = False
@@ -2716,7 +3063,7 @@ def extract_pdf_pages_hd_vision(
         best_norm: Optional[Dict[str, Any]] = None
         best_lines = -1
 
-        # --- Tier 1: Compact Style JSON Vision OCR (with 1 anti-omission / MAX_TOKENS retry) ---
+        # --- Tier 1: Dual-Input (1-page PDF + Lossless PNG) Compact Style JSON Vision OCR ---
         for attempt in range(2):
             if attempt == 1:
                 if (deadline - time.monotonic()) <= PDF_RETRY_MIN_REMAINING_SEC:
@@ -2726,20 +3073,18 @@ def extract_pdf_pages_hd_vision(
                 last_err = "DEADLINE_EXCEEDED"
                 break
 
-            res = _invoke_vision_for_page(page_num, jpeg_bytes, is_retry=(attempt == 1), markdown_tier2=False)
+            res = _invoke_vision_for_page(page_num, pdf_1p_bytes, png_bytes, is_retry=(attempt == 1), markdown_tier2=False)
             model_used = str(res.get("model_used") or model_used)
             finish_reason = str(res.get("finish_reason") or "STOP").upper()
 
             if not res.get("ok") or not res.get("text"):
                 last_err = str(res.get("error") or "empty")
-                # On upstream error/timeout, jump straight to Tier 2 Vision Markdown recovery!
                 break
 
             parsed = _parse_json_lenient(str(res.get("text") or ""))
             page_dict = _extract_single_page_dict(parsed, expected_page_num=page_num)
             if page_dict is None:
                 last_err = "invalid_json"
-                # Invalid/unparseable JSON -> immediately escalate to Tier 2 Vision Markdown (no JSON syntax risk!)
                 break
 
             norm = _normalize_extracted_page(page_dict, expected_page_num=page_num)
@@ -2752,7 +3097,6 @@ def extract_pdf_pages_hd_vision(
                 best_lines = cur_lines
                 best_norm = norm
 
-            # Check MAX_TOKENS or Strict 60% Anti-Omission Guard on attempt 0
             if attempt == 0 and (deadline - time.monotonic()) > PDF_RETRY_MIN_REMAINING_SEC:
                 if finish_reason == "MAX_TOKENS":
                     last_err = "MAX_TOKENS"
@@ -2763,21 +3107,23 @@ def extract_pdf_pages_hd_vision(
                     last_err = "omission_below_60pct"
                     continue
 
-            norm["_page_jpeg"] = jpeg_bytes
+            norm["_page_png"] = png_bytes
+            norm["_extraction_path"] = "path_b_dual_vision"
             norm["_vision_ocr_ok"] = True
             norm["_vision_tier"] = 1
             return page_num, norm, "", model_used, retried, omission_retried, 1
 
         if best_norm is not None:
-            best_norm["_page_jpeg"] = jpeg_bytes
+            best_norm["_page_png"] = png_bytes
+            best_norm["_extraction_path"] = "path_b_dual_vision"
             best_norm["_vision_ocr_ok"] = True
             best_norm["_vision_tier"] = 1
             return page_num, best_norm, "", model_used, retried, omission_retried, 1
 
-        # --- Tier 2: Vision Plain-Text / Markdown Recovery (NEVER dumps garbled raw fitz/pypdf Khmer!) ---
+        # --- Tier 2: Dual-Input (1-page PDF + Lossless PNG) Markdown Vision Recovery ---
         if (deadline - time.monotonic()) > 2.0:
             retried = True
-            res_md = _invoke_vision_for_page(page_num, jpeg_bytes, is_retry=True, markdown_tier2=True)
+            res_md = _invoke_vision_for_page(page_num, pdf_1p_bytes, png_bytes, is_retry=True, markdown_tier2=True)
             model_used = str(res_md.get("model_used") or model_used)
             if res_md.get("ok") and res_md.get("text"):
                 md_blocks = parse_vision_markdown_to_blocks(str(res_md.get("text") or ""), blueprint_page=bp)
@@ -2787,23 +3133,22 @@ def extract_pdf_pages_hd_vision(
                         expected_page_num=page_num,
                     )
                     if norm_md["blocks"]:
-                        norm_md["_page_jpeg"] = jpeg_bytes
+                        norm_md["_page_png"] = png_bytes
+                        norm_md["_extraction_path"] = "path_b_dual_vision"
                         norm_md["_vision_ocr_ok"] = True
                         norm_md["_vision_tier"] = 2
                         return page_num, norm_md, "", model_used, retried, omission_retried, 2
             last_err = str(res_md.get("error") or last_err or "tier2_failed")
 
-        # Hard-banned raw Khmer PDF text fallback & page screenshot fallback -> clean empty/notice page
         clean_empty = _normalize_extracted_page({"page_number": page_num, "blocks": []}, expected_page_num=page_num)
         clean_empty["image_fallback"] = False
+        clean_empty["_extraction_path"] = "path_b_failed"
         clean_empty["_vision_ocr_ok"] = False
         clean_empty["_vision_tier"] = 0
-        clean_empty["_page_jpeg"] = jpeg_bytes
+        clean_empty["_page_png"] = png_bytes
         clean_empty["_fallback_reason"] = last_err or "vision_ocr_failed"
         return page_num, clean_empty, f"page {page_num}: {last_err or 'vision_ocr_failed'}", model_used, retried, omission_retried, 0
 
-    page_numbers = list(range(s_p, e_p + 1))
-    page_results: Dict[int, Dict[str, Any]] = {}
     warnings: List[str] = []
     models_seen: List[str] = []
     retried_pages: List[int] = []
@@ -2811,8 +3156,8 @@ def extract_pdf_pages_hd_vision(
     tier2_vision_pages: List[int] = []
     deadline_hit = False
 
-    if len(page_numbers) == 1:
-        pn, p_obj, w_err, m_u, was_r, was_om, v_tier = _ocr_one_page(page_numbers[0])
+    if len(path_b_pages) == 1:
+        pn, p_obj, w_err, m_u, was_r, was_om, v_tier = _ocr_one_page(path_b_pages[0])
         page_results[pn] = p_obj
         if w_err:
             warnings.append(w_err)
@@ -2824,11 +3169,11 @@ def extract_pdf_pages_hd_vision(
             omission_retried_pages.append(pn)
         if v_tier == 2:
             tier2_vision_pages.append(pn)
-    else:
-        max_w = min(PDF_PARALLEL_WORKERS, len(page_numbers))
+    elif len(path_b_pages) > 1:
+        max_w = min(PDF_PARALLEL_WORKERS, len(path_b_pages))
         pool = ThreadPoolExecutor(max_workers=max_w)
         try:
-            fut_to_page = {pool.submit(_ocr_one_page, pn): pn for pn in page_numbers}
+            fut_to_page = {pool.submit(_ocr_one_page, pn): pn for pn in path_b_pages}
             remaining = max(0.2, deadline - time.monotonic())
             try:
                 for fut in as_completed(fut_to_page, timeout=remaining):
@@ -2852,15 +3197,16 @@ def extract_pdf_pages_hd_vision(
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
 
-    # Guarantee EVERY page s_p..e_p exists in exact order (NEVER dump garbled raw PDF Khmer text or screenshots!)
     for pn in page_numbers:
         if pn not in page_results:
             deadline_hit = True
             clean_to = _normalize_extracted_page({"page_number": pn, "blocks": []}, expected_page_num=pn)
             clean_to["image_fallback"] = False
+            clean_to["_extraction_path"] = "path_b_timeout"
             clean_to["_vision_ocr_ok"] = False
             clean_to["_vision_tier"] = 0
-            clean_to["_page_jpeg"] = jpeg_map[pn]
+            if pn in png_map:
+                clean_to["_page_png"] = png_map[pn]
             clean_to["_fallback_reason"] = "deadline_48s"
             page_results[pn] = clean_to
             warnings.append(f"page {pn}: deadline_48s")
@@ -2885,12 +3231,16 @@ def extract_pdf_pages_hd_vision(
             elif bt in ("heading", "paragraph", "list", "exercise"):
                 para_count += 1
 
+    model_label = models_seen[0] if models_seen else ("Verbatim Unicode" if (path_a_pages and not path_b_pages) else _get_direct_vision_models()[0])
     meta = {
-        "model_used": models_seen[0] if models_seen else _get_direct_vision_models()[0],
+        "model_used": model_label,
         "models_seen": models_seen,
         "retried_pages": sorted(retried_pages),
         "omission_retried_pages": sorted(omission_retried_pages),
         "tier2_vision_pages": sorted(tier2_vision_pages),
+        "path_a_pages": sorted(path_a_pages),
+        "path_b_pages": sorted(path_b_pages),
+        "verbatim_pages": len(path_a_pages),
         "vision_ocr_pages": vision_ocr_pages,
         "fallback_pages": fallback_count,
         "paragraph_blocks": para_count,
@@ -4543,6 +4893,7 @@ def _execute_pdf_conversion(
                 end_page=e_p,
                 deadline_sec=rem_budget,
                 gemini_fn=gemini_fn,
+                original_pdf_name=orig_name,
             )
             display_name = _choose_best_output_filename(orig_name, ".docx", pages=pages)
             attachment_name = telegram_safe_attachment_name(display_name, ".docx")
@@ -4573,6 +4924,8 @@ def _execute_pdf_conversion(
                 fallback_pages=int(meta.get("fallback_pages") or 0),
                 next_range=next_range,
                 vision_ocr_pages=int(meta.get("vision_ocr_pages") or 0),
+                model_used=str(meta.get("model_used") or ""),
+                verbatim_pages=int(meta.get("verbatim_pages") or 0),
             )
             sent_doc = bot.send_document(
                 chat_id,

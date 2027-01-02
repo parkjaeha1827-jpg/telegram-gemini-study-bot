@@ -230,22 +230,28 @@ class TestKhmerPdfConverter(unittest.TestCase):
         self.assertEqual(len(prs.slides), 3)
         self.assertLess(prs.slide_width, prs.slide_height)
 
-    def test_04_compact_jpeg_direct_lite_hybrid_khmer_hint_and_sanitize_filename(self):
-        # 1) Fast Single-Wave 6-Worker Vision config (`scale=2.0`, `quality=88`, `max_workers=6`, `48s` budget, `gemini-3.5-flash-lite` primary!)
+    def test_04_sharp_png_best_model_priority_hybrid_khmer_hint_and_sanitize_filename(self):
+        # 1) Best-OCR-Model & Sharp Lossless PNG Dual-Input config (`scale=2.4`, `topP=0.1`, `timeout=22s`, Full Flash FIRST!)
+        self.assertEqual(pc.PDF_OCR_PNG_SCALE, 2.4)
         self.assertEqual(pc.PDF_OCR_JPEG_SCALE, 2.0)
         self.assertEqual(pc.PDF_OCR_JPEG_QUALITY, 88)
         self.assertEqual(pc.MAX_AI_EDITABLE_PAGES, 6)
         self.assertGreaterEqual(pc.PDF_PARALLEL_WORKERS, 6)
         self.assertEqual(pc.PDF_TOTAL_DEADLINE_SEC, 48.0)
-        self.assertLessEqual(pc.PDF_GEMINI_PAGE_TIMEOUT_SEC, 18.0)
+        self.assertLessEqual(pc.PDF_GEMINI_PAGE_TIMEOUT_SEC, 22.0)
+        self.assertEqual(pc.PDF_GEMINI_TOP_P, 0.1)
         self.assertEqual(pc.PDF_GEMINI_MAX_OUTPUT_TOKENS, 4096)
-        self.assertEqual(pc.PDF_VISION_MODELS[0], "gemini-3.5-flash-lite")
-        self.assertIn("gemini-3.5-flash", pc.PDF_VISION_MODELS)
+        self.assertEqual(pc.PDF_VISION_MODELS[0], "gemini-3.5-flash")
+        self.assertIn("gemini-3-flash", pc.PDF_VISION_MODELS)
+        self.assertIn("gemini-2.5-flash", pc.PDF_VISION_MODELS)
+        self.assertLess(pc.PDF_VISION_MODELS.index("gemini-3.5-flash"), pc.PDF_VISION_MODELS.index("gemini-3.5-flash-lite"))
 
-        # Compact JPEG bytes (magic \xff\xd8\xff, NOT massive PNG)
+        # Lossless Sharp PNG bytes (magic \x89PNG\r\n\x1a\n) for OCR + Compact JPEG still available for Visual mode
         pdf_1 = _make_sample_pdf_bytes(num_pages=1)
+        png_map = pc.render_pdf_pages_sharp_png(pdf_1, 1, 1)
+        self.assertTrue(png_map[1].startswith(b"\x89PNG\r\n\x1a\n"), "OCR renderer MUST output lossless PNG bytes!")
         jpeg_map = pc.render_pdf_pages_compact_jpeg(pdf_1, 1, 1)
-        self.assertTrue(jpeg_map[1].startswith(b"\xff\xd8\xff"), "Renderer MUST output compact JPEG bytes!")
+        self.assertTrue(jpeg_map[1].startswith(b"\xff\xd8\xff"), "Visual JPEG helper MUST still output JPEG bytes!")
 
         # 2) Hybrid Khmer Unicode hint filter: accepts real Khmer with Coeng (\u17D2), rejects scanned/Limon!
         valid_kh = "ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង ស្ថិតនៅក្នុងភូមិសាស្ត្រខេត្តរតនគិរី"
@@ -289,14 +295,14 @@ class TestKhmerPdfConverter(unittest.TestCase):
         # Safe Khmer OCR typo normalizer fixes `(សាលាប់)` -> `(ស្លាប់)` & `សថិត` -> `ស្ថិត`
         self.assertEqual(pc.normalize_khmer_ocr_text("លោកតា (សាលាប់) សថិតនៅវត្តតត្ដោ បានហ្លួង បរវត្តិ គណកម្មការ"), "លោកតា (ស្លាប់) ស្ថិតនៅវត្តតេជោ បាន្លួង ប្រវត្តិ គណៈកម្មការ")
 
-        # 4) Fast `gemini-3.5-flash-lite` primary via `/v1beta/models` cached discovery (NEVER `thinkingConfig` on *-lite, 0 aiplatform!)
+        # 4) Dynamic `/v1beta/models` picks FULL `gemini-3.5-flash` FIRST over `gemini-3.5-flash-lite` (0 aiplatform!)
         seen_posts = []
 
         def _fake_models_get(url, headers=None, timeout=None):
             return _FakeHttpResp(200, {
                 "models": [
-                    {"name": "models/gemini-3.5-flash", "supportedGenerationMethods": ["generateContent"]},
                     {"name": "models/gemini-3.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-3.5-flash", "supportedGenerationMethods": ["generateContent"]},
                 ]
             })
 
@@ -313,38 +319,41 @@ class TestKhmerPdfConverter(unittest.TestCase):
              patch("http_client.http_get", side_effect=_fake_models_get), \
              patch("http_client.http_post", side_effect=_fake_direct_post):
             res = pc._call_gemini_aistudio_media(
-                media_bytes=jpeg_map[1],
-                media_mime="image/jpeg",
+                media_bytes=pdf_1,
+                media_mime="application/pdf",
+                extra_media=[(png_map[1], "image/png")],
                 user_prompt="test",
                 system_prompt="sys",
                 deadline_monotonic=time.monotonic() + 48.0,
             )
         self.assertTrue(res["ok"], res)
-        self.assertEqual(res["model_used"], "gemini-3.5-flash-lite")
+        self.assertEqual(res["model_used"], "gemini-3.5-flash")
         self.assertEqual(len(seen_posts), 1)
         u0, body0, to0 = seen_posts[0]
-        self.assertEqual(u0, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent")
+        self.assertEqual(u0, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent")
         self.assertNotIn("aiplatform.googleapis.com", u0)
-        self.assertLessEqual(to0[1], 18.0)
+        self.assertLessEqual(to0[1], 22.0)
         self.assertEqual(body0["generationConfig"]["maxOutputTokens"], 4096)
         self.assertEqual(body0["generationConfig"]["temperature"], 0.0)
-        self.assertNotIn("thinkingConfig", body0["generationConfig"])
+        self.assertEqual(body0["generationConfig"]["topP"], 0.1)
+        self.assertEqual(body0["generationConfig"].get("thinkingConfig"), {"thinkingBudget": 0})
+        parts0 = body0["contents"][0]["parts"]
+        mimes0 = [p["inlineData"]["mimeType"] for p in parts0 if "inlineData" in p]
+        self.assertEqual(mimes0, ["application/pdf", "image/png"])
 
-        # Fallback to non-lite `gemini-3.5-flash` sends `thinkingBudget: 0` cleanly when lite returns 429/404!
+        # Fallback to `gemini-3.5-flash-lite` ONLY when full Flash is unavailable -> MUST NEVER send `thinkingConfig`!
         pc.reset_pdf_converter_state()
-        seen_full = []
+        seen_lite = []
 
-        def _fake_full_only_get(url, headers=None, timeout=None):
+        def _fake_lite_only_get(url, headers=None, timeout=None):
             return _FakeHttpResp(200, {
                 "models": [
-                    {"name": "models/gemini-3.5-flash", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-3.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
                 ]
             })
 
-        def _fake_full_post(url, headers=None, json=None, timeout=None):
-            seen_full.append((url, json))
-            if "gemini-3.5-flash-lite" in url:
-                return _FakeHttpResp(404, {"error": {"message": "not found"}})
+        def _fake_lite_post(url, headers=None, json=None, timeout=None):
+            seen_lite.append((url, json))
             return _FakeHttpResp(200, {
                 "candidates": [{
                     "finishReason": "STOP",
@@ -352,20 +361,21 @@ class TestKhmerPdfConverter(unittest.TestCase):
                 }]
             })
 
-        with patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaFullFallbackKey_222222"]), \
-             patch("http_client.http_get", side_effect=_fake_full_only_get), \
-             patch("http_client.http_post", side_effect=_fake_full_post):
+        with patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaLiteFallbackKey_222222"]), \
+             patch("http_client.http_get", side_effect=_fake_lite_only_get), \
+             patch("http_client.http_post", side_effect=_fake_lite_post):
             res_l = pc._call_gemini_aistudio_media(
-                media_bytes=jpeg_map[1],
-                media_mime="image/jpeg",
+                media_bytes=pdf_1,
+                media_mime="application/pdf",
+                extra_media=[(png_map[1], "image/png")],
                 user_prompt="test",
                 system_prompt="sys",
                 deadline_monotonic=time.monotonic() + 48.0,
             )
         self.assertTrue(res_l["ok"])
-        self.assertEqual(res_l["model_used"], "gemini-3.5-flash")
-        full_call = next(b for u, b in seen_full if "gemini-3.5-flash:" in u)
-        self.assertEqual(full_call["generationConfig"].get("thinkingConfig"), {"thinkingBudget": 0})
+        self.assertEqual(res_l["model_used"], "gemini-3.5-flash-lite")
+        lite_call = next(b for u, b in seen_lite if "gemini-3.5-flash-lite:" in u)
+        self.assertNotIn("thinkingConfig", lite_call["generationConfig"])
 
     def test_05_6page_hybrid_jpeg_and_hard_40s_deadline_never_hangs(self):
         from docx import Document
@@ -378,11 +388,14 @@ class TestKhmerPdfConverter(unittest.TestCase):
         def _fake_hints(_pdf_b, s_p, e_p):
             return {1: "ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង ស្ថិតនៅខាងជើងផ្លូវជាតិ"}
 
-        def _fast_mock_vision(jpeg_bytes, prompt, system_prompt, media_mime="", response_mime_type="", max_output_tokens=0, temperature=1.0):
-            seen_mimes.append(media_mime)
+        def _fast_mock_vision(pdf_1p_bytes, prompt, system_prompt, media_mime="", extra_media=None, response_mime_type="", max_output_tokens=0, temperature=1.0, top_p=None):
+            seen_mimes.append((media_mime, [m for _b, m in (extra_media or [])]))
             seen_prompts.append(prompt)
-            self.assertEqual(media_mime, "image/jpeg")
-            self.assertTrue(jpeg_bytes.startswith(b"\xff\xd8\xff"))
+            self.assertEqual(media_mime, "application/pdf")
+            self.assertTrue(pdf_1p_bytes.startswith(b"%PDF-"))
+            self.assertTrue(extra_media and extra_media[0][1] == "image/png")
+            self.assertTrue(extra_media[0][0].startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertEqual(top_p, 0.1)
             self.assertLessEqual(max_output_tokens, 6144)
             self.assertGreaterEqual(max_output_tokens, 2000)
             m = re.search(r"page_number=(\d+)", prompt)
@@ -395,7 +408,7 @@ class TestKhmerPdfConverter(unittest.TestCase):
                     "blocks": [{"type": "paragraph", "text": f"ទំព័រទី {pn} ស្ថិតនៅបាន្លួង"}],
                 }, ensure_ascii=False),
                 "finish_reason": "STOP",
-                "model_used": "gemini-3.5-flash-lite",
+                "model_used": "gemini-3.5-flash",
                 "error": "",
             }
 
@@ -470,9 +483,9 @@ class TestKhmerPdfConverter(unittest.TestCase):
 
             if "generativelanguage.googleapis.com/v1beta/models/" in url:
                 parts = ((json or {}).get("contents") or [{}])[0].get("parts") or []
-                inline_mime = next((p["inlineData"]["mimeType"] for p in parts if "inlineData" in p), "")
+                inline_mimes = [p["inlineData"]["mimeType"] for p in parts if "inlineData" in p]
                 prompt_txt = next((p["text"] for p in parts if "text" in p), "")
-                vision_calls.append((url, inline_mime, prompt_txt))
+                vision_calls.append((url, inline_mimes, prompt_txt))
                 m = re.search(r"page_number=(\d+)", prompt_txt)
                 pn = int(m.group(1)) if m else 1
                 return _FakeHttpResp(200, {
@@ -549,12 +562,13 @@ class TestKhmerPdfConverter(unittest.TestCase):
                 },
             })
             self.assertEqual(len(vision_calls), 6, "8-page PDF batch #1 MUST convert exactly 6 pages!")
-            self.assertTrue(all(m == "image/jpeg" for _, m, _ in vision_calls))
+            self.assertTrue(all(m == ["application/pdf", "image/png"] for _, m, _ in vision_calls))
             self.assertTrue(all("generativelanguage.googleapis.com/v1beta/models/" in u for u, _, _ in vision_calls))
             self.assertEqual(len(sent_docs), 1)
             self.assertRegex(sent_docs[0]["filename"], r"^Khmer_Word_\d{8}_\d{4}\.docx$")
             self.assertNotIn("បរវតត", sent_docs[0]["filename"])
             self.assertIn("📄 ឯកសារដើម៖ ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង_និង_របាយការណ៍សង្ខេប", sent_docs[0]["caption"])
+            self.assertIn("🤖 Model:", sent_docs[0]["caption"])
             self.assertNotIn("<code>", sent_docs[0]["caption"])
             self.assertNotIn("<pre>", sent_docs[0]["caption"])
             self.assertNotIn("`", sent_docs[0]["caption"])
@@ -1191,6 +1205,142 @@ class TestKhmerPdfConverter(unittest.TestCase):
         self.assertGreaterEqual(peak_conc[0], 4, f"6 pages MUST run concurrently (max_workers=6), peak was {peak_conc[0]}")
         cap_6 = pc.build_pdf_result_caption("docx", "ប្រវត្តិវត្ត.pdf", 1, 6, 6, 7.5, 6, 20, 2, vision_ocr_pages=meta_rr["vision_ocr_pages"])
         self.assertIn("Vision OCR: 6/6", cap_6)
+
+    def test_13_best_model_dual_path_verbatim_and_dual_input_pdf_png(self):
+        import base64
+        from docx import Document
+
+        # 1) Dynamic Best-OCR-Model selector MUST prefer Full Flash -> Pro -> `flash-lite` STRICTLY LAST!
+        pc.reset_pdf_converter_state()
+        mock_catalog = {
+            "models": [
+                {"name": "models/gemini-2.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-3.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-2.5-pro", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-3-flash", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-3.5-flash", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-3.5-pro", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-2.5-flash-preview-tts", "supportedGenerationMethods": ["generateContent"]},
+            ]
+        }
+        with patch("http_client.http_get", return_value=_FakeHttpResp(200, mock_catalog)):
+            ordered = pc._discover_vision_models(["AIzaCatalogKey_0001"])
+        self.assertEqual(ordered[0], "gemini-3.5-flash")
+        self.assertEqual(ordered[1], "gemini-3-flash")
+        self.assertEqual(ordered[2], "gemini-2.5-flash")
+        self.assertEqual(ordered[3], "gemini-3.5-pro")
+        self.assertEqual(ordered[4], "gemini-2.5-pro")
+        self.assertGreater(ordered.index("gemini-3.5-flash-lite"), ordered.index("gemini-2.5-pro"))
+        self.assertNotIn("gemini-2.5-flash-preview-tts", ordered)
+
+        # 2) Path A cleanliness gate (`is_clean_verbatim_unicode_page`): accepts real Unicode Khmer, rejects garbled/Limon/short!
+        clean_kh = (
+            "វត្តតេជោសិទ្ធារាមបាន្លួង ស្ថិតនៅក្នុងភូមិបាន្លួង ឃុំបាន្លួង ស្រុកព្រៃកប្បាស ខេត្តតាកែវ "
+            "ជាប់នឹងសាលាបឋមសិក្សាបាន្លួង និងស្រែសួនប្រជាជន។"
+        )
+        self.assertTrue(pc.is_clean_verbatim_unicode_page(clean_kh))
+        self.assertFalse(pc.is_clean_verbatim_unicode_page("ឆ្ ២ំ ០១៤ វត្តតេជោ ដុលាល រ ក្សាងសុ◌៉ ស្លាប់ ស្ថិត"))
+        self.assertFalse(pc.is_clean_verbatim_unicode_page("RbvtþivtþetCasiT§armbanøg Limon legacy font text here"))
+        self.assertFalse(pc.is_clean_verbatim_unicode_page("ខ្លីពេក"))
+
+        # 3) Dual-Path Execution on a 2-page PDF:
+        #    Page 1 -> Path A (Clean Unicode Verbatim, 0 AI OCR calls!)
+        #    Page 2 -> Path B (Dual-Input: 1-page split PDF + Lossless Sharp PNG scale=2.4, Full Flash, topP=0.1!)
+        pdf_2 = _make_sample_pdf_bytes(num_pages=2)
+        wire_payloads = []
+
+        def _fake_verbatim(pdf_b, pn, blueprint_page=None):
+            if pn == 1:
+                return {
+                    "page_number": 1,
+                    "has_figure": False,
+                    "blocks": [
+                        {"type": "heading", "level": 1, "align": "center", "text": "វត្តតេជោសិទ្ធារាមបាន្លួង"},
+                        {"type": "paragraph", "text": clean_kh, "align": "left"},
+                    ],
+                    "image_fallback": False,
+                    "extraction_path": "verbatim_unicode",
+                }
+            return None
+
+        def _fake_dual_post(url, headers=None, json=None, timeout=None):
+            wire_payloads.append((url, json, timeout))
+            return _FakeHttpResp(200, {
+                "candidates": [{
+                    "finishReason": "STOP",
+                    "content": {
+                        "parts": [{
+                            "text": (
+                                '{"page_number": 2, "blocks": ['
+                                '{"type": "p", "text": "ខាងជើងជាប់សាលាបឋមសិក្សាបាន្លួង ខាងលិចជាប់ស្រែសួនប្រជាជន ស្រុកព្រៃកប្បាស ខេត្តតាកែវ។"}'
+                                ']}'
+                            )
+                        }]
+                    },
+                }]
+            })
+
+        pc.reset_pdf_converter_state()
+        with patch.object(pc, "extract_clean_unicode_page_verbatim", side_effect=_fake_verbatim), \
+             patch("gemini_key_manager.get_ordered_keys", return_value=["AIzaDualInputKey_9999"]), \
+             patch("http_client.http_get", return_value=_FakeHttpResp(200, mock_catalog)), \
+             patch("http_client.http_post", side_effect=_fake_dual_post):
+            pages_dp, tot_dp, _w_dp, meta_dp = pc.extract_pdf_pages_hd_vision(
+                pdf_2,
+                start_page=1,
+                end_page=2,
+                deadline_sec=48.0,
+                original_pdf_name="ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង.pdf",
+            )
+
+        self.assertEqual(tot_dp, 2)
+        self.assertEqual(meta_dp["verbatim_pages"], 1, "Page 1 MUST use Path A verbatim (0 AI calls)!")
+        self.assertEqual(meta_dp["path_a_pages"], [1])
+        self.assertEqual(meta_dp["path_b_pages"], [2])
+        self.assertEqual(meta_dp["model_used"], "gemini-3.5-flash")
+        self.assertEqual(len(wire_payloads), 1, "ONLY Page 2 (Path B) should call Gemini Vision API!")
+
+        # Inspect exact Path B Dual-Input wire payload: BOTH 1-page PDF AND Lossless PNG (ZERO JPEG!)
+        u_b, body_b, _to_b = wire_payloads[0]
+        self.assertIn("/models/gemini-3.5-flash:generateContent", u_b)
+        self.assertNotIn("aiplatform.googleapis.com", u_b)
+        gcfg = body_b["generationConfig"]
+        self.assertEqual(gcfg["temperature"], 0.0)
+        self.assertEqual(gcfg["topP"], 0.1)
+        sys_txt = body_b["systemInstruction"]["parts"][0]["text"]
+        for guard_tok in ("ព្រៃកប្បាស", "តាកែវ", "បាន្លួង", "វត្តតេជោសិទ្ធារាមបាន្លួង"):
+            self.assertIn(guard_tok, sys_txt)
+        parts_b = body_b["contents"][0]["parts"]
+        inline_parts = [p["inlineData"] for p in parts_b if "inlineData" in p]
+        self.assertEqual([p["mimeType"] for p in inline_parts], ["application/pdf", "image/png"])
+        self.assertTrue(base64.b64decode(inline_parts[0]["data"]).startswith(b"%PDF-"))
+        self.assertTrue(base64.b64decode(inline_parts[1]["data"]).startswith(b"\x89PNG\r\n\x1a\n"))
+        user_txt = next(p["text"] for p in parts_b if "text" in p)
+        self.assertIn("ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង.pdf", user_txt)
+
+        # Build Word and verify both Path A & Path B Khmer proper nouns are preserved 100%!
+        docx_dp = pc.build_docx_from_pages(pages_dp)
+        doc_dp = Document(io.BytesIO(docx_dp))
+        full_dp_txt = "\n".join(p.text for p in doc_dp.paragraphs)
+        for noun in ("វត្តតេជោសិទ្ធារាមបាន្លួង", "ស្រុកព្រៃកប្បាស", "ខេត្តតាកែវ", "សាលាបឋមសិក្សាបាន្លួង", "ស្រែសួនប្រជាជន"):
+            self.assertIn(noun, full_dp_txt)
+
+        # 4) Caption clearly displays actual `🤖 Model:` (both Vision & pure Verbatim cases) without `<code>`
+        cap_mix = pc.build_pdf_result_caption(
+            "docx", "ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង.pdf", 1, 2, 2, 6.4, 2, 10, 0,
+            vision_ocr_pages=2, model_used=meta_dp["model_used"], verbatim_pages=1,
+        )
+        self.assertIn("🤖 Model: gemini-3.5-flash", cap_mix)
+        self.assertIn("Verbatim: 1 + Vision OCR: 1/2", cap_mix)
+        self.assertNotIn("<code>", cap_mix)
+
+        cap_vb = pc.build_pdf_result_caption(
+            "docx", "ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង.pdf", 1, 2, 2, 1.2, 2, 10, 0,
+            vision_ocr_pages=2, model_used="", verbatim_pages=2,
+        )
+        self.assertIn("Verbatim Unicode: 2/2 ទំព័រ", cap_vb)
+        self.assertIn("🤖 Model: Verbatim Unicode (0 AI OCR)", cap_vb)
 
 
 if __name__ == "__main__":
