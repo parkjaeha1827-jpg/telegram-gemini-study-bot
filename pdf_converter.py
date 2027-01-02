@@ -2520,6 +2520,7 @@ def _execute_pdf_conversion(
             fb_note = f" • 🖼️ {fb_n} ទំព័ររូបភាព" if fb_n > 0 else ""
             cap = (
                 f"✅ <b>បម្លែងជា Word (.docx) រួចរាល់!</b>\n"
+                f"📁 <code>{html.escape(out_name, quote=False)}</code>\n"
                 f"📄 ទំព័រទី {s_p}–{e_p} (គ្រប់ {pages_count}/{tot_p} ទំព័រ • {para_n} កថាខណ្ឌ • {tbl_n} តារាង{fb_note} • ⏱️ {elapsed:.1f}s)"
             )
             next_markup = None
@@ -2557,6 +2558,7 @@ def _execute_pdf_conversion(
             tbl_n = int(meta.get("table_blocks") or 0)
             cap = (
                 f"✅ <b>បម្លែងជា PowerPoint កែអក្សរបាន (.pptx) រួចរាល់!</b>\n"
+                f"📁 <code>{html.escape(out_name, quote=False)}</code>\n"
                 f"📊 ទំព័រទី {s_p}–{e_p} (គ្រប់ {pages_count}/{tot_p} ទំព័រ • {para_n} កថាខណ្ឌ • {tbl_n} តារាង • ⏱️ {elapsed:.1f}s)"
             )
             next_markup = None
@@ -2589,6 +2591,7 @@ def _execute_pdf_conversion(
             pages_count = e_p - s_p + 1
             cap = (
                 f"✅ <b>បម្លែងជា PowerPoint រក្សាទ្រង់ទ្រាយ ១០០% (.pptx) រួចរាល់!</b>\n"
+                f"📁 <code>{html.escape(out_name, quote=False)}</code>\n"
                 f"🖼️ ទំព័រទី {s_p}–{e_p} (គ្រប់ {pages_count}/{tot_p} ស្លាយ • ⏱️ {elapsed:.1f}s)"
             )
             next_markup = None

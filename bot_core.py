@@ -1363,7 +1363,8 @@ class TelegramBot:
         import urllib.parse as _up
         import uuid as _uuid
 
-        clean_name = _ud.normalize("NFC", str(filename or "document")).replace('"', "").replace("\r", "").replace("\n", "")
+        clean_name = _ud.normalize("NFC", str(filename or "document")).replace("\r", "").replace("\n", "")
+        header_escaped = clean_name.replace("\\", "\\\\").replace('"', '\\"')
         pct_name = _up.quote(clean_name.encode("utf-8"), safe="")
         boundary = f"----DaraTgDoc{_uuid.uuid4().hex}"
         chunks: List[bytes] = []
@@ -1379,7 +1380,7 @@ class TelegramBot:
 
         chunks.append(
             f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="document"; filename="{clean_name}"; filename*=UTF-8\'\'{pct_name}\r\n'
+            f'Content-Disposition: form-data; name="document"; filename="{header_escaped}"; filename*=UTF-8\'\'{pct_name}\r\n'
             f"Content-Type: {mime_type or 'application/octet-stream'}\r\n\r\n".encode("utf-8")
         )
         chunks.append(file_bytes)

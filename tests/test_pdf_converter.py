@@ -558,6 +558,79 @@ class TestKhmerPdfConverter(unittest.TestCase):
         self.assertIn("pdfconv:", audit["callback_prefixes"])
         self.assertIn("/pdf", {c.get("command") for c in help_registry.build_capability_registry()})
 
+    def test_08_end_to_end_khmer_filename_redis_roundtrip_and_raw_multipart_bytes(self):
+        """
+        Traces exact Khmer filename from incoming PDF -> Redis SET/GET -> safe_khmer_filename ->
+        real `TelegramBot.send_document` raw HTTP multipart wire bytes (UTF-8 decoded), proving
+        zero vowels or Coeng (`\\u17D2`) are ever stripped anywhere in our Python/HTTP stack.
+        """
+        import urllib.parse
+        import bot_core
+
+        orig_pdf = "ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង_និង_របាយការណ៍សង្ខេប.pdf"
+        expected_docx = "ប្រវត្តិវត្តតេជោសិទ្ធារាមបាន្លួង_និង_របាយការណ៍សង្ខេប.docx"
+        redis_kv = {}
+        captured_wire = []
+
+        def _fake_http_post(url, headers=None, json=None, data=None, files=None, timeout=None):
+            if url.endswith("/pipeline") and isinstance(json, list):
+                out = []
+                for cmd in json:
+                    op = str(cmd[0]).upper()
+                    if op == "SET":
+                        redis_kv[cmd[1]] = cmd[2]
+                        out.append({"result": "OK"})
+                    elif op == "GET":
+                        out.append({"result": redis_kv.get(cmd[1])})
+                    else:
+                        out.append({"result": None})
+                return _FakeHttpResp(200, out)
+
+            if "/sendDocument" in url:
+                captured_wire.append({"url": url, "headers": dict(headers or {}), "data": data, "files": files})
+                return _FakeHttpResp(200, {"ok": True, "result": {"document": {"file_id": "tg_doc_123", "file_name": expected_docx}}})
+            return _FakeHttpResp(200, {"ok": True})
+
+        env_cfg = {
+            "UPSTASH_REDIS_REST_URL": "https://fake-redis.upstash.io",
+            "UPSTASH_REDIS_REST_TOKEN": "fake_tok",
+        }
+        with patch.dict(os.environ, env_cfg), \
+             patch("http_client.http_post", side_effect=_fake_http_post), \
+             patch("bot_core.http_post", side_effect=_fake_http_post), \
+             patch("bot_core.is_requests_mocked", return_value=False):
+            # 1) Cache incoming PDF metadata into Redis & clear in-memory dict to force real Redis GET round-trip
+            pc.cache_pdf_reference(777001, "tg_pdf_fid", orig_pdf, 12345, source_message_id=99)
+            pc._MEM_PDF_CACHE.clear()
+            ref = pc.resolve_pdf_reference(777001)
+            self.assertIsNotNone(ref)
+            self.assertEqual(ref["file_name"], orig_pdf)
+
+            # 2) Convert filename via safe_khmer_filename & send via real TelegramBot.send_document
+            out_name = pc.safe_khmer_filename(ref["file_name"], ".docx")
+            self.assertEqual(out_name, expected_docx)
+            bot = bot_core.TelegramBot("123456:TEST_WIRE_TOK")
+            fid = bot.send_document(
+                777001,
+                b"PK\x03\x04fake_docx",
+                filename=out_name,
+                mime_type=pc.DOCX_MIME,
+                caption=f"📁 <code>{out_name}</code>",
+            )
+            self.assertEqual(fid, "tg_doc_123")
+
+        # 3) Inspect exact raw HTTP multipart bytes sent to api.telegram.org/sendDocument!
+        self.assertEqual(len(captured_wire), 1)
+        raw_body = captured_wire[0]["data"]
+        self.assertIsInstance(raw_body, bytes, "Non-ASCII Khmer document MUST use raw UTF-8 multipart bytes!")
+        decoded = raw_body.decode("utf-8", errors="strict")
+        self.assertIn(f'filename="{expected_docx}"', decoded)
+        self.assertNotIn("បរវតត", decoded)
+        self.assertIn("\u17D2", decoded)
+        m_rfc = re.search(r"filename\*=UTF-8''([^\r\n;]+)", decoded)
+        self.assertIsNotNone(m_rfc)
+        self.assertEqual(urllib.parse.unquote(m_rfc.group(1)), expected_docx)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
